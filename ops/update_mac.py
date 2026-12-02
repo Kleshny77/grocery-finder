@@ -96,9 +96,13 @@ def checked_main():
     command('git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
             'fetch', '--quiet', 'origin', 'main')
     target = command('git', 'rev-parse', 'origin/main')
-    runs = json.loads(command('gh', 'run', 'list', '--workflow', 'checks.yml', '--branch', 'main',
-                              '--commit', target, '--event', 'push', '--json', 'status,conclusion', '--limit', '10'))
-    if not any(x['status']=='completed' and x['conclusion']=='success' for x in runs):
+    runs = json.loads(command('gh', 'run', 'list', '--workflow', 'checks.yml', '--limit', '100',
+                              '--json', 'headSha,headBranch,event,status,conclusion'))
+    if not any(
+        run['headSha'] == target and run['headBranch'] == 'main' and run['event'] == 'push'
+        and run['status'] == 'completed' and run['conclusion'] == 'success'
+        for run in runs
+    ):
         raise RuntimeError(f'Для {target[:8]} нет успешной проверки GitHub Actions.')
     return target
 
