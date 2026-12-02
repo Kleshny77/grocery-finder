@@ -32,12 +32,19 @@ class PromotionScanRequest(SearchRequest):
     segment_uuid: str | None = Field(default=None, pattern=r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
     store_offset: int = Field(default=0, ge=0)
     page_offset: int = Field(default=0, ge=0)
+    record_snapshot: bool = False
+    snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
 
     @model_validator(mode='after')
     def single_page_context(self):
+        if self.record_snapshot and (self.source != 'magnit' or len(self.store_ids) != 1 or self.store_offset):
+            raise ValueError('Снимок поддерживается для одного точного магазина Магнита')
+        if ((self.snapshot_id and not self.record_snapshot)
+            or (self.record_snapshot and self.page_offset and not self.snapshot_id)):
+            raise ValueError('Для продолжения укажи сохранённый снимок')
         if self.page_offset and len(self.store_ids) != 1:
             raise ValueError('Продолжение страниц требует одного точного магазина')
         if self.skip_store_ids and (self.source != 'magnit' or self.store_ids):
@@ -196,5 +203,34 @@ def install(app, engine):
             except (OSError, ValueError):
                 pass
         return {'sources': found, 'full_assortment': False}
+
+    from .catalog_generations import CatalogGenerations
+    from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS
+    from fastapi import Query
+
+    @app.get('/api/coverage-signals')
+    def coverage_signals(include_resolved: bool = False):
+        from .coverage_journal import load_journal
+        from .coverage_signals import report
+        runtime = engine.transport.runtime
+        return report(runtime/'catalog-progress.sqlite3', load_journal(runtime/'coverage-observations.json'),
+                      include_resolved=include_resolved)
+
+    @app.get('/api/catalog-snapshots/{snapshot_id}')
+    async def snapshot(snapshot_id: str, sku: str | None = None, query: str | None = None,
+                       price_max_age_seconds: int = Query(PRICE_MAX_AGE_SECONDS, ge=1, le=604800),
+                       stock_max_age_seconds: int = Query(STOCK_MAX_AGE_SECONDS, ge=1, le=604800)):
+        from fastapi import HTTPException
+        from .catalog_progress import CatalogProgress
+        if query is not None and not 2 <= len(query) <= 150:
+            raise HTTPException(422, 'Некорректный запрос для трассировки')
+        snapshots = CatalogSnapshots(CatalogProgress(engine.transport.runtime).path)
+        try:
+            snapshots.context(snapshot_id)
+        except ValueError:
+            raise HTTPException(404, 'Снимок не найден') from None
+        options = dict(price_max_age_seconds=price_max_age_seconds, stock_max_age_seconds=stock_max_age_seconds)
+        reading = snapshots.trace(snapshot_id, sku, query, **options) if sku else snapshots.manifest(snapshot_id, **options)
+        return reading | CatalogGenerations(snapshots).status(snapshot_id, sku)
 
     return jobs

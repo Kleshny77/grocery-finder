@@ -5,6 +5,7 @@ import fcntl
 from pathlib import Path
 
 from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
+from .discounts import price_is_current
 from .normalize import distance
 from .ranking import normalized_address
 
@@ -51,13 +52,18 @@ class CoverageJournal:
         # Only a priced, store-scoped offer supplies price evidence. A store
         # directory, access probe or generic brand catalog cannot supply it.
         priced={}
+        channel_prices={}
         if result.status in {'ok','partial'} and result.read_method in {'api','native_browser','pomerado'}:
             for offer in result.offers:
                 store=offer.store
-                if (offer.price_is_reference_only or offer.source!=source or offer.sales_channel in EXCLUDED_SALES_CHANNELS or
+                if (offer.price_is_reference_only or offer.price_audience == 'personal' or offer.cache_hit
+                    or not price_is_current(offer.price_valid_until) or offer.source!=source or offer.sales_channel in EXCLUDED_SALES_CHANNELS or
                     not offer.store_context_verified or offer.fulfillment!='pickup' or not store or
                     not store.id or not store.address or store.latitude is None or store.longitude is None):continue
                 if store.id not in priced or offer.observed_at>priced[store.id].observed_at:priced[store.id]=offer
+                channels = channel_prices.setdefault(store.id,{})
+                if offer.sales_channel not in channels or offer.observed_at > channels[offer.sales_channel].observed_at:
+                    channels[offer.sales_channel] = offer
         stores={s.id:s for s in result.stores if s.id and s.address and s.latitude is not None and s.longitude is not None}
         stores.update({key:offer.store for key,offer in priced.items()})
         states={str(b.get('store_id')):b.get('state') for b in result.browser_evidence.get('branches',[])
@@ -99,6 +105,15 @@ class CoverageJournal:
                 o=priced[store_id]
                 entry['last_price_example']={k:getattr(o,k) for k in
                     ('id','name','price_rub','price_basis','sales_channel','observed_at','url','price_is_reference_only','price_context_method')}
+            if store_id in channel_prices:
+                history = dict(prior.get('last_prices_by_channel') or {})
+                if previous_price := prior.get('last_price_example'):
+                    if previous_price.get('sales_channel'):
+                        history.setdefault(previous_price['sales_channel'], {'observed_at':previous_price.get('observed_at')})
+                for channel, offer in channel_prices[store_id].items():
+                    if offer.observed_at >= (history.get(channel,{}).get('observed_at') or ''):
+                        history[channel] = {'observed_at':offer.observed_at}
+                entry['last_prices_by_channel'] = history
             data['branches'][key]=entry
         if len(data['branches'])>2000:
             ordered=sorted(data['branches'].items(),key=lambda kv:kv[1]['last_attempt']['observed_at'],reverse=True)

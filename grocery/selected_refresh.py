@@ -25,7 +25,9 @@ REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit
 
 def same_variant(old,new):
     package = (old.amount, old.amount_unit, old.price_basis)
-    if package != (new.amount, new.amount_unit, new.price_basis):
+    if package != (new.amount, new.amount_unit, new.price_basis) or old.package_revision != new.package_revision:
+        return False
+    if old.gtin_verified and new.gtin_verified and old.gtin != new.gtin:
         return False
 
     def tokens(offer):
@@ -93,11 +95,13 @@ async def read_x5(reader,old,request,stores_by_id=None):
     stock=number(data.get('stock'));available=data.get('is_available')
     price=ordinary_price(data.get('prices'))
     explicitly_unavailable = available is False or stock == 0
+    stock_known = explicitly_unavailable or available is True or (stock is not None and stock > 0)
     if not price and not explicitly_unavailable:
         return None
     ingredients=clean(data.get('composition') or data.get('ingredients')) or None
     attributes={clean(obj.get('name')).casefold():clean(obj.get('value'))
                 for obj in data.get('attributes') or [] if isinstance(obj,dict) and obj.get('name') and obj.get('value')}
+    stamp = now()
     return finalize_offer(old.model_copy(update={'name':name,
         'url':pyaterochka_product_url(old.id) if old.source == 'pyaterochka' else old.url,
         'live_catalog_url':live_pyaterochka_url(old.id, selected.id) if old.source == 'pyaterochka' else old.live_catalog_url,
@@ -105,11 +109,13 @@ async def read_x5(reader,old,request,stores_by_id=None):
         'price_is_reference_only':not bool(price),
         'regular_price_rub':single_item_sale(data.get('prices'))[1] if single_item_sale(data.get('prices')) else None,
         'requires_loyalty':False,'applied_min_quantity':None,'quantity_promotion':quantity_promotion(data.get('prices')),
+        'price_valid_until':None,'single_price_rub':None,'single_requires_loyalty':None,
         'store':selected,'store_context_verified':True,'stock':stock,
-        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if available is True else 'unknown',
-        'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':now() if ingredients else None,
+        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if stock_known else 'unknown',
+        'stock_observed_at':stamp if stock_known else None, 'stock_evidence':'x5_store_detail' if stock_known else None,
+        'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'brand':attributes.get('бренд') or old.brand,
-        'observed_at':now(),'cache_hit':False,'metrics':{'x5_variant':{
+        'observed_at':stamp if price else old.observed_at,'cache_hit':False,'metrics':{'x5_variant':{
             'brand':attributes.get('бренд'),'kind':attributes.get('тип продукта'),
             'taste':attributes.get('вкус/добавка') or attributes.get('вкус')}}}))
 
@@ -136,7 +142,7 @@ def magnit_store_type(old):
 
 
 async def read_magnit(t,old):
-    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis!='package' or not old.id.isdigit():return None
+    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis not in {'package','kg','liter'} or not old.id.isdigit():return None
     if not (st:=magnit_store_type(old)):return None
     endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
     params = {'storetype':st,'catalogtype':'1'}
@@ -145,16 +151,27 @@ async def read_magnit(t,old):
     if data.get('pageUrl'):
         q=parse_qs(urlsplit(data['pageUrl']).query)
         if any(q.get(k) not in (None,[v]) for k,v in {'shopCode':old.store.id,'shopType':st,'catalogType':'1'}.items()):return None
-    if data.get('weighted',{}).get('isWeighted'):return None
-    from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge
+    from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge,magnit_stock,magnit_weighted_price,magnit_price_expiry
     from .magnit_promotions import magnit_bundle
     condition = magnit_multibuy_badge(data)
     bundle = magnit_bundle(data) if condition else None
     if condition and not bundle:return None
     if (old.store.id,old.id) in Magnit.price_disputes():return None
-    price=number(data.get('price'))
-    if not price or price<=0:return None
-    stock=number(data.get('quantity'))
+    is_weighted = bool((data.get('weighted') or {}).get('isWeighted'))
+    stock, availability = magnit_stock(data)
+    if is_weighted:
+        quote = magnit_weighted_price(data)
+        if not quote or quote[0] != old.price_basis:
+            return None
+        price = quote[1]
+    else:
+        if old.price_basis != 'package':
+            return None
+        raw_price = number(data.get('price'))
+        price = raw_price / 100 if raw_price and raw_price > 0 else None
+    if not price and availability != 'unavailable':
+        return None
+    regular = magnit_regular_price(data) if price and not is_weighted else None
     ingredients=next((clean(entry.get('value')) for entry in data.get('details',[])
                       if entry.get('type')=='stringType' and clean(entry.get('name')).casefold()=='состав'),None)
     taste=next((clean(attr.get('value')) for entry in data.get('details',[]) if entry.get('type')=='tableType'
@@ -164,11 +181,16 @@ async def read_magnit(t,old):
     offer=finalize_offer(old.model_copy(update={'name':clean(data.get('name') or old.name),'amount':None,'amount_unit':'unknown',
         'brand':magnit_brand(data) or old.brand,
         'url':magnit_product_url(old.id,old.store.id,st,data),
-        'price_rub':bundle[0] if bundle else price/100,'regular_price_rub':magnit_regular_price(data),
+        'price_rub':bundle[0] if bundle else price or old.price_rub,'regular_price_rub':regular,
+        'price_is_reference_only':price is None,
+        'price_valid_until':magnit_price_expiry(data) if price and not is_weighted and not bundle else None,
         'quantity_promotion':bundle[1] if bundle else None,'applied_min_quantity':None,
+        'single_price_rub':None,'single_requires_loyalty':None,
         'requires_loyalty':not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges',[])),
-        'nutrition':extract_nutrition(data),'stock':stock,'availability':'unavailable' if data.get('isMissing') is True or stock==0 else 'confirmed' if stock and stock>0 else 'unknown',
-        'observed_at':stamp,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
+        'nutrition':extract_nutrition(data),'stock':stock,'availability':availability,
+        'stock_observed_at':stamp if availability!='unknown' else None,
+        'stock_evidence':'magnit_branch_detail' if availability!='unknown' else None,
+        'observed_at':stamp if price else old.observed_at,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'metrics':{'magnit_variant':{'categories':categories,'taste':taste}},
         'evidence_urls':list(dict.fromkeys([endpoint+'?'+urlencode(params), *old.evidence_urls]))}))
     from .product_media import attach_photo,gallery_urls,saved_photo

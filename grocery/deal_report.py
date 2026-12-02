@@ -94,7 +94,7 @@ def publish(runtime, report_id, offers, *, intro=None, batches=()):
         quote=checkout_prices(offer,1)
         multi=quote['conditional']
         condition = 'По карте' if (multi or quote).get('requires_loyalty') else 'Карта не указана'
-        unit=f'{quote["best_unit_rub"]:.2f} ₽'
+        unit = f'{quote["best_unit_rub"]:.2f} ₽' if quote['best_unit_rub'] is not None else 'Цена утратила актуальность'
         if multi:
             prefix = 'Набор из' if multi['set_only'] else 'От'
             unit+=f'<small>{prefix} {multi["minimum"]} шт. · {multi["minimum_total_rub"]:.2f} ₽ за набор</small>'

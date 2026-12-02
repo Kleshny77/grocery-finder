@@ -148,7 +148,8 @@ def parse_product(raw, store, req, *, pickup, observed):
     price_type = clean(pricing.get("type")).lower()
     offer = finalize_offer(Offer(id=str(raw["id"]), source="metro", name=name,
         url=urljoin(SITE, raw.get("url") or "/"), price_rub=price,
-        regular_price_rub=number(pricing.get("old_price")), requires_loyalty=bool(re.search(r"card|карт|personal|target", price_type)),
+        regular_price_rub=number(pricing.get("old_price")), requires_loyalty=bool(re.search(r"card|карт", price_type)),
+        price_audience="personal" if re.search(r"personal|target", price_type) else "public",
         amount=amount, amount_unit=unit, price_basis=basis, store=store,
         store_context_verified=True, fulfillment="pickup" if pickup else "delivery_candidate",
         stock=quantity, availability=availability, nutrition=parse_nutrition(raw.get("attributes")),

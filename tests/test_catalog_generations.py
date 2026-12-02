@@ -1,0 +1,205 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+import sqlite3
+import time
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from grocery.catalog_generations import CatalogGenerations
+from grocery.catalog_progress import CatalogProgress
+from grocery.deep_catalog import CatalogSnapshots
+from grocery.magnit_scan import CHANNEL, SORT, scan_snapshot
+from grocery.models import Store
+from grocery.promotion_scan import PromotionScanRequest, install
+
+STORE = Store(id='500', name='Магнит', address='Москва, Тестовая, 2', latitude=55.75, longitude=37.62)
+CLOCK = datetime(2026, 12, 3, 10, tzinfo=timezone.utc)
+
+
+def stamp(minute=0):
+    return (CLOCK + timedelta(minutes=minute)).isoformat()
+
+
+def row(sku, *, price=50, store=STORE, offer_id=None):
+    offer = None if price is None else {
+        'id':offer_id or sku, 'name':f'Товар {sku}', 'price_rub':price, 'source':'magnit', 'sales_channel':CHANNEL,
+        'store_context_verified':True, 'store':store.model_dump(),
+    }
+    return {'sku':sku, 'name':f'Товар {sku}', 'price_state':'priced' if offer else 'price_missing', 'offer':offer}
+
+
+def prepare(runtime):
+    snapshots = CatalogSnapshots(CatalogProgress(runtime).path)
+    return snapshots, CatalogGenerations(snapshots)
+
+
+def full(snapshots, rows, *, revision='v1', minute=0, store=STORE, schema=1):
+    store_data = store.model_dump()
+    ident = snapshots.start('magnit', store_data, CHANNEL, SORT, 40, revision=revision, schema=schema)
+    assert snapshots.record(ident, store=store_data, channel=CHANNEL, offset=0, total=len(rows), next_offset=None,
+                            rows=rows, observed_at=stamp(minute), source_revision=revision)
+    return ident
+
+
+def test_repeated_delta_and_revision_gap_require_new_full_snapshot(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    ident = full(snapshots, [row('1'), row('2'), row('3')])
+    accepted = generations.finish_snapshot(ident)
+    assert accepted['status'] == 'accepted'
+    assert generations.finish_snapshot(ident) == accepted
+    assert generations.apply_delta(snapshots.context(ident), change_id='delta-a', base_revision='v1',
+        revision='v2', observed_at=stamp(1), changes=[{'kind':'removed','sku':'1'}])['unique_skus'] == 2
+
+    delta = dict(change_id='delta-b', base_revision='v2', revision='v3', observed_at=stamp(2),
+                 changes=[{'kind':'upsert', 'sku':'4', 'row':row('4', price=75)}])
+    context = snapshots.context(ident)
+    result = generations.apply_delta(context, **delta)
+    assert generations.apply_delta(context, **delta) == result
+    assert result['unique_skus'] == 3
+    with pytest.raises(ValueError, match='catalog_delta_id_reused'):
+        generations.apply_delta(context, **(delta | {'changes':[]}))
+
+    missing = dict(change_id='skipped', base_revision='v4', revision='v5', observed_at=stamp(3),
+                   changes=[{'kind':'removed', 'sku':'4'}])
+    assert generations.apply_delta(context, **missing)['status'] == 'reconcile_required'
+    current = generations.status(ident, '4')
+    assert current['last_valid_generation']['revision'] == 'v3'
+    assert current['last_valid_generation']['needs_reconciliation']
+    assert current['sku_in_last_valid_generation']['last_price']['rub'] == 75
+    late = missing | {'change_id':'late','base_revision':'v3','revision':'v4'}
+    assert generations.apply_delta(context, **late)['reason'] == 'revision_gap'
+
+    repair = full(snapshots, [row('2'), row('3')], revision='v5', minute=4)
+    assert generations.finish_snapshot(repair)['status'] == 'accepted'
+    assert not generations.status(repair)['last_valid_generation']['needs_reconciliation']
+    assert generations.status(repair, '4')['sku_in_last_valid_generation']['membership'] == 'unknown'
+    assert generations.status(repair, '1')['sku_in_last_valid_generation']['membership'] == 'removed'
+
+
+def test_inconsistent_delta_total_rolls_back_removal_and_new_price(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    ident = full(snapshots, [row('1'), row('2')])
+    generations.finish_snapshot(ident)
+    outcome = generations.apply_delta(snapshots.context(ident), change_id='wrong-total', base_revision='v1',
+      revision='v2', observed_at=stamp(1), reported_total=2, changes=[
+          {'kind':'removed','sku':'1'}, {'kind':'upsert','sku':'2','row':row('2',price=150)}])
+    assert outcome['reason'] == 'delta_total_mismatch'
+    one = generations.status(ident, '1')
+    assert one['last_valid_generation']['revision'] == 'v1'
+    assert one['last_valid_generation']['needs_reconciliation']
+    assert one['sku_in_last_valid_generation']['membership'] == 'present'
+    assert generations.status(ident, '2')['sku_in_last_valid_generation']['last_price']['rub'] == 50
+
+
+def test_suspicious_exports_are_sealed_without_replacing_the_latest_valid_generation(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    baseline = full(snapshots, [row(str(sku)) for sku in range(24)])
+    assert generations.finish_snapshot(baseline)['status'] == 'accepted'
+    dropped = full(snapshots, [row('1'), row('2')], revision='v2', minute=1)
+    assert generations.finish_snapshot(dropped)['reason'] == 'sku_count_dropped'
+    assert generations.status(dropped)['last_valid_generation']['observed_at'] == stamp()
+    assert generations.status(dropped, '1')['sku_in_last_valid_generation']['last_price']['observed_at'] == stamp()
+
+    changed_schema = full(snapshots, [row(str(sku)) for sku in range(24)], revision='v3', minute=2, schema=2)
+    assert generations.finish_snapshot(changed_schema)['reason'] == 'source_schema_changed'
+    changed_store = STORE.model_copy(update={'address':'Москва, Другая, 1', 'longitude':37.7})
+    changed_context = full(snapshots, [row('1', store=changed_store)], revision='v4', minute=3, store=changed_store)
+    assert generations.finish_snapshot(changed_context)['reason'] == 'branch_context_changed'
+    assert generations.status(changed_context)['last_valid_generation'] is None
+    assert generations.status(baseline)['last_valid_generation']['unique_skus'] == 24
+
+    truncated_cursor = snapshots.start('magnit', STORE.model_dump(), CHANNEL, SORT, 40, revision='v5')
+    with pytest.raises(ValueError, match='incomplete_tail'):
+        snapshots.record(truncated_cursor, store=STORE.model_dump(), channel=CHANNEL, offset=0, total=41, next_offset=None,
+                         rows=[row('30')], observed_at=stamp(4), source_revision='v5')
+
+    with pytest.raises(ValueError, match='snapshot_sealed'):
+        snapshots.record(baseline, store=STORE.model_dump(), channel=CHANNEL, offset=40, total=41, next_offset=None,
+                         rows=[row('30')], observed_at=stamp(4), source_revision='v1')
+
+
+def test_prices_require_verified_exact_sku_branch_and_channel(tmp_path):
+    snapshots, _ = prepare(tmp_path)
+    elsewhere = STORE.model_copy(update={'id':'501'})
+    unknown = row('5')
+    unknown['offer']['store_context_verified'] = False
+    delivery = row('6')
+    delivery['offer']['sales_channel'] = 'delivery'
+    wrong_sku = row('7')
+    wrong_sku['offer']['catalog_product_id'] = '8'
+    ident = full(snapshots, [row('1'), row('2', price=None), row('3', offer_id='30'),
+                             row('4', store=elsewhere), unknown, delivery, wrong_sku])
+    catalog = snapshots.manifest(ident, clock=CLOCK)
+    assert catalog['unique_skus'] == 7 and catalog['price_states']['priced'] == 6
+    assert catalog['verified_priced_skus'] == catalog['freshness']['price']['fresh'] == 1
+    assert snapshots.trace(ident, '1', clock=CLOCK)['state'] == 'comparable_price'
+    assert snapshots.trace(ident, '2', clock=CLOCK)['state'] == 'no_comparable_price'
+    for sku in ['3', '4', '5', '6', '7']:
+        assert snapshots.trace(ident, sku, clock=CLOCK)['state'] == 'price_context_unverified'
+
+
+def test_only_explicit_removal_drops_catalog_membership(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    ident = full(snapshots, [row(str(i)) for i in range(1, 6)])
+    generations.finish_snapshot(ident)
+    outcome = generations.apply_delta(snapshots.context(ident), change_id='lifecycle', base_revision='v1',
+        revision='v2', observed_at=stamp(1), changes=[
+            {'kind':'seasonal','sku':'1'}, {'kind':'unavailable','sku':'2'},
+            {'kind':'read_error','sku':'3'}, {'kind':'unknown','sku':'4'}, {'kind':'removed','sku':'5'},
+        ])
+    assert outcome['unique_skus'] == 4
+    for i, state in enumerate(['seasonal', 'unavailable', 'read_error', 'unknown', 'removed'], 1):
+        item = generations.status(ident, str(i))['sku_in_last_valid_generation']
+        assert item['state'] == state and item['state_observed_at'] == stamp(1)
+        assert item['last_seen_at'] == stamp() and item['last_price']['observed_at'] == stamp()
+        assert item['membership'] == ('removed' if i == 5 else 'present')
+
+
+@pytest.mark.asyncio
+async def test_magnit_scan_quarantines_schema_break_and_exposes_head_through_api(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    ident = full(snapshots, [row('1')])
+    generations.finish_snapshot(ident)
+    depth = CatalogProgress(tmp_path)
+
+    class StoreReader:
+        async def post(self, path, body):
+            return {'items': [{'unexpected':True}], 'pagination': 'wrong'}
+
+    req = PromotionScanRequest(source='magnit', store_ids=['500'], record_snapshot=True)
+    result = await scan_snapshot(StoreReader(), depth, req, [(STORE,'1')], time.monotonic()+3)
+    snapshot = result['snapshot']
+    assert snapshot['snapshot_decision']['reason'] == 'catalog_schema_invalid'
+    assert snapshot['last_valid_generation']['generation_id'] == ident
+    assert snapshot['unique_skus'] == 0
+
+    app = FastAPI()
+    jobs = install(app, SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path)))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.get(f"/api/catalog-snapshots/{snapshot['id']}", params={'sku':'1'})
+        assert response.status_code == 200
+        assert response.json()['state'] == 'not_observed_in_snapshot'
+        assert response.json()['sku_in_last_valid_generation']['last_seen_at'] == stamp()
+    finally:
+        await jobs.close()
+
+
+@pytest.mark.asyncio
+async def test_old_unversioned_scan_does_not_read_todays_tail(tmp_path):
+    snapshots, _ = prepare(tmp_path)
+    ident = snapshots.start('magnit', STORE.model_dump(), CHANNEL, SORT, 40)
+    with sqlite3.connect(snapshots.path) as db:
+        past = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        db.execute('UPDATE deep_snapshots SET started_at=? WHERE id=?', (past, ident))
+
+    class StoreReader:
+        async def post(self, path, body):
+            pytest.fail('A new generation must be started before sending another request')
+
+    req = PromotionScanRequest(source='magnit', store_ids=['500'], record_snapshot=True, snapshot_id=ident)
+    result = await scan_snapshot(StoreReader(), CatalogProgress(tmp_path), req, [(STORE,'1')], time.monotonic()+3)
+    assert result['stop_reason'] == 'unversioned_continuation_expired'
+    assert result['snapshot']['snapshot_decision']['status'] == 'quarantined'

@@ -52,10 +52,18 @@ def ambiguous_amount(name: str) -> bool:
                 or re.search(rf"от\s*{_DECIMAL}\s*(?:{_AMOUNT_UNIT})?\s*до\s*{_DECIMAL}\s*{_AMOUNT_UNIT}", text))
 
 
+_NET_AMOUNT = r'\b(?:масса|вес)\s+нетто\s*[:—-]?\s*(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g)\b'
+_EDIBLE_AMOUNT = (r'\b(?:масса|вес)\s+(?:основного продукта|без\s+(?:заливки|глазури|панциря))'
+                  r'\s*[:—-]?\s*(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g)\b')
+
+
 def amount_from_name(name: str) -> tuple[float | None, str]:
     text = clean(name).lower().replace(",", ".")
-    if ambiguous_amount(name):
+    text = re.sub(_EDIBLE_AMOUNT, ' ', text)
+    if ambiguous_amount(text):
         return None, "unknown"
+    if net := re.search(_NET_AMOUNT, text):
+        return convert_amount(net[1], net[2])
     # Multi-packs: 4 x 125 g is 500 g, not 125 g. Also supports 125 g x 4.
     units = r"(кг|kg|г|гр|g|мл|ml|л|l)\b"
     for pattern, reverse in [(r"(\d+)\s*[xх×*]\s*(\d+(?:\.\d+)?)\s*" + units, False),
@@ -117,10 +125,10 @@ def finalize_offer(offer: Offer) -> Offer:
     if offer.amount is None:
         offer.amount, offer.amount_unit = amount_from_name(offer.name)
     evidence = offer.name + ' ' + (offer.nutrition.evidence or '')
-    explicit = re.search(r'масса\s+(?:основного продукта|без\s+(?:заливки|глазури|панциря))\s*[:—-]?\s*(\d+(?:[.,]\d+)?)\s*г\b', evidence, re.I)
+    explicit = re.search(_EDIBLE_AMOUNT, evidence, re.I)
     if explicit and offer.edible_amount_g is None:
-        value = float(explicit.group(1).replace(',', '.'))
-        if value > 0 and offer.amount_unit == 'g' and offer.amount and value <= offer.amount:
+        value, _ = convert_amount(explicit[1], explicit[2].lower())
+        if value and offer.amount_unit == 'g' and offer.amount and value <= offer.amount:
             offer.edible_amount_g = value
             offer.edible_amount_evidence = explicit.group(0)
     # Re-ranking after a changed size must not retain a previously computed ratio.
@@ -129,11 +137,11 @@ def finalize_offer(offer: Offer) -> Offer:
         offer.unit_price, offer.unit_price_unit = offer.price_rub, "kg"
     elif offer.price_basis == "liter":
         offer.unit_price, offer.unit_price_unit = offer.price_rub, "liter"
+    elif offer.price_basis == "piece":
+        offer.unit_price, offer.unit_price_unit = offer.price_rub, "piece"
     elif offer.amount and offer.amount_unit in ("g", "ml"):
         offer.unit_price = round(offer.price_rub * 1000 / offer.amount, 2)
         offer.unit_price_unit = "kg" if offer.amount_unit == "g" else "liter"
-    elif offer.price_basis == "piece":
-        offer.unit_price, offer.unit_price_unit = offer.price_rub, "piece"
     elif offer.amount and offer.amount_unit == 'piece':
         offer.unit_price, offer.unit_price_unit = round(offer.price_rub / offer.amount, 2), 'piece'
     if offer.amount is None and ambiguous_amount(offer.name) and offer.price_basis == 'package':

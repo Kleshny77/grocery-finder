@@ -41,6 +41,8 @@ def identity(offer, *, ignore_size=False):
     if not offer.amount or offer.amount_unit not in {'g', 'ml', 'piece'}:
         return None
     size = (offer.amount_unit, offer.price_basis) if ignore_size else (offer.amount, offer.amount_unit, offer.price_basis)
+    if not ignore_size and offer.package_revision:
+        size += ('revision', offer.package_revision)
     if offer.gtin and offer.gtin_verified and not ignore_size:
         return ('gtin', offer.gtin, *size)
     text = canonical_text(offer.name)
@@ -48,7 +50,7 @@ def identity(offer, *, ignore_size=False):
     if not brand:
         return None
     # Only the explicit size is redundant. All other numbers and negations stay.
-    text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:кг|г|гр|мл|л)(?=\W|$)', ' ', text)
+    text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:kg|g|ml|l|кг|г|гр|мл|л|шт|pcs)(?=\W|$)', ' ', text)
     tokens = re.findall(r'[a-zа-я0-9]+(?:\.[0-9]+)?|%', text)
     if len(tokens) < 3:
         return None
@@ -62,7 +64,7 @@ def fresh(offer, seconds=600):
 def price_row(o):
     return {key: getattr(o, key) for key in ('id', 'source', 'name', 'sales_channel', 'price_rub',
         'amount', 'amount_unit', 'price_basis', 'unit_price', 'unit_price_unit', 'observed_at', 'cache_hit',
-        'requires_loyalty', 'applied_min_quantity', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'url')} | {
+        'requires_loyalty', 'applied_min_quantity', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'stock_observed_at', 'stock_evidence', 'price_valid_until', 'url')} | {
         'store': o.store.model_dump() if o.store else None,
         'catalog_verified_address': o.catalog_verified_address}
 
