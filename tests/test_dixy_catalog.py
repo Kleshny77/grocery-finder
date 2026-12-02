@@ -76,6 +76,12 @@ async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,
     if mode in {'missing','hidden_price','conflicting_prices'}:
         assert len(r.offers)==9 and p['unresolved_product_ids']==['102'] and p['stop_reason'] is None
     if mode=='budget':assert len(r.offers)==2 and p['next_offset']==2 and p['stop_reason']=='request_budget'
+    expected = {
+        'wrong_article':'article_not_in_store_response', 'wrong_store':'store_context_unverified',
+        'missing':'article_not_in_store_response', 'hidden_price':'price_hidden', 'conflicting_prices':'ambiguous_card',
+    }
+    assert set(p['unresolved_reasons']) == set(p['unresolved_product_ids'])
+    assert set(p['unresolved_reasons'].values()) == ({expected[mode]} if mode in expected else set())
 
 
 @pytest.mark.asyncio

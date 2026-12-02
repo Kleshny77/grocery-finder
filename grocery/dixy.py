@@ -66,6 +66,25 @@ def same_address(first: str | None, second: str | None) -> bool:
     return bool(first and second and key(first) == key(second))
 
 
+def article_failure(rows, exact, candidate, store):
+    if not exact:
+        suffix = '-' + article_code(candidate['id'])
+        return ('variant_mismatch' if any(str(row.get('url', '')).rstrip('/').endswith(suffix) for row in rows)
+                else 'article_not_in_store_response')
+    if len(exact) != 1:
+        return 'ambiguous_card'
+    row, = exact
+    if not same_address((row.get('store') or {}).get('storeAddress'), store.address):
+        return 'store_context_unverified'
+    if row.get('hidePrice') is True:
+        return 'price_hidden'
+    if (number(row.get('priceSimple')) or 0) <= 0:
+        return 'numeric_price_missing'
+    if clean(row.get('symbol')).lower() in {'кг', 'г', 'л', 'мл'}:
+        return 'weighted_price_unverified'
+    return 'card_unverified'
+
+
 def product_detail(text, product_id, article):
     """Read only the site's product initializer, not recommendations or metadata."""
     products = []
@@ -133,7 +152,7 @@ class Dixy:
             response.raise_for_status()
             # saveStore currently returns whitespace even when it succeeds.
             # Product responses below, not this response, verify the context.
-            products, attempted, failed = [], [], None
+            products, attempted, failures, failed = [], [], {}, None
             note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
             candidates = discovery['products'] if discovery is not None else [None]
             for candidate in candidates:
@@ -162,8 +181,11 @@ class Dixy:
                 observed = now()
                 evidence = SUGGESTIONS + "?" + urlencode(params)
                 matched = [r for r in rows if isinstance(r, dict) and (candidate is None or matches_article(r, candidate))]
-                if candidate and len(matched) != 1:
-                    matched = []
+                if candidate:
+                    failures[str(candidate['id'])] = article_failure(
+                        [row for row in rows if isinstance(row, dict)], matched, candidate, store)
+                    if len(matched) != 1:
+                        matched = []
                 products.extend(dict(r, _observed_at=observed, _evidence=evidence) for r in matched)
                 if candidate:
                     attempted.append(str(candidate['id']))
@@ -178,7 +200,8 @@ class Dixy:
                     'sales_channel': 'dixy_delivery_index' if delivery else 'dixy_http_store',
                     'next_offset': end if more else None, 'offset': discovery['offset'], 'limit': discovery['limit'],
                     'total_index_hits': discovery['total'], 'product_ids': attempted,
-                    'unresolved_product_ids': unresolved, 'stop_reason': failed,
+                    'unresolved_product_ids': unresolved,
+                    'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
                 return offers, wrong, weighted, state

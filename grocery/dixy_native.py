@@ -5,9 +5,9 @@ from urllib.parse import urlencode
 import httpx
 from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
 from .budget import BudgetExceeded
-from .dixy import Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_code, matches_article, same_address
+from .dixy import Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, same_address
 from .models import SourceResult, Store, now
-from .normalize import clean, distance, number
+from .normalize import distance
 from .transport import NetworkBlocked
 
 SCOPE = ('Каталог сайта выбранного филиала: до четырёх поисковых подсказок за проход; '
@@ -23,25 +23,6 @@ def product_rows(data, query):
     if not isinstance(rows, list):
         raise NetworkBlocked('Неверный формат карточек Дикси')
     return [r for r in rows if isinstance(r, dict)]
-
-
-def article_failure(rows, exact, candidate, store):
-    if not exact:
-        suffix = '-' + article_code(candidate['id'])
-        return ('variant_mismatch' if any(str(row.get('url', '')).rstrip('/').endswith(suffix) for row in rows)
-                else 'article_not_in_store_response')
-    if len(exact) != 1:
-        return 'ambiguous_card'
-    row, = exact
-    if not same_address((row.get('store') or {}).get('storeAddress'), store.address):
-        return 'store_context_unverified'
-    if row.get('hidePrice') is True:
-        return 'price_hidden'
-    if (number(row.get('priceSimple')) or 0) <= 0:
-        return 'numeric_price_missing'
-    if clean(row.get('symbol')).lower() in {'кг', 'г', 'л', 'мл'}:
-        return 'weighted_price_unverified'
-    return 'card_unverified'
 
 
 class DixyNative(BackgroundCatalogWorker):
@@ -123,8 +104,7 @@ class DixyNative(BackgroundCatalogWorker):
                     found = product_rows(data, query)
                     if candidate:
                         exact = [r for r in found if matches_article(r, candidate)]
-                        if self.price_retry_ids is not None:
-                            failures[query] = article_failure(found, exact, candidate, store)
+                        failures[query] = article_failure(found, exact, candidate, store)
                         found = exact
                         attempted.append(query)
                         if len(found) != 1:
@@ -174,7 +154,8 @@ class DixyNative(BackgroundCatalogWorker):
                     fulfillment='pickup', sales_channel='dixy_web_store', offset=discovery['offset'], limit=discovery['limit'],
                     next_offset=end if end < discovery['total'] else None,
                     total_index_hits=discovery['total'], product_ids=attempted,
-                    unresolved_product_ids=unresolved, stop_reason=stop,
+                    unresolved_product_ids=unresolved,
+                    unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
                     pages_read=int(bool(continuation))))
             if stop:
