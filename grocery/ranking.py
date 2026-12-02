@@ -5,8 +5,10 @@ import re
 from .models import Offer, SearchRequest
 from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
 from .normalize import amount_from_name, clean, finalize_offer
-from .discounts import apply_quantity_promotion, discount_summary, distinct_offers
-from .product_intent import commodity_relevance
+from .discounts import apply_quantity_promotion, checkout_prices, discount_summary, distinct_offers, price_is_current
+from .offer_state import availability_observation
+from .product_identity import listing_sku
+from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query, sweet_potato_substitution
 
 
 def normalized_address(value: str | None) -> str:
@@ -52,6 +54,11 @@ def relevance(offer: Offer, request: SearchRequest) -> bool:
         return False
     if any(clean(x).lower() in title for x in request.exclude if clean(x)):
         return False
+    if identifier := identifier_query(q):
+        kind, value = identifier
+        native_sku = offer.catalog_product_id or offer.id
+        return bool((kind != 'gtin' and native_sku == value)
+                    or (kind != 'sku' and offer.gtin_verified and offer.gtin == value))
     commodity = commodity_relevance(title, q)
     if commodity is not None:
         return commodity
@@ -67,7 +74,10 @@ def relevance(offer: Offer, request: SearchRequest) -> bool:
         return bool(re.search(r"\bтворог\b", title)) and not any(x in title for x in (
             "сырок", "сырник", "десерт", "масса творож", "пирог", "малин", "клубник", "черник", "вишн",
             "персик", "абрикос", "яблок", "банан", "груш", "варень", "сгущен", "шоколад", "ванил", "с сахаром", "сладкий"))
-    return all((word in title or word[:max(3, len(word)-2)] in title) for word in q.split() if len(word) > 2)
+    words = [word for word in q.split() if len(word) > 2]
+    if not words:
+        return bool(q and re.search(r'(?<!\w)' + re.escape(q) + r'(?!\w)', title))
+    return all(word in title or word[:max(3, len(word)-2)] in title for word in words)
 
 
 def metrics(offer: Offer, request: SearchRequest) -> dict:
@@ -102,11 +112,12 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     edible = offer.edible_amount_g if (offer.edible_amount_evidence and offer.amount_unit == 'g'
         and offer.amount and offer.edible_amount_g and offer.edible_amount_g <= offer.amount
         and offer.price_basis == 'package') else None
-    mass_sensitive = bool(re.search(r'тунец|кревет|панцир|ракуш|заливк|рассол|глазур|кост[ьи]', offer.name.lower()))
+    mass_sensitive = bool(edible or re.search(r'тунец|кревет|панцир|ракуш|заливк|рассол|глазур|кост[ьи]', offer.name.lower()))
     out['edible_unit_price_rub_kg'] = round(offer.price_rub * 1000 / edible, 2) if edible else None
     out['edible_amount_g'] = edible
     nutrient_amount = edible if n.mass_scope == 'edible' else offer.amount
-    compatible_mass = not mass_sensitive or n.mass_scope == 'as_sold' or (n.mass_scope == 'edible' and edible)
+    compatible_mass = bool(edible) if n.mass_scope == 'edible' else (
+        not mass_sensitive or n.mass_scope == 'as_sold')
     if not compatible_mass:
         out['rub_per_25g_protein'] = None
     elif n.mass_scope == 'edible' and edible and n.basis == '100g' and n.protein:
@@ -115,18 +126,16 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
         and n.kcal is not None and nutrient_amount and offer.price_basis == 'package') else None
     out['nutrition_mass_compatible'] = bool(compatible_mass)
     # The payable amount only exists if all required charges and minimums are known.
-    goods_total = offer.price_rub * request.quantity if offer.price_basis in ("package", "piece") else None
-    if goods_total is not None and offer.quantity_promotion and offer.quantity_promotion.bundle_total_rub is not None:
-        from .discounts import checkout_prices
-        goods_total = checkout_prices(offer.model_dump(), request.quantity,
-                                      allow_loyalty=request.allow_loyalty)['total_rub']
+    quote = checkout_prices(offer.model_dump(), request.quantity, allow_loyalty=request.allow_loyalty)
+    goods_total = quote['total_rub'] if offer.price_basis in ('package', 'piece') else None
+    out['price_options'] = quote['price_options']
     out["goods_total_rub"] = round(goods_total, 2) if goods_total else None
     is_delivery = offer.fulfillment in ("delivery", "delivery_candidate")
     min_ok = offer.minimum_order_rub is not None and goods_total is not None and goods_total >= offer.minimum_order_rub
     out["checkout_total_rub"] = round(goods_total + offer.delivery_fee_rub, 2) if is_delivery and goods_total and offer.delivery_fee_rub is not None and min_ok else (round(goods_total, 2) if not is_delivery and goods_total else None)
     out["delivery_total_known"] = bool(is_delivery and out["checkout_total_rub"] is not None)
     out["comparison_unit_price"] = offer.unit_price
-    if offer.quantity_promotion and offer.quantity_promotion.bundle_total_rub is not None and goods_total is None:
+    if quote["unit_rub"] is None:
         out["comparison_unit_price"] = None
     out["comparison_includes_delivery"] = False
     out["catalog_only"] = request.catalog_only
@@ -143,8 +152,11 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     return out
 
 
-def access_group(offer: Offer, request: SearchRequest) -> str:
-    if offer.availability == "unavailable" or offer.stock == 0:
+def access_group(offer: Offer, request: SearchRequest, stock=None) -> str:
+    if stock is None:
+        stock = availability_observation(offer.model_dump())
+    stock_state = stock['state']
+    if stock_state == "unavailable":
         return "unavailable"
     if request.catalog_only:
         if offer.fulfillment == "pickup" and offer.store_context_verified and offer.store and offer.store.address and offer.store.distance_m is not None and offer.store.distance_m <= request.location.radius_m:
@@ -155,8 +167,8 @@ def access_group(offer: Offer, request: SearchRequest) -> str:
         return "catalog_only"
     if offer.fulfillment == "pickup" and offer.store and offer.store.distance_m is not None and offer.store.distance_m <= request.location.radius_m:
         verified_store = offer.store_context_verified and bool(offer.store.id and offer.store.address)
-        return "nearby_confirmed" if verified_store and offer.availability == "confirmed" else "nearby_unconfirmed"
-    if offer.fulfillment == "delivery" and delivery_address_matches(offer, request) and offer.availability == "confirmed":
+        return "nearby_confirmed" if verified_store and stock_state == "available" else "nearby_unconfirmed"
+    if offer.fulfillment == "delivery" and delivery_address_matches(offer, request) and stock_state == "available":
         return "delivery_confirmed"
     if offer.fulfillment in ("delivery", "delivery_candidate"):
         return "delivery_unconfirmed"
@@ -164,9 +176,11 @@ def access_group(offer: Offer, request: SearchRequest) -> str:
 
 
 def rank(offers: list[Offer], request: SearchRequest) -> dict:
-    accepted, excluded, basis_mismatches = [], 0, 0
+    accepted, alternatives, excluded, basis_mismatches = [], [], 0, 0
+    check_substitutions = not request.match_queries and is_sweet_potato_query(request.query)
     for o in offers:
-        if o.price_is_reference_only or (o.metrics.get('field_feedback') or {}).get('blocks_recommendation'):
+        if (o.price_is_reference_only or o.price_audience == "personal" or not price_is_current(o.price_valid_until)
+                or (o.metrics.get('field_feedback') or {}).get('blocks_recommendation')):
             excluded += 1
             continue
         o = apply_quantity_promotion(o, request)
@@ -177,7 +191,15 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
         ):
             excluded += 1
             continue
-        if not relevance(o, request) or o.availability == "unavailable" or o.stock == 0 or (o.requires_loyalty and not request.allow_loyalty):
+        stock = availability_observation(o.model_dump())
+        matches = relevance(o, request)
+        substitution = False
+        if check_substitutions and not matches:
+            title = clean(o.name).lower().replace('ё', 'е')
+            substitution = (o.source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS
+                and sweet_potato_substitution(title, request.query)
+                and not any(clean(x).lower() in title for x in request.exclude if clean(x)))
+        if (not matches and not substitution) or stock['state'] == 'unavailable' or (o.requires_loyalty and not request.allow_loyalty):
             excluded += 1
             continue
         o.metrics = metrics(o, request)
@@ -200,8 +222,13 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
         if missing_or_out:
             excluded += 1
             continue
-        o.metrics["access_group"] = access_group(o, request)
-        accepted.append(o)
+        o.metrics["access_group"] = access_group(o, request, stock)
+        o.metrics["availability_observation"] = stock
+        if substitution:
+            alternatives.append(o)
+            excluded += 1
+        else:
+            accepted.append(o)
     # Never compare rubles/kg to rubles/liter, nor the price of an unknown-size pack to kg.
     best_by_unit = {}
     for o in accepted:
@@ -231,7 +258,7 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
     selected = groups.get(preferred, [])
     winners = {}
     for mode in ("price", "nutrition", "balanced"):
-        candidates = [o for o in selected if (o.unit_price is not None if mode == "price" else o.metrics["nutrition_score" if mode == "nutrition" else "balanced_score"] is not None)]
+        candidates = [o for o in selected if (o.metrics["comparison_unit_price"] is not None if mode == "price" else o.metrics["nutrition_score" if mode == "nutrition" else "balanced_score"] is not None)]
         if not request.catalog_only and mode in ("price", "balanced") and preferred in ("delivery_confirmed", "delivery_unconfirmed"):
             priced_units = {o.unit_price_unit for o in candidates if o.metrics["delivery_total_known"]}
             candidates = [o for o in candidates if o.unit_price_unit not in priced_units or o.metrics["delivery_total_known"]]
@@ -251,12 +278,13 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
         for o in items:
             if not o.amount or not o.unit_price or not o.catalog_product_id:
                 continue
-            key = (o.catalog_product_id, o.amount, o.amount_unit, o.price_basis)
+            key = listing_sku(o)
             same = shared.setdefault(key, {})
-            if code not in same or o.price_rub < same[code].price_rub:
-                same[code] = o
+            listing = (code, o.sales_channel)
+            if listing not in same or o.price_rub < same[listing].price_rub:
+                same[listing] = o
     comparisons = [sorted(v.values(), key=lambda o: (o.price_rub, o.store.distance_m or 0))
-                   for v in shared.values() if len(v) > 1]
+                   for v in shared.values() if len({code for code, _ in v}) > 1]
     comparisons.sort(key=lambda v: (-len(v), -(v[-1].price_rub-v[0].price_rub), v[0].name))
     from .market import attach_market
     market_comparisons = attach_market([o for group in eligible_groups for o in groups[group]])
@@ -267,7 +295,11 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
     # Branch duplicates must not consume the display limit. Coverage, winners
     # and branch comparisons above still use the full accepted observation set.
     display_groups = {key: distinct_offers(ordered(items, request.mode), request.limit) for key, items in groups.items()}
-    return {**deal_result, "market_comparisons": market_comparisons[:request.limit],
+    from .market import price_row
+    alternative_rows, _ = distinct_offers(
+        sorted((o for o in alternatives if o.metrics['access_group'] in eligible_groups), key=lambda o: o.name),
+        request.limit)
+    return {**deal_result, "substitutions": [price_row(o) for o in alternative_rows], "market_comparisons": market_comparisons[:request.limit],
             "accepted_branch_ids": sorted({o.store.id for group in ('nearby_catalog', 'nearby_confirmed') for o in groups[group] if o.store}),
             "pyaterochka_branch_prices": store_prices, "pyaterochka_same_products": comparisons[:request.limit],
             **discount_summary(groups, eligible_groups, request.limit),

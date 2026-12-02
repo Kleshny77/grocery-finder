@@ -1,38 +1,52 @@
 """Scoped price reductions and separately disclosed multi-buy conditions."""
 from itertools import islice
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
 
-from .normalize import clean, finalize_offer
+from .normalize import finalize_offer
+
+
+def price_is_current(valid_until, at=None):
+    if valid_until is None:
+        return True
+    try:
+        return datetime.fromisoformat(valid_until) > (at or datetime.now(timezone.utc))
+    except (TypeError, ValueError):
+        return False
 
 
 def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     """Keep the one-package price, the advertised option and the basket distinct."""
-    promotion = offer.get('quantity_promotion')
-    minimum = offer.get('applied_min_quantity')
-    price = offer['price_rub']
+    weighted = offer.get('price_basis') in {'kg', 'liter'}
+    promotion = offer.get('quantity_promotion') if not weighted else None
+    minimum = offer.get('applied_min_quantity') if not weighted else None
+    price = offer.get('price_rub')
     regular = offer.get('regular_price_rub')
+    card = bool(offer.get('requires_loyalty'))
+    single_card = card
     single = price if not minimum else None
     conditional = None
-    if minimum:
-        # Older ranked offers stored the one-pack price as regular_price_rub.
-        if (promotion and promotion['minimum_quantity'] == minimum and promotion['price_rub'] == price
-                and regular and regular > price):
-            single = regular
-        conditional = {'unit_rub':price,'minimum':minimum,'requires_loyalty':bool(offer.get('requires_loyalty')),
+    if price is not None and minimum:
+        # Legacy ranked rows retained their one-pack price as regular_price_rub.
+        if promotion and promotion['minimum_quantity'] == minimum and promotion['price_rub'] == price:
+            single = offer.get('single_price_rub') or (regular if regular and regular > price else None)
+            single_card = offer.get('single_requires_loyalty')
+            if single_card is None:
+                single_card = card
+        conditional = {'unit_rub':price,'minimum':minimum,'requires_loyalty':card,
                        'condition':(promotion or {}).get('condition'),'set_only':promotion is None}
-    elif promotion and promotion['price_rub'] < price:
+    elif promotion and price is not None and promotion['price_rub'] < price:
         conditional = {'unit_rub':promotion['price_rub'],'minimum':promotion['minimum_quantity'],
-                       'requires_loyalty':bool(offer.get('requires_loyalty') or promotion.get('requires_loyalty')),
+                       'requires_loyalty':bool(card or promotion.get('requires_loyalty')),
                        'condition':promotion.get('condition'),'set_only':False}
     bundle_total = (promotion or {}).get('bundle_total_rub')
-    expiry = (promotion or {}).get('valid_until')
-    if conditional and expiry:
-        try:
-            if datetime.fromisoformat(expiry) <= (at or datetime.now(timezone.utc)):
-                conditional = None
-        except (TypeError, ValueError):
-            conditional = None
+    single_expiry = offer.get('price_valid_until')
+    expiry = (promotion or {}).get('valid_until') or (single_expiry if minimum else None)
+    reference_only = bool(offer.get('price_is_reference_only'))
+    personal = offer.get('price_audience') == 'personal'
+    single_current = not reference_only and not personal and price_is_current(single_expiry, at)
+    if conditional and (reference_only or personal or not price_is_current(expiry, at)):
+        conditional = None
     if conditional and bundle_total is not None:
         conditional['set_only'] = True
     eligible = bool(conditional and (allow_loyalty or not conditional['requires_loyalty']))
@@ -41,22 +55,43 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     # The bundle description establishes one set. Terms for quantities above
     # that set can depend on the till and are left undisclosed.
     unknown_quantity = bool(eligible and bundle_total is not None and quantity > conditional['minimum'])
-    payable = conditional['unit_rub'] if applies else None if unknown_quantity else single
-    best = conditional['unit_rub'] if conditional else single
-    reference = max(regular or 0,single or 0)
+    eligible_single = single if single_current and (allow_loyalty or not single_card) else None
+    payable = conditional['unit_rub'] if applies else None if unknown_quantity else eligible_single
+    best = conditional['unit_rub'] if eligible else eligible_single
+    reference = max(regular or 0, single or 0)
+
     def percent(value):
         return round(100 * (1 - value / reference), 1) if value is not None and reference > value else None
     def total(value, count):
-        return float((Decimal(str(value)) * count).quantize(Decimal('0.01'))) if value is not None else None
+        return float((Decimal(str(value)) * count).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) if value is not None else None
     if conditional:
         conditional['minimum_total_rub'] = bundle_total if bundle_total is not None else total(
             conditional['unit_rub'],conditional['minimum'])
-    payable_total = bundle_total if applies and bundle_total is not None else total(payable, quantity)
-    return {'single_unit_rub':single,'conditional':conditional,'quantity':quantity,'applies':applies,
-            'unit_rub':payable,'total_rub':payable_total,'best_unit_rub':best,
+    payable_total = None
+    if not weighted:
+        payable_total = bundle_total if applies and bundle_total is not None else total(payable, quantity)
+    rate = {'price_basis':offer.get('price_basis', 'package'), 'amount':offer.get('amount'),
+            'amount_unit':offer.get('amount_unit', 'unknown'), 'channel':offer.get('sales_channel'),
+            'observed_at':offer.get('observed_at'), 'cached':bool(offer.get('cache_hit'))}
+    options = []
+    if single is not None:
+        kind = 'personal' if personal else 'club' if single_card else 'promotion' if regular and regular > single else 'ordinary'
+        options.append(rate | {'kind':kind, 'unit_rub':single, 'valid_until':single_expiry,
+                               'condition':offer.get('price_condition'), 'requires_loyalty':single_card,
+                               'eligible':eligible_single is not None})
+    if conditional:
+        options.append(rate | conditional | {'kind':'multi_buy','valid_until':expiry,'eligible':eligible})
+    if regular is not None and regular != single:
+        options.append(rate | {'kind':'crossed_out_reference','unit_rub':regular,'eligible':False,
+                               'valid_until':None,'condition':None})
+    if offer.get('bank_price_rub') is not None:
+        options.append(rate | {'kind':'bank','unit_rub':offer['bank_price_rub'],'eligible':False,
+                               'valid_until':None,'condition':offer.get('bank_price_condition')})
+    return {'single_unit_rub':single if single_current else None,'conditional':conditional,
+            'quantity':quantity,'applies':applies,'unit_rub':payable,'total_rub':payable_total,'best_unit_rub':best,
             'best_discount_percent':percent(best),'actual_discount_percent':percent(payable),
-            'reference_rub':reference or None,
-            'requires_loyalty':conditional['requires_loyalty'] if applies else bool(offer.get('requires_loyalty'))}
+            'reference_rub':reference or None,'price_options':options,
+            'requires_loyalty':conditional['requires_loyalty'] if applies else single_card}
 
 
 def apply_quantity_promotion(offer, request):
@@ -66,7 +101,10 @@ def apply_quantity_promotion(offer, request):
         return offer
     # Source/cache values stay ordinary prices; applying a different quantity is reversible.
     result = offer.model_copy(deep=True)
-    result.regular_price_rub, result.price_rub = offer.price_rub, promo.price_rub
+    result.single_price_rub = offer.price_rub
+    result.regular_price_rub = offer.regular_price_rub or offer.price_rub
+    result.price_rub = promo.price_rub
+    result.single_requires_loyalty = offer.requires_loyalty
     result.requires_loyalty = offer.requires_loyalty or promo.requires_loyalty
     result.applied_min_quantity = promo.minimum_quantity
     condition = 'набора из ' if promo.bundle_total_rub is not None else 'от '
@@ -76,8 +114,8 @@ def apply_quantity_promotion(offer, request):
 
 def product_key(offer, *, include_terms=True):
     """Identity inside one retailer/channel, never a cross-chain name guess."""
-    key = (offer.source, offer.sales_channel, offer.catalog_product_id or offer.id,
-           clean(offer.name).lower(), offer.amount, offer.amount_unit, offer.price_basis)
+    from .product_identity import listing_sku
+    key = (offer.sales_channel, *listing_sku(offer))
     return key + (offer.requires_loyalty, offer.applied_min_quantity) if include_terms else key
 
 
@@ -103,6 +141,7 @@ def distinct_offers(ordered_offers, limit):
                 'applied_min_quantity': offer.applied_min_quantity,
                 'observed_at': offer.observed_at, 'cache_hit': offer.cache_hit,
                 'availability': offer.availability, 'stock': offer.stock,
+                'availability_observation': offer.metrics.get('availability_observation'),
                 'url': offer.url,
             })
         selected.metrics['store_prices'] = list(branches.values())

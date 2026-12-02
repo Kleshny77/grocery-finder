@@ -1,0 +1,265 @@
+"""Conservative evidence for a declared online catalogue, separate from the shelf."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+from math import isfinite
+import sqlite3
+import uuid
+
+from .models import Offer, SearchRequest, now
+from .discounts import price_is_current
+from .normalize import distance
+from .offer_state import evidence_age
+from .ranking import normalized_address, relevance
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def branch_matches(first, second):
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    if (not first.get('id') or str(first['id']) != str(second.get('id')) or not normalized_address(first.get('address')) or
+        normalized_address(first.get('address')) != normalized_address(second.get('address'))):
+        return False
+    coords = [point.get(key) for point in (first, second) for key in ('latitude', 'longitude')]
+    return all(type(value) in {int,float} and isfinite(value) for value in coords) and distance(*coords) <= 25
+
+
+def published_evidence(*, scope, revision, full_positions, consistency, source_limited, shelf_reference=False):
+    online_complete = bool(scope == 'published_catalog' and revision and full_positions and consistency and not source_limited)
+    return {
+        'level': 'published_catalog_complete' if online_complete else scope,
+        'published_catalog_complete': online_complete,
+        'shelf_assortment_complete': False,
+        'shelf_reference': 'independent_reference_needs_reconciliation' if shelf_reference else 'independent_reference_missing',
+    }
+
+
+PRICE_MAX_AGE_SECONDS = 24 * 60 * 60
+STOCK_MAX_AGE_SECONDS = 5 * 60
+
+
+def field_freshness(stamp, maximum_age, clock, *, valid_until=None, cached=False):
+    age = evidence_age(stamp, as_of=clock)
+    if age is None or age < 0:
+        state = 'unknown'
+    elif not price_is_current(valid_until, clock):
+        state = 'expired'
+    elif cached or age > maximum_age:
+        state = 'stale'
+    else:
+        state = 'fresh'
+    return {'state': state, 'observed_at': stamp, 'age_seconds': int(age) if age is not None and age >= 0 else None}
+
+
+def price_matches_snapshot(row, context):
+    offer = row.get('offer') or {}
+    if not isinstance(offer, dict):
+        return False
+    price = offer.get('price_rub')
+    return (row.get('price_state') == 'priced' and type(price) in {int, float} and isfinite(price) and price > 0
+            and not offer.get('price_is_reference_only') and offer.get('price_audience') != 'personal'
+            and offer.get('source') == context['source'] and offer.get('sales_channel') == context['channel']
+            and row.get('sku') == (offer.get('catalog_product_id') or offer.get('id'))
+            and offer.get('store_context_verified') is True
+            and branch_matches(context['store'], offer.get('store') or {}))
+
+
+def row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds):
+    offer = row.get('offer') or {}
+    price_stamp = (offer.get('observed_at') or page['observed_at']) if price_matches_snapshot(row, context) else None
+    stock_state = row.get('availability', 'unknown')
+    stock_stamp = (row.get('stock_observed_at') or offer.get('stock_observed_at') or page['observed_at']
+                   if stock_state in {'available', 'unavailable'} else None)
+    price = field_freshness(price_stamp, price_max_age_seconds, clock,
+                            valid_until=offer.get('price_valid_until'), cached=offer.get('cache_hit', False))
+    stock = field_freshness(stock_stamp, stock_max_age_seconds, clock, cached=offer.get('cache_hit', False))
+    stock['reported_state'] = stock_state
+    stock['availability'] = stock_state if stock['state'] == 'fresh' else 'unknown'
+    return {'price': price, 'stock': stock}
+
+
+def freshness_policy(clock, price, stock):
+    return {'as_of': clock.isoformat(), 'price_max_age_seconds': price, 'stock_max_age_seconds': stock}
+
+
+class CatalogSnapshots:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS deep_snapshots(id TEXT PRIMARY KEY, context TEXT NOT NULL, started_at TEXT NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_snapshot_decisions(
+                snapshot_id TEXT PRIMARY KEY, data TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_pages(snapshot_id TEXT NOT NULL, offset INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL, content_hash TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,offset))''')
+
+    def start(self, source, store, channel, sort, page_size, *, zone=None, revision=None, scope='published_catalog', schema=1):
+        context = {'source':source, 'store':store, 'channel':channel, 'sort':sort, 'page_size':page_size,
+                   'zone':zone, 'source_revision':revision, 'scope':scope, 'schema':schema}
+        ident = uuid.uuid4().hex
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('INSERT INTO deep_snapshots VALUES(?,?,?)', (ident,encoded(context),now()))
+        return ident
+
+    def context(self, ident):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT context,started_at FROM deep_snapshots WHERE id=?',(ident,)).fetchone()
+        if row is None:
+            raise ValueError('snapshot_unknown')
+        return dict(json.loads(row[0]), started_at=row[1])
+
+    def page(self, ident, offset):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT data FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def record(self, ident, *, store, channel, offset, total, next_offset, rows, observed_at,
+               source_revision=None, source_limited=False, category_counts=None):
+        expected = self.context(ident)
+        if not branch_matches(expected['store'],store) or expected['channel'] != channel:
+            raise ValueError('snapshot_context_changed')
+        size = expected['page_size']
+        if (type(total) is not int or type(offset) is not int or offset < 0 or offset % size or total <= offset or
+                len(rows) > min(total-offset,size)):
+            raise ValueError('snapshot_invalid_window')
+        if next_offset is None and offset + size < total:
+            raise ValueError('incomplete_tail')
+        if next_offset is not None and (next_offset != offset+size or next_offset >= total):
+            raise ValueError('snapshot_nonadjacent_cursor')
+        if source_revision != expected['source_revision']:
+            raise ValueError('snapshot_revision_changed')
+        keys = [row['sku'] for row in rows]
+        if any(not isinstance(sku,str) or not sku for sku in keys) or len(set(keys)) != len(keys):
+            raise ValueError('snapshot_repeated_sku')
+        payload = {'offset':offset,'total':total,'next_offset':next_offset,'rows':rows,
+                   'source_revision':source_revision,'source_limited':source_limited,'category_counts':category_counts}
+        # Page replays compare content, independent of the new read's clock.
+        hash_rows = []
+        for row in rows:
+            normalized = {k:v for k,v in row.items() if k != 'stock_observed_at'}
+            if normalized.get('offer') and 'stock_observed_at' in normalized['offer']:
+                normalized['offer'] = {k:v for k,v in normalized['offer'].items() if k != 'stock_observed_at'}
+            hash_rows.append(normalized)
+        fingerprint = hashlib.sha256(encoded(dict(payload, rows=hash_rows)).encode()).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT content_hash FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
+            if previous:
+                if previous[0] != fingerprint:
+                    raise ValueError('snapshot_changed_window')
+                return False
+            if db.execute('SELECT 1 FROM deep_snapshot_decisions WHERE snapshot_id=?', (ident,)).fetchone():
+                raise ValueError('snapshot_sealed')
+            db.execute('INSERT INTO deep_pages VALUES(?,?,?,?,?)',(ident,offset,observed_at,fingerprint,encoded(payload)))
+        return True
+
+    def pages(self, ident):
+        with closing(sqlite3.connect(self.path)) as db:
+            entries = db.execute('SELECT data,recorded_at FROM deep_pages WHERE snapshot_id=? ORDER BY offset',(ident,)).fetchall()
+        return [dict(json.loads(raw), observed_at=stamp) for raw,stamp in entries]
+
+    def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
+                 stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
+        context = self.context(ident)
+        pages = self.pages(ident)
+        totals = {p['total'] for p in pages}
+        total = next(iter(totals)) if len(totals)==1 else None
+        size = context['page_size']
+        indexed = {p['offset']:p for p in pages}
+        all_rows = [r for p in pages for r in p['rows']]
+        ids = {r['sku'] for r in all_rows}
+        duplicates = len(all_rows)-len(ids)
+        gaps = []
+        end = bool(pages and pages[-1]['next_offset'] is None)
+        if total is not None:
+            for start in range(0,total,size):
+                page = indexed.get(start)
+                count = len(page['rows']) if page else 0
+                expected = min(size,total-start)
+                if count < expected:
+                    gaps.append({'offset':start,'expected':expected,'received':count,
+                                 'reason':'source_short_page' if page else 'not_requested'})
+        full_positions = bool(total is not None and total==len(ids) and not gaps and end)
+        consistency = len(totals)==1 and not duplicates
+        limited = any(p['source_limited'] for p in pages)
+        authority = published_evidence(scope=context['scope'],revision=context['source_revision'],
+            full_positions=full_positions,consistency=consistency,source_limited=limited)
+        by_category = defaultdict(set)
+        uncategorized = set()
+        for row in all_rows:
+            categories = row.get('category_ids') or ()
+            if not categories:
+                uncategorized.add(row['sku'])
+            for category in categories:
+                by_category[category].add(row['sku'])
+        published_counts = [p['category_counts'] for p in pages if p['category_counts'] is not None]
+        expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
+        category_ids = sorted(by_category.keys() | (expected_categories or {}).keys())
+        clock = clock or datetime.now(timezone.utc)
+        newest = {}
+        for page in sorted(pages, key=lambda p: p['observed_at']):
+            newest.update((row['sku'], (page, row)) for row in page['rows'])
+        counts = Counter(row['price_state'] for _, row in newest.values())
+        fresh = {'price': Counter(), 'stock': Counter()}
+        verified_prices = 0
+        for page, row in newest.values():
+            verified_prices += price_matches_snapshot(row, context)
+            fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
+            for field in fresh:
+                fresh[field][fields[field]['state']] += 1
+        freshness = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
+        freshness.update({field: {state: counts[state] for state in ('fresh', 'stale', 'expired', 'unknown')}
+                          for field, counts in fresh.items()})
+        return {'id':ident,'source':context['source'],'store_id':context['store']['id'],'channel':context['channel'],
+            'zone':context['zone'],'schema':context['schema'],'sort':context['sort'],'start':context['started_at'],
+            'first_observed_at':min((p['observed_at'] for p in pages),default=None),
+            'end':max((p['observed_at'] for p in pages),default=None),'source_revision':context['source_revision'],
+            'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),
+            'duplicate_rows':duplicates,'gaps':gaps,'source_limited':limited,'reached_tail':end,
+            'missing_category_count':len(uncategorized),'category_tree_observed':expected_categories is not None,
+            'categories':[{'category':c,'expected':(expected_categories or {}).get(c),'observed_unique_skus':len(by_category[c])}
+                          for c in category_ids],
+            'overlapping_category_memberships':sum(map(len,by_category.values()))-(len(ids)-len(uncategorized)),
+            'price_states':dict(counts), 'verified_priced_skus':verified_prices,
+            'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
+            'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
+            'freshness':freshness,
+            'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
+            **authority}
+
+    def trace(self, ident, sku, query=None, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
+              stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
+        clock = clock or datetime.now(timezone.utc)
+        policy = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
+        context = self.context(ident)
+        record = max(((p,r) for p in self.pages(ident) for r in p['rows'] if r['sku']==sku),
+                     key=lambda pair: pair[0]['observed_at'], default=None)
+        if not record:
+            return {'snapshot_id':ident,'sku':sku,'state':'not_observed_in_snapshot','stock_inference':False,
+                    'freshness':policy | row_freshness({}, {'price_state':'not_observed'}, context, clock,
+                                                       price_max_age_seconds, stock_max_age_seconds)}
+        page,row=record
+        fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
+        verified_price = price_matches_snapshot(row, context)
+        search_match = None
+        if query and verified_price:
+            offer = Offer.model_validate(dict(row['offer'], observed_at=page['observed_at']))
+            search_match = relevance(offer, SearchRequest(query=query))
+        if row.get('price_state') == 'priced' and not verified_price:
+            state = 'price_context_unverified'
+        elif fields['price']['state'] == 'unknown':
+            state = 'no_comparable_price'
+        elif fields['price']['state'] != 'fresh':
+            state = 'price_' + fields['price']['state']
+        elif search_match is False:
+            state = 'query_filter'
+        else:
+            state = 'comparable_price'
+        return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
+                'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
+                'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
+                'freshness':policy | fields}

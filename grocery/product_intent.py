@@ -31,6 +31,34 @@ _DERIVED_FOOD = re.compile(
 )
 
 
+_SWEET_POTATO = re.compile(r"(?:батат(?:а|у|ом|е|ы|ов|ам|ами|ах)?|"
+                           r"сладк(?:ий|ого|ому|им|ом)\s+картофел(?:ь|я|ю|ем|е))")
+_IDENTIFIER = re.compile(r"(?:(артикул|sku|штрихкод|штрих-код|gtin)\s*[№:#]?\s*)?([0-9]{2,14})",
+                         re.IGNORECASE)
+
+
+def is_sweet_potato_query(query):
+    return bool(_SWEET_POTATO.fullmatch(query.strip().lower().replace('ё', 'е')))
+
+
+def identifier_query(query):
+    if not (match := _IDENTIFIER.fullmatch(query.strip())):
+        return None
+    prefix, value = match.groups()
+    if prefix is None:
+        return 'numeric', value
+    return ('gtin' if prefix.lower() in {'штрихкод', 'штрих-код', 'gtin'} else 'sku'), value
+
+
+def sweet_potato_substitution(title, query):
+    if not is_sweet_potato_query(query) or _DERIVED_FOOD.search(title):
+        return False
+    if commodity_relevance(title, query) is not False:
+        return False
+    return bool(re.search(r"\bкартофел(?:ь|я)\b|\bтыква\b.*\bбаттернат\b", title))
+
+
+
 def commodity_relevance(title: str, query: str) -> bool | None:
     """None leaves a specific/unknown query to the normal matcher.
 
@@ -38,6 +66,11 @@ def commodity_relevance(title: str, query: str) -> bool | None:
     products don't. Explicit requests for those products bypass this shortcut.
     Inputs are cleaned, lower-case and have ё normalized to е by the caller.
     """
+    if is_sweet_potato_query(query):
+        if _DERIVED_FOOD.search(title) or re.search(r"\b(?:фри|снеки|приправа|тыква|баттернат)\b", title):
+            return False
+        return any(_SWEET_POTATO.fullmatch(m[0]) for m in re.finditer(
+            r"\b(?:батат[а-я]*|сладк[а-я]+\s+картофел[а-я]*)\b", title))
     for query_pattern, noun, exclusions in _COMMODITIES:
         if not re.fullmatch(query_pattern, query):
             continue

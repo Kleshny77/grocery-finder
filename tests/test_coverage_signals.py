@@ -1,0 +1,104 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from grocery.catalog_progress import CatalogProgress
+from grocery.coverage_journal import CoverageJournal
+from grocery.coverage_signals import report
+from grocery.models import Offer, SearchRequest, SourceResult
+from grocery.promotion_scan import install
+from tests.test_catalog_generations import CLOCK, STORE, full, prepare, row, stamp
+
+
+def test_depth_incident_reuses_id_until_a_comparable_recovery(tmp_path):
+    progress = CatalogProgress(tmp_path)
+    store = STORE.model_dump()
+
+    def record(size, minute, *, end=True, channel='dixy_web_store'):
+        progress.record('dixy', store, channel, '', map(str, range(size)),
+                        total=size if end else 40, next_offset=None if end else size,
+                        complete=end, observed_at=(CLOCK+timedelta(minutes=minute)).timestamp())
+
+    record(40, 0)
+    record(6, 1, end=False)
+    assert not report(progress.path, {})['signals']
+    record(10, 2, channel='edadeal')
+    assert not report(progress.path, {})['signals']
+    record(12, 3)
+    first, = report(progress.path, {})['signals']
+    assert first['kind'] == 'depth_drop' and first['details'] == {'previous_unique_skus':40,'unique_skus':12}
+    record(13, 4)
+    again, = report(progress.path, {})['signals']
+    assert again['id'] == first['id'] and again['opened_at'] == stamp(3)
+    assert again['last_observed_at'] == stamp(4)
+    record(40, 5)
+    assert not report(progress.path, {})['signals']
+    assert report(progress.path, {}, include_resolved=True)['signals'][0]['resolved_at'] == stamp(5)
+    record(12, 6)
+    assert report(progress.path, {})['signals'][0]['id'] != first['id']
+
+
+def test_confirmed_price_share_is_compared_separately_for_the_same_branch_and_scope(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+
+    def publish(missing, minute):
+        rows = [row(str(i),price=None if i<missing else 50) for i in range(25)]
+        rows += [dict(row(str(i),price=None),price_state='excluded_adult') for i in range(25,30)]
+        sid = full(snapshots, rows, revision=f'v{minute}', minute=minute)
+        assert generations.finish_snapshot(sid)['status'] == 'accepted'
+
+    publish(2, 0)
+    publish(10, 1)
+    first, = report(snapshots.path, {})['signals']
+    assert first['kind'] == 'unknown_price_growth' and first['details']['sample_skus'] == 25
+    assert first['details']['previous_unknown_prices'] == 2 and first['details']['unknown_prices'] == 10
+    publish(11, 2)
+    assert report(snapshots.path, {})['signals'][0]['id'] == first['id']
+    publish(3, 3)
+    assert not report(snapshots.path, {})['signals']
+
+
+def test_price_staleness_is_per_channel_and_is_not_resolved_by_promotions(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    p = tmp_path/'catalog-progress.sqlite3'
+
+    def save(channel, minute):
+        o = Offer(id='123', source='dixy', sales_channel=channel, name='Творог 200 г', price_rub=90,
+                  store=STORE, fulfillment='pickup', store_context_verified=True, observed_at=stamp(minute))
+        journal.record(SearchRequest(query='творог'), SourceResult(source='dixy', status='ok', offers=[o],
+                                                                  observed_at=stamp(minute)))
+
+    save('dixy_web_store', 0)
+    save('edadeal', 1440)
+    moment = CLOCK+timedelta(minutes=1441)
+    stale, = report(p, journal.data, clock=moment)['signals']
+    assert stale['channel'] == 'dixy_web_store' and stale['kind'] == 'price_stale'
+    assert stale['opened_at'] == stamp(1440) and stale['last_observed_at'] == stamp()
+    assert report(p, journal.data, clock=moment+timedelta(minutes=1))['signals'][0]['id'] == stale['id']
+    save('dixy_web_store', 1441)
+    assert report(p, journal.data, clock=moment)['signals'] == []
+
+
+@pytest.mark.asyncio
+async def test_quarantined_snapshot_is_visible_through_read_only_signals_endpoint(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    baseline = full(snapshots,[row(str(i)) for i in range(30)])
+    generations.finish_snapshot(baseline)
+    invalid = snapshots.start('magnit', STORE.model_dump(), 'magnit_in_store', {}, 40)
+    decision = generations.finish_snapshot(invalid, 'catalog_schema_invalid')
+    assert decision['status'] == 'quarantined'
+    app = FastAPI()
+    jobs = install(app, SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path)))
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.get('/api/coverage-signals')
+            assert response.status_code == 200
+            signal, = response.json()['signals']
+            assert signal['source'] == 'magnit' and signal['store_id'] == STORE.id
+            assert signal['channel'] == 'magnit_in_store' and signal['reason'] == 'catalog_schema_invalid'
+            assert (await client.get('/api/coverage-signals')).json()['signals'][0]['id'] == signal['id']
+    finally:
+        await jobs.close()

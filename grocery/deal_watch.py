@@ -79,6 +79,7 @@ def local_price(o):
     return (o.get('fulfillment') == 'pickup' and o.get('store_context_verified') and store.get('id') and store.get('address')
             and store.get('distance_m') is not None and store['distance_m'] <= 3000
             and o.get('price_rub', 0) > 0 and not o.get('price_is_reference_only')
+            and o.get('price_audience') != 'personal'
             and o.get('source') not in {'lavka', 'metro'} and o.get('sales_channel') != 'yandex_eda'
             and o.get('availability') != 'unavailable' and o.get('stock') != 0
             and not ((o.get('metrics') or {}).get('field_feedback') or {}).get('blocks_recommendation')
@@ -93,11 +94,12 @@ def discovery_price(o):
     return o
 
 
-def high_discount(o):
+def high_discount(o, *, at=None):
     if not local_price(o):
         return False
-    prices=checkout_prices(discovery_price(o),1)
-    return prices['reference_rub'] and prices['best_unit_rub'] <= prices['reference_rub'] * .5
+    prices=checkout_prices(discovery_price(o),1,at=at)
+    return bool(prices['reference_rub'] and prices['best_unit_rub'] is not None
+                and prices['best_unit_rub'] <= prices['reference_rub'] * .5)
 
 
 def wish_state(row, as_of=None):
@@ -191,7 +193,9 @@ class Ledger:
                 continue
             counts['fresh_local_rows'] += 1
             offer = discovery_price(offer)
-            if high_discount(offer):
+            if checkout_prices(offer, 1, at=as_of)['best_unit_rub'] is None:
+                continue
+            if high_discount(offer, at=as_of):
                 counts['threshold_rows'] += 1
             eligible.append(offer)
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -252,28 +256,28 @@ class Ledger:
                 db.execute("INSERT OR REPLACE INTO settings VALUES('wishlist_summary',?)", (json.dumps(summary, ensure_ascii=False),))
             # Cheapest observed price takes precedence over a larger crossed-out price.
             considered = set()
-            for o in sorted(eligible, key=lambda o: (checkout_prices(o,1)['best_unit_rub'], o['store']['distance_m'])):
+            for o in sorted(eligible, key=lambda o: ((checkout_prices(o, 1, at=as_of)['best_unit_rub'] or float('inf')), o['store']['distance_m'])):
                 if not include_in_new_deals(o):
                     continue
                 keys = product_keys(o)
                 if considered.intersection(keys):
                     continue
                 considered.update(keys)
-                if not high_discount(o):
+                if not high_discount(o, at=as_of):
                     continue
                 exists = any(db.execute('SELECT 1 FROM seen WHERE key=?', (k,)).fetchone() for k in keys)
                 counts = sources[o['source']]
                 counts['threshold_distinct'] += 1
                 if not exists and not reviewed.intersection(keys):
                     counts['new'] += 1
-                    discovered.append({**o, 'discount_percent': discount(o)})
+                    discovered.append({**o, 'discount_percent': discount(o, at=as_of)})
                 for k in keys:
                     db.execute('INSERT OR IGNORE INTO seen VALUES(?,?)', (k, o['observed_at']))
             for category,events in [('wishlist_events',wishes),('new_deals',discovered)]:
                 for event in events:
                     event['event_id']=uuid.uuid4().hex
                     db.execute('INSERT INTO outbox VALUES(?,?,?,?,NULL)',(event['event_id'],category,json.dumps(event,ensure_ascii=False),now()))
-        discovered.sort(key=lambda o: (-o['discount_percent'], checkout_prices(o,1)['best_unit_rub']))
+        discovered.sort(key=lambda o: (-o['discount_percent'], (checkout_prices(o, 1, at=as_of)['best_unit_rub'] or float('inf'))))
         return {'discovery_by_source': dict(sources), 'wishlist_events': wishes, 'new_deals': discovered,
                 'event_count': len(wishes) + len(discovered), 'wishlist_summary': summary if check_wishes else None}
 
@@ -784,7 +788,7 @@ def _run(runtime, ledger, run_id, sleep_guard, *, scope):
         ledger.mark_phase(run_id, 'report')
         # Durable pending events survive a failure before this report is written.
         from .deal_report import publish, MOSCOW
-        discovered = sorted(events['new_deals'], key=lambda o: (-o['discount_percent'], checkout_prices(o,1)['best_unit_rub']))
+        discovered = sorted(events['new_deals'], key=lambda o: (-o['discount_percent'], (checkout_prices(o, 1)['best_unit_rub'] or float('inf'))))
         report_id = 'deal-watch-' + datetime.fromisoformat(ledger.last_daily_run()['started_at']).astimezone(MOSCOW).strftime('%Y-%m-%d-%H%M%S')
         report_error = None
         try:
@@ -796,7 +800,7 @@ def _run(runtime, ledger, run_id, sleep_guard, *, scope):
         events=ledger.pending()
         events['wishlist_summary']=checked['wishlist_summary']
         events['new_deals_report'] = report_url
-        events['new_deals'].sort(key=lambda o: (-o['discount_percent'], checkout_prices(o,1)['best_unit_rub']))
+        events['new_deals'].sort(key=lambda o: (-o['discount_percent'], (checkout_prices(o, 1)['best_unit_rub'] or float('inf'))))
         events['event_count'] = len(events['wishlist_events']) + len(events['new_deals']) + len(events.get('delivery_checks',[]))
         events['new_deals_this_check'] = [o['event_id'] for o in discovered]
         events.update(generated_at=now(), run_id=run_id, wishlist_count=wishes['counts']['wishlist'], batches=batches,

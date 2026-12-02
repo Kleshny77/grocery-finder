@@ -1,7 +1,8 @@
 """Per-pass, per-channel depth. Historical rows never become fresh coverage."""
 import hashlib,json,sqlite3,time,math
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
+from .coverage_signals import observe as observe_signal, tables as signal_tables
 from zoneinfo import ZoneInfo
 
 
@@ -17,6 +18,7 @@ class CatalogProgress:
     def __init__(self,runtime):
         self.path=runtime/'catalog-progress.sqlite3'
         with closing(sqlite3.connect(self.path)) as db,db:
+            signal_tables(db)
             db.execute('CREATE TABLE IF NOT EXISTS passes(key TEXT PRIMARY KEY,data TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS page_receipts(id TEXT PRIMARY KEY, applied REAL NOT NULL)')
         self.path.chmod(0o600)
@@ -87,6 +89,10 @@ class CatalogProgress:
             r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
                 and not r.get('duplicate_or_invalid_ids') and not capped and r['total']==len(r['ids']))
             if r['complete']:r['last_complete_at']=stamp
+            if (r['end_reached'] and r['starts_at_zero'] and not capped
+                    and not r.get('total_changed') and not r.get('duplicate_or_invalid_ids')):
+                observe_signal(db, source=source, store_id=store['id'], channel=channel, scope=scope,
+                    series=k + ':' + normalized_address(store.get('address')), observed_at=datetime.fromtimestamp(stamp,timezone.utc).isoformat(), count=len(r['ids']))
             db.execute('INSERT OR REPLACE INTO passes VALUES(?,?)',(k,json.dumps(r,ensure_ascii=False)))
         return r
 

@@ -134,6 +134,7 @@ class Offer(BaseModel):
     name: str
     gtin: str | None = Field(default=None, pattern=r'^\d{8,14}$')
     gtin_verified: bool = False
+    package_revision: str | None = None
     brand: str | None = None
     edible_amount_g: float | None = Field(default=None, gt=0)
     edible_amount_evidence: str | None = None
@@ -147,9 +148,14 @@ class Offer(BaseModel):
     regular_price_rub: float | None = None
     # A crossed-out reference is not a verified current payable price.
     price_is_reference_only: bool = False
+    price_audience: Literal["public", "personal"] = "public"
+    price_valid_until: str | None = None
+    price_condition: str | None = None
     requires_loyalty: bool = False
     quantity_promotion: QuantityPromotion | None = None
     applied_min_quantity: int | None = Field(default=None, ge=2)
+    single_price_rub: float | None = Field(default=None, gt=0)
+    single_requires_loyalty: bool | None = None
     amount: float | None = Field(default=None, gt=0)
     amount_unit: Literal["g", "ml", "piece", "unknown"] = "unknown"
     price_basis: Literal["package", "kg", "liter", "piece"] = "package"
@@ -165,6 +171,8 @@ class Offer(BaseModel):
     evidence_urls: list[str] = Field(default_factory=list)
     fulfillment: Literal["pickup", "delivery", "delivery_candidate", "catalog"] = "catalog"
     stock: float | None = None
+    stock_observed_at: str | None = None
+    stock_evidence: str | None = None
     availability: Literal["confirmed", "unavailable", "unknown"] = "unknown"
     delivery_address_verified: bool = False
     delivery_verified_address: str | None = None

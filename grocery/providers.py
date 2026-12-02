@@ -13,6 +13,7 @@ from .normalize import radius_bounds
 from .models import Nutrition, Offer, SearchRequest, SourceResult, Store
 from .normalize import amount_from_name, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
 from .transport import NeedsLogin, Transport
+from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
 from .product_links import magnit_product_url, live_magnit_url
 from .product_media import attach_photo,gallery_urls
 from .dixy import Dixy
@@ -244,6 +245,38 @@ def magnit_multibuy_badge(data):
     return None
 
 
+def magnit_stock(data):
+    quantity = number(data.get('quantity'))
+    if quantity is not None and (not math.isfinite(quantity) or quantity < 0):
+        quantity = None
+    if data.get('isMissing') is True:
+        return None, 'unavailable'
+    if quantity is None:
+        return None, 'unknown'
+    return quantity, 'confirmed' if quantity > 0 else 'unavailable'
+
+
+def magnit_weighted_price(data):
+    """Normalize a declared sale step to rubles per kg or litre."""
+    weighted = data.get('weighted') or {}
+    if weighted.get('isWeighted') is not True:
+        return None
+    amount, unit = amount_from_name(str(weighted.get('unitLabel') or ''))
+    step_price = number(weighted.get('unitPrice'))
+    if not amount or unit not in ('g', 'ml') or not step_price or step_price <= 0:
+        return None
+    return ('kg' if unit == 'g' else 'liter', step_price * 10 / amount)
+
+
+def magnit_price_expiry(data):
+    promotion = data.get('promotion') or {}
+    price, old = number(data.get('price')), number(promotion.get('oldPrice'))
+    if (promotion.get('isPromotion') is not False and price and old and 0 < price < old
+            and not magnit_multibuy_badge(data)):
+        return promotion.get('endDate')
+    return None
+
+
 def magnit_regular_price(data):
     """Return the comparable pre-sale package price in rubles for a current promotion."""
     from datetime import datetime, timezone
@@ -344,6 +377,10 @@ class Magnit(Provider):
             return SourceResult(source=self.id, status="partial", stores=stores[:5], truncated=store_search_truncated,
                                 message="Нет найденных магазинов в радиусе. Покрытие адреса доставкой не подтверждено.")
 
+        identifier = identifier_query(req.query)
+        if identifier and identifier[0] == 'sku':
+            return await self.search_article(identifier[1], local, store_types, store_search_truncated)
+
         semaphore = asyncio.Semaphore(4)
         errors = []
         unsupported = []
@@ -360,30 +397,31 @@ class Magnit(Provider):
                 return None
             listing_bundle = magnit_multibuy_badge(p)
             product_id = str(product_id)
-            stock = number(p.get("quantity"))
-            weighted = p.get("weighted") or {}
-            label_amount, label_unit = amount_from_name(str(weighted.get("unitLabel") or ""))
-            weighted_basis = ("kg" if label_unit == "g" else "liter") if label_amount and label_unit in ("g", "ml") else None
-            if weighted.get("isWeighted") and (not weighted_basis or not number(weighted.get("unitPrice"))):
-                # A displayed step price is not necessarily a kilogram price.
+            stock, availability = magnit_stock(p)
+            weighted = bool((p.get("weighted") or {}).get("isWeighted"))
+            weighted_quote = magnit_weighted_price(p) if weighted else None
+            if weighted and not weighted_quote:
                 return None
+            price_basis, price_rub = weighted_quote or ('package', price / 100)
             search_context_verified = str(p.get("storeCode", "")) == store.id and str(p.get("catalogType", "1")) == "1"
             detail_url = f"https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}"
             search_url = "https://magnit.ru/webgate/v2/goods/search"
-            o = Offer(id=product_id, source=self.id, name=clean(p.get("name")), price_rub=price / 100, store=store,
+            regular_price = magnit_regular_price(p) if search_context_verified and not weighted else None
+            o = Offer(id=product_id, source=self.id, name=clean(p.get("name")), price_rub=price_rub, store=store,
                       sales_channel="magnit_in_store",
-                      regular_price_rub=magnit_regular_price(p) if search_context_verified and not weighted.get("isWeighted") else None,
+                      regular_price_rub=regular_price,
+                      price_valid_until=magnit_price_expiry(p) if search_context_verified and not weighted else None,
                       store_context_verified=search_context_verified, observed_at=search_observed_at,
                       evidence_urls=[search_url, detail_url + f"?storetype={store_type}&catalogtype=1"],
-                      price_basis=weighted_basis if weighted.get("isWeighted") and weighted.get("unitPrice") and weighted_basis else "package",
-                      stock=stock, availability="unavailable" if p.get("isMissing") is True or stock == 0 else "confirmed" if stock is not None and stock > 0 else "unknown",
+                      price_basis=price_basis,
+                      stock=stock, availability=availability,
+                      stock_observed_at=search_observed_at if availability != "unknown" else None,
+                      stock_evidence="magnit_branch_search" if availability != "unknown" else None,
                       requires_loyalty=any("карт" in clean(b.get("text")).lower() for b in p.get("badges", [])), fulfillment="pickup",
                       url=magnit_product_url(product_id, store.id, store_type, p),
                       live_catalog_url=live_magnit_url(product_id, store.id, req, store_type))
             o.warnings.append("Цена каталога «В магазине». Ссылка на карточку может открыть другой выбранный на сайте режим и цену; онлайн-самовывоз — отдельный каталог.")
             attach_photo(o,product_id,o.name,gallery_urls(p),search_observed_at)
-            if o.price_basis in ("kg", "liter"):
-                o.price_rub = float(weighted["unitPrice"]) / 100 * 1000 / label_amount
             if not search_context_verified:
                 o.warnings.append("Поиск вернул товар другого магазина; магазин товара не подтверждён.")
             try:
@@ -401,12 +439,12 @@ class Magnit(Provider):
                     # Detail is newer than search. Never let search stock or price
                     # override the current response for this exact store/product.
                     detail_price = number(detail.get("price"))
-                    detail_stock = number(detail.get("quantity"))
-                    detail_weighted = detail.get("weighted") or {}
-                    detail_amount, detail_unit = amount_from_name(str(detail_weighted.get("unitLabel") or ""))
-                    if o.price_basis in ("kg", "liter") and number(detail_weighted.get("unitPrice")) and detail_amount and detail_unit == label_unit:
-                        o.price_rub = number(detail_weighted["unitPrice"]) / 100 * 1000 / detail_amount
-                    elif detail_price and detail_price > 0 and o.price_basis == "package":
+                    detail_stock, detail_availability = magnit_stock(detail)
+                    detail_quote = magnit_weighted_price(detail)
+                    if detail_quote and detail_quote[0] == o.price_basis:
+                        o.price_rub = detail_quote[1]
+                    elif (detail_price and detail_price > 0 and o.price_basis == "package"
+                          and not (detail.get("weighted") or {}).get("isWeighted")):
                         o.price_rub = detail_price / 100
                     else:
                         return None
@@ -420,15 +458,17 @@ class Magnit(Provider):
                         o.regular_price_rub = None
                     elif o.price_basis == "package":
                         o.regular_price_rub = magnit_regular_price(detail)
-                    if detail_stock is not None:
+                    o.price_valid_until = magnit_price_expiry(detail) if o.price_basis == "package" and not o.quantity_promotion else None
+                    stamp = now()
+                    if detail_availability != "unknown":
                         o.stock = detail_stock
-                        o.availability = "confirmed" if detail_stock > 0 else "unavailable"
-                    if detail.get("isMissing") is True:
-                        o.availability = "unavailable"
+                        o.availability = detail_availability
+                        o.stock_observed_at = stamp
+                        o.stock_evidence = "magnit_branch_detail"
                     o.brand = magnit_brand(detail)
                     o.nutrition = extract_nutrition(detail)
                     o.url = magnit_product_url(product_id, store.id, store_type, detail)
-                    o.observed_at = now()
+                    o.observed_at = stamp
                     attach_photo(o,detail.get('id'),clean(detail.get('name')),gallery_urls(detail),o.observed_at)
             except Exception:
                 if listing_bundle:
@@ -457,9 +497,20 @@ class Magnit(Provider):
             successful_sorts = 0
             # Both are native sorts. The displayed package-price order alone
             # cannot guarantee the cheapest RUB/kg, so retain relevance too.
-            for sort in ({"order": "asc", "type": "price"}, {"order": "desc", "type": "popularity"}):
+            term = identifier[1] if identifier else clean(req.query)
+            sweet_potato = is_sweet_potato_query(term)
+            if sweet_potato:
+                term = 'батат'
+            exact_name_seen = False
+            searches = [(term, {"order": "asc", "type": "price"}),
+                        (term, {"order": "desc", "type": "popularity"})]
+            if sweet_potato:
+                searches.append(('сладкий картофель', {"order": "desc", "type": "popularity"}))
+            for search_term, sort in searches:
+                if search_term != term and exact_name_seen:
+                    break
                 try:
-                    data = await self.post("/webgate/v2/goods/search", {"term": req.query, "pagination": {"limit": req.per_source_limit, "offset": 0}, "sort": sort, "includeAdultGoods": False, "storeCode": store.id, "storeType": store_types[store.id], "catalogType": "1"})
+                    data = await self.post("/webgate/v2/goods/search", {"term": search_term, "pagination": {"limit": req.per_source_limit, "offset": 0}, "sort": sort, "includeAdultGoods": False, "storeCode": store.id, "storeType": store_types[store.id], "catalogType": "1"})
                 except Exception:
                     errors.append(store.id)
                     continue
@@ -469,6 +520,8 @@ class Magnit(Provider):
                 product_total = number((data.get("pagination") or {}).get("totalCount"))
                 product_search_truncated |= len(products) >= req.per_source_limit or (product_total is not None and product_total > len(products))
                 for product in products:
+                    if sweet_potato and commodity_relevance(clean(product.get('name')).lower().replace('ё','е'), term):
+                        exact_name_seen = True
                     ident = str(product.get("productId") or product.get("id"))
                     if ident not in seen:
                         seen.add(ident)
@@ -495,6 +548,39 @@ class Magnit(Provider):
                             browser_evidence={'branches': [{'store_id': s.id, 'state': branch_states.get(s.id, 'unavailable'),
                                 'store_type': store_types.get(s.id), 'address': s.address} for s in local]},
                             stores=local, truncated=store_search_truncated or product_search_truncated, message=" ".join(messages))
+
+
+    async def search_article(self, sku, stores, store_types, map_truncated):
+        from .live_product import parse_branch
+
+        branches, offers = [], []
+        disputes = self.price_disputes()
+        for store in stores:
+            store_type = store_types.get(store.id)
+            state = 'unmapped'
+            if (store.id, sku) in disputes:
+                state = 'price_conflict'
+            elif store_type:
+                endpoint = f"https://magnit.ru/webgate/v2/goods/{sku}/stores/{store.id}"
+                try:
+                    data = await self.t.json(endpoint, params={'storetype':store_type, 'catalogtype':'1'})
+                    row = parse_branch(data, sku, store, store_type)
+                    state = row['status']
+                    if state == 'unavailable':
+                        state = 'catalog_reports_unavailable'
+                    if row['offer']:
+                        offers.append(Offer.model_validate(row['offer']))
+                        state = 'offers'
+                except httpx.HTTPStatusError as exc:
+                    state = 'product_page_missing' if exc.response.status_code == 404 else 'request_failed'
+                except Exception:
+                    state = 'request_failed'
+            branches.append({'store_id':store.id, 'address':store.address, 'state':state,
+                             'channel':'magnit_in_store'})
+        incomplete = any(row['state'] not in {'offers', 'catalog_reports_unavailable'} for row in branches)
+        return SourceResult(source=self.id, status='partial' if incomplete or map_truncated else 'ok',
+            stores=stores, offers=offers, truncated=map_truncated, browser_evidence={'branches':branches},
+            message='Проверены карточки точного артикула в выбранных филиалах.')
 
 
 class Globus(Provider):
