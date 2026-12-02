@@ -1,0 +1,447 @@
+"""Conservative native X5 readers; a blocked site never produces sample offers.
+
+Store/catalog routes are the native endpoints documented by the public clients
+linked in X5_IMPLEMENTATION below. Their current reachability is checked at run
+time. Pyaterochka uses a compatible HTTP client and the native client headers;
+it does not open a browser, solve CAPTCHA or create an account.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from urllib.parse import urlencode
+
+import httpx
+
+from .normalize import radius_bounds
+from .models import Nutrition, Offer, QuantityPromotion, SearchRequest, SourceResult, Store, now
+from .normalize import amount_from_name, clean, distance, finalize_offer, number
+from .ranking import relevance
+from .product_links import pyaterochka_product_url, live_pyaterochka_url
+from .transport import NeedsLogin, NetworkBlocked
+from .product_media import attach_photo,x5_image_urls
+
+
+X5_IMPLEMENTATION = {
+    "pyaterochka": {
+        "kind": "store_catalog", "live_catalog_verified": False,
+        "official_site": "https://5ka.ru/",
+        "route_reference": "https://github.com/dreamcatchered/pyaterochka-mcp-tool/blob/main/pyaterochka_store_api.py",
+    },
+    "chizhik": {
+        "kind": "store_catalog", "live_catalog_verified": False,
+        "official_site": "https://chizhik.club/catalog/",
+        "route_reference": "https://github.com/Open-Inflation/chizhik_api/blob/main/chizhik_api/endpoints/catalog.py",
+    },
+    "perekrestok": {
+        "kind": "access_guard_only", "live_catalog_verified": False,
+        "official_site": "https://www.perekrestok.ru/",
+        "route_reference": "https://github.com/Open-Inflation/perekrestok_api/blob/main/perekrestok_api/endpoints/geolocation.py",
+    },
+}
+
+
+def rows(value, keys=("items", "stores", "shops", "products", "results", "data")):
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        for key in keys:
+            child = value.get(key)
+            if isinstance(child, list):
+                return [item for item in child if isinstance(item, dict)]
+            if isinstance(child, dict):
+                result = rows(child, keys)
+                if result:
+                    return result
+    return []
+
+
+def ordinary_price(value):
+    if isinstance(value, dict):
+        sale = single_item_sale(value)
+        if sale:
+            return sale[0]
+        return number(value.get("regular"))
+    if isinstance(value, list):
+        sale = single_item_sale(value)
+        if sale:
+            return sale[0]
+        prices = [number(item.get("value")) for item in value if isinstance(item, dict)
+                  and item.get("placement_type") == "regular_primary"]
+        prices = [price for price in prices if price is not None and price > 0]
+        if len(prices) == 1:
+            return prices[0]
+        # Native detail cards put the single-item price beside a multi-buy offer.
+        if quantity_promotion(value):
+            ordinary = [number(item.get('value')) for item in value if isinstance(item, dict)
+                        and item.get('placement_type') == 'regular_secondary']
+            return ordinary[0] if len(ordinary) == 1 else None
+    return None
+
+
+def single_item_sale(value):
+    """Native discount, excluding CPD, cart thresholds and signed promotions."""
+    if isinstance(value, dict):
+        current, reference = number(value.get('discount')), number(value.get('regular'))
+    elif isinstance(value, list):
+        primary = [r for r in value if isinstance(r, dict) and r.get('placement_type') == 'promotional_primary']
+        secondary = [r for r in value if isinstance(r, dict) and r.get('placement_type') == 'regular_secondary']
+        if len(primary) != 1 or len(secondary) != 1 or clean(primary[0].get('price_signature')):
+            return None
+        current, reference = number(primary[0].get('value')), number(secondary[0].get('value'))
+    else:
+        return None
+    return (current, reference) if current is not None and reference is not None and 0 < current < reference else None
+
+
+def quantity_promotion(value):
+    """Only the explicitly labelled native 'от N шт' condition is understood."""
+    if not isinstance(value, list):
+        return None
+    primary = [row for row in value if isinstance(row, dict) and row.get('placement_type') == 'promotional_primary']
+    secondary = [row for row in value if isinstance(row, dict) and row.get('placement_type') == 'regular_secondary']
+    if len(primary) != 1 or len(secondary) != 1:
+        return None
+    condition = clean(primary[0].get('price_signature'))
+    match = re.fullmatch(r'от\s+(\d+)\s+шт\.?', condition, re.I)
+    price, ordinary = number(primary[0].get('value')), number(secondary[0].get('value'))
+    if not match or not 2 <= int(match[1]) <= 100 or price is None or ordinary is None or not 0 < price < ordinary:
+        return None
+    return QuantityPromotion(price_rub=price, minimum_quantity=int(match[1]), condition=condition)
+
+
+def package_title(name, detail):
+    detail_name = clean(detail.get('name') or detail.get('title'))
+    package = clean(detail.get('package_quantity'))
+    named, detailed, declared = map(amount_from_name, (name, detail_name, package))
+    if len({size for size in (named, detailed, declared) if size[0] is not None}) > 1:
+        return None
+    if named[0] is not None:
+        return name
+    if detailed[0] is not None:
+        return detail_name
+    return f'{name} {package}' if declared[0] is not None else name
+
+
+def native_nutrition(data):
+    basis = data.get('_published_label_basis') or {}
+    if basis.get('basis') != '100g' or not basis.get('evidence_url'):
+        from .providers import extract_nutrition
+        return extract_nutrition(data)
+    values = {}
+    for row in data.get('nutrients') or []:
+        label, value = clean(row.get('text')).lower(), number(row.get('value'))
+        field = {'белки':'protein','жиры':'fat','углеводы':'carbs','ккал':'kcal',
+                 'клетчатка':'fiber','пищевые волокна':'fiber'}.get(label)
+        if field and value is not None and value >= 0:
+            values[field] = value
+    return Nutrition(basis='100g', **values,
+        evidence='Текущий ответ выбранного филиала; сайт подписывает блок nutrients «Пищевая ценность на 100 г». ' + basis['evidence_url'])
+
+
+def conflicting_store(payload, store_id):
+    """Reject an explicit conflicting store rather than assuming the URL won."""
+    if not isinstance(payload, dict):
+        return False
+    for key in ("sapCode", "sap_code", "storeSapCode", "store_id", "storeId", "storeCode", "store_code"):
+        if payload.get(key) is not None and str(payload[key]) != str(store_id):
+            return True
+    for key in ("store", "context", "meta"):
+        if isinstance(payload.get(key), dict) and conflicting_store(payload[key], store_id):
+            return True
+    return False
+
+
+def matches_store(payload, store_id):
+    if not isinstance(payload, dict):
+        return False
+    identity_keys = ("sapCode", "sap_code", "storeSapCode", "store_id", "storeId", "storeCode", "store_code")
+    return any(str(payload.get(key, "")) == store_id for key in identity_keys) or any(
+        matches_store(payload.get(key), store_id) for key in ("store", "context", "meta")
+    )
+
+
+class X5Read:
+    id = ""
+    name = ""
+
+    def __init__(self, transport):
+        self.t = transport
+
+    async def get(self, url, **params):
+        # Reuse an explicitly opened normal browser session when available. A
+        # direct 403 must not automatically launch three new login windows.
+        if self.id in getattr(self.t, "pages", {}):
+            page = self.t.pages[self.id]
+            text = await page.locator("body").inner_text(timeout=5000)
+            if "Проблемы со связью" in text or "Service_connect@x5" in text:
+                raise NetworkBlocked(f"{self.name}: сайт X5 блокирует соединение до входа. Каталог и наличие не получены; пароль/SMS-код не устраняют эту страницу блокировки.")
+            if any(marker in text.lower() for marker in ("я не робот", "подтвердите, что вы человек", "captcha")):
+                raise NeedsLogin(f"{self.name}: требуется ручная проверка в окне магазина. Автоматически проверка не выполняется.")
+            return await self.t.browser_json(self.id, url, params=params)
+        return await self.t.json(url, params=params, source=self.id, browser_fallback=False)
+
+    def failure(self, error):
+        if isinstance(error, NetworkBlocked) or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 403):
+            status = "network_blocked"
+            message = f"{self.name}: сервис X5 отклонил чтение каталога (HTTP 403) до входа. Розничные цены не получены."
+        elif isinstance(error, NeedsLogin) or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403)):
+            status = "needs_login"
+            message = f"{self.name}: нужна действующая сессия фонового подключения. Цены пока недоступны; окна автоматически не открываются."
+        else:
+            status = "error"
+            message = f"{self.name}: не удалось прочитать текущие данные магазина ({type(error).__name__})."
+        return SourceResult(source=self.id, status=status, message=message)
+
+
+class ScopedX5Catalog(X5Read):
+    catalog_base = ""
+
+    async def store_payload(self, request):
+        raise NotImplementedError
+
+    def catalog_store_id(self, value):
+        # A map's generic `id` can identify a map record, not the catalog's SAP
+        # store. Do not silently use it as an inventory scope.
+        return value.get("sapCode") or value.get("sap_code") or value.get("storeSapCode") or value.get("store_id")
+
+    def parse_stores(self, data, request):
+        found = {}
+        unmapped = 0
+        for value in rows(data):
+            store_id = self.catalog_store_id(value)
+            position = value.get("location") or value.get("coordinates") or value
+            latitude = number(position.get("latitude", position.get("lat"))) if isinstance(position, dict) else None
+            longitude = number(position.get("longitude", position.get("lon"))) if isinstance(position, dict) else None
+            address = value.get("address") or value.get("full_address") or value.get("storeAddress") or value.get("shop_address")
+            if isinstance(address, dict):
+                address = address.get("full_address") or address.get("formatted_address") or address.get("formattedAddress") or address.get("full")
+            if not store_id:
+                unmapped += 1
+                continue
+            if latitude is None or longitude is None or not clean(address):
+                continue
+            model = Store(id=str(store_id), name=self.name, address=clean(address), latitude=latitude, longitude=longitude,
+                          distance_m=distance(request.location.latitude, request.location.longitude, latitude, longitude))
+            found[model.id] = model
+        return sorted(found.values(), key=lambda value: value.distance_m), unmapped
+
+    async def search(self, request: SearchRequest):
+        try:
+            return await self._search(request)
+        except Exception as error:
+            return self.failure(error)
+
+    async def _search(self, request):
+        raw_stores = await self.store_payload(request)
+        stores, unmapped = self.parse_stores(raw_stores, request)
+        nearby = [store for store in stores if store.distance_m <= request.location.radius_m]
+        if request.pyaterochka_store in ("37PB", "33BA"):
+            corpus = {"37PB": "3", "33BA": "1"}[request.pyaterochka_store]
+            address_pattern = rf"амурская(?:\s+(?:ул|улица))?[.,\s]*(?:д(?:ом)?[.\s]*)?1\s*[аa][.,\s]*(?:к(?:орп(?:ус)?)?|стр(?:оение)?)[.\s]*{corpus}(?![а-яa-z0-9])"
+            if not nearby or not re.search(address_pattern, nearby[0].address.lower()):
+                return SourceResult(source=self.id, status="error", read_method="access_check",
+                    message="Карточка X5 не подтвердила адрес, корпус и координаты выбранной точки.")
+        if not nearby:
+            message = "Нет подтверждённых магазинов в радиусе; доставка на указанный адрес не проверена."
+            if unmapped:
+                message += " Идентификаторы карты не сопоставлены с каталогом; остатки по ним не запрашиваются."
+            return SourceResult(source=self.id, status="partial", stores=stores[:10], message=message, truncated=bool(unmapped))
+        semaphore = asyncio.Semaphore(2)
+        offers = []
+        failures = []
+        access_errors = []
+        truncated = bool(unmapped)
+
+        async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
+            prices = value.get("prices") or {}
+            # These scoped X5 endpoints use labelled ruble prices. Unknown price
+            # shapes, personal discounts and an unspecified promotion are not
+            # treated as an ordinary universally payable price.
+            price = ordinary_price(prices)
+            product_id = value.get("plu") or value.get("id")
+            if price is None or price <= 0 or product_id is None:
+                return None
+            product_id = str(product_id)
+            detail_url = f"{self.catalog_base}/catalog/v2/stores/{store.id}/products/{product_id}"
+            consistent = search_verified and not conflicting_store(value, store.id)
+            explicit_store = search_identity or matches_store(value, store.id)
+            verified = consistent and (self.id != "pyaterochka" or explicit_store)
+            stock = number(value.get("stock")) if not isinstance(value.get("stock"), (dict, list)) else None
+            available = value.get("is_available")
+            availability = "unavailable" if (stock is not None and stock <= 0) or available is False else "confirmed" if available is True else "unknown"
+            result = Offer(id=product_id, source=self.id, name=clean(value.get("name") or value.get("title")), price_rub=price,
+                           url=pyaterochka_product_url(product_id) if self.id == 'pyaterochka' else None,
+                           live_catalog_url=live_pyaterochka_url(product_id, store.id) if self.id == 'pyaterochka' else None,
+                           regular_price_rub=single_item_sale(prices)[1] if single_item_sale(prices) else None,
+                           store=store, store_context_verified=verified, fulfillment="pickup", stock=stock, availability=availability,
+                           evidence_urls=[search_url + "?" + urlencode({"q": request.query, "mode": "store"}), detail_url],
+                           observed_at=search_time)
+            result = finalize_offer(result)
+            attach_photo(result,product_id,result.name,x5_image_urls(value),search_time)
+            if not relevance(result, request):
+                return None
+            if not read_label:
+                result.warnings.append("Подробная карточка этой позиции не прочитана: за поиск проверяется до 12 карточек. КБЖУ и условия дополнительных ценовых акций неизвестны.")
+                return result
+            try:
+                async with semaphore:
+                    detail = await self.get(detail_url, mode="store", include_restrict="true")
+                if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
+                    detail = detail["data"]
+                detail_id = detail.get("plu") or detail.get("id") if isinstance(detail, dict) else None
+                if str(detail_id) != product_id or conflicting_store(detail, store.id):
+                    result.store_context_verified = False
+                    result.warnings.append("Подробная карточка вернула другой товар или магазин.")
+                else:
+                    if consistent and matches_store(detail, store.id):
+                        result.store_context_verified = True
+                    title = package_title(result.name, detail)
+                    if title is None:
+                        return None
+                    result.name = title
+                    latest_price = ordinary_price(detail.get("prices"))
+                    if latest_price is not None and latest_price > 0:
+                        result.price_rub = latest_price
+                        sale = single_item_sale(detail.get('prices'))
+                        result.regular_price_rub = sale[1] if sale else None
+                    elif isinstance(detail.get('prices'), list):
+                        # An explicit, unrecognised condition must not inherit a cheap list price.
+                        return None
+                    result.quantity_promotion = quantity_promotion(detail.get('prices'))
+                    latest_stock = number(detail.get("stock")) if not isinstance(detail.get("stock"), (dict, list)) else None
+                    latest_available = detail.get("is_available")
+                    if latest_stock is not None:
+                        result.stock = latest_stock
+                    if latest_available is False or (latest_stock is not None and latest_stock <= 0):
+                        result.availability = "unavailable"
+                    elif latest_available is True:
+                        result.availability = "confirmed"
+                    result.nutrition = native_nutrition(detail)
+                    if isinstance(detail.get('composition'), str):
+                        result.ingredients = clean(detail['composition']) or None
+                        result.ingredients_observed_at = now() if result.ingredients else None
+                    result.observed_at = now()
+                    result = finalize_offer(result)
+                    attach_photo(result,detail_id,title,x5_image_urls(detail),result.observed_at)
+            except Exception:
+                result.warnings.append("Подробная карточка не получена; использованы цена и наличие текущего поиска. КБЖУ неизвестны.")
+            if not result.store_context_verified:
+                result.warnings.append("Ответ не подтвердил выбранный магазин.")
+            return finalize_offer(result)
+
+        pending = []
+        pagination=[]
+        for store in nearby:
+            search_url = f"{self.catalog_base}/catalog/v3/stores/{store.id}/search"
+            try:
+                data = await self.get(search_url, q=request.query, mode="store", limit=request.per_source_limit, offset=request.catalog_offset, include_restrict="true")
+            except (NetworkBlocked, NeedsLogin) as error:
+                failures.append(store.id)
+                access_errors.append(error)
+                continue
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code in (401, 403):
+                    access_errors.append(error)
+                failures.append(store.id)
+                continue
+            except Exception:
+                failures.append(store.id)
+                continue
+            search_time = now()
+            if not isinstance(data, list) and not (isinstance(data, dict) and any(isinstance(data.get(k), (list, dict)) for k in ("products", "items", "results", "data"))):
+                failures.append(store.id)
+                continue
+            found = rows(data, ("products", "items", "results", "data"))
+            truncated |= len(found) >= request.per_source_limit
+            verified = not conflicting_store(data, store.id)
+            if verified:
+                pagination.append({'source':self.id,'store':store.model_dump(),'offset':request.catalog_offset,
+                    'limit':request.per_source_limit,'next_offset':request.catalog_offset+request.per_source_limit if len(found)>=request.per_source_limit else None,
+                    'product_ids':[str(row.get('plu') or row.get('id')) for row in found],
+                    'processed_product_ids':[str(row.get('plu') or row.get('id')) for row in found[:request.per_source_limit]], 'query':request.query})
+            # The exact-store card has already confirmed this SAP, address and location.
+            # A product does not have to repeat the SAP when fetched from its store route.
+            # The official card/map supplied a SAP code, address and coordinates;
+            # the product endpoint is scoped to that SAP in its path.
+            search_identity = True
+            for value in found[:request.per_source_limit]:
+                pending.append(product(value, store, search_url, verified, search_time, search_identity,
+                                       read_label=len(pending) < 12))
+        if len(failures) == len(nearby):
+            if access_errors:
+                result = self.failure(access_errors[0])
+                result.stores = nearby
+                return result
+            return SourceResult(source=self.id, status="error", read_method="access_check", stores=nearby,
+                message="X5 вернул карточку точки, но не удалось прочитать её поисковую выдачу.")
+        offers = [offer for offer in await asyncio.gather(*pending) if offer]
+        messages = []
+        if failures:
+            messages.append(f"Не ответили {len(failures)} из {len(nearby)} найденных магазинов.")
+        if unmapped:
+            messages.append("Часть идентификаторов карты не удалось подтвердить для каталога.")
+        if not offers:
+            messages.append("Сопоставимых предложений с понятной обычной ценой не получено; неизвестные форматы не интерпретируются как цена.")
+        return SourceResult(source=self.id, status="partial" if failures or unmapped or not offers else "ok", offers=offers,
+                            stores=nearby, truncated=truncated, browser_evidence={'pagination':pagination}, message=" ".join(messages))
+
+
+class PyaterochkaScoped(ScopedX5Catalog):
+    id, name = "pyaterochka", "Пятёрочка"
+    catalog_base = "https://5d.5ka.ru/api"
+    background_http = True
+
+    async def get(self, url, **params):
+        native = getattr(self.t, "x5_json", None)
+        if native:
+            return await native(url, params=params)
+        return await super().get(url, **params)
+
+    async def store_payload(self, request):
+        if request.pyaterochka_store:
+            selected = request.pyaterochka_store
+            card = await self.get(f"{self.catalog_base}/cita/v1/stores/{selected}")
+            if not isinstance(card, dict):
+                raise ValueError("Invalid store card")
+            row = card.get("store", card)
+            if not isinstance(row, dict) or self.catalog_store_id(row) != selected:
+                raise ValueError("Selected store mismatch")
+            from .edadeal import BRANCHES
+            if selected in BRANCHES:
+                _, lat, lon, _ = BRANCHES[selected]
+                actual_lat, actual_lon = number(row.get("lat")), number(row.get("lon"))
+                if actual_lat is None or actual_lon is None or distance(lat, lon, actual_lat, actual_lon) > 100:
+                    raise ValueError("Selected store location changed")
+            return [row]
+        north, south, west, east = radius_bounds(request.location.latitude,
+            request.location.longitude, request.location.radius_m)
+        return await self.get(self.catalog_base + "/cita/v1/stores/map", top_latitude=north,
+                              bottom_latitude=south, left_longitude=west, right_longitude=east)
+
+
+class ChizhikScoped(ScopedX5Catalog):
+    id, name = "chizhik", "Чижик"
+    catalog_base = "https://app.chizhik.club/delivery/api"
+
+    async def store_payload(self, request):
+        return await self.get("https://app.chizhik.club/api/v1/shops")
+
+
+class PerekrestokAccess(X5Read):
+    """A reachability/context guard, deliberately not a fabricated catalog reader.
+
+    The current official catalog cannot be inspected while X5 blocks the normal
+    browser here. This class reports that fact; success of this probe alone does
+    not mean product prices, availability or a recipient address were verified.
+    """
+    id, name = "perekrestok", "Перекрёсток"
+
+    async def search(self, request: SearchRequest):
+        try:
+            await self.get("https://www.perekrestok.ru/api/customer/1.4.1.0/shop/points")
+        except Exception as error:
+            result = self.failure(error)
+            result.read_method = "access_check"
+            return result
+        return SourceResult(source=self.id, status="partial", read_method="access_check", message="Сайт ответил, но актуальные цена, остаток и выбранный магазин/адрес доставки ещё не подтверждены. Этот адаптер проверяет доступность; товары в сравнение не добавляются.")

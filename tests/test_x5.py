@@ -1,0 +1,271 @@
+from copy import deepcopy
+
+import pytest
+
+from grocery.models import SearchRequest
+from grocery.ranking import rank
+from grocery.transport import NetworkBlocked
+from grocery.x5 import ChizhikScoped, PerekrestokAccess, PyaterochkaScoped, X5_IMPLEMENTATION, ordinary_price, native_nutrition, quantity_promotion
+
+
+def test_native_unconditional_sale_preserves_reference_and_ignores_cpd():
+    from grocery.x5 import single_item_sale
+    assert single_item_sale({'regular':'109.99','discount':'65.99','cpd_promo_price':'30'}) == (65.99,109.99)
+    assert ordinary_price({'regular':'99.99','discount':None,'cpd_promo_price':'50'}) == 99.99
+    detail=[{'value':'65.99','placement_type':'promotional_primary'},
+            {'value':'109.99','placement_type':'regular_secondary'}]
+    assert ordinary_price(detail)==65.99 and single_item_sale(detail)==(65.99,109.99)
+    assert single_item_sale([*detail,detail[0]]) is None
+
+
+@pytest.mark.asyncio
+async def test_detail_sale_replaces_search_price_and_reports_discount():
+    class Sale(NativeX5):
+        async def json(self,url,**kwargs):
+            data=await super().json(url,**kwargs)
+            if '/products/' in url:
+                data['prices']=[{'value':'60','placement_type':'promotional_primary'},
+                                {'value':'90','placement_type':'regular_secondary'}]
+            return data
+    req=SearchRequest(query='творог')
+    result=await PyaterochkaScoped(Sale()).search(req)
+    assert all(o.price_rub==60 and o.regular_price_rub==90 for o in result.offers)
+    assert rank(result.offers,req)['discount_offers'][0]['discount_percent']==33.3
+
+
+def test_nutrition_needs_current_renderer_basis_and_preserves_unknown_fiber():
+    data = {'nutrients':[{'text':'белки','value':'16.0'},{'text':'ккал','value':'94.0'}]}
+    assert native_nutrition(data).basis == 'unknown'
+    data['_published_label_basis'] = {'basis':'100g','evidence_url':'https://5ka-cdn.x5static.net/current-product.js'}
+    nutrition = native_nutrition(data)
+    assert nutrition.basis == '100g' and nutrition.protein == 16 and nutrition.kcal == 94
+    assert nutrition.fiber is None
+
+
+@pytest.mark.parametrize('signature',['от 2 шт','от 3 шт.'])
+def test_native_multibuy_price_preserves_the_single_item_price(signature):
+    prices=[{'value':'116.99','price_signature':signature,'placement_type':'promotional_primary'},
+            {'value':'129.99','placement_type':'regular_secondary'}]
+    assert ordinary_price(prices)==129.99
+    assert quantity_promotion(prices).price_rub==116.99
+    assert quantity_promotion(prices).minimum_quantity==int(signature[3])
+
+
+@pytest.mark.parametrize('signature',['от 1000 ₽ в корзине','по карте','персональная цена','от 2 шт по карте','от 0 шт'])
+def test_unknown_promotion_conditions_are_not_interpreted_as_multibuy(signature):
+    prices=[{'value':'70','price_signature':signature,'placement_type':'promotional_primary'},
+            {'value':'100','placement_type':'regular_secondary'}]
+    assert quantity_promotion(prices) is None and ordinary_price(prices) is None
+
+
+@pytest.mark.asyncio
+async def test_multibuy_metadata_survives_the_store_scoped_reader():
+    class MultiBuy(NativeX5):
+        async def json(self,url,**kwargs):
+            data=await super().json(url,**kwargs)
+            if '/products/' in url:
+                data['prices']=[{'value':'65','price_signature':'от 2 шт','placement_type':'promotional_primary'},
+                                {'value':'90','placement_type':'regular_secondary'}]
+            return data
+    result=await PyaterochkaScoped(MultiBuy()).search(SearchRequest(query='творог'))
+    assert all(o.price_rub==90 and o.quantity_promotion.price_rub==65 for o in result.offers)
+
+
+@pytest.mark.asyncio
+async def test_native_price_list_does_not_drop_detail_card():
+    class ListPriceTransport(NativeX5):
+        async def json(self, url, **kwargs):
+            data = await super().json(url, **kwargs)
+            if '/products/' in url:
+                data['prices'] = [{'placement_type': 'regular_primary', 'value': '79.99'},
+                                  {'placement_type': 'loyalty_primary', 'value': '59.99'}]
+                data['nutritionalValue'] = 'На 100 г: белки 17 г; 120 ккал'
+            return data
+    result = await PyaterochkaScoped(ListPriceTransport()).search(SearchRequest(query='творог'))
+    assert len(result.offers) == 3
+    assert all(o.price_rub == 79.99 and o.nutrition.protein == 17 for o in result.offers)
+    assert ordinary_price([{'placement_type': 'loyalty_primary', 'value': '59.99'}]) is None
+
+
+class NativeX5:
+    pages = {}
+
+    def __init__(self):
+        self.calls = []
+        self.blocked = False
+        self.map_generic_id_only = False
+        self.search_store_override = None
+        self.detail_store_override = None
+        self.stock = None
+        self.available = True
+        self.detail_price = 80
+
+    async def json(self, url, **kwargs):
+        self.calls.append((url, deepcopy(kwargs)))
+        if self.blocked:
+            raise NetworkBlocked("Cookie: private-value; upstream report contains private data")
+        if url.endswith("/shop/points"):
+            return {"items": []}
+        if url.endswith("/stores/map") or url.endswith("/shops"):
+            point = SearchRequest(query="творог").location
+            return {"items": [{("id" if self.map_generic_id_only else "store_id"): str(index),
+                               "address": f"Москва, Амурская, {index}",
+                               "location": {"latitude": point.latitude + index * .0001, "longitude": point.longitude}}
+                              for index in range(1, 4)]}
+        store_id = url.split("/stores/", 1)[1].split("/", 1)[0]
+        if url.endswith("/search"):
+            value = {"plu": "123", "name": "Творог 200 г", "prices": {"regular": 90, "discount": 60},
+                     "is_available": self.available, "stock": self.stock,
+                     "stock_limit": 99, "store_id": self.search_store_override or store_id}
+            return {"products": [value]}
+        assert url.endswith("/products/123")
+        return {"plu": "123", "prices": {"regular": self.detail_price},
+                "is_available": self.available, "stock": self.stock,
+                "store_id": self.detail_store_override or store_id}
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_uses_native_http_transport_for_map_search_and_details():
+    class NativeTransport(NativeX5):
+        async def x5_json(self, url, *, params):
+            return await super().json(url, params=params)
+
+        async def json(self, *args, **kwargs):
+            pytest.fail("The legacy HTTP method must not shadow the native transport")
+
+    transport = NativeTransport()
+    result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
+    assert len(result.offers) == 3
+    assert any(url.endswith('/stores/map') for url, _ in transport.calls)
+    assert any(url.endswith('/search') for url, _ in transport.calls)
+    assert any('/products/' in url for url, _ in transport.calls)
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_uses_package_weight_from_matching_detail():
+    class NativeTransport(NativeX5):
+        async def x5_json(self, url, *, params):
+            data = await self.json(url, params=params)
+            if url.endswith('/search'):
+                data['products'][0]['name'] = 'Творог обезжиренный БЗМЖ'
+            elif url.endswith('/products/123'):
+                data['package_quantity'] = '180 г'
+            return data
+
+    result = await PyaterochkaScoped(NativeTransport()).search(SearchRequest(query='творог'))
+    assert len(result.offers) == 3
+    assert all((o.amount, o.amount_unit) == (180, 'g') for o in result.offers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('moved', [False, True])
+async def test_selected_tagilskaya_branch_uses_official_sap_and_checks_coordinates(moved):
+    class NativeTransport(NativeX5):
+        async def x5_json(self, url, *, params):
+            if url.endswith('/cita/v1/stores/3B98'):
+                return {'sap_code':'3B98', 'address':'г Москва, ул Тагильская, д 3 к 4',
+                        'lat':55.808 if moved else 55.81617345, 'lon':37.75896617}
+            assert '/stores/3B98/' in url
+            return await super().json(url, params=params)
+
+    result = await PyaterochkaScoped(NativeTransport()).search(
+        SearchRequest(query='творог', pyaterochka_store='3B98'))
+    assert bool(result.offers) is (not moved)
+    if result.offers:
+        assert result.offers[0].store.id == '3B98'
+        assert result.offers[0].store_context_verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [PyaterochkaScoped, ChizhikScoped, PerekrestokAccess])
+async def test_x5_block_is_reported_without_sample_offers_or_private_exception(provider):
+    transport = NativeX5()
+    transport.blocked = True
+    result = await provider(transport).search(SearchRequest(query="творог"))
+    assert result.status == "network_blocked"
+    assert not result.offers
+    assert "private-value" not in result.message
+    assert "до входа" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [PyaterochkaScoped, ChizhikScoped])
+async def test_scoped_x5_checks_all_nearby_real_catalog_ids(provider):
+    transport = NativeX5()
+    result = await provider(transport).search(SearchRequest(query="творог"))
+    calls = [(url, kwargs) for url, kwargs in transport.calls if url.endswith("/search")]
+    assert {url.split("/stores/")[1].split("/")[0] for url, _ in calls} == {"1", "2", "3"}
+    assert all(kwargs["params"]["mode"] == "store" and kwargs["params"]["q"] == "творог" for _, kwargs in calls)
+    assert len(result.offers) == 3
+    assert all(offer.store_context_verified for offer in result.offers)
+    assert all(offer.price_rub == 80 for offer in result.offers)
+    # An order ceiling is not an inventory count; availability is explicit here.
+    assert all(offer.stock is None and offer.availability == "confirmed" for offer in result.offers)
+    assert rank(result.offers, SearchRequest(query="творог"))["winners"]["price"]["kg"].price_rub == 80
+
+
+@pytest.mark.asyncio
+async def test_chizhik_map_record_id_is_not_guessed_to_be_catalog_id():
+    transport = NativeX5()
+    transport.map_generic_id_only = True
+    result = await ChizhikScoped(transport).search(SearchRequest(query="творог"))
+    assert not result.offers
+    assert result.status == "partial"
+    assert len(transport.calls) == 1
+    assert "не сопоставлены" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["search_store_override", "detail_store_override"])
+async def test_x5_conflicting_reply_cannot_win(field):
+    transport = NativeX5()
+    setattr(transport, field, "different")
+    result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
+    assert all(not offer.store_context_verified for offer in result.offers)
+    assert rank(result.offers, SearchRequest(query="творог"))["winners"]["price"] == {}
+
+
+@pytest.mark.asyncio
+async def test_zero_stock_wins_over_positive_is_available_flag():
+    transport = NativeX5()
+    transport.stock = 0
+    result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
+    assert all(offer.availability == "unavailable" for offer in result.offers)
+    assert rank(result.offers, SearchRequest(query="творог"))["winners"]["price"] == {}
+
+
+@pytest.mark.asyncio
+async def test_perekrestok_access_probe_success_does_not_claim_catalog_coverage():
+    result = await PerekrestokAccess(NativeX5()).search(SearchRequest(query="творог"))
+    assert result.status == "partial"
+    assert not result.offers
+    assert X5_IMPLEMENTATION["perekrestok"]["kind"] == "access_guard_only"
+    assert "товары в сравнение не добавляются" in result.message
+    assert all(not value["live_catalog_verified"] for value in X5_IMPLEMENTATION.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_code,card_address,search_store,success", [
+    ("37PB", "Москва, ул. Амурская, д. 1А, корп. 3", None, True),
+    ("33BA", "Москва, ул. Амурская, д. 1А, корп. 1", None, False),
+    ("37PB", "Москва, ул. Амурская, д. 1А, корп. 31", None, False),
+    ("37PB", "Москва, ул. Амурская, д. 1А, корп. 3", "33BA", False),
+])
+async def test_exact_store_never_uses_delivery_or_other_corpus(card_code, card_address, search_store, success):
+    from grocery.eda import MultiCatalog
+
+    class StoreCard(NativeX5):
+        async def json(self, url, **kwargs):
+            if url.endswith("/cita/v1/stores/37PB"):
+                return {"sapCode": card_code, "address": card_address, "lat": 55.80835, "lon": 37.76008}
+            return await super().json(url, **kwargs)
+
+    class NoDelivery:
+        async def search(self, request):
+            pytest.fail("An exact-store search must not query delivery")
+
+    transport = StoreCard()
+    transport.search_store_override = search_store
+    req = SearchRequest(query="творог", pyaterochka_store="37PB", verified_only=False)
+    result = await MultiCatalog("pyaterochka", PyaterochkaScoped(transport), NoDelivery()).search(req)
+    assert bool(rank(result.offers, req)["winners"]["price"]) == success

@@ -1,0 +1,21 @@
+[
+  {
+    "store_id": "6",
+    "native_address": "Алтайская ул, 4, Москва",
+    "native_latitude": 55.819701,
+    "native_longitude": 37.803848,
+    "latitude": 55.819678,
+    "longitude": 37.80241,
+    "verified_at": "2026-11-16T02:22:37.731775+00:00",
+    "method": "native_and_osm_points_in_same_addressed_building_and_current_business_card",
+    "building_id": "376815189",
+    "map_record_id": "osm:node:910429058",
+    "note": "Официальный маркер расположен у другого конца того же дома. Точка действующего магазина на Яндекс Картах совпадает с OSM в пределах 2 м; адрес Алтайская, 4 совпадает. Используется положение магазина, исходный маркер сохранён.",
+    "source_urls": [
+      "https://www.coolclever.ru/apiCC/data/shops",
+      "https://www.openstreetmap.org/way/376815189",
+      "https://www.openstreetmap.org/node/910429058",
+      "https://yandex.ru/maps/org/185971286450/"
+    ]
+  }
+]

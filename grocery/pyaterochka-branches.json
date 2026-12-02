@@ -1,0 +1,422 @@
+[
+  {
+    "code": "37PB",
+    "address": "Амурская улица, 1А, корп. 3",
+    "latitude": 55.80830824,
+    "longitude": 37.76008857,
+    "shop_uuid": "6d2c82ba-205b-4015-91e2-24593b02b849"
+  },
+  {
+    "code": "33BA",
+    "address": "Амурская улица, 1А, корп. 1",
+    "latitude": 55.80776552,
+    "longitude": 37.7582679,
+    "shop_uuid": null
+  },
+  {
+    "code": "3ALS",
+    "address": "Щёлковское шоссе, 9",
+    "latitude": 55.80508199,
+    "longitude": 37.75947845,
+    "shop_uuid": null
+  },
+  {
+    "code": "G945",
+    "address": "Щёлковское шоссе, 4",
+    "latitude": 55.80396151,
+    "longitude": 37.7598524,
+    "shop_uuid": "14acfbe8-5565-49c1-8d70-0439a3bf6835"
+  },
+  {
+    "code": "30GK",
+    "address": "Щёлковское шоссе, 12, корп. 3",
+    "latitude": 55.80611337,
+    "longitude": 37.7691297,
+    "shop_uuid": "9862ffc6-6984-48b4-8fb1-bf0f74a32ec2"
+  },
+  {
+    "code": "5179",
+    "address": "Сиреневый бульвар, 1, корп. 5",
+    "latitude": 55.80284269,
+    "longitude": 37.76400266,
+    "shop_uuid": "9f197a6e-3a89-4e5c-90cd-149bdce40083"
+  },
+  {
+    "code": "3B98",
+    "address": "Тагильская улица, 3, корп. 4",
+    "latitude": 55.81617345,
+    "longitude": 37.75896617,
+    "shop_uuid": null
+  },
+  {
+    "code": "D184",
+    "address": "Никитинская улица, 22А, стр. 1",
+    "latitude": 55.80587704,
+    "longitude": 37.7743753,
+    "shop_uuid": "d9a8f19f-7cfd-4740-b4d4-e57ff65ee5cb"
+  },
+  {
+    "code": "34VO",
+    "address": "Тагильская улица, 4В",
+    "latitude": 55.81667319,
+    "longitude": 37.75393753,
+    "shop_uuid": "b607dfb4-062b-498f-b123-385cd6f77394"
+  },
+  {
+    "code": "3B9A",
+    "address": "Открытое шоссе, д 18А к 7",
+    "latitude": 55.81573305,
+    "longitude": 37.74882253,
+    "shop_uuid": null
+  },
+  {
+    "code": "37IB",
+    "address": "Измайловский проезд, д 5А",
+    "latitude": 55.79791944,
+    "longitude": 37.7659633,
+    "shop_uuid": null
+  },
+  {
+    "code": "4481",
+    "address": "Щёлковское шоссе, д 26Б",
+    "latitude": 55.809206,
+    "longitude": 37.780967,
+    "shop_uuid": null
+  },
+  {
+    "code": "S303",
+    "address": "Измайловский проезд, д 7 к 2",
+    "latitude": 55.79713746,
+    "longitude": 37.76819288,
+    "shop_uuid": null
+  },
+  {
+    "code": "39LO",
+    "address": "Открытое шоссе, д 18А к 1",
+    "latitude": 55.81790516,
+    "longitude": 37.74593883,
+    "shop_uuid": null
+  },
+  {
+    "code": "36T6",
+    "address": "ул Никитинская, д 10",
+    "latitude": 55.79937236,
+    "longitude": 37.77588568,
+    "shop_uuid": null
+  },
+  {
+    "code": "36D6",
+    "address": "ул Парковая 3-я, д 48",
+    "latitude": 55.8062337,
+    "longitude": 37.78253469,
+    "shop_uuid": null
+  },
+  {
+    "code": "4766",
+    "address": "Открытое шоссе, д 17 к 4",
+    "latitude": 55.82157596,
+    "longitude": 37.75166053,
+    "shop_uuid": null
+  },
+  {
+    "code": "G671",
+    "address": "ул Большая Черкизовская, д 32 к 3",
+    "latitude": 55.7978975,
+    "longitude": 37.74271242,
+    "shop_uuid": null
+  },
+  {
+    "code": "35CS",
+    "address": "3-я Парковая улица, 38, корп. 1",
+    "latitude": 55.80127192,
+    "longitude": 37.78282652,
+    "shop_uuid": "035014ab-3c43-4b72-a918-49749ae08c7b"
+  },
+  {
+    "code": "30DV",
+    "address": "ул 2-я Прядильная, д 3А",
+    "latitude": 55.79510436,
+    "longitude": 37.77232164,
+    "shop_uuid": null
+  },
+  {
+    "code": "DA4O",
+    "address": "Щёлковское шоссе, д 45",
+    "latitude": 55.81025005,
+    "longitude": 37.78710391,
+    "shop_uuid": null
+  },
+  {
+    "code": "5129",
+    "address": "Открытое шоссе, д 25 к 4",
+    "latitude": 55.82622202,
+    "longitude": 37.76065485,
+    "shop_uuid": null
+  },
+  {
+    "code": "3AGD",
+    "address": "Измайловская пл, д 1",
+    "latitude": 55.79178827,
+    "longitude": 37.77522748,
+    "shop_uuid": null
+  },
+  {
+    "code": "3DFW",
+    "address": "., Верхняя Первомайская ул., Дом 29, помещение 3П",
+    "latitude": 55.7994537,
+    "longitude": 37.79019415,
+    "shop_uuid": null
+  },
+  {
+    "code": "E974",
+    "address": "ул Бойцовая, д 24 стр 1",
+    "latitude": 55.81437315,
+    "longitude": 37.72740937,
+    "shop_uuid": null
+  },
+  {
+    "code": "3C9Y",
+    "address": "б-р Маршала Рокоссовского, д 7 к 1",
+    "latitude": 55.81056472,
+    "longitude": 37.72545039,
+    "shop_uuid": null
+  },
+  {
+    "code": "6575",
+    "address": "Измайловский б-р",
+    "latitude": 55.79621994,
+    "longitude": 37.78770135,
+    "shop_uuid": null
+  },
+  {
+    "code": "3BL5",
+    "address": "Первомайская ул, Дом 28/24, Помещение 1 П",
+    "latitude": 55.79221773,
+    "longitude": 37.7803495,
+    "shop_uuid": null
+  },
+  {
+    "code": "3A1R",
+    "address": "Щёлковское шоссе, д 69",
+    "latitude": 55.81048958,
+    "longitude": 37.79503269,
+    "shop_uuid": null
+  },
+  {
+    "code": "35YY",
+    "address": "ул Первомайская, д 33",
+    "latitude": 55.79292974,
+    "longitude": 37.78210324,
+    "shop_uuid": null
+  },
+  {
+    "code": "4389",
+    "address": "ул Халтуринская, д 15",
+    "latitude": 55.8029916,
+    "longitude": 37.7257998,
+    "shop_uuid": null
+  },
+  {
+    "code": "3D68",
+    "address": "ул 2-я Пугачевская, д 3 к 1",
+    "latitude": 55.79749421,
+    "longitude": 37.72963425,
+    "shop_uuid": null
+  },
+  {
+    "code": "E459",
+    "address": "ул Большая Черкизовская, д 11",
+    "latitude": 55.79852609,
+    "longitude": 37.72674462,
+    "shop_uuid": null
+  },
+  {
+    "code": "5166",
+    "address": "ул 9-я Парковая, д 59 к 3",
+    "latitude": 55.80844075,
+    "longitude": 37.79794808,
+    "shop_uuid": null
+  },
+  {
+    "code": "E862",
+    "address": "б-р Маршала Рокоссовского, д 15 стр 1",
+    "latitude": 55.81229912,
+    "longitude": 37.72276174,
+    "shop_uuid": null
+  },
+  {
+    "code": "3AFV",
+    "address": "ул Хромова, д 40",
+    "latitude": 55.80084017,
+    "longitude": 37.72439042,
+    "shop_uuid": null
+  },
+  {
+    "code": "3D8T",
+    "address": "Сиреневый б-р, д 29/45 к 3",
+    "latitude": 55.80321188,
+    "longitude": 37.79834695,
+    "shop_uuid": null
+  },
+  {
+    "code": "4388",
+    "address": "ул Уральская, д 7",
+    "latitude": 55.81558363,
+    "longitude": 37.79728623,
+    "shop_uuid": null
+  },
+  {
+    "code": "3DCV",
+    "address": "., 6-я Парковая ул., Дом 28А",
+    "latitude": 55.79489179,
+    "longitude": 37.79164061,
+    "shop_uuid": null
+  },
+  {
+    "code": "6852",
+    "address": "ул 2-я Пугачевская, д 8 к 1",
+    "latitude": 55.79466812,
+    "longitude": 37.72873887,
+    "shop_uuid": null
+  },
+  {
+    "code": "3AC0",
+    "address": "ул Парковая 3-я, д 7/17",
+    "latitude": 55.79040839,
+    "longitude": 37.78373735,
+    "shop_uuid": null
+  },
+  {
+    "code": "5211",
+    "address": "ул Уральская, д 4",
+    "latitude": 55.81181236,
+    "longitude": 37.79938612,
+    "shop_uuid": null
+  },
+  {
+    "code": "H054",
+    "address": "Просторная улица, 11",
+    "latitude": 55.80650343,
+    "longitude": 37.72009708,
+    "shop_uuid": "39ffdad0-3660-4637-8a4c-f4bf98dba0a9"
+  },
+  {
+    "code": "G289",
+    "address": "ул Верхняя Первомайская, д 49А",
+    "latitude": 55.80047793,
+    "longitude": 37.79775919,
+    "shop_uuid": null
+  },
+  {
+    "code": "37QY",
+    "address": "Окружной проезд, д 16",
+    "latitude": 55.7881023,
+    "longitude": 37.74187462,
+    "shop_uuid": null
+  },
+  {
+    "code": "Q318",
+    "address": "ул Уральская, д 13А",
+    "latitude": 55.8184455,
+    "longitude": 37.79711884,
+    "shop_uuid": null
+  },
+  {
+    "code": "DA2D",
+    "address": "ул 9-я Парковая, д 60",
+    "latitude": 55.80438038,
+    "longitude": 37.80079424,
+    "shop_uuid": null
+  },
+  {
+    "code": "3BWF",
+    "address": "б-р Маршала Рокоссовского, д 24",
+    "latitude": 55.81492487,
+    "longitude": 37.72043142,
+    "shop_uuid": null
+  },
+  {
+    "code": "Y221",
+    "address": "ул Уральская, д 8",
+    "latitude": 55.81585202,
+    "longitude": 37.79941832,
+    "shop_uuid": null
+  },
+  {
+    "code": "H515",
+    "address": "ул 9-я Парковая, д 33",
+    "latitude": 55.798298,
+    "longitude": 37.798574,
+    "shop_uuid": null
+  },
+  {
+    "code": "5320",
+    "address": "Измайловский б-р, д 43",
+    "latitude": 55.79727298,
+    "longitude": 37.79811935,
+    "shop_uuid": null
+  },
+  {
+    "code": "Y266",
+    "address": "ул Хромова, д 7/1 к 1",
+    "latitude": 55.80049533,
+    "longitude": 37.71941436,
+    "shop_uuid": null
+  },
+  {
+    "code": "Q477",
+    "address": "ул Первомайская, д 58Б стр 1",
+    "latitude": 55.79220548,
+    "longitude": 37.79366614,
+    "shop_uuid": null
+  },
+  {
+    "code": "36Y5",
+    "address": "ул Просторная, д 7 стр 1",
+    "latitude": 55.80607113,
+    "longitude": 37.71587621,
+    "shop_uuid": null
+  },
+  {
+    "code": "3BDM",
+    "address": "4-я Гражданская ул, Дом 33А",
+    "latitude": 55.81028662,
+    "longitude": 37.71476168,
+    "shop_uuid": null
+  },
+  {
+    "code": "3AG0",
+    "address": "ул 9-я Парковая, д 21 к 1",
+    "latitude": 55.79449492,
+    "longitude": 37.79837699,
+    "shop_uuid": null
+  },
+  {
+    "code": "7577",
+    "address": "б-р Маршала Рокоссовского, д 31",
+    "latitude": 55.8156617,
+    "longitude": 37.71566163,
+    "shop_uuid": null
+  },
+  {
+    "code": "3393",
+    "address": "ул Малая Черкизовская, д 66",
+    "latitude": 55.80695956,
+    "longitude": 37.71366161,
+    "shop_uuid": null
+  },
+  {
+    "code": "4150",
+    "address": "ул Алтайская, д 4",
+    "latitude": 55.81946285,
+    "longitude": 37.80257374,
+    "shop_uuid": null
+  },
+  {
+    "code": "3C3J",
+    "address": "ул Большая Черкизовская, д 6 к 6",
+    "latitude": 55.7934434,
+    "longitude": 37.72049228,
+    "shop_uuid": null
+  }
+]

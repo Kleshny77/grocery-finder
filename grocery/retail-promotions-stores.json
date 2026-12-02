@@ -1,0 +1,470 @@
+{
+  "avoska": {
+    "retailer_uuid": "94d98479-42c3-11e6-9419-52540010b608",
+    "scope": "published_promotions",
+    "stores": [
+      {
+        "id": "1d311add-350a-4595-9dc4-57b9569b7a2d",
+        "shop_uuid": "1d311add-350a-4595-9dc4-57b9569b7a2d",
+        "address": "Москва, Открытое шоссе, 24, корп. 11",
+        "latitude": 55.823276,
+        "longitude": 37.756766
+      },
+      {
+        "id": "84200b59-8321-4d63-811f-4fd32a6a569d",
+        "shop_uuid": "84200b59-8321-4d63-811f-4fd32a6a569d",
+        "address": "Москва, Открытое шоссе, 22",
+        "latitude": 55.819736,
+        "longitude": 37.751566
+      },
+      {
+        "id": "8f5f0a92-bd29-4266-b264-6927331b6164",
+        "shop_uuid": "8f5f0a92-bd29-4266-b264-6927331b6164",
+        "address": "Москва, Просторная улица, 14, корп. 1",
+        "latitude": 55.805749,
+        "longitude": 37.722295
+      },
+      {
+        "id": "official:24",
+        "address": "Москва, ул. Просторная  д. 8",
+        "latitude": 55.804688,
+        "longitude": 37.71769,
+        "shop_uuid": null
+      },
+      {
+        "id": "official:36",
+        "address": "Москва, Щелковское шоссе, д.57, корп.1",
+        "latitude": 55.810547,
+        "longitude": 37.791028,
+        "shop_uuid": null
+      },
+      {
+        "id": "official:38",
+        "address": "Москва, ул. Большая Черкизовская, д. 5",
+        "latitude": 55.798647,
+        "longitude": 37.718974,
+        "shop_uuid": null
+      }
+    ]
+  },
+  "dobryninsky": {
+    "retailer_uuid": "54ad541b-5856-4398-b3f0-f486f6389c29",
+    "scope": "published_promotions",
+    "stores": [
+      {
+        "id": "5adb3457-1b36-4bf2-a19b-6041b6716d57",
+        "shop_uuid": "5adb3457-1b36-4bf2-a19b-6041b6716d57",
+        "address": "Москва, Открытое шоссе, 3, стр. 14",
+        "latitude": 55.813657,
+        "longitude": 37.729781
+      },
+      {
+        "id": "08fcd2c8-9b4b-4b63-ba15-447770080ab0",
+        "shop_uuid": "08fcd2c8-9b4b-4b63-ba15-447770080ab0",
+        "address": "Москва, Измайловский проспект, вл54",
+        "latitude": 55.7882213398836,
+        "longitude": 37.78708445416436
+      },
+      {
+        "id": "95a2d004-8b67-4bf8-b460-35470c850f80",
+        "shop_uuid": "95a2d004-8b67-4bf8-b460-35470c850f80",
+        "address": "Москва, 9-я Парковая улица, 59, корп. 2",
+        "latitude": 55.808181,
+        "longitude": 37.798013
+      }
+    ]
+  },
+  "dixy": {
+    "retailer_uuid": "94d985de-42c3-11e6-9419-52540010b608",
+    "scope": "published_promotions",
+    "stores": [
+      {
+        "id": "edadeal:588d54e4-97df-4d2a-abd0-cc6832c305bc",
+        "shop_uuid": "588d54e4-97df-4d2a-abd0-cc6832c305bc",
+        "address": "Москва, Открытое шоссе, 30",
+        "latitude": 55.828381,
+        "longitude": 37.770189,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:ebb20a83-164e-4652-b9b8-3ed1b9c941bd",
+        "shop_uuid": "ebb20a83-164e-4652-b9b8-3ed1b9c941bd",
+        "address": "Москва, Открытое шоссе, 21, корп. 13",
+        "latitude": 55.825441,
+        "longitude": 37.758725,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:091c7c00-a32e-4f82-a69e-28630e52d163",
+        "shop_uuid": "091c7c00-a32e-4f82-a69e-28630e52d163",
+        "address": "Москва, Амурская улица, 1/2/3",
+        "latitude": 55.80657,
+        "longitude": 37.751485,
+        "mapping_issue": null,
+        "mapping_evidence": {
+          "method": "exact_address_independent_business_listing_and_current_shop_card",
+          "checked_at": "2026-11-16",
+          "source_urls": [
+            "https://yandex.com/maps/213/moscow/house/amurskaya_ulitsa_1_2_3/Z04YcQJiSEcFQFtvfXRxd31lZA==/inside/",
+            "https://search.edadeal.io/api/v4/shops/091c7c00-a32e-4f82-a69e-28630e52d163"
+          ],
+          "note": "Дом 1/2/3 действительно существует; независимая карта перечисляет в нём Дикси. Координаты здания и карточки магазина отличаются на 61 м."
+        }
+      },
+      {
+        "id": "edadeal:68caf27b-47ec-440a-9cd4-089e9d4d2e7d",
+        "shop_uuid": "68caf27b-47ec-440a-9cd4-089e9d4d2e7d",
+        "address": "Москва, Щёлковское шоссе, 30",
+        "latitude": 55.809403,
+        "longitude": 37.78394,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:6eb6bb28-0f95-4b2d-9580-2431cc10d144",
+        "shop_uuid": "6eb6bb28-0f95-4b2d-9580-2431cc10d144",
+        "address": "Москва, Щёлковское шоссе, 6",
+        "latitude": 55.80417,
+        "longitude": 37.7605,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:bb0984be-ffaf-4c29-bf61-e5f12f8af61d",
+        "shop_uuid": "bb0984be-ffaf-4c29-bf61-e5f12f8af61d",
+        "address": "Москва, Щёлковский проезд, 13",
+        "latitude": 55.807083,
+        "longitude": 37.777326,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:c4a92415-2c60-42a7-90de-fd89a4e2055c",
+        "shop_uuid": "c4a92415-2c60-42a7-90de-fd89a4e2055c",
+        "address": "Москва, метро ВДНХ",
+        "latitude": 55.822,
+        "longitude": 37.770286,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:f076e37a-cebf-4a71-a51f-0218e62f7049",
+        "shop_uuid": "f076e37a-cebf-4a71-a51f-0218e62f7049",
+        "address": "Москва, Щёлковское шоссе, 12, корп. 1",
+        "latitude": 55.806509,
+        "longitude": 37.77012,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:f66b69e0-7c16-471c-a1a4-a97cce9aa92a",
+        "shop_uuid": "f66b69e0-7c16-471c-a1a4-a97cce9aa92a",
+        "address": "Москва, Уральская улица, 17",
+        "latitude": 55.820351,
+        "longitude": 37.797562,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:15463d7f-d0b5-4471-95d3-66634a248acf",
+        "shop_uuid": "15463d7f-d0b5-4471-95d3-66634a248acf",
+        "address": "Москва, Бойцовая улица, 22, стр. 3",
+        "latitude": 55.815529,
+        "longitude": 37.724535,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:54a06b7a-dd30-4654-9c59-cf759f6caa7a",
+        "shop_uuid": "54a06b7a-dd30-4654-9c59-cf759f6caa7a",
+        "address": "Москва, бульвар Маршала Рокоссовского, 6",
+        "latitude": 55.811519,
+        "longitude": 37.729383,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:691a59af-37b1-4358-9ba5-232727ca1fa0",
+        "shop_uuid": "691a59af-37b1-4358-9ba5-232727ca1fa0",
+        "address": "Москва, бульвар Маршала Рокоссовского, 6, корп. 1",
+        "latitude": 55.810869,
+        "longitude": 37.72802,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:ca81a654-e519-459a-9322-b91187e72503",
+        "shop_uuid": "ca81a654-e519-459a-9322-b91187e72503",
+        "address": "Москва, Детская улица, 19",
+        "latitude": 55.812763,
+        "longitude": 37.716787,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:e3c1a8cf-90d5-4ad8-bd91-42f5a392f1d8",
+        "shop_uuid": "e3c1a8cf-90d5-4ad8-bd91-42f5a392f1d8",
+        "address": "Москва, Бойцовая улица, 8",
+        "latitude": 55.810911,
+        "longitude": 37.71804,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:39320335-314e-4f80-9bc0-d81791f5a43e",
+        "shop_uuid": "39320335-314e-4f80-9bc0-d81791f5a43e",
+        "address": "Москва, Измайловская площадь, 8",
+        "latitude": 55.794944,
+        "longitude": 37.775831,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:3e615094-4cb8-4ada-9cd4-2dd06b159b82",
+        "shop_uuid": "3e615094-4cb8-4ada-9cd4-2dd06b159b82",
+        "address": "Москва, Первомайская улица, 44/20",
+        "latitude": 55.792887,
+        "longitude": 37.788539,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:68f038b1-fff5-48b6-a581-9334ebe63c30",
+        "shop_uuid": "68f038b1-fff5-48b6-a581-9334ebe63c30",
+        "address": "Москва, 5-я Парковая улица, 42",
+        "latitude": 55.798798,
+        "longitude": 37.788301,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:898b1137-3498-4907-b3d6-0cd682a683df",
+        "shop_uuid": "898b1137-3498-4907-b3d6-0cd682a683df",
+        "address": "Москва, Верхняя Первомайская улица, 29",
+        "latitude": 55.799337340974205,
+        "longitude": 37.788355764790914,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:c7bedd8c-949e-4040-ad2b-cd715122bcf2",
+        "shop_uuid": "c7bedd8c-949e-4040-ad2b-cd715122bcf2",
+        "address": "Москва, Первомайская улица, 5",
+        "latitude": 55.791053,
+        "longitude": 37.773197,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:65328f17-e7c4-4aa0-bfd5-29789a3ddcc8",
+        "shop_uuid": "65328f17-e7c4-4aa0-bfd5-29789a3ddcc8",
+        "address": "Москва, Амурская улица, 2, корп. 1",
+        "latitude": 55.804761,
+        "longitude": 37.75011,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:c382029f-93b5-4d0d-a065-63c77e9b567e",
+        "shop_uuid": "c382029f-93b5-4d0d-a065-63c77e9b567e",
+        "address": "Москва, Большая Черкизовская улица, 22, корп. 1",
+        "latitude": 55.798942,
+        "longitude": 37.735068,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:c8f8801d-3d19-4cc1-a88b-c343acdb25dc",
+        "shop_uuid": "c8f8801d-3d19-4cc1-a88b-c343acdb25dc",
+        "address": "Москва, Большая Черкизовская улица, 26, корп. 6",
+        "latitude": 55.796212,
+        "longitude": 37.73876,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:d9c06663-6b10-4b0c-a4af-7c64defacbbd",
+        "shop_uuid": "d9c06663-6b10-4b0c-a4af-7c64defacbbd",
+        "address": "Москва, Сиреневый бульвар, 4/1",
+        "latitude": 55.799021,
+        "longitude": 37.76373,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:2d67b032-b5bc-49b3-89c9-ae18111cca4c",
+        "shop_uuid": "2d67b032-b5bc-49b3-89c9-ae18111cca4c",
+        "address": "Москва, Уральская улица, 5А",
+        "latitude": 55.813862,
+        "longitude": 37.797742,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:30ac0c05-92cd-48f0-92cb-b38d610229ae",
+        "shop_uuid": "30ac0c05-92cd-48f0-92cb-b38d610229ae",
+        "address": "Москва, Сиреневый бульвар, 23А",
+        "latitude": 55.803178,
+        "longitude": 37.793344,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:8a348d27-cae9-433a-957b-910f12b4e6aa",
+        "shop_uuid": "8a348d27-cae9-433a-957b-910f12b4e6aa",
+        "address": "Москва, 11-я Парковая улица, 49, стр. 3",
+        "latitude": 55.805235,
+        "longitude": 37.804128,
+        "mapping_issue": null
+      },
+      {
+        "id": "edadeal:aabb3740-946f-4ca9-82df-d23db6372f8b",
+        "shop_uuid": "aabb3740-946f-4ca9-82df-d23db6372f8b",
+        "address": "Москва, Щёлковское шоссе, 57, корп. 1",
+        "latitude": 55.810362,
+        "longitude": 37.791086,
+        "mapping_issue": null
+      }
+    ]
+  },
+  "avokado": {
+    "retailer_uuid": "f98e4a5e-3936-45d4-ab4d-6b1f02a61668",
+    "scope": "published_promotions",
+    "stores": [
+      {
+        "id": "85b4c8b5-59ad-4f6a-aad3-e4d7cebd61d7",
+        "address": "Москва, Монтажная улица, 9с1",
+        "latitude": 55.814313,
+        "longitude": 37.772412,
+        "shop_uuid": "85b4c8b5-59ad-4f6a-aad3-e4d7cebd61d7"
+      },
+      {
+        "id": "3f5bc467-c9f5-4cc6-a8d5-4cd5ff1b9a6a",
+        "address": "Москва, Борисовская улица, 18",
+        "latitude": 55.789836,
+        "longitude": 37.73633,
+        "shop_uuid": "3f5bc467-c9f5-4cc6-a8d5-4cd5ff1b9a6a"
+      },
+      {
+        "id": "fabef60e-31c1-42ae-a5d2-710a188c60a3",
+        "address": "Москва, Советская улица, 80, стр. 10",
+        "latitude": 55.797708,
+        "longitude": 37.750663,
+        "shop_uuid": "fabef60e-31c1-42ae-a5d2-710a188c60a3"
+      },
+      {
+        "id": "osm:node:10591237079",
+        "address": "Адрес не указан в OSM",
+        "latitude": 55.791899,
+        "longitude": 37.78312
+      }
+    ]
+  },
+  "yarche": {
+    "retailer_uuid": "96215aea-1d92-40de-872e-4ac1e0c08f3b",
+    "stores": [
+      {
+        "id": "2789",
+        "shop_uuid": "771ac61b-7bd3-4711-b929-10eb8563b843",
+        "address": "Москва, Амурская улица, 2Ак2",
+        "latitude": 55.805712,
+        "longitude": 37.755012
+      },
+      {
+        "id": "2026",
+        "shop_uuid": "1cc85ab9-7e5b-4e1b-bbfb-b8f4654fbbc2",
+        "address": "Москва, 4-я Гражданская улица, 39, корп. 1",
+        "latitude": 55.807745,
+        "longitude": 37.719294
+      },
+      {
+        "id": "2738",
+        "shop_uuid": "6f456ea7-3eca-475d-a833-0418a8d0066e",
+        "address": "Москва, Бойцовая улица, 12, стр. 1",
+        "latitude": 55.811873,
+        "longitude": 37.719131
+      },
+      {
+        "id": "2669",
+        "shop_uuid": "e322c091-868d-46b3-a961-2f908e92b364",
+        "address": "Москва, Тюменский проезд, 3, корп. 3",
+        "latitude": 55.81221,
+        "longitude": 37.741532
+      },
+      {
+        "id": "2740",
+        "shop_uuid": "6580584b-76fd-4dbb-8d79-0e913f628cd5",
+        "address": "Москва, Первомайская улица, 17",
+        "latitude": 55.792308,
+        "longitude": 37.777645
+      },
+      {
+        "id": "edadeal:97d9f7d5-76bc-4be4-9bdc-b73f5bc7072c",
+        "shop_uuid": "97d9f7d5-76bc-4be4-9bdc-b73f5bc7072c",
+        "address": "Москва, Измайловская площадь, 8",
+        "latitude": 55.794489,
+        "longitude": 37.776147
+      },
+      {
+        "id": "edadeal:8a175744-4552-4dee-b071-40a1faa9e254",
+        "shop_uuid": "8a175744-4552-4dee-b071-40a1faa9e254",
+        "address": "Москва, Измайловский проезд, 5/1к1",
+        "latitude": 55.796347,
+        "longitude": 37.764609
+      }
+    ]
+  },
+  "perekrestok": {
+    "retailer_uuid": "94d98417-42c3-11e6-9419-52540010b608",
+    "stores": [
+      {
+        "id": "edadeal:9d7d47a3-38be-449c-bcf6-58b9e2bd179f",
+        "shop_uuid": "9d7d47a3-38be-449c-bcf6-58b9e2bd179f",
+        "address": "Москва, Тюменский проезд, 3, корп. 1",
+        "latitude": 55.81217,
+        "longitude": 37.738279
+      },
+      {
+        "id": "edadeal:8feace72-644e-4f90-b443-bb047b05d34c",
+        "shop_uuid": "8feace72-644e-4f90-b443-bb047b05d34c",
+        "address": "Москва, 3-я Парковая улица, 24",
+        "latitude": 55.794921,
+        "longitude": 37.783833
+      },
+      {
+        "id": "998",
+        "shop_uuid": "f00d82a2-14cd-4a41-9540-b0bbf53cb888",
+        "address": "Москва, 3-я Парковая улица, 57",
+        "latitude": 55.805381,
+        "longitude": 37.780531
+      },
+      {
+        "id": "411",
+        "shop_uuid": "fbed6ac6-af10-46d5-a3ec-d87c59e09caa",
+        "address": "Москва, Байкальская улица, 12",
+        "latitude": 55.81625,
+        "longitude": 37.78901
+      },
+      {
+        "id": "1068",
+        "shop_uuid": "2cc700b2-d067-464c-acd9-b745e46f90a4",
+        "address": "Москва, Открытое шоссе, 4, стр. 1",
+        "latitude": 55.809008,
+        "longitude": 37.730108
+      },
+      {
+        "id": "edadeal:cc159874-3879-4d24-b85b-acf51bebc8fe",
+        "shop_uuid": "cc159874-3879-4d24-b85b-acf51bebc8fe",
+        "address": "Москва, Первомайская улица, 42к3",
+        "latitude": 55.792587,
+        "longitude": 37.786396
+      },
+      {
+        "id": "410",
+        "shop_uuid": "6c52bf41-8ac3-4d8b-96d1-3fac50821b10",
+        "address": "Москва, Измайловское шоссе, 71А",
+        "latitude": 55.789547,
+        "longitude": 37.752749
+      },
+      {
+        "id": "edadeal:e842efd7-1781-421d-ad76-8956efa423e2",
+        "shop_uuid": "e842efd7-1781-421d-ad76-8956efa423e2",
+        "address": "Москва, Щёлковское шоссе, 75",
+        "latitude": 55.811018,
+        "longitude": 37.802146
+      },
+      {
+        "id": "412",
+        "shop_uuid": "0347466f-ff06-4660-bb14-a3ec4391e310",
+        "address": "Москва, Никитинская улица, 11",
+        "latitude": 55.79845,
+        "longitude": 37.77472
+      },
+      {
+        "id": "edadeal:e795bf9d-c0e3-41b3-a560-b18dfdd27576",
+        "shop_uuid": "e795bf9d-c0e3-41b3-a560-b18dfdd27576",
+        "address": "Москва, Сиреневый бульвар, 31",
+        "latitude": 55.803926,
+        "longitude": 37.801348
+      }
+    ]
+  }
+}

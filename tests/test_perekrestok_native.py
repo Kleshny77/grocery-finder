@@ -1,0 +1,182 @@
+from copy import deepcopy
+import pytest
+from grocery.models import SearchRequest, Store
+from grocery.perekrestok import Perekrestok, parse_product, verify_selection, selected_store
+from grocery.perekrestok_continuation import PerekrestokContinuation
+
+STORE=Store(id='410',name='Перекрёсток',address='Москва, Измайловское шоссе д. 71 А',latitude=55.789558,longitude=37.752526)
+SELECTION={'mode':'catalog','shop':{'id':410,'sapId':'2017','address':STORE.address}}
+ROW={'title':'Добрый Cola без сахара, 1.5л','masterData':{'plu':'4274867','slug':'cola','unitName':'шт','quantum':1000},'priceTag':{'price':14499,'grossPrice':19499,'discountMinimumAmount':0},'balanceState':'many'}
+
+def test_limited_reads_prioritize_missed_and_old_branches_before_recent_nearby():
+    from grocery.perekrestok import prioritize_branches
+    points=[{'id':i,'location':{'coordinates':[37.76,55.808+i*.001]}} for i in (1,2,3)]
+    journal={'branches':{
+        'perekrestok:1':{'last_attempt':{'state':'offers','observed_at':'2026-11-16T00:30:00Z'}},
+        'perekrestok:2':{'last_attempt':{'state':'offers','observed_at':'2026-11-15T23:00:00Z'}},
+        'perekrestok:3':{'last_attempt':{'state':'not_checked','observed_at':'2026-11-16T00:30:00Z'}}}}
+    assert [r['id'] for r in prioritize_branches(points,SearchRequest(query='молоко'),journal)]==[3,2,1]
+
+def test_only_retail_context_of_exact_branch_is_verified():
+    assert verify_selection(SELECTION,STORE)=='2017'
+    for key,value in [('mode','courier'),('shop',dict(SELECTION['shop'],id=411)),('shop',dict(SELECTION['shop'],address='Москва, другой дом'))]:
+        wrong=deepcopy(SELECTION);wrong[key]=value
+        with pytest.raises(ValueError):verify_selection(wrong,STORE)
+
+def test_price_uses_ordinary_kopecks_and_label_volume():
+    row=deepcopy(ROW);row['medianPrice']=1;row['priceTag']['unitPriceWithConditionalDiscount']=100
+    offer=parse_product(row,STORE,'2026-11-15T00:00:00Z')
+    assert offer.price_rub==144.99 and offer.amount==1500 and offer.amount_unit=='ml'
+    assert offer.unit_price==96.66 and offer.store_context_verified
+    row['priceTag']['discountMinimumAmount']=2
+    assert parse_product(row,STORE,'now') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case',[None,'foreign_sap','foreign_sku','same_sku_unavailable'])
+async def test_saved_recheck_requires_same_branch_and_sku(case):
+    class Reader(Perekrestok):
+        def __init__(self):pass
+        async def rpc(self,route,method='GET',body=None):
+            if route=='shop/points':
+                return {'items':[{'id':410,'location':{'coordinates':[STORE.longitude,STORE.latitude]}}]}
+            if route=='delivery/mode/pickup/410':
+                return SELECTION
+            row=deepcopy(ROW)
+            if case=='foreign_sku':row['masterData']['plu']='11111'
+            if case=='same_sku_unavailable':row['balanceState']='none'
+            return {'sapId':'OTHER' if case=='foreign_sap' else '2017',
+                    'paginator':{'current':1},'items':[row]}
+    old=parse_product(ROW,STORE,'2026-11-15T00:00:00Z')
+    results={}
+    await Reader().read_saved(SearchRequest(query='кола'), [(0,old)], results)
+    current,status=results[0]
+    if case in {'foreign_sap','foreign_sku'}:
+        assert current is None
+        assert status==('context_changed' if case=='foreign_sap' else 'sku_not_in_results')
+    else:
+        assert current.id==old.id and current.store.id==old.store.id
+        assert current.availability==('unavailable' if case=='same_sku_unavailable' else 'confirmed')
+
+@pytest.mark.asyncio
+async def test_wrong_shop_in_feed_discards_prices():
+    class Reader(Perekrestok):
+        def __init__(self):self.access_blocked=False
+        async def rpc(self,route,method='GET',body=None):
+            if route=='shop/points':return {'items':[{'id':410,'location':{'coordinates':[STORE.longitude,STORE.latitude]}}]}
+            if route=='shop/410':return {'id':410,'address':STORE.address,'location':{'coordinates':[STORE.longitude,STORE.latitude]}}
+            if route.startswith('delivery/'):return SELECTION
+            if route=='user/current':return SELECTION
+            return {'sapId':'OTHER','paginator':{'current':1},'items':[ROW]}
+    result=await Reader().read_catalog(SearchRequest(query='кола'))
+    assert result.offers==[] and result.browser_evidence['branches'][0]['state']=='unavailable'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('location_shift', [0, .002])
+async def test_catalog_restarts_after_verified_page_order_changed(tmp_path, monkeypatch, location_shift):
+    from grocery.continuation import ContinueRequest, more
+    from grocery.engine import Engine
+    from grocery.models import SourceResult
+
+    engine = Engine(tmp_path)
+    request = SearchRequest(query='кола', sources=['perekrestok'], per_source_limit=10)
+    old = {'source': 'perekrestok', 'query': request.query, 'store': STORE.model_dump(),
+           'sap_id': '2017', 'page': 1, 'next_page': 1, 'next_detail_offset': 1,
+           'product_ids': ['old', 'other'], 'processed_product_ids': ['old']}
+    row = engine.catalog_queue.record(request, old)
+    pages = []
+    feed = [dict(ROW, masterData=dict(ROW['masterData'], plu=str(i))) for i in range(24)]
+
+    async def rpc(self, route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude + location_shift, STORE.latitude]}}]}
+        if route.startswith('delivery/'):
+            return SELECTION
+        pages.append(body['page'])
+        return {'sapId': '2017', 'paginator': {'current': body['page']}, 'items': feed}
+
+    async def use_one_worker(self, operation, *, ready_timeout):
+        return await operation()
+
+    monkeypatch.setattr(PerekrestokContinuation, 'rpc', rpc)
+    monkeypatch.setattr(PerekrestokContinuation, 'with_worker', use_one_worker)
+    try:
+        sid = engine._save_snapshot(request, [SourceResult(source='perekrestok', status='partial',
+                                    browser_evidence={'pagination': [old]})])
+        res = await more(engine, sid, ContinueRequest(source='perekrestok', store_id=STORE.id,
+                                                     max_pages=2, budget_seconds=30))
+        saved = engine.catalog_queue.get(row['id'])
+        if location_shift:
+            assert pages == [1]
+            assert res['status'] == 'page_changed'
+            assert saved['status'] == 'paused' and saved['state']['next_detail_offset'] == 1
+        else:
+            assert pages == [1, 1]
+            assert res['continuation']['pages_read'] == 1
+            assert saved['status'] == 'complete'
+            assert set(saved['seen_ids']) == {entry['masterData']['plu'] for entry in feed}
+    finally:
+        await engine.transport.close()
+
+
+def test_selector_binds_fresh_locator_identity_to_address_without_an_extra_shop_read():
+    point={'id':410,'location':{'coordinates':[STORE.longitude,STORE.latitude]}}
+    selected=selected_store(SELECTION,point,SearchRequest(query='кола'))
+    assert selected.id=='410' and selected.address==STORE.address
+    with pytest.raises(ValueError):selected_store(SELECTION,dict(point,id=411),SearchRequest(query='кола'))
+    with pytest.raises(ValueError):selected_store(dict(SELECTION,mode='courier'),point,SearchRequest(query='кола'))
+
+
+@pytest.mark.asyncio
+async def test_all_ten_branches_get_first_page_before_deeper_pages_with_bounded_requests():
+    class Reader(Perekrestok):
+        def __init__(self):self.access_blocked=False;self.calls=[];self.selected=None
+        async def rpc(self,route,method='GET',body=None):
+            self.calls.append((route,body))
+            if route=='shop/points':
+                return {'items':[{'id':i,'location':{'coordinates':[37.76,55.81]}}for i in range(1,11)]}
+            if route.startswith('delivery/'):
+                self.selected=int(route.rsplit('/',1)[1])
+                return {'mode':'catalog','shop':{'id':self.selected,'sapId':str(self.selected),'address':'Москва, дом '+str(self.selected)}}
+            assert route=='catalog/product/feed'  # No redundant shop/user calls.
+            return {'sapId':str(self.selected),'paginator':{'current':body['page'],'nextPageExists':True},'items':[ROW]}
+    reader=Reader();result=await reader.read_catalog(SearchRequest(query='кола'))
+    assert {o.store.id for o in result.offers}=={str(i)for i in range(1,11)}
+    pages=[body['page']for route,body in reader.calls if route=='catalog/product/feed']
+    assert pages[:10]==[1]*10
+    assert len(reader.calls)<=25 and result.truncated
+    assert all(b['state']=='offers' for b in result.browser_evidence['branches'])
+
+@pytest.mark.asyncio
+async def test_excluded_eda_preserves_direct_blocker_and_worker_serialization():
+    from grocery.eda import MultiCatalog
+    from grocery.models import SourceResult
+    class Direct:
+        background_http=False
+        async def search(self,req):return SourceResult(source='perekrestok',status='network_blocked',message='Проверка доступа',stores=[STORE])
+    class Eda:
+        async def search(self,req):pytest.fail('Excluded Yandex Eda must never run')
+    combined=MultiCatalog('perekrestok',Direct(),Eda())
+    assert combined.background_http is False
+    result=await combined.search(SearchRequest(query='кола'))
+    assert result.status=='network_blocked' and result.message=='Проверка доступа' and result.stores==[STORE]
+
+
+@pytest.mark.asyncio
+async def test_mixed_channels_keep_direct_prices_and_each_channels_failed_branch():
+    from grocery.eda import MultiCatalog
+    from grocery.models import SourceResult
+    offer=parse_product(ROW,STORE,'2026-11-15T10:00:00Z')
+    class Direct:
+        name='Перекрёсток'
+        async def search(self,req):return SourceResult(source='perekrestok',status='partial',offers=[offer],truncated=True,
+            browser_evidence={'branches':[dict(store_id='410',state='offers'),dict(store_id='411',state='unavailable')]})
+    class Backup:
+        async def search(self,req):return SourceResult(source='perekrestok',status='partial',offers=[offer.model_copy(update={'sales_channel':'edadeal'})],
+            browser_evidence={'branches':[dict(store_id='411',state='offers')]})
+    result=await MultiCatalog('perekrestok',Direct(),None,Backup()).search(SearchRequest(query='кола'))
+    assert 'Прямые цены' in result.message and 'Едадила' in result.message
+    assert {o.sales_channel for o in result.offers}=={'direct','edadeal'}
+    direct=result.browser_evidence['channel_results'][0]
+    assert direct['truncated'] and direct['branches'][1]['state']=='unavailable'

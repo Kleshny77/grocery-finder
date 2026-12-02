@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Продукты рядом</title>
+<style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#172b25;background:#f5f7f2}*{box-sizing:border-box}body{margin:0}main{max-width:1160px;margin:auto;padding:42px 24px}h1{font-size:38px;letter-spacing:-1.3px;margin:5px 0 12px}p{line-height:1.55}.muted{color:#65756e}.eyebrow{font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#527566}.panel{background:white;border:1px solid #dde5dc;border-radius:18px;padding:24px;margin:24px 0}.form{display:flex;gap:12px;flex-wrap:wrap}input,select,button{font:inherit;border-radius:10px;padding:13px;border:1px solid #cdd8ce}input{flex:1;min-width:180px}button{background:#245e43;color:white;cursor:pointer;border-color:#245e43}button:disabled{opacity:.6;cursor:wait}select{background:#fff}.note{font-size:13px;color:#65756e;margin:14px 0 0}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.card{border:1px solid #dae3d9;background:#fff;border-radius:16px;padding:20px}.card h3{font-size:13px;color:#527566;margin:0 0 14px}.card strong{display:block;font-size:22px;margin:12px 0}.card p{margin:8px 0;font-size:14px}.tag{display:inline-block;padding:5px 9px;border-radius:7px;background:#edf3e9;color:#476247;font-size:12px;margin:4px 5px 4px 0}.warning{background:#fff2d8;color:#805816}.row{display:grid;grid-template-columns:2.8fr 1fr 1.6fr 1.8fr;gap:20px;padding:18px 0;border-bottom:1px solid #e5ebe2;align-items:start}.row:last-child{border:0}.row.header{font-size:12px;color:#65756e}.row p{margin:4px 0;font-size:13px}.price{font-size:20px;font-weight:700}a{color:#246d4a;text-underline-offset:3px}.row a{font-weight:600}.sources{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}.source{padding:13px;border:1px solid #dde5dc;border-radius:10px;font-size:14px}.source p{margin:4px 0;font-size:12px}.smallbutton{font-size:12px;padding:7px 11px;margin-top:7px;background:white;color:#245e43}.error{color:#a33c30}details{margin:20px 0}summary{cursor:pointer}.hidden{display:none}#busy{margin:18px 0;color:#426b51}.footer{font-size:12px;line-height:1.6;margin-top:28px;color:#728175}@media(max-width:750px){main{padding:25px 16px}h1{font-size:30px}.cards,.sources{grid-template-columns:1fr}.row{grid-template-columns:1.8fr 1fr}.row.header{display:none}.panel{padding:18px}.row>div:nth-child(3),.row>div:nth-child(4){font-size:12px}}
+.option{display:inline-flex;align-items:center;gap:7px;font-size:14px}.option input{flex:none;min-width:0}.option input[type=number]{width:75px}.discountRow{border-bottom:1px solid #e5ebe2;padding:14px 0}.discountRow:last-child{border:0}.discountRow p{margin:5px 0}.discountRow del{color:#65756e;margin-right:8px}
+</style>
+<main><div class="eyebrow">Личный поиск продуктов</div><h1>Выгоднее — и ближе к дому</h1>
+<p class="muted">Выбранная зона · сначала магазины в выбранном радиусе, затем каталог доставки.</p>
+<p><a href="/coverage">Охват всех найденных сетей в 3 км</a></p><section class="panel"><form id="form" class="form"><input id="query" aria-label="Какой продукт найти" placeholder="Например, творог" value="творог" required minlength="2"><select id="mode" aria-label="Приоритет"><option value="balanced">Цена + КБЖУ</option><option value="price">Дешевле за кг / л</option><option value="nutrition">Меньше калорий, больше белка и клетчатки</option></select><select id="store" aria-label="Где искать"><option value="">Все магазины и доставка</option><option value="nearby">Все Пятёрочки рядом</option><option value="chizhik">Чижик · акции в магазинах</option><option value="fixprice">Fix Price · магазины</option><option value="33BA">Пятёрочка · Амурская, 1А к1</option><option value="3ALS">Пятёрочка · Щёлковское ш., 9</option><option value="G945">Пятёрочка · Щёлковское ш., 4</option><option value="30GK">Пятёрочка · Щёлковское ш., 12 к3</option><option value="5179">Пятёрочка · Сиреневый б-р, 1 к5</option><option value="3B98">Пятёрочка · Тагильская, 3 к4</option><option value="D184">Пятёрочка · Никитинская, 22А стр1</option></select><select id="zone" aria-label="Зона поиска"><option value="home">Дом</option><option value="pokra">Центр</option></select><select id="radius" aria-label="Радиус от дома"><option value="1000">До 1 км</option><option value="1500">До 1,5 км</option><option value="2000">До 2 км</option><option value="3000" selected>До 3 км</option></select><label class="option">Упаковок <input id="quantity" aria-label="Количество упаковок" type="number" min="1" max="100" value="1" required></label><label class="option"><input id="loyalty" type="checkbox">Учитывать цены по карте</label><button id="submit">Найти · свежие цены</button><button id="recompare" type="button" class="smallbutton" disabled>Пересчитать эти цены</button></form><p id="recompareHint" class="note">После поиска можно поменять количество, учёт карты и приоритет без повторного обращения к магазинам.</p>
+<p class="note">Каждый поиск заново запрашивает каталог выбранного магазина или адреса. Сравниваем цены и КБЖУ; оформление и тариф доставки не проверяем. Расстояние — по прямой.</p><div id="busy" role="status" aria-live="polite"></div><div id="partialProgress"></div></section>
+<section id="results" class="hidden"><p id="resultContext" class="muted"></p><h2 id="resultTitle"></h2><p id="scope" class="muted"></p><div class="cards" id="winners"></div><section id="discounts" class="panel hidden"><h2>Скидки и условия</h2><p id="discountNote" class="muted"></p><select id="discountSource" aria-label="Сеть для просмотра скидок"><option value="">Все сети</option></select><div id="discountRows"></div><div id="conditionalRows"></div></section><section id="branchPrices"></section><section class="panel" id="offers"></section></section>
+<details open><summary>Какие магазины проверены</summary><p class="note">Здесь перечислены все рассматриваемые сети. Каталоги выбранных магазинов и адреса, общий каталог и недоступные источники отмечаются отдельно.</p><p id="coverageSummary" class="note"></p><div id="sources" class="sources" style="margin-top:15px"></div></details>
+<button id="releaseBrowsers" class="smallbutton">Освободить фоновые процессы</button><p class="note">Поиск работает в фоне через API/MCP и не открывает окна магазинов.</p>
+<div class="footer">Оценка КБЖУ отражает выбранные предпочтения. При неполных данных показывается нижняя граница оценки. Цены и остатки могут измениться; покупка завершается на сайте магазина.</div>
+</main>
+<script>
+const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=n=>n==null?'—':new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(n)+' ₽';
+const labels={nearby_catalog:'Каталоги магазинов рядом',address_catalog:'Каталоги для твоего адреса',nearby_confirmed:'Рядом, наличие подтверждено',nearby_unconfirmed:'Рядом, наличие нужно проверить',delivery_confirmed:'Доставка по адресу подтверждена',delivery_unconfirmed:'Кандидаты для доставки — адрес нужно проверить',catalog_only:'Дополнительные каталоги без привязки к выбранному адресу'};
+const names={vkusvill:'ВкусВилл',lenta:'Лента',pyaterochka:'Пятёрочка',magnit:'Магнит',dixy:'Дикси',globus:'Глобус',winelab:'ВинЛаб',fixprice:'Fix Price',lavka:'Яндекс Лавка'};
+const channel=o=>({edadeal:' · Едадил',yandex_eda:' · Яндекс Еда',magnit_in_store:' · В магазине',palych_pickup_preorder:' · Предзаказ с самовывозом',lenta_online_pickup:' · Онлайн-самовывоз',fasol_promotions:' · Официальные акции'}[o.sales_channel]||'')+(o.requires_loyalty?' · По карте':'')+(o.applied_min_quantity?' · От '+o.applied_min_quantity+' шт.':'');
+const checked=o=>`${o.cache_hit?'Сохранённые данные':'Получено с сайта'} ${new Date(o.observed_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})}`;
+const unit=o=>o.unit_price_unit==='kg'?'кг':o.unit_price_unit==='liter'?'л':o.unit_price_unit==='piece'?'шт':'упаковку';
+function macros(o){let n=o.nutrition;let val=k=>n[k]==null?'?':n[k];return `${val('kcal')} ккал · Б ${val('protein')} · Ж ${val('fat')} · У ${val('carbs')}<br>Клетчатка: ${n.fiber==null?'нет данных':esc(n.fiber)+' г'}<br><span class="muted">${n.basis==='100g'?'на 100 г':n.basis==='100ml'?'на 100 мл':'база КБЖУ не подтверждена'}</span>`;}
+function link(o){if(o.live_catalog_url&&/^http:\/\/127\.0\.0\.1:8847\/products\/(magnit|pyaterochka)\//.test(o.live_catalog_url))return `<a href="${esc(o.live_catalog_url)}" target="_blank" rel="noopener noreferrer">${esc(o.name)}</a>`;let u=o.url&&/^https?:\/\//.test(o.url)?o.url:null;if(o.source==='magnit'&&/^[0-9]{2,14}$/.test(o.id)){u=o.live_catalog_url||('/products/magnit/'+o.id+'?radius_m='+encodeURIComponent($('#radius').value)+'&zone='+encodeURIComponent($('#zone').value)+(o.store?.id?'&store='+encodeURIComponent(o.store.id):''));}return u?`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(o.name)}</a>`:esc(o.name);}
+function marketInfo(o){
+const m=o.metrics?.market,h=o.metrics?.price_history;
+let text=m?.status==='matched'?'<p>В другой сети: '+money(m.other_chain_min_rub)+' · '+esc(names[m.cheapest_alternative?.source]||m.cheapest_alternative?.source)+'<br>'+((m.saving_vs_other_chain_rub||0)>=0?'Дешевле на ':'Дороже на ')+money(Math.abs(m.saving_vs_other_chain_rub||0))+'<br><small>'+esc(checked(m.cheapest_alternative))+'</small></p>':'<p class="muted">Точного сравнения с другой сетью пока нет</p>';
+if(h?.median_daily_price_rub!=null)text+='<p>Медиана наблюдавшихся дневных цен: '+money(h.median_daily_price_rub)+' · дней: '+esc(h.observed_days)+'</p>';
+if(o.bank_price_rub!=null)text+='<p>'+esc(o.bank_price_condition||'По банковской карте')+': '+money(o.bank_price_rub)+' (отдельное условие)</p>';
+if(o.metrics?.package_kcal!=null)text+='<p>На упаковку: '+esc(o.metrics.package_kcal)+' ккал</p>';
+if(o.metrics?.edible_unit_price_rub_kg!=null)text+='<p>Съедобная часть: '+money(o.metrics.edible_unit_price_rub_kg)+' / кг</p>';
+return text;
+}
+function storePrices(o){
+const rows=o.metrics?.store_prices||[];if(rows.length<2)return '';
+return '<details><summary>Цены в других филиалах: '+rows.length+' наблюдений</summary>'+rows.map(r=>
+  '<p>'+link({source:o.source,id:o.id,store:r.store,url:r.url,name:r.store?.address||r.store?.name||'Магазин'})+' — <b>'+money(r.price_rub)+'</b>'+
+  (r.requires_loyalty?' · по карте':'')+(r.applied_min_quantity?' · от '+esc(r.applied_min_quantity)+' шт.':'')+
+  (r.store?.distance_m!=null?' · '+esc(r.store.distance_m)+' м по прямой':'')+
+  '<br><small>'+esc(checked(r))+' · '+(r.availability==='confirmed'?'наличие по данным магазина':r.availability==='unavailable'?'нет в наличии':'остаток неизвестен')+'</small></p>'
+).join('')+'</details>';
+}
+function displayedCount(data){
+if(!data.group_distinct_counts)return '';
+const total=Object.values(data.group_distinct_counts).reduce((a,b)=>a+b,0),shown=Object.values(data.groups||{}).reduce((a,b)=>a+b.length,0);
+return ` Показано ${shown} из ${total} вариантов товаров. Одинаковые товары одной сети объединены; цены филиалов можно раскрыть.`;
+}
+function deliveryTerms(o){
+if(o.metrics?.catalog_only)return '';
+let text=`<p>Доставка для этой покупки: ${o.delivery_fee_rub==null?'стоимость не подтверждена':money(o.delivery_fee_rub)}</p>`;
+text+=`<p>Минимальный заказ: ${o.minimum_order_rub==null?'не подтверждён':money(o.minimum_order_rub)}</p>`;
+const q=o.delivery_quote;if(!q)return text;
+let methods=[];if(q.courier_fee_rub!=null)methods.push('курьер '+money(q.courier_fee_rub));if(q.robot_fee_rub!=null)methods.push('робот '+money(q.robot_fee_rub));else if(q.robot_available===true)methods.push('робот доступен; тариф с учётом скидок уточняется в Лавке');if(q.free_delivery_from_rub!=null)methods.push('бесплатная доставка от '+money(q.free_delivery_from_rub));
+const date=q.quoted_at?new Date(q.quoted_at):null, time=date&&!Number.isNaN(date.getTime())?date.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'}):'время не указано';
+if(methods.length)text+=`<p class="muted">${q.quote_context==='cart'?'Условия проверенной корзины':'Тарифы сервиса'}: ${esc(methods.join('; '))}. Проверено: ${esc(time)}.</p>`;
+if(!methods.length&&(q.eta_text||q.quoted_cart_total_rub!=null||q.quoted_at))text+=`<p class="muted">Условия проверены: ${esc(time)}.</p>`;
+if(q.quoted_cart_total_rub!=null)text+=`<p class="muted">Корзина при проверке: ${money(q.quoted_cart_total_rub)}.</p>`;
+if(q.eta_text)text+=`<p class="muted">Оценка времени: ${esc(q.eta_text)}.</p>`;
+if(methods.length)text+='<p class="muted">Выбор способа и итоговая стоимость зависят от корзины и условий сервиса.</p>';
+return text;}
+function spot(o){
+if(o.metrics?.access_group==='address_catalog')return `<p>${esc(names[o.source]||o.source)}${channel(o)}</p><p>Каталог для ${esc(o.catalog_verified_address||o.delivery_verified_address)}</p><p class="muted">${esc(checked(o))}</p>`;
+if(o.metrics?.access_group==='nearby_catalog')return `<p>${esc(o.store?.name||'')}${channel(o)} · ${esc(o.store?.address||'')}</p><p>${esc(o.store?.distance_m)} м по прямой</p><p class="muted">${esc(checked(o))}</p>`;
+let text=`<b>${esc(names[o.source]||o.source)}${channel(o)}</b>`;
+if(o.metrics?.catalog_only)return text+`<p>${o.sales_channel==='yandex_eda'?'Яндекс Еда · ':''}${esc(o.store_context_verified?o.store?.address||'Каталог магазина':'Общий каталог')}</p><p class="muted">${esc(checked(o))}</p>`;
+if(o.fulfillment.includes('delivery')){
+const verified=o.metrics?.verification?.delivery_address_matches===true;
+text+=`<p>${verified?'Доставка на':'Адрес из магазина'}: ${esc(o.delivery_verified_address||'не подтверждён')}</p>`;
+if(!verified)text+='<p class="muted">Совпадение адреса с запросом не подтверждено.</p>';
+if(o.store?.address)text+=`<p class="muted">Склад: ${esc(o.store.address)}</p>`;
+text+=deliveryTerms(o);
+}else{
+text+=`<p>${esc(o.store?.address||'Магазин не выбран')}</p>${o.store?.distance_m!=null?`<span class="tag">${o.store.distance_m} м по прямой</span>`:''}`;
+}
+return text+`<p class="muted">${esc(checked(o))}</p>`;}
+function renderBranches(data){
+for(const b of data.pyaterochka_branches||[]){if(!Array.from($("#store").options).some(o=>o.value===b.store_id))$("#store").add(new Option("Пятёрочка · "+b.address,b.store_id));}
+
+  const rows=data.pyaterochka_branches||[];
+  const states={unmapped:'Адресный каталог не подключён',unavailable:'Каталог не ответил',no_matches:'В выдаче каталога совпадений нет',filtered:'Нет вариантов по выбранным фильтрам'};
+  const lines=rows.map(r=>{
+    const best=Object.values(r.best||{}).map(o=>link(o)+' · '+money(o.price_rub)+' · '+money(o.unit_price)+'/'+unit(o)).join('<br>');
+    return '<tr><td>'+esc(r.address)+'<br><small>'+esc(r.distance_m)+' м</small></td><td>'+ (best||esc(states[r.state]||'Нет вариантов по фильтрам'))+'</td></tr>';
+  });
+  const comparable=(data.pyaterochka_same_products||[]).map(items=>{
+    const o=items[0];
+    return '<details><summary>'+esc(o.name)+' · '+money(o.price_rub)+'–'+money(items[items.length-1].price_rub)+'</summary>'+
+      items.map(v=>'<p>'+esc(v.store.address)+' · '+money(v.price_rub)+'</p>').join('')+'</details>';
+  });
+  $('#branchPrices').innerHTML=rows.length?'<h3>Пятёрочки в радиусе</h3><table><thead><tr><th>Магазин</th><th>Выгоднее за кг / л / шт.</th></tr></thead><tbody>'+lines.join('')+'</tbody></table>'+
+    (comparable.length?'<h3>Одинаковые упаковки по адресам</h3>'+comparable.join(''):''):'';
+}
+let lastDiscountData=null;
+function renderDiscounts(data){
+lastDiscountData=data;const select=$('#discountSource'),previous=select.value;
+const sourceIds=[...new Set([...Object.keys(data.discount_offers_by_source||{}),...(data.conditional_discount_offers||[]).map(o=>o.source)])];
+select.innerHTML='<option value="">Все сети</option>'+sourceIds.map(id=>'<option value="'+esc(id)+'">'+esc(names[id]||id)+'</option>').join('');
+select.value=sourceIds.includes(previous)?previous:'';
+$('#discounts').classList.toggle('hidden',!(data.distinct_discount_count||data.conditional_discount_count));
+$('#discountNote').textContent=data.discount_note||'Скидки от зачёркнутой цены магазина. История цены не проверена.';
+const offers=select.value?(data.discount_offers_by_source?.[select.value]||[]):(data.discount_offers||[]);
+const conditional=(data.conditional_discount_offers||[]).filter(o=>!select.value||o.source===select.value);
+const rows=new Map();
+for(const o of [...offers,...conditional]){
+  const key=JSON.stringify([o.source,o.id,o.store?.id,o.sales_channel]),prev=rows.get(key);
+  if(!prev||(o.conditional_discount_percent??o.discount_percent)>(prev.conditional_discount_percent??prev.discount_percent))rows.set(key,o);
+}
+const ordered=[...rows.values()].sort((a,b)=>(b.conditional_discount_percent??b.discount_percent)-(a.conditional_discount_percent??a.discount_percent));
+$('#discountRows').innerHTML=ordered.map(o=>{
+  const promo=o.quantity_promotion;
+  const hasTerms=promo&&(o.conditional_discount_percent!=null||o.applied_min_quantity);
+  const unitPrice=hasTerms?promo.price_rub:o.price_rub;
+  const discount=o.conditional_discount_percent??o.discount_percent;
+  const terms=hasTerms?'<p>'+(promo.bundle_total_rub!=null?'Набор из ':'От ')+promo.minimum_quantity+' шт. · '+money(o.minimum_purchase_rub??promo.bundle_total_rub??(promo.price_rub*promo.minimum_quantity))+
+    ' за набор'+(promo.requires_loyalty||o.requires_loyalty?' · по карте':'')+' · одна упаковка '+money(o.applied_min_quantity?o.regular_price_rub:o.price_rub)+'</p>':
+    (o.requires_loyalty?'<p>По карте</p>':'');
+  return '<div class="discountRow">'+link(o)+'<p><b>'+money(unitPrice)+'</b> за упаковку <span class="tag">−'+esc(discount)+'%</span></p>'+terms+spot(o)+'</div>';
+}).join('');
+$('#conditionalRows').innerHTML='';
+}
+$('#discountSource').onchange=()=>{if(lastDiscountData)renderDiscounts(lastDiscountData)};
+function render(data){rememberComparison(data);$('#resultContext').textContent='«'+data.query+'» · '+data.location.address+' · до '+data.location.radius_m+' м';renderBranches(data);(data.sources||[]).forEach(s=>names[s.id||s.source]=s.name||names[s.id||s.source]);renderDiscounts(data);$('#results').classList.remove('hidden');$('#resultTitle').textContent=labels[data.preferred_group]||(data.matched_offers?'Найденные предложения':null)||(data.pyaterochka_store?(data.sources.find(s=>s.id==='pyaterochka')?.message||'Розничные цены не получены'):'Подтверждённых предложений пока нет');$('#scope').textContent=`Найдено ${data.matched_offers} подходящих предложений.${displayedCount(data)} ${data.recommendation_note} ${data.comparison_scope} ${data.nutrition_basis_note||''}`;let titles={price:'Самое выгодное за кг / л',nutrition:'Лучшее по выбранным КБЖУ',balanced:'Компромисс цены и КБЖУ'};$('#winners').innerHTML=Object.entries(titles).map(([k,title])=>{let o=data.winners[k]?.kg||data.winners[k]?.liter||data.winners[k]?.piece;return `<article class="card"><h3>${title}</h3>${o?`${link(o)}<strong>${money(o.metrics.comparison_unit_price)} / ${unit(o)}</strong><p>${money(o.price_rub)} ${o.price_basis==='package'?'за упаковку':''}${o.metrics.comparison_includes_delivery?' · доставка учтена':''}</p><p>${macros(o)}</p>${spot(o)}`:'<p class="muted">Недостаточно подтверждённых сопоставимых данных</p>'}</article>`}).join('');
+$('#offers').innerHTML=Object.entries(data.groups).filter(([k,v])=>v.length).map(([k,offers])=>`<h3>${esc(labels[k])}</h3><div class="row header"><span>Товар</span><span>Цена</span><span>КБЖУ</span><span>Получение</span></div>`+offers.map(o=>`<div class="row"><div>${link(o)}<p>${o.amount?esc(o.amount)+' '+(o.amount_unit==='g'?'г':o.amount_unit==='ml'?'мл':'шт'):'Размер упаковки неизвестен'}</p>${o.warnings.filter(w=>!o.metrics?.catalog_only||!/стоимост|тариф|минимальн.*заказ|слот|корзин/i.test(w)).map(w=>`<p class="muted">${esc(w)}</p>`).join('')}</div><div><span class="price">${money(o.unit_price)}</span><p>за ${unit(o)}</p><p class="muted">${money(o.price_rub)} ${o.price_basis==='package'?'за упаковку':''}</p></div><div>${macros(o)}<p class="muted">${o.metrics.rub_per_25g_protein?money(o.metrics.rub_per_25g_protein)+' за 25 г белка':''}</p></div><div>${spot(o)}${marketInfo(o)}${storePrices(o)}</div></div>`).join('')).join('')||'<p>Попробуйте другой продукт или подключите магазины ниже.</p>';}
+async function loadSources(data=null,summary=null){
+if(!data)data=await(await fetch('/api/sources')).json();
+data.forEach(s=>names[s.id||s.source]=s.name||names[s.id||s.source]);
+$('#coverageSummary').textContent=summary?`В списке сетей: ${summary.listed_network_count}. В этом поиске: с каталогом магазина рядом — ${summary.catalog_nearby_source_count??0}; с каталогом для адреса — ${summary.catalog_address_source_count??0}; с кандидатами для проверки — ${summary.catalog_candidate_source_count}; сейчас недоступно — ${summary.unavailable_source_count}.`:'';
+$('#sources').innerHTML=data.filter(s=>!s.excluded_by_user).map(s=>{
+const id=s.id||s.source, good=s.home_offers_verified===true, status=s.readiness_label||'Состояние ещё не проверено';
+const moved=s.readiness==='redirected'||s.access_mode==='redirect'||!!s.alias_of, stopped=s.readiness==='closed'||s.service_closed===true||s.access_mode==='closed';
+let context=s.historical_check&&!s.checked_query?'<p class="muted">Предыдущая проверка: '+esc(s.historical_check.query)+' · '+esc(s.historical_check.observed_at)+' (история, не текущий доступ)</p>':'';if(s.checked_query){context=`<p class="muted">Запрос: «${esc(s.checked_query)}»${s.observed_at?' · '+esc(new Date(s.observed_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})):''}</p>`;if(s.checked_address)context+=`<p class="muted">${esc(s.checked_address)}${s.checked_radius_m!=null?' · радиус '+esc(s.checked_radius_m)+' м':''}</p>`;}
+let counts=s.nearby_catalog_offer_count!=null?`<p>Товаров в каталогах рядом: ${esc(s.nearby_catalog_offer_count)}; для адреса: ${esc(s.address_catalog_offer_count??0)}. Общий каталог: ${esc(s.catalog_only_offer_count??0)}.</p>`:(!stopped&&!moved?'<p class="muted">Каталог в этом поиске ещё не получен.</p>':'');
+const via=s.alias_of?`<p>Перенаправляет в ${esc(names[s.alias_of]||s.alias_of)}; отдельные цены не сравниваются.</p>`:'';
+let message=s.message||s.reason||(!s.checked_in_search?'В этом поиске не проверялся.':'');
+if(s.data_stale)message='Данные старше десяти минут. Выполни новый поиск, чтобы проверить цены и наличие заново.';
+if(s.readiness==='background_not_configured'&&!s.message&&!s.reason)message='Фоновое подключение ещё не настроено. Окна браузера не открываются.';
+if(id==='vkusvill'&&s.readiness==='catalog_only')message='Есть общий каталог и состав товаров. Наличие в конкретном магазине и доставка на твой адрес пока не подтверждены.';
+if(id==='monetka'&&s.readiness==='no_matches')message='Доступная витрина не вернула подходящие товары. Это не означает, что их нет в магазине; наличие и доставка по адресу ещё не проверены.';
+if(id==='metro'&&good)message='Магазин подтвердил доставку на твой адрес. Минимальный заказ и известные условия указаны у товаров; окончательная стоимость доставки ещё неизвестна.';
+if(id==='auchan'&&good)message='Магазин подтвердил доставку на твой адрес. Цены и наличие получены из обслуживающей точки; ближайшее окно указано у товаров.';
+
+message=message.replace(/нативного поиска/g,'сайта').replace(/Нативный поиск/g,'Поиск на сайте');
+const method=s.read_method==='agent_browser'?'<p class="muted">Товары проверены агентом в браузере.</p>':'';
+const conflicts=(s.price_conflicts||[]).map(c=>`<p class="warning">Цена спорная: ${esc(c.name)} · ${esc(c.address)}. API: ${money(c.api_price_rub)}; на присланном пользователем экране: ${money(c.reported_price_rub)} (${esc(c.reported_on)}). Исключено из сравнения.</p>`).join('');
+const references=s.browser_evidence?.products_without_prices||[];
+if(s.readiness==='reference_only')counts='<p class="muted">Цены, наличие и ассортимент конкретного магазина неизвестны.</p>';
+const referenceHtml=references.length?'<details><summary>Карточки производителя без цен ('+references.length+')</summary>'+references.map(o=>'<p>'+link(o)+'</p><p class="muted">'+macros(o)+'<br>'+esc(checked(o))+'</p>').join('')+'</details>':'';
+const login='';
+return `<div class="source"><b>${esc(s.name||id)}</b> <span class="tag ${good?'':'warning'}">${esc(status)}</span>${via}<p>${esc(message)}</p>${counts}${referenceHtml}${conflicts}${context}${method}${login}</div>`;
+}).join('');
+document.querySelectorAll('[data-login]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/api/login/'+b.dataset.login,{method:'POST'});let d=await r.json();$('#busy').textContent=d.message||d.detail||'Окно открыто';}catch(e){$('#busy').textContent='Не удалось открыть окно. Проверьте, что браузер установлен.'}finally{b.disabled=false}});
+}
+let searchGeneration=0, working=false, lastComparison=null, comparedScope=null, expiresAt=0, expiryTimer;
+let zones={};fetch('/api/zones').then(r=>r.json()).then(d=>{zones=d;});
+$('#zone').onchange=()=>{$('#radius').value=$('#zone').value==='pokra'?'2000':'3000';updateRecompare();};
+const singleNetworkStores = new Set(['chizhik','fixprice']);
+const formScope=()=>JSON.stringify({query:$('#query').value.trim(),store:$('#store').value,radius:$('#radius').value,zone:$('#zone').value});
+function updateRecompare(){
+const changed=comparedScope!==formScope(), expired=Date.now()>=expiresAt;
+$('#recompare').disabled=working||!lastComparison||changed||expired;
+$('#recompareHint').textContent=!lastComparison?'После поиска можно поменять количество, учёт карты и приоритет без повторного обращения к магазинам.':changed?'Изменён продукт, магазин или радиус — нужен новый поиск.':expired?'Срок пересчёта истёк. Нажми «Найти · свежие цены».':'Пересчёт использует этот каталог и исходное время цен. Количество, карта и приоритет меняются без новых запросов; доступно 5 минут от поиска.';
+}
+function rememberComparison(data){
+lastComparison=data;comparedScope=formScope();expiresAt=Date.now()+1000*(data.freshness?.snapshot_expires_in_seconds||0);
+clearTimeout(expiryTimer);expiryTimer=setTimeout(updateRecompare,Math.max(0,expiresAt-Date.now())+50);updateRecompare();
+}
+function setWorking(value){
+working=value;$('#form').querySelectorAll('input,select,button').forEach(el=>el.disabled=value);updateRecompare();
+}
+function receipt(data){
+const reused=data.freshness?.recalculated_without_fetch;
+const times=Object.values(data.groups||{}).flat().map(o=>Date.parse(o.observed_at)).filter(Number.isFinite);
+if(!times.length)return reused?'Пересчитано без новых запросов. Подходящих предложений нет.':'Поиск завершён. Результаты и доступность магазинов — ниже.';
+const first=Math.min(...times),last=Math.max(...times);
+const format=t=>new Date(t).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'});
+return (reused?'Пересчитано без новых запросов. ':'')+'Время получения показанных цен: '+format(first)+(first===last?'':' — '+format(last))+' МСК.';
+}
+$('#form').addEventListener('input',updateRecompare);
+$('#form').addEventListener('change',updateRecompare);
+$('#releaseBrowsers').onclick=async()=>{const button=$('#releaseBrowsers');button.disabled=true;try{const response=await fetch('/api/release-browsers',{method:'POST'});const data=await response.json();$('#busy').textContent=data.message||'Не удалось завершить фоновые процессы.';}catch{$('#busy').textContent='Не удалось связаться с поиском.';}finally{button.disabled=false;}};
+$('#form').onsubmit=async e=>{e.preventDefault();if(working)return;++searchGeneration;
+if(!zones[$('#zone').value]){$('#busy').textContent='Зоны ещё загружаются. Повтори через несколько секунд.';return;}
+const store=$('#store').value,singleNetwork=singleNetworkStores.has(store);
+const payload={query:$('#query').value,mode:$('#mode').value,quantity:Number($('#quantity').value),allow_loyalty:$('#loyalty').checked,location:{...(zones[$('#zone').value]||{}),radius_m:Number($('#radius').value)},sources:singleNetwork?[store]:null,pyaterochka_store:singleNetwork?null:store||null,refresh:true,verified_only:true,catalog_only:true};
+lastComparison=null;$('#partialProgress').innerHTML='';setWorking(true);$('#results').classList.add('hidden');$('#busy').textContent='Получаем текущие каталоги выбранных магазинов. Поиск может занять до двух минут…';
+try{
+let r=await fetch('/api/search-jobs/start?wait_seconds=0',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),d=await r.json();
+if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Не удалось выполнить поиск');
+while(d.status==='running'){const p=d.progress;if(p){const partial=Object.values(p.partial?.groups||{}).flat();$('#partialProgress').innerHTML=partial.length?'<details open><summary>Уже полученные цены · поиск ещё продолжается</summary>'+partial.slice(0,5).map(o=>'<p>'+link(o)+' — '+money(o.price_rub)+' · '+esc(names[o.source]||o.source)+'<br><small>'+esc(checked(o))+' · остаток '+(o.availability==='confirmed'?'по данным магазина':'неизвестен')+'</small></p>').join('')+'</details>':'';$('#busy').textContent=p.phase==='queued'?'Поиск в очереди…':p.phase==='reading_categories'?'Категории: '+p.completed_tasks+' / '+p.total_tasks+' · '+(p.current_query||''):'Ответили '+(p.completed||[]).length+' сетей; ожидаем: '+(p.pending||[]).map(s=>names[s]||s).join(', ');}const polled=await fetch('/api/search-jobs/'+encodeURIComponent(d.job_id)+'?wait_seconds=5');if(!polled.ok)throw Error('Не удалось получить результат поиска');d=await polled.json();}
+if(d.status)throw Error(d.message||'Поиск не завершён. Попробуй позже.');
+$('#partialProgress').innerHTML='';render(d);$('#busy').textContent=receipt(d);await loadSources(d.sources,d.coverage_summary);
+}catch(e){$('#busy').textContent=e.message;}finally{setWorking(false);}};
+$('#recompare').onclick=async()=>{
+updateRecompare();if($('#recompare').disabled||!$('#form').reportValidity())return;++searchGeneration;
+const id=lastComparison.search_id, payload={mode:$('#mode').value,quantity:Number($('#quantity').value),allow_loyalty:$('#loyalty').checked};
+setWorking(true);$('#busy').textContent='Пересчитываем уже полученные предложения…';
+try{
+const response=await fetch('/api/search/'+encodeURIComponent(id)+'/recompare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await response.json();
+if(!response.ok){if(response.status===404){expiresAt=0;updateRecompare();}throw Error(typeof data.detail==='string'?data.detail:'Не удалось пересчитать. Проверь количество упаковок.');}
+render(data);$('#busy').textContent=receipt(data);await loadSources(data.sources,data.coverage_summary);
+}catch(e){$('#busy').textContent=e.message;}finally{setWorking(false);}
+};
+async function showLatest(){
+const generation=searchGeneration;try{const response=await fetch('/api/latest-search');if(!response.ok)return;
+const data=await response.json();if(generation!==searchGeneration)return;
+$('#query').value=data.query;$('#mode').value=data.mode;$('#quantity').value=data.quantity??1;$('#loyalty').checked=!!data.allow_loyalty;const selected=data.sources.filter(s=>s.requested);
+$('#store').value=data.pyaterochka_store||(selected.length===1&&singleNetworkStores.has(selected[0].id)?selected[0].id:'');
+const radius=String(data.location?.radius_m??3000);
+if(!Array.from($('#radius').options).some(option=>option.value===radius))$('#radius').add(new Option('До '+radius+' м',radius));
+$('#radius').value=radius;$('#zone').value=data.location?.address?.includes('Покровский')?'pokra':'home';render(data);await loadSources(data.sources,data.coverage_summary);
+$('#busy').textContent='Последний поиск · '+receipt(data);
+}catch{}}
+loadSources().then(showLatest);
+</script></html>

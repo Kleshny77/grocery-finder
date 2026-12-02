@@ -1,0 +1,266 @@
+"""Continue proven X5/Fresh slices without treating page counts as coverage."""
+import asyncio
+import time
+from pydantic import BaseModel,Field
+from .models import SearchRequest,SourceResult,Store
+from .background_x5 import BackgroundX5
+from .background_ozon import BackgroundOzon
+from .dixy import Dixy
+from .dixy_native import DixyNative
+from .perekrestok_continuation import PerekrestokContinuation
+from .ranking import normalized_address
+from .normalize import distance
+from .shopping import reference_key
+from .catalog_queue import can_retry_prices,cursor_channel,cursor_position,price_retry_backoff,processed_ids
+from .catalog_progress import observation_day
+
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok')
+
+class ContinueRequest(BaseModel):
+    source:str
+    store_id:str|None=None
+    query:str|None=None
+    max_pages:int=Field(default=1,ge=1,le=3)
+    budget_seconds:int=Field(default=45,ge=10,le=90)
+    yield_at_page_boundary:bool=False
+
+
+def options(snapshot):
+    return [row for r in snapshot.results if not r.cache_hit for row in r.browser_evidence.get('pagination',[])
+            if cursor_position(row,following=True) is not None]
+
+
+def same_cursor(a,b):
+    def identity(state):
+        return (state['source'],(state.get('store') or {}).get('id'),state['query'],cursor_channel(state),
+                normalized_address(state.get('selected_address')))
+    return identity(a)==identity(b)
+
+
+def same_branch(actual, expected):
+    return (actual.id == expected.id
+            and normalized_address(actual.address) == normalized_address(expected.address)
+            and all(value is not None for value in (actual.latitude, actual.longitude, expected.latitude, expected.longitude))
+            and distance(actual.latitude, actual.longitude, expected.latitude, expected.longitude) <= 30)
+
+
+async def retry_prices(engine, queue_id, budget_seconds):
+    from .dixy import INDEX_PAGE_SIZE
+    from .progress import current_progress,save_progress
+    async with engine.search_lock:
+        queue=engine.catalog_queue
+        try:
+            row=queue.get(queue_id)
+        except ValueError:
+            return {'status':'cursor_expired'}
+        progress=current_progress.get()
+        previous=(progress or {}).get('price_retry_origin')
+        last_retry=row.get('price_retry') or {}
+        origin=[row['last_attempt'],last_retry.get('checked_at')]
+        if previous is not None and previous!=origin:
+            if previous[0]==origin[0] and last_retry:
+                return last_retry
+            return {'status':'price_retry_state_changed'}
+        if not can_retry_prices(row):
+            return {'status':'price_retry_not_available'}
+        if (retry_after:=price_retry_backoff(last_retry))>time.time():
+            return {'status':'backoff','retry_after':retry_after}
+        if progress is not None and previous is None:
+            progress['price_retry_origin']=origin
+            if save:=save_progress.get():
+                save()
+
+        state=row['state']
+        request=SearchRequest.model_validate(row['request']).model_copy(update={
+            'sources':['dixy'],'query':state['query'],'match_queries':[],'refresh':True,
+        })
+        offset=last_retry.get('new_index_position') or 0
+        reader=DixyNative(engine.transport,target_ids=[state['store']['id']])
+        reader.continuation_state={**state,'next_offset':offset,'limit':INDEX_PAGE_SIZE}
+        reader.price_retry_ids=set(row['unresolved_ids'])
+        result = None
+        try:
+            result=await asyncio.wait_for(reader.search(request),max(5,budget_seconds-5))
+        except asyncio.TimeoutError:
+            evidence={'stop_reason':'time_limit'}
+        else:
+            evidence=result.browser_evidence.get('price_retry')
+            if evidence is None:
+                evidence={'stop_reason':result.error_code or 'context_or_index_unverified'}
+        summary = queue.finish_price_retry(row,{
+            'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence,
+        }, offers=result.offers if result else (),
+            observation=(request, result) if result and evidence.get('attempted_ids') else None)
+        if result and (scope := result.browser_evidence.get('failure_scope')):
+            summary['failure_scope'] = scope
+        if summary.get('confirmed') and result and result.offers:
+            summary['search_id'] = engine._save_snapshot(request, [result])
+        return summary
+
+
+async def more(engine,search_id,request):
+    async with engine.search_lock:
+        snapshot=engine._get_snapshot(search_id)
+        if request.source not in SUPPORTED_SOURCES:return {'status':'not_supported','source':request.source,
+            'message':'Продолжение страниц этого источника не подтверждено. Поисковые подсказки не выдаются за полный каталог.'}
+        states=[p for p in options(snapshot) if p['source']==request.source
+                and (p.get('store') or {}).get('id')==request.store_id
+                and (not request.query or p['query']==request.query)]
+        if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
+        if len(states)>1:raise ValueError('Выберите также запрос query: в подборке несколько категорий.')
+        state=dict(states[0]);pages=[];reason=None
+        native_dixy=request.source=='dixy' and cursor_channel(state)=='dixy_web_store'
+        previous_day=observation_day(state.get('read_at',time.time()))
+        if saved:=engine.catalog_queue.current(snapshot.request,state):
+            if native_dixy and saved.get('last_error')=='catalog_total_changed':
+                saved['state']=engine.catalog_queue.restart_dixy_index(snapshot.request,saved['state'])
+                saved.update(retry_after=0,seen_ids=[])
+            if saved.get('retry_after',0)>time.time():
+                return {'status':'backoff','retry_after':saved['retry_after'],'pages_read':0,'search_id':search_id}
+            state=saved['state']
+            if cursor_position(state,following=True) is None:
+                return {'status':'no_next_page','pages_read':0,'search_id':search_id}
+            if saved.get('read_day')==observation_day(time.time()):
+                state['seen_ids']=saved['seen_ids']
+        deadline=asyncio.get_running_loop().time()+request.budget_seconds
+        restarted = False
+        failure_scope = None
+        yielded = False
+        async def read_pages(active_worker=None):
+            nonlocal state, reason, restarted, failure_scope, yielded
+            for _ in range(request.max_pages):
+                req=snapshot.request.model_copy(update={'sources':[request.source],'query':state['query'],
+                    'match_queries':[],'refresh':True,'pyaterochka_store':None,'catalog_offset':0})
+                if request.source=='pyaterochka':
+                    expected=Store.model_validate(state['store'])
+                    req=req.model_copy(update={'pyaterochka_store':expected.id,'catalog_offset':state['next_offset'],'per_source_limit':state['limit']})
+                    reader=BackgroundX5(engine.transport)
+                elif request.source=='dixy':
+                    expected=Store.model_validate(state['store'])
+                    reader=active_worker or (DixyNative(engine.transport,target_ids=[expected.id])
+                            if cursor_channel(state)=='dixy_web_store' else Dixy(engine.transport))
+                    reader.continuation_state=state
+                elif request.source=='perekrestok':
+                    expected=Store.model_validate(state['store'])
+                    reader=active_worker or PerekrestokContinuation(engine.transport)
+                    reader.continuation_state=state
+                else:
+                    reader=active_worker or BackgroundOzon(engine.transport)
+                    reader.continuation_state=state
+                if request.source in {'perekrestok','ozon_fresh'} or native_dixy:
+                    reader.verify_boundary = not pages
+                remaining=deadline-asyncio.get_running_loop().time()
+                if remaining<=0:reason='time_limit';break
+                operation=reader.read_catalog(req) if active_worker else reader.search(req)
+                try:result=await asyncio.wait_for(operation,remaining)
+                except asyncio.TimeoutError:
+                    # Preserve the last saved position; release the worker before next tick.
+                    reason='time_limit'
+                    break
+                restart_branch = (request.source == 'perekrestok'
+                        and result.browser_evidence.get('pagination_restart_sap_id') == state.get('sap_id')
+                        and result.browser_evidence.get('pagination_restart_sap_id')
+                        and len(result.stores) == 1 and same_branch(result.stores[0], expected))
+                address = normalized_address(state.get('selected_address'))
+                restart_address = (request.source == 'ozon_fresh' and address and
+                    normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
+                restart_dixy = (native_dixy and len(result.stores) == 1
+                    and same_branch(result.stores[0], expected)
+                    and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
+                if (result.source == request.source and result.error_code == 'page_changed'
+                        and not restarted and (restart_branch or restart_address or restart_dixy)):
+                    state = (engine.catalog_queue.restart_dixy_index(snapshot.request, state) if restart_dixy
+                             else engine.catalog_queue.restart_paged_index(snapshot.request, state))
+                    pages.clear()
+                    reason = 'index_restarted'
+                    restarted = True
+                    continue
+                next_state=next((p for p in result.browser_evidence.get('pagination',[]) if same_cursor(p,state)),None)
+                if next_state is None:
+                    reason=result.error_code or (result.status if result.status in {'network_blocked','needs_login','disabled'} else 'context_unverified')
+                    failure_scope=result.browser_evidence.get('failure_scope')
+                    break
+                if request.source in {'pyaterochka','dixy','perekrestok'}:
+                    actual=Store.model_validate(next_state['store'])
+                    valid=same_branch(actual, expected)
+                else:
+                    valid=normalized_address(next_state.get('selected_address'))==normalized_address(state.get('selected_address'))
+                if not valid:reason='context_unverified';break
+                position=cursor_position(state,following=True)
+                following=cursor_position(next_state,following=True)
+                if cursor_position(next_state)!=position or (following is not None and following<=position):
+                    reason=next_state.get('stop_reason') or 'pagination_ignored'
+                    break
+                stamp=time.time()
+                same_day=observation_day(state.get('read_at',stamp))==observation_day(stamp)
+                previous_total=state.get('total_index_hits')
+                next_total=next_state.get('total_index_hits')
+                if same_day and previous_total!=next_total and not (native_dixy and previous_total is None):
+                    if native_dixy and isinstance(next_total,int):
+                        state=engine.catalog_queue.restart_dixy_index(snapshot.request,state,next_total)
+                        reason='index_restarted'
+                        break
+                    reason='catalog_total_changed'
+                    break
+                observed=processed_ids(next_state)
+                seen=set(state.get('seen_ids',processed_ids(state))) if same_day else set()
+                if isinstance(position,int) and following is not None and following!=position+len(observed):
+                    reason='pagination_gap'
+                    break
+                if seen.intersection(observed) or len(set(observed))!=len(observed):
+                    if native_dixy and not restarted and len(set(observed))==len(observed):
+                        state=engine.catalog_queue.restart_dixy_index(snapshot.request,state,next_total)
+                        reason='index_restarted'
+                        break
+                    reason='overlapping_pages'
+                    break
+                if not same_day:
+                    pages.clear()
+                next_state.update(seen_ids=sorted(seen|set(observed)),read_at=stamp)
+                state=next_state;pages.append(result)
+                reason=state.get('stop_reason')
+                engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=1,error=reason,
+                                            offers=result.offers,observation=(req,result))
+                failure_scope = result.browser_evidence.get('failure_scope')
+                if reason or following is None:break
+                if request.yield_at_page_boundary:
+                    # Admit tasks queued by the event loop before starting another network read.
+                    await asyncio.sleep(0)
+                    if getattr(engine.search_lock,'has_waiters',False):
+                        yielded = True
+                        break
+
+        worker=None
+        if request.max_pages>1:
+            if native_dixy:
+                worker=DixyNative(engine.transport,target_ids=[state['store']['id']])
+            elif request.source=='perekrestok':
+                worker=PerekrestokContinuation(engine.transport)
+            elif request.source=='ozon_fresh':
+                worker=BackgroundOzon(engine.transport)
+        if worker:
+            ready_limit=55 if native_dixy else 45
+            failure=await worker.with_worker(lambda: read_pages(worker),ready_timeout=min(ready_limit,request.budget_seconds))
+            if isinstance(failure,SourceResult):
+                reason=failure.error_code or failure.status
+                failure_scope=failure.browser_evidence.get('failure_scope')
+        else:
+            await read_pages()
+        if reason=='index_restarted':
+            return {'status':'index_restarted','pages_read':0,'search_id':search_id,
+                    'next_position':cursor_position(state, following=True),
+                    'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
+        if reason and (not pages or reason!=state.get('stop_reason')):
+            engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
+        if not pages:return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope}
+        original=next(r for r in snapshot.results if r.source==request.source)
+        merged={reference_key(o):o for o in original.offers} if not restarted and observation_day(state['read_at'])==previous_day else {}
+        for result in pages:
+            for o in result.offers:merged[reference_key(o)]=o
+        original.offers=list(merged.values())
+        original.browser_evidence['pagination']=[p for p in original.browser_evidence.get('pagination',[]) if not same_cursor(p,state)]+[state]
+        response=engine._comparison(snapshot.request,snapshot.results,search_id)
+        response['continuation']={'pages_read':len(pages),'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
+            'yielded_after_page':yielded,
+            'note':'Добавлены выбранные страницы/карточки. У прежних цен остаётся своё время; для непрочитанных карточек страница повторяется с проверкой порядка SKU.'}
+        return response

@@ -1,0 +1,231 @@
+import asyncio
+from pathlib import Path
+import pytest
+from grocery.jobs import SearchJobs
+from grocery.models import SearchRequest,now
+from grocery.worker_limit import catalog_slot
+from grocery.deal_watch import Ledger
+from tests.test_deal_watch import offer
+from grocery.wishlist import Wishlist,WishlistRefreshRequest,key_of
+
+
+@pytest.mark.asyncio
+async def test_wishlist_resumes_after_restart_without_rechecking_saved_chunk(tmp_path,monkeypatch):
+    from grocery.budget import consume
+    from tests.test_shopping_workflow import item
+    state=Wishlist(tmp_path)
+    rows=[item().model_copy(update={'id':str(i)}).model_dump() for i in range(21)]
+    token=state.register('resume',rows,'Желаемое')
+    state.import_selection('resume',token,[key_of(o) for o in rows],1)
+    interrupted=asyncio.Event()
+    calls=[]
+
+    async def refresh(engine, items, req, *, budget_seconds):
+        consume()
+        calls.append([o.id for o in items])
+        if len(calls)==2:
+            interrupted.set()
+            await asyncio.Event().wait()
+        return {'items':[{'current':o.model_copy(update={'observed_at':now()}).model_dump(),
+                          'status':'refreshed','checked_at':now()} for o in items]}
+
+    monkeypatch.setattr('grocery.wishlist.refresh',refresh)
+    options={'storage_path':tmp_path/'jobs.sqlite3','resume_model':WishlistRefreshRequest}
+    request=WishlistRefreshRequest(query='Желаемое',max_requests=10,budget_seconds=30,preserve_choices=True)
+    first=SearchJobs(lambda req:state.check(None,preserve_choices=req.preserve_choices),**options)
+    started=await first.start(request,wait_seconds=0)
+    await asyncio.wait_for(interrupted.wait(),2)
+    await first.close()
+    resumed=SearchJobs(lambda req:Wishlist(tmp_path).check(None,preserve_choices=req.preserve_choices),**options)
+    resumed.recover()
+    try:
+        result=await resumed.poll(started['job_id'],wait_seconds=2)
+        assert result['resumed'] and result['check_summary']['read']==21
+        assert result['request_budget']['used']==3
+        assert [len(c) for c in calls]==[20,1,1] and calls[1]==calls[2] and not set(calls[0])&set(calls[2])
+    finally:
+        await resumed.close()
+
+
+@pytest.mark.asyncio
+async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_path,monkeypatch):
+    from fastapi import FastAPI
+    import httpx
+    from grocery.engine import Engine
+    from grocery.shopping_api import install
+    from tests.test_shopping_workflow import item
+    engine=Engine(tmp_path)
+    req=SearchRequest(query='кола')
+    state={'source':'pyaterochka','store':item().store.model_dump(),'query':'кола','offset':0,
+           'next_offset':10,'limit':10,'product_ids':['a']}
+    queue=engine.catalog_queue
+    first=queue.record(req,state)
+    saved=asyncio.Event()
+    calls=[]
+
+    async def more(*args):
+        assert args[-1].max_pages==3
+        calls.append(True)
+        queue.record(req,{**state,'offset':10,'next_offset':20,'product_ids':['b']},advance=True)
+        saved.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr('grocery.shopping_api.more',more)
+    primary=FastAPI()
+    install(primary,engine,SearchJobs(engine.search))
+    after=FastAPI()
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=primary),base_url='http://test') as client:
+            response=await client.post('/api/catalog-queue/continue',json={'queue_id':first['id'],'max_pages':3})
+            started=response.json()
+        await asyncio.wait_for(saved.wait(),2)
+        await primary.state.cursor_jobs.close()
+        install(after,engine,SearchJobs(engine.search))
+        after.state.cursor_jobs.recover()
+        result=await after.state.cursor_jobs.poll(started['job_id'],wait_seconds=2)
+        assert result['status']=='cursor_already_advanced' and result['next_position']==20
+        assert len(calls)==1
+    finally:
+        await primary.state.cursor_jobs.close()
+        if hasattr(after.state,'cursor_jobs'):
+            await after.state.cursor_jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_result_survives_new_manager_and_running_calls_join(tmp_path,monkeypatch):
+    calls=[]
+    async def work(req):calls.append(1);await asyncio.sleep(.01);return {'status':'complete','items':[1]}
+    path=tmp_path/'jobs.sqlite3';a=SearchJobs(work,storage_path=path)
+    persist=a._store
+    attempts=[]
+
+    def store(job_id,state,data,**kwargs):
+        if state=='finished':
+            attempts.append(job_id)
+            if len(attempts)==1:
+                return False
+        return persist(job_id,state,data,**kwargs)
+
+    monkeypatch.setattr(a,'_store',store)
+    req=SearchRequest(query='кола')
+    first=await a.start(req,wait_seconds=0);again=await a.start(req,wait_seconds=0)
+    assert first['job_id']==again['job_id']
+    assert (await a.poll(first['job_id'],wait_seconds=2))['items']==[1]
+    assert attempts==[first['job_id']]*2
+    b=SearchJobs(work,storage_path=path)
+    assert (await b.poll(first['job_id'],wait_seconds=0))['items']==[1]
+    assert len(calls)==1
+    await a.close()
+
+
+@pytest.mark.asyncio
+async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from grocery.continuation import DixyNative, retry_prices
+    from grocery.engine import Engine
+    from grocery.models import SourceResult
+    from grocery.progress import current_progress
+    from grocery.shopping_api import install
+    from tests.test_shopping_workflow import item
+
+    engine=Engine(tmp_path)
+    app=FastAPI()
+    jobs=SearchJobs(engine.search)
+    install(app,engine,jobs)
+    offer=item().model_copy(update={'id':'resolved','source':'dixy','sales_channel':'dixy_web_store'})
+    state={'source':'dixy','store':offer.store.model_dump(),'query':'творог',
+           'sales_channel':'dixy_web_store','offset':0,'next_offset':None,'limit':10,'total_index_hits':3,
+           'product_ids':['resolved','still-missing','later'],'unresolved_product_ids':['resolved','still-missing','later']}
+    row=engine.catalog_queue.record(SearchRequest(query='творог'),state)
+    calls=[]
+
+    async def read(self, request):
+        assert self.target_ids=={offer.store.id}
+        assert self.price_retry_ids=={'resolved','still-missing','later'}
+        assert self.continuation_state['next_offset']==0
+        calls.append(True)
+        return SourceResult(source='dixy',status='partial',offers=[offer],browser_evidence={
+            'price_retry':{'attempted_ids':['resolved','still-missing'],'unresolved_ids':['still-missing'],
+                           'next_offset':10,'stop_reason':None},
+        })
+
+    monkeypatch.setattr(DixyNative,'search',read)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            before=(await client.get('/api/catalog-progress')).json()
+            pending,=before['pending_reads']
+            assert pending['can_retry_prices'] and pending['unresolved_products']==3
+            start=(await client.post('/api/catalog-queue/continue',json={'queue_id':row['id'],'retry_prices':True})).json()
+            result=(await client.get('/api/catalog-queue/jobs/'+start['job_id'])).json()
+            assert result['status']=='price_retry_finished'
+            assert (result['checked'],result['confirmed'],result['remaining'])==(2,1,2)
+        saved=engine.catalog_queue.get(row['id'])
+        assert saved['status']=='complete' and saved['state']['next_offset'] is None
+        assert saved['pages_read']==row['pages_read'] and saved['last_attempt']==row['last_attempt']
+        assert saved['unresolved_ids']==['later','still-missing']
+        token=current_progress.set({'price_retry_origin':[row['last_attempt'],None]})
+        try:
+            repeated=await retry_prices(engine,row['id'],45)
+            assert repeated['checked_at']==result['checked_at'] and calls==[True]
+        finally:
+            current_progress.reset(token)
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+def test_dixy_price_retries_slow_down_only_after_an_unproductive_sweep(tmp_path):
+    from grocery.catalog_queue import CatalogQueue, price_retry_backoff
+
+    queue = CatalogQueue(tmp_path)
+    state = {'source':'dixy','store':{'id':'one','address':'Дом 1'},'query':'творог',
+             'sales_channel':'dixy_web_store','offset':0,'next_offset':None,'limit':10,
+             'total_index_hits':3,'product_ids':['a','b','c'],'unresolved_product_ids':['a','b','c']}
+    row = queue.record(SearchRequest(query='творог'),state)
+
+    def finish(attempted, unresolved, next_offset, *, reason=None):
+        return queue.finish_price_retry(queue.get(row['id']),{
+            'attempted_ids':attempted,'unresolved_ids':unresolved,
+            'next_offset':next_offset,'stop_reason':reason,
+        })
+
+    first = finish(['a'],[],10)
+    assert first['confirmed_in_sweep'] == 1 and not price_retry_backoff(first)
+    end = finish(['b'],['b'],None)
+    assert end['dry_sweeps'] == 0 and end['retry_after'] - end['checked_at'] == 900
+    stopped = finish([],[],0,reason='time_limit')
+    assert stopped['dry_sweeps'] == 0 and not price_retry_backoff(stopped)
+    first_dry = finish(['b'],['b'],None)
+    second_dry = finish(['c'],['c'],None)
+    assert first_dry['dry_sweeps'] == 1 and price_retry_backoff(first_dry)-first_dry['checked_at'] == 3600
+    assert second_dry['dry_sweeps'] == 2 and price_retry_backoff(second_dry)-second_dry['checked_at'] == 7200
+    stored = queue.get(row['id'])
+    assert stored['state']['next_offset'] is None and stored['unresolved_ids'] == ['b','c']
+
+
+@pytest.mark.asyncio
+async def test_worker_slots_serialize_independent_instances(tmp_path):
+    active=0;maximum=0
+    async def work():
+        nonlocal active,maximum
+        async with catalog_slot(tmp_path):
+            active+=1;maximum=max(active,maximum);await asyncio.sleep(.01);active-=1
+    await asyncio.gather(work(),work())
+    assert maximum==1
+
+
+def test_notification_outbox_retries_until_explicit_receipt(tmp_path):
+    ledger=Ledger(tmp_path);o=offer('fresh',price=40,regular=100)
+    ledger.compare([o],{'items':[]})
+    pending=Ledger(tmp_path).pending()
+    assert pending['event_count']==1
+    ledger.compare([o],{'items':[]})
+    assert ledger.pending()['event_count']==1
+    ids=[d['event_id'] for d in pending['new_deals']]
+    ledger.acknowledge(ids);ledger.acknowledge(ids)
+    assert ledger.pending()['event_count']==0
+    ledger.compare([o],{'items':[]})
+    assert ledger.pending()['event_count']==0

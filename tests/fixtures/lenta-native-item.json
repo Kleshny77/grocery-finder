@@ -1,0 +1,122 @@
+{
+  "badges": {
+    "discount": [],
+    "image": []
+  },
+  "chipsPrices": [],
+  "count": 21,
+  "dimensions": {
+    "height": 210,
+    "length": 57,
+    "width": 90
+  },
+  "display": {
+    "name": "Молоко ультрапастеризованное ДОМИК В ДЕРЕВНЕ безлактозное 1,8%, без змж",
+    "package": "950 г"
+  },
+  "features": {
+    "isAdult": false,
+    "isAlcohol": false,
+    "isBlockedForSale": false,
+    "isFavorite": false,
+    "isFd": false,
+    "isIndividualAcc": false,
+    "isMarkType": true,
+    "isMercurial": true,
+    "isOnlyPickup": false,
+    "isPartner": false,
+    "isPersonalPrice": false,
+    "isPinned": true,
+    "isPromo": true,
+    "isPurchased": false,
+    "isQuantityDiscount": false,
+    "isReviewable": false,
+    "isSizeChartVisible": false,
+    "isTobacco": false,
+    "isWeight": false,
+    "markType": "MILK"
+  },
+  "id": 721842,
+  "images": [
+    {
+      "icon": "https://cdn.api.lenta.com/resample/webp/100x100/photo/721842/catalog-image/8a198df4-6677-467b-b63e-cf93be6df373.png",
+      "id": 721842,
+      "large": "https://cdn.api.lenta.com/resample/webp/900x900/photo/721842/catalog-image/8a198df4-6677-467b-b63e-cf93be6df373.png",
+      "medium": "https://cdn.api.lenta.com/resample/webp/500x500/photo/721842/catalog-image/8a198df4-6677-467b-b63e-cf93be6df373.png",
+      "original": "https://cdn.api.lenta.com/resample/webp/0x0/photo/721842/catalog-image/8a198df4-6677-467b-b63e-cf93be6df373.png",
+      "position": 1,
+      "preview": "https://cdn.api.lenta.com/resample/webp/250x250/photo/721842/catalog-image/8a198df4-6677-467b-b63e-cf93be6df373.png"
+    },
+    {
+      "icon": "https://cdn.api.lenta.com/resample/webp/100x100/photo/721842/catalog-image/054bccd1-6d11-4cbf-af0d-b8837ac36d2b.png",
+      "id": 721842,
+      "large": "https://cdn.api.lenta.com/resample/webp/900x900/photo/721842/catalog-image/054bccd1-6d11-4cbf-af0d-b8837ac36d2b.png",
+      "medium": "https://cdn.api.lenta.com/resample/webp/500x500/photo/721842/catalog-image/054bccd1-6d11-4cbf-af0d-b8837ac36d2b.png",
+      "original": "https://cdn.api.lenta.com/resample/webp/0x0/photo/721842/catalog-image/054bccd1-6d11-4cbf-af0d-b8837ac36d2b.png",
+      "position": 2,
+      "preview": "https://cdn.api.lenta.com/resample/webp/250x250/photo/721842/catalog-image/054bccd1-6d11-4cbf-af0d-b8837ac36d2b.png"
+    },
+    {
+      "icon": "https://cdn.api.lenta.com/resample/webp/100x100/photo/721842/catalog-image/d8a19411-14de-4ade-ad4b-d495b7694227.png",
+      "id": 721842,
+      "large": "https://cdn.api.lenta.com/resample/webp/900x900/photo/721842/catalog-image/d8a19411-14de-4ade-ad4b-d495b7694227.png",
+      "medium": "https://cdn.api.lenta.com/resample/webp/500x500/photo/721842/catalog-image/d8a19411-14de-4ade-ad4b-d495b7694227.png",
+      "original": "https://cdn.api.lenta.com/resample/webp/0x0/photo/721842/catalog-image/d8a19411-14de-4ade-ad4b-d495b7694227.png",
+      "position": 3,
+      "preview": "https://cdn.api.lenta.com/resample/webp/250x250/photo/721842/catalog-image/d8a19411-14de-4ade-ad4b-d495b7694227.png"
+    },
+    {
+      "icon": "https://cdn.api.lenta.com/resample/webp/100x100/photo/721842/catalog-image/c2cd74d2-7fc4-41d0-b0f3-49dd78f470e3.png",
+      "id": 721842,
+      "large": "https://cdn.api.lenta.com/resample/webp/900x900/photo/721842/catalog-image/c2cd74d2-7fc4-41d0-b0f3-49dd78f470e3.png",
+      "medium": "https://cdn.api.lenta.com/resample/webp/500x500/photo/721842/catalog-image/c2cd74d2-7fc4-41d0-b0f3-49dd78f470e3.png",
+      "original": "https://cdn.api.lenta.com/resample/webp/0x0/photo/721842/catalog-image/c2cd74d2-7fc4-41d0-b0f3-49dd78f470e3.png",
+      "position": 4,
+      "preview": "https://cdn.api.lenta.com/resample/webp/250x250/photo/721842/catalog-image/c2cd74d2-7fc4-41d0-b0f3-49dd78f470e3.png"
+    }
+  ],
+  "name": "Молоко ультрапастеризованное ДОМИК В ДЕРЕВНЕ безлактозное 1,8%, без змж, 950г",
+  "personalization": {
+    "modelType": "",
+    "ruleId": ""
+  },
+  "priceInfo": {
+    "rows": [],
+    "title": ""
+  },
+  "prices": {
+    "cost": 13999,
+    "costRegular": 13999,
+    "isLoyaltyCardPrice": false,
+    "isPromoactionPrice": false,
+    "isQuantPrice": false,
+    "isSubscriptionPrice": false,
+    "price": 13999,
+    "priceRegular": 13999
+  },
+  "quantityDiscount": [],
+  "quantityDiscountPromo": [],
+  "rating": {
+    "rate": 4.9,
+    "votes": 350
+  },
+  "saleLimit": {
+    "foldQuantity": 1,
+    "maxSaleQuantity": 21,
+    "minSaleQuantity": 1
+  },
+  "slug": "moloko-bezlaktoznoe-upast-18-bez-zmzh-rossiya-950g",
+  "storeId": 516,
+  "units": {
+    "itemUnit": "шт",
+    "itemUnitQuantity": 1,
+    "saleUnit": "шт",
+    "saleUnitQuantity": 1
+  },
+  "videos": [],
+  "weight": {
+    "gross": 985,
+    "net": 0,
+    "package": "950г"
+  }
+}

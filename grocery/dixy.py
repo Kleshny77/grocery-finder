@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from urllib.parse import urlencode, urljoin, urlsplit
+
+import httpx
+from .budget import BudgetClient, BudgetExceeded
+from .market import canonical_text
+
+from .models import Offer, SearchRequest, SourceResult, Store, now
+from .normalize import amount_from_name, clean, distance, finalize_offer, number
+from .ranking import relevance
+from .store_hours import dixy_hours
+
+
+BASE = "https://dixy.ru"
+AJAX = BASE + "/ajax/ajax.php"
+SUGGESTIONS = BASE + "/ajax/json.php"
+FALLBACK_NOTE = "Доступны только поисковые подсказки сайта (до 4 товаров на магазин), не полный каталог; постраничный каталог сейчас отвечает 403."
+
+INDEX = "https://sort.diginetica.net/search"
+INDEX_PAGE_SIZE = 10
+INDEX_KEY = "97PGH0KXFA"  # Public site key, published in cdn.diginetica.net/2164/client.js.
+LIMIT_NOTE = "Постраничный поиск Дикси; цены перечитываются по точным артикулам для выбранного магазина. Индекс сети сам по себе не подтверждает цену или наличие."
+
+
+def index_page(data, offset, limit):
+    if not isinstance(data, dict) or not isinstance(data.get('products'), list):
+        raise ValueError('Дикси: неверный поисковый индекс')
+    total = data.get('totalHits')
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ValueError('Дикси: неизвестен размер поисковой выдачи')
+    products = data['products']
+    if len(products) > limit or len({str(x.get('id')) for x in products if isinstance(x, dict)}) != len(products):
+        raise ValueError('Дикси: неверная страница индекса')
+    if (not products and offset < total) or (products and offset + len(products) > total):
+        raise ValueError('Дикси: число строк страницы не совпадает с размером индекса')
+    for row in products:
+        # The native index also publishes alphanumeric articles (10J0077073).
+        # Keep URL/query delimiters forbidden; the actual native product must
+        # still match both the complete article suffix and package title.
+        if (not isinstance(row, dict) or not re.fullmatch(r'(?:ЦТ)?[A-Za-z0-9]{1,24}', str(row.get('id', '')))
+                or not isinstance(row.get('name'), str) or not row['name'].strip()):
+            raise ValueError('Дикси: неподтверждённый артикул индекса')
+    return {'products': products, 'offset': offset, 'limit': limit, 'total': total, 'observed_at': now()}
+
+
+def article_code(index_id):
+    article = str(index_id).lower()
+    return 'tst' + article[2:] if article.startswith('цт') else article
+
+
+def matches_article(row, candidate):
+    # The search can return suggestions for a failed exact article. Both the
+    # published article suffix and package title must agree, never only rank 1.
+    return (canonical_text(clean(row.get('title'))) == canonical_text(clean(candidate['name']))
+            and str(row.get('url', '')).rstrip('/').endswith('-' + article_code(candidate['id'])))
+
+
+def same_address(first: str | None, second: str | None) -> bool:
+    # Read-back must name the same building; never infer context from the POST.
+    def key(value):
+        return re.sub(r"\s+", " ", clean(value).lower().replace("ё", "е")).strip()
+    return bool(first and second and key(first) == key(second))
+
+
+def product_detail(text, product_id, article):
+    """Read only the site's product initializer, not recommendations or metadata."""
+    products = []
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'module\.initElementData\(\s*(?=\{)', text):
+        try:
+            data, _ = decoder.raw_decode(text, match.end())
+        except ValueError:
+            continue
+        if (str(data.get('id')) == product_id and str(data.get('xml_id')).lower() == article.lower()
+                and str(data.get('url', '')).rstrip('/').lower().rsplit('-', 1)[-1] == article.lower()):
+            products.append(data)
+    return products[0] if products and all(row == products[0] for row in products) else None
+
+
+class Dixy:
+    id, name = "dixy", "Дикси"
+
+    def __init__(self, transport):
+        self.t = transport
+
+    def _client(self):
+        # Every store gets its own anonymous session. Do not share a mutable
+        # selected store, the user's account, or browser cookies across searches.
+        return BudgetClient(base_url=BASE, follow_redirects=True,
+                                 timeout=httpx.Timeout(18, connect=8),
+                                 headers={"User-Agent": "Mozilla/5.0 PersonalGroceryFinder/0.1",
+                                          "Accept-Language": "ru-RU,ru;q=0.9",
+                                          "Cache-Control": "no-cache", "Pragma": "no-cache"})
+
+    @staticmethod
+    def _store(raw: dict, req: SearchRequest) -> Store | None:
+        position = raw.get("geometry", {}).get("coordinates", [])
+        if len(position) != 2:
+            return None
+        # Official getSelfPoints uses [latitude, longitude], unlike GeoJSON.
+        lat, lon = number(position[0]), number(position[1])
+        props = raw.get("properties", {})
+        address = clean(props.get("balloonContentBody"))
+        store_id = raw.get("id") or props.get("id")
+        if lat is None or lon is None or not store_id or not address:
+            return None
+        return Store(id=str(store_id), name=clean(props.get("balloonContentHeader")) or "Дикси",
+                     address=address, latitude=lat, longitude=lon,
+                     opening_hours=dixy_hours(clean(props.get("balloonContentFooter"))) if "москва" in address.lower() else None,
+                     distance_m=distance(req.location.latitude, req.location.longitude, lat, lon))
+
+    async def _index(self, req, offset=0, limit=INDEX_PAGE_SIZE):
+        async with self._client() as client:
+            response = await client.get(INDEX, params={'st': req.query, 'apiKey': INDEX_KEY,
+                'fullData': 'true', 'withSku': 'false', 'size': limit, 'offset': offset})
+            response.raise_for_status()
+            return index_page(response.json(), offset, limit)
+
+    async def _offers(self, store: Store, req: SearchRequest, *, delivery=False, discovery=None):
+        async with self._client() as client:
+            (await client.get("/")).raise_for_status()
+            coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
+                      else f"{store.latitude},{store.longitude}")
+            response = await client.post("/ajax/ajax.php", data={
+                "action": "saveStore", "isDelivery": "true" if delivery else "false",
+                "store_id": store.id, "coords": coords,
+                "address": req.location.address if delivery else store.address,
+            })
+            response.raise_for_status()
+            # saveStore currently returns whitespace even when it succeeds.
+            # Product responses below, not this response, verify the context.
+            products, attempted, failed = [], [], None
+            note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
+            candidates = discovery['products'] if discovery is not None else [None]
+            for candidate in candidates:
+                params = {"block": "quickSearch", "searchQuery": candidate['id'] if candidate else req.query}
+                try:
+                    if attempted:
+                        await asyncio.sleep(.25)
+                    response = await client.get("/ajax/json.php", params=params)
+                    response.raise_for_status()
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError('Дикси: неверный ответ артикула')
+                    # The official no-match shape omits products entirely but
+                    # echoes the article and retains the suggestion template.
+                    rows = data.get('products')
+                    if (rows is None and 'products' not in data and data.get('query') == params['searchQuery']
+                            and isinstance(data.get('hasCategories'), bool) and isinstance(data.get('template'), str)):
+                        rows = []
+                    if not isinstance(rows, list):
+                        raise ValueError('Дикси: неверный ответ артикула')
+                except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
+                    if discovery is None:
+                        raise
+                    failed = 'request_budget' if isinstance(error, BudgetExceeded) else 'article_read_failed'
+                    break
+                observed = now()
+                evidence = SUGGESTIONS + "?" + urlencode(params)
+                matched = [r for r in rows if isinstance(r, dict) and (candidate is None or matches_article(r, candidate))]
+                if candidate and len(matched) != 1:
+                    matched = []
+                products.extend(dict(r, _observed_at=observed, _evidence=evidence) for r in matched)
+                if candidate:
+                    attempted.append(str(candidate['id']))
+            state = None
+            if discovery is not None:
+                offers, wrong, weighted, unresolved = self.article_page_offers(
+                    store, req, products, attempted, delivery=delivery, note=note)
+                end = discovery['offset'] + len(attempted)
+                more = bool(candidates) and (len(attempted) < len(candidates) or end < discovery['total'])
+                state = {'source': self.id, 'store': store.model_dump(), 'query': req.query,
+                    'fulfillment': 'delivery_candidate' if delivery else 'pickup',
+                    'sales_channel': 'dixy_delivery_index' if delivery else 'dixy_http_store',
+                    'next_offset': end if more else None, 'offset': discovery['offset'], 'limit': discovery['limit'],
+                    'total_index_hits': discovery['total'], 'product_ids': attempted,
+                    'unresolved_product_ids': unresolved, 'stop_reason': failed,
+                    'index_observed_at': discovery['observed_at'],
+                    'scope': 'network_index_then_store_article_prices'}
+                return offers, wrong, weighted, state
+            return (*self.parse_offers(store, req, products, delivery=delivery, note=note), state)
+
+    @staticmethod
+    def article_page_offers(store, req, products, attempted, *, delivery=False, note=LIMIT_NOTE, exact_retry=False):
+        offers, wrong, weighted = Dixy.parse_offers(store, req, products, delivery=delivery,
+                                                   note=note, apply_query=False)
+        confirmed = {urlsplit(o.url).path.rstrip('/').rsplit('-', 1)[-1]
+                     for o in offers if o.store_context_verified}
+        unresolved = [sku for sku in attempted if article_code(sku) not in confirmed]
+        visible = [o for o in offers if exact_retry or relevance(o, req)][:req.per_source_limit]
+        return visible, wrong, weighted, unresolved
+
+    @staticmethod
+    def parse_offers(store, req, products, *, delivery=False, note=FALLBACK_NOTE, apply_query=True):
+        from .product_media import attach_photo
+        offers, mismatches, weighted = [], 0, 0
+        for raw in products[:req.per_source_limit] if apply_query else products:
+            if not isinstance(raw, dict):
+                continue
+            price = number(raw.get("priceSimple"))
+            name = clean(raw.get("title"))
+            product_id = raw.get("id")
+            if raw.get("hidePrice") is True or not price or price <= 0 or not name or not product_id:
+                continue
+            if clean(raw.get("symbol")).lower() in ("кг", "г", "л", "мл"):
+                # The meaning of priceSimple for variable-weight products
+                # has not been verified. Do not invent a price per kg.
+                weighted += 1
+                continue
+            selected_address = (raw.get("store") or {}).get("storeAddress")
+            verified = same_address(selected_address, store.address)
+            can_buy = raw.get("canBuy")
+            # canBuy is the exact site's disabled-card switch for the
+            # selected store. amount is a cart cap, not an inventory count.
+            available = ("confirmed" if can_buy is True else "unavailable" if can_buy is False else "unknown") if verified else "unknown"
+            amount, unit = amount_from_name(name)
+            warnings = [note, "Точный остаток неизвестен; canBuy отражает доступность покупки на сайте выбранного магазина."]
+            if not verified:
+                mismatches += 1
+                warnings.append("Сайт не подтвердил запрошенный магазин в карточке; цена и наличие требуют проверки.")
+            if delivery:
+                warnings.append("Адрес магазина подтверждается отдельно от покрытия доставкой: адрес получателя, стоимость и минимум доставки не подтверждены.")
+            field_amount, field_unit = amount_from_name(clean(raw.get("weight")))
+            if amount and field_amount and (field_amount != amount or field_unit != unit):
+                warnings.append("Масса в названии отличается от технического поля weight; для сравнения использована явно указанная в названии упаковка.")
+            # Some weight fields include the package itself (e.g. 200 g in
+            # the label versus 240 g in weight); never replace label mass.
+            if amount is None and field_amount:
+                warnings.append("Масса нетто не указана в названии; техническое поле weight не используется для цены за кг.")
+            badges = " ".join(clean(b.get("title")) for b in raw.get("badges", []) if isinstance(b, dict)).lower()
+            offer = finalize_offer(Offer(
+                id=str(product_id), source=Dixy.id, name=name, price_rub=price,
+                regular_price_rub=number(raw.get("oldPriceSimple")) if raw.get("crossPrice") is not False else None,
+                requires_loyalty="карт" in badges, amount=amount, amount_unit=unit,
+                url=urljoin(BASE, raw.get("url") or "/catalog/"), store=store,
+                store_context_verified=verified, availability=available, stock=None,
+                fulfillment="delivery_candidate" if delivery else "pickup",
+                observed_at=raw["_observed_at"], evidence_urls=[raw["_evidence"], AJAX], warnings=warnings,
+            ))
+            photos = [raw.get('src'), *(x.get('src') for x in raw.get('previews') or [] if isinstance(x,dict))]
+            attach_photo(offer,product_id,name,[urljoin(BASE,x) for x in photos if isinstance(x,str) and x],offer.observed_at)
+            if not apply_query or relevance(offer, req):
+                offers.append(offer)
+        return offers, mismatches, weighted
+
+    async def search(self, req: SearchRequest) -> SourceResult:
+        # A private, explicitly enabled transport replaces blocked plain HTTP.
+        # It only reads native catalog routes and never opens a user window.
+        runtime = getattr(self.t, 'runtime', None)
+        config_path = runtime / 'background-dixy.json' if runtime else None
+        continuation = getattr(self, 'continuation_state', None)
+        from .catalog_queue import cursor_channel
+        if config_path and config_path.is_file() and (not continuation or cursor_channel(continuation)=='dixy_web_store'):
+            import json
+            config = json.loads(config_path.read_text())
+            if config.get('enabled'):
+                from .dixy_native import DixyNative
+                reader = DixyNative(self.t)
+                reader.continuation_state = getattr(self, 'continuation_state', None)
+                return await reader.search(req)
+        async with self._client() as client:
+            (await client.get("/")).raise_for_status()
+            response = await client.post("/ajax/ajax.php", data={"action": "getSelfPoints"})
+            response.raise_for_status()
+            raw_stores = response.json()
+            if not isinstance(raw_stores, list):
+                raise ValueError("Дикси: неверный формат магазинов")
+            all_stores = sorted((store for raw in raw_stores if isinstance(raw, dict)
+                                 if (store := self._store(raw, req)) is not None), key=lambda s: s.distance_m)
+            stores = [s for s in all_stores if s.distance_m <= req.location.radius_m]
+            delivery = not stores
+            if delivery:
+                response = await client.post("/ajax/ajax.php", data={
+                    "action": "getNearestStore", "lat": str(req.location.latitude),
+                    "lon": str(req.location.longitude), "isDelivery": "true",
+                })
+                response.raise_for_status()
+                raw = response.json()
+                if isinstance(raw, dict) and raw.get("ID") and raw.get("ADDRESS"):
+                    stores = [next((s for s in all_stores if s.id == str(raw["ID"])),
+                                   Store(id=str(raw["ID"]), name=self.name, address=clean(raw["ADDRESS"])))]
+        if not stores:
+            return SourceResult(source=self.id, status="partial", stores=all_stores[:3],
+                                truncated=True, message=LIMIT_NOTE + " Магазины рядом и доставка не подтверждены.")
+        if continuation:
+            previous = Store.model_validate(continuation['store'])
+            stores = [s for s in stores if s.id == previous.id and same_address(s.address, previous.address)
+                      and all(v is not None for v in (s.latitude, s.longitude, previous.latitude, previous.longitude))
+                      and distance(s.latitude, s.longitude, previous.latitude, previous.longitude) <= 30]
+            if not stores:
+                return SourceResult(source=self.id, status='partial', message='Контекст филиала Дикси изменился; продолжение остановлено.')
+        discovery = None
+        try:
+            discovery = await self._index(req, continuation['next_offset'] if continuation else 0,
+                                          continuation['limit'] if continuation else INDEX_PAGE_SIZE)
+        except (httpx.HTTPError, ValueError):
+            if continuation:
+                return SourceResult(source=self.id, status='partial', message='Следующая страница индекса Дикси не прочитана; старые цены сохранены.')
+        semaphore = asyncio.Semaphore(3)
+        async def read(store):
+            async with semaphore:
+                return await self._offers(store, req, delivery=delivery, discovery=discovery)
+        results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
+        offers, failures, mismatches, weighted = [], 0, 0, 0
+        pagination = []
+        for result in results:
+            if isinstance(result, BaseException):
+                failures += 1
+                continue
+            found, wrong, skipped, state = result
+            if state:
+                pagination.append(state)
+                if state.get("stop_reason"): failures += 1
+            offers.extend(found)
+            mismatches += wrong
+            weighted += skipped
+        message = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
+        if discovery is not None:
+            unresolved = sum(len(p["unresolved_product_ids"]) for p in pagination)
+            message += f" В индексе сети найдено {discovery['total']} записей; это не ассортимент филиала. Не подтверждены при чтении артикула: {unresolved}."
+        if delivery:
+            message += " Доставка на домашний адрес не подтверждена; только кандидат для проверки."
+        if mismatches:
+            message += f" Другой или неподтверждённый магазин у {mismatches} товаров."
+        if failures:
+            message += f" Не удалось прочитать {failures} магазинов."
+        if weighted:
+            message += f" Весовые товары с непроверенной базой цены пропущены: {weighted}."
+        return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",
+                            offers=offers, stores=stores, truncated=True, message=message,
+                            browser_evidence={"pagination": pagination, "catalog_scope": "network_index_with_store_prices" if discovery is not None else "suggestions"})

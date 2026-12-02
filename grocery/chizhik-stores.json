@@ -1,0 +1,518 @@
+[
+  {
+    "shopUuid": "b78095ea-4469-4779-ab9e-d7209602f6f1",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Открытое шоссе, 25, корп. 2",
+    "lat": 55.8268378,
+    "lon": 37.76182093,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "99d4aaaf-7bc0-4923-909c-13bc466a0619",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Щёлковское шоссе, 33",
+    "lat": 55.810255,
+    "lon": 37.783224,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "fa2eceb7-6ef6-42ed-8248-e7945e0b814b",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, 3-я Парковая улица, 53",
+    "lat": 55.804226,
+    "lon": 37.781141,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "11559969-2478-4697-a459-bd227330dfda",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Уральская улица, 17",
+    "lat": 55.820171981923885,
+    "lon": 37.79731626525048,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "7c94cd0d-77cd-4a56-99bc-3826286da7ef",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Халтуринская улица, 18",
+    "lat": 55.804822,
+    "lon": 37.726195,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "ccf357c8-6238-4744-a98a-d672d6d13b44",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, 1-й проезд Подбельского, 14",
+    "lat": 55.819322,
+    "lon": 37.717471,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "283870c0-b9a0-4a0c-9cf4-173a5f3ed68f",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Измайловский проезд, 5, корп. 2",
+    "lat": 55.796299,
+    "lon": 37.768545,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "a32dfaa4-94a9-4b8d-aafb-505a6b1ea295",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Первомайская улица, 33",
+    "lat": 55.7929,
+    "lon": 37.781639,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "a3d6e09e-f1e7-421f-b764-12f500cbaf86",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Никитинская улица, 10",
+    "lat": 55.799298,
+    "lon": 37.776506,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "b9961984-9c35-419a-a3b0-327e3b644352",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Окружной проезд, 16, стр. 2",
+    "lat": 55.788025,
+    "lon": 37.740852,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "4d6c2ca2-181b-4535-809c-b90752cb3055",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, Байкальская улица, 13",
+    "lat": 55.81702746,
+    "lon": 37.79254076,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  },
+  {
+    "shopUuid": "993bec12-d25a-4ffd-9b93-beb588221afc",
+    "retailerUuid": "816306d7-3f81-4379-b130-22280a50b3a3",
+    "retailerName": "Чижик",
+    "iconUrl": "https://leonardo.edadeal.io/dyn/re/retailers/images/icons/sq/49ca38b3e2bf47099b35d74882117cb0.png",
+    "address": "Москва, 9-я Парковая улица, 68, корп. 5",
+    "lat": 55.80814011,
+    "lon": 37.799427,
+    "openHours": [
+      {
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "intervals": [
+          {
+            "from": "09:00",
+            "to": "21:00"
+          }
+        ]
+      }
+    ],
+    "item": {
+      "uuid": "e06dd443-db21-52f7-9621-903deb59ec6a",
+      "type": "offer",
+      "priceData": {
+        "new": {
+          "type": "value",
+          "value": 19900
+        },
+        "meta": {
+          "currency": "₽",
+          "currencyCode": "RUB",
+          "currencyPosition": "after"
+        }
+      }
+    }
+  }
+]

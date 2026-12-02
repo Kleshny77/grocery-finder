@@ -1,0 +1,658 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import uuid
+import httpx
+from pathlib import Path
+from urllib.parse import urlencode, urlparse, parse_qs
+
+from .normalize import radius_bounds
+from .models import Nutrition, Offer, SearchRequest, SourceResult, Store
+from .normalize import amount_from_name, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
+from .transport import NeedsLogin, Transport
+from .product_links import magnit_product_url, live_magnit_url
+from .product_media import attach_photo,gallery_urls
+from .dixy import Dixy
+from .lavka_http import LavkaHttp
+from .x5 import PyaterochkaScoped
+from .perekrestok import Perekrestok
+from .background_x5 import BackgroundX5
+from .background_ozon import BackgroundOzon
+from .bristol import Bristol
+from .krasnoe_beloe import KrasnoeBeloe
+from .chizhik import ChizhikPromos
+from .retail_promotions import AvokadoPromotions, AvoskaPromotions
+from .dobryninsky import Dobryninsky
+from .coolclever import CoolClever
+from .magnolia import Magnolia
+from .palych import Palych
+from .lenta import Lenta
+from .fasol import Fasol
+from .ermolino import ErmolinoReference
+from .samokat import Samokat
+from .metro import Metro
+from .auchan import Auchan
+from .spar import Spar
+from .monetka import Monetka
+from .yarche import Yarche, YarcheRetail
+from .amwine import Amwine
+from .milti import Milti
+from .eda import AzbukaEda
+from .okey import Okey
+from .kuper import KuperAccess
+from .vkusvill_auth import VkusvillAuth, VkusvillAuthError
+from .vkusvill_retail import retail_offers as vkusvill_retail_offers, reviewed_store_location
+
+
+def store_model(id, name, address, lat, lon, req):
+    lat, lon = number(lat), number(lon)
+    return Store(id=str(id), name=name, address=clean(address) or None, latitude=lat, longitude=lon,
+                 distance_m=distance(req.location.latitude, req.location.longitude, lat, lon) if lat is not None and lon is not None else None)
+
+
+def items(data, keys=("items", "products", "stores", "data", "results")):
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for key in keys:
+            if isinstance(data.get(key), list):
+                return [x for x in data[key] if isinstance(x, dict)]
+            if isinstance(data.get(key), dict):
+                found = items(data[key], keys)
+                if found:
+                    return found
+    return []
+
+
+class Provider:
+    id = ""
+    name = ""
+    def __init__(self, transport: Transport):
+        self.t = transport
+
+
+class Vkusvill(Provider):
+    id, name = "vkusvill", "ВкусВилл"
+
+    async def call(self, tool, arguments):
+        headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"}
+        if tool == "vkusvill_products_search":
+            self.catalog_authenticated = False
+            runtime = getattr(self.t, "runtime", None)
+            if runtime and (runtime / "vkusvill-oauth" / "tokens.json").is_file():
+                try:
+                    token = await VkusvillAuth(runtime / "vkusvill-oauth").access_token()
+                except VkusvillAuthError:
+                    raise NeedsLogin("Сессия адресного каталога ВкусВилла истекла. Завершите локальный OAuth-вход; секреты в чат не передавайте.") from None
+                headers["Authorization"] = "Bearer " + token
+                self.catalog_authenticated = True
+        r = await self.t.http.post("https://mcp.vkusvill.ru/mcp", headers=headers,
+                                   json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+        r.raise_for_status()
+        text = r.text
+        if not text.lstrip().startswith("{"):
+            text = next(line[5:].strip() for line in text.splitlines() if line.startswith("data:"))
+        result = json.loads(text)
+        if "error" in result:
+            raise RuntimeError(str(result["error"]))
+        result = result["result"]
+        if result.get("isError"):
+            raise RuntimeError("Ошибка инструмента ВкусВилл")
+        payload = result.get("structuredContent")
+        if payload is None:
+            payload = json.loads("".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"))
+        if not payload.get("ok", True):
+            raise RuntimeError(str(payload.get("error", "Ошибка ВкусВилл")))
+        return payload.get("data", payload)
+
+    async def local_stores(self, req):
+        # Read the retailer's complete public locator, not a few metro pages.
+        response = await self.t.http.get("https://vkusvill.ru/shops/")
+        response.raise_for_status()
+        match = re.search(r"shopListItems\s*=\s*", response.text)
+        if not match:
+            raise ValueError("ВкусВилл: официальный список магазинов не прочитан")
+        rows, _ = json.JSONDecoder().raw_decode(response.text[match.end():])
+        if not isinstance(rows, dict):
+            raise ValueError("ВкусВилл: неверный формат списка магазинов")
+        stores = []
+        for row in rows.values():
+            if row.get("WILL_OPEN") or "даркстор" in clean(row.get("ADDRESS", "")).lower() or not row.get("LAT") or not row.get("LON"):
+                continue
+            store = store_model(row["ID"], self.name,
+                clean(row.get("CITY", "") + ", " + row.get("ADDRESS", "")),
+                number(row["LAT"]), number(row["LON"]), req)
+            store = reviewed_store_location(store, req)
+            if store.distance_m is not None and store.distance_m <= req.location.radius_m:
+                stores.append(store)
+        return sorted(stores, key=lambda store: store.distance_m)
+
+    @staticmethod
+    def parse(p):
+        price = number((p.get("price") or {}).get("current"))
+        if not price or price <= 0:
+            return None
+        weight = p.get("weight") or {}
+        amount, unit = convert_amount(weight.get("value"), weight.get("unit", ""))
+        props = p.get("properties") or []
+        text = " ".join(f"{x.get('name', '')}: {x.get('value', '')}" for x in props if "ценност" in x.get("name", "").lower() or "клетчат" in x.get("name", "").lower())
+        n = nutrition_from_text(text)
+        return finalize_offer(Offer(id=str(p["id"]), source="vkusvill", name=clean(p.get("name")), url=p.get("url"),
+                            price_rub=price, regular_price_rub=number((p.get("price") or {}).get("old")), amount=amount, amount_unit=unit,
+                            price_basis="kg" if p.get("unit") == "кг" else "package", nutrition=n))
+
+    async def search(self, req):
+        pages = math.ceil(req.per_source_limit / 10)
+        found = []
+        truncated = False
+        for page in range(1, pages + 1):
+            data = await self.call("vkusvill_products_search", {"q": req.query, "page": page, "limit": 10, "mode": "full", "sort": "price_asc", "vvonly": 0})
+            found.extend(data.get("items", []))
+            truncated = data.get("meta", {}).get("has_more", False)
+            if not truncated:
+                break
+        stores = await self.local_stores(req)
+        nearest = stores[0] if stores else None
+        offers = []
+        for p in found:
+            o = self.parse(p)
+            if not o:
+                continue
+            if getattr(self, "catalog_authenticated", False):
+                o.fulfillment = "delivery_candidate"
+                o.warnings.append("Каталог получен с личной авторизацией. Адрес в аккаунте ещё не сверён с домом; остаток физического магазина не подтверждён.")
+            elif nearest and nearest.distance_m <= req.location.radius_m:
+                o.store, o.fulfillment = nearest, "pickup"
+                o.warnings.append("Рядом есть магазин ВкусВилл, но официальный MCP не позволяет выбрать физическую точку и подтвердить её цену и остаток.")
+            else:
+                o.fulfillment = "delivery_candidate"
+                o.warnings.append("Наличие и доставка по адресу не проверены: нужна авторизация ВкусВилл.")
+            if o.nutrition.ranges:
+                o.warnings.append("КБЖУ различается у производителей: для оценки взяты больше калорий и меньше белка/клетчатки.")
+            offers.append(o)
+        message = "Личный каталог доставки; выбранный в аккаунте дом ещё не сверён с запросом. Наличие физической точки не проверяется." if getattr(self, "catalog_authenticated", False) else "Общий каталог. OAuth нужен для ассортимента доставки по адресу аккаунта; наличие в физическом магазине через MCP не проверяется."
+        evidence = {}
+        if not getattr(self, "catalog_authenticated", False):
+            try:
+                retail, evidence = await vkusvill_retail_offers(self.t.http, req, offers, stores)
+                if retail:
+                    qualified = {o.id for o in retail}
+                    offers = retail + [o for o in offers if o.id not in qualified]
+                    message += (f" Для {len(qualified)} точных товаров «Базовой корзины» применено официальное правило "
+                        "равных московских цен; формат магазина и его текущий остаток проверены отдельно. "
+                        "Остальные товары остаются без подтверждённой цены физического магазина.")
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
+                evidence = {'scope': 'uniform_price_policy_subset', 'state': 'not_verified'}
+        return SourceResult(source=self.id, status="partial", offers=offers, stores=stores,
+                            truncated=truncated, message=message, browser_evidence=evidence)
+
+
+
+def extract_nutrition(data) -> Nutrition:
+    """Read labelled attributes only. A random number elsewhere in JSON is not nutrition."""
+    chunks = []
+    def visit(value):
+        if isinstance(value, dict):
+            label = clean(value.get("name") or value.get("title") or value.get("key") or "")
+            v = value.get("value")
+            if re.search(r"100\s*(?:г|гр|g|мл|ml)", label, re.I):
+                chunks.append(label)
+            if label and v is not None and re.search(r"белк|жир|углевод|клетчат|волокн|энергет|калор|ценност|ккал", label, re.I):
+                text = clean(v)
+                if re.fullmatch(r"ккал", label, re.I):
+                    chunks.append(text + " ккал")
+                    continue_children = False
+                else:
+                    continue_children = True
+                if re.search(r"энергет|калор", label, re.I) and "ккал" not in text.lower() and "кдж" not in text.lower():
+                    # Unlabelled energy units cannot safely be treated as kcal.
+                    chunks.append(label + ": " + text)
+                elif continue_children:
+                    chunks.append(label + ": " + text)
+            for k, v in value.items():
+                if k in ("nutrition", "nutritionalValue", "nutritionalValues", "nutrients") and isinstance(v, str):
+                    chunks.append(v)
+                elif isinstance(v, (dict, list)):
+                    visit(v)
+        elif isinstance(value, list):
+            for x in value:
+                visit(x)
+    visit(data)
+    return nutrition_from_text(" ".join(chunks))
+
+
+# A bundle's advertised average is not a payable single-pack price.
+_MAGNIT_MULTIBUY = re.compile(
+    r'(?<![\d.,])\b[1-9]\d*\s*\+\s*[1-9]\d*\b(?!\s*%)'
+    r'|\b(?:от|при покупке)\s+(?:[2-9]|[1-9]\d+)\s*(?:шт|упаков|банок|товар|бутыл)'
+    r'|\b(?:два|две|три|четыре|пять|[2-9]\d*)\s+(?:товара|товаров|упаковки|штуки)\s+по цене',
+    re.IGNORECASE,
+)
+
+
+def magnit_multibuy_badge(data):
+    for badge in data.get('badges') or []:
+        if not isinstance(badge, dict):
+            continue
+        for field in ('text', 'description', 'markdownDescription'):
+            label = clean(badge.get(field))
+            if _MAGNIT_MULTIBUY.search(label):
+                return clean(badge.get('text')) or label
+    return None
+
+
+def magnit_regular_price(data):
+    """Return the comparable pre-sale package price in rubles for a current promotion."""
+    from datetime import datetime, timezone
+    promotion = data.get('promotion') or {}
+    if promotion.get('isPromotion') is False or magnit_multibuy_badge(data):
+        return None
+    price, old = number(data.get('price')), number(promotion.get('oldPrice'))
+    if not price or not old or not 0 < price < old:
+        return None
+    try:
+        current = datetime.now(timezone.utc)
+        start, end = promotion.get('startDate'), promotion.get('endDate')
+        if start and datetime.fromisoformat(start.replace('Z', '+00:00')) > current:
+            return None
+        if end and datetime.fromisoformat(end.replace('Z', '+00:00')) < current:
+            return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return old / 100
+
+
+def magnit_brand(data):
+    for section in data.get('details') or []:
+        if section.get('type') != 'tableType':
+            continue
+        for item in section.get('parameters') or []:
+            if clean(item.get('name')).casefold() == 'бренд':
+                return clean(item.get('value')) or None
+    return None
+
+
+class Magnit(Provider):
+    id, name = "magnit", "Магнит"
+    # Magnit's current site maps physical store formats to these OFFLINE types.
+    # catalogType=1 is in-store; express/catalogType=3 is online pickup.
+    OFFLINE_TYPES = {"MM": "1", "MM_MINI": "13", "GM": "2", "ME": "6",
+                     "DG": "3", "MO": "5", "MC": "9", "ZARYAD": "16", "V1": "8"}
+    FORMAT_NAMES = {"DG": "М.Косметик", "MO": "Магнит Опт", "MC": "Моя цена",
+                    "ZARYAD": "Заряд от Магнита", "V1": "В1 · группа Магнит"}
+
+    @staticmethod
+    def price_disputes():
+        # Explicit user reports stay quarantined until independently resolved.
+        # A new fetch or the passage of time does not resolve a price conflict.
+        rows = json.loads(Path(__file__).with_name("price-disputes.json").read_text())
+        return {(r["store_id"], r["product_id"]): r for r in rows
+                if r["source"] == "magnit" and r["status"] == "unresolved"}
+
+    async def post(self, path, body):
+        return await self.t.json("https://magnit.ru" + path, method="POST", json=body, source=self.id, browser_fallback=True,
+                                 headers={"Origin": "https://magnit.ru", "Referer": "https://magnit.ru/"})
+
+    async def store_payload(self, req):
+        north, south, west, east = radius_bounds(req.location.latitude,
+            req.location.longitude, req.location.radius_m)
+        all_rows, seen = [], set()
+        for offset in range(0, 500, 100):
+            data = await self.post("/webgate/v1/stores-facade/search/detail", {
+                "filters": {"geo": {"typeName": "box",
+                    "leftTopPoint": {"latitude": north, "longitude": west},
+                    "rightBottomPoint": {"latitude": south, "longitude": east}},
+                    "storeTypeListV2": list(self.OFFLINE_TYPES)},
+                "pagination": {"offset": offset, "size": 100}})
+            page = items(data)
+            pagination = data.get("pagination", {}) if isinstance(data, dict) else {}
+            total = number(pagination.get("totalCount") or pagination.get("total") or data.get("totalCount"))
+            fingerprint = json.dumps(page, sort_keys=True)
+            if fingerprint in seen:
+                return all_rows, True
+            seen.add(fingerprint)
+            all_rows.extend(page)
+            if len(page) < 100:
+                return all_rows, total is not None and total > len(all_rows)
+            if total is not None and len(all_rows) >= total:
+                return all_rows, False
+        return all_rows, True
+
+    async def search(self, req):
+        from .models import now
+        raw_stores, store_search_truncated = await self.store_payload(req)
+        stores_by_code = {}
+        store_types = {}
+        for s in raw_stores:
+            code = (s.get("externalId") or {}).get("storeCode")
+            pos = s.get("coordinates") or {}
+            if code:
+                model = store_model(code, self.FORMAT_NAMES.get(s.get('storeTypeV2'), self.name), s.get("address"), pos.get("latitude"), pos.get("longitude"), req)
+                from .store_hours import magnit_hours
+                model.opening_hours=magnit_hours(s)
+                if model.distance_m is not None:
+                    stores_by_code[model.id] = model
+                    store_types[model.id] = self.OFFLINE_TYPES.get(s.get("storeTypeV2"))
+        stores = sorted(stores_by_code.values(), key=lambda s: s.distance_m)
+        local = [s for s in stores if s.distance_m <= req.location.radius_m]
+        if not local:
+            return SourceResult(source=self.id, status="partial", stores=stores[:5], truncated=store_search_truncated,
+                                message="Нет найденных магазинов в радиусе. Покрытие адреса доставкой не подтверждено.")
+
+        semaphore = asyncio.Semaphore(4)
+        errors = []
+        unsupported = []
+        disputes = self.price_disputes()
+        price_conflicts = []
+        product_search_truncated = False
+
+        async def read_product(p, store, search_observed_at):
+            from .magnit_promotions import magnit_bundle
+            store_type = store_types[store.id]
+            price = number(p.get("price"))
+            product_id = p.get("productId") or p.get("id")
+            if not price or price <= 0 or product_id is None:
+                return None
+            listing_bundle = magnit_multibuy_badge(p)
+            product_id = str(product_id)
+            stock = number(p.get("quantity"))
+            weighted = p.get("weighted") or {}
+            label_amount, label_unit = amount_from_name(str(weighted.get("unitLabel") or ""))
+            weighted_basis = ("kg" if label_unit == "g" else "liter") if label_amount and label_unit in ("g", "ml") else None
+            if weighted.get("isWeighted") and (not weighted_basis or not number(weighted.get("unitPrice"))):
+                # A displayed step price is not necessarily a kilogram price.
+                return None
+            search_context_verified = str(p.get("storeCode", "")) == store.id and str(p.get("catalogType", "1")) == "1"
+            detail_url = f"https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}"
+            search_url = "https://magnit.ru/webgate/v2/goods/search"
+            o = Offer(id=product_id, source=self.id, name=clean(p.get("name")), price_rub=price / 100, store=store,
+                      sales_channel="magnit_in_store",
+                      regular_price_rub=magnit_regular_price(p) if search_context_verified and not weighted.get("isWeighted") else None,
+                      store_context_verified=search_context_verified, observed_at=search_observed_at,
+                      evidence_urls=[search_url, detail_url + f"?storetype={store_type}&catalogtype=1"],
+                      price_basis=weighted_basis if weighted.get("isWeighted") and weighted.get("unitPrice") and weighted_basis else "package",
+                      stock=stock, availability="unavailable" if p.get("isMissing") is True or stock == 0 else "confirmed" if stock is not None and stock > 0 else "unknown",
+                      requires_loyalty=any("карт" in clean(b.get("text")).lower() for b in p.get("badges", [])), fulfillment="pickup",
+                      url=magnit_product_url(product_id, store.id, store_type, p),
+                      live_catalog_url=live_magnit_url(product_id, store.id, req, store_type))
+            o.warnings.append("Цена каталога «В магазине». Ссылка на карточку может открыть другой выбранный на сайте режим и цену; онлайн-самовывоз — отдельный каталог.")
+            attach_photo(o,product_id,o.name,gallery_urls(p),search_observed_at)
+            if o.price_basis in ("kg", "liter"):
+                o.price_rub = float(weighted["unitPrice"]) / 100 * 1000 / label_amount
+            if not search_context_verified:
+                o.warnings.append("Поиск вернул товар другого магазина; магазин товара не подтверждён.")
+            try:
+                async with semaphore:
+                    detail = await self.t.json(detail_url, params={"storetype": store_type, "catalogtype": "1"})
+                detail_context_verified = str(detail.get("storeCode", "")) == store.id and str(detail.get("id", "")) == product_id
+                if detail.get("pageUrl"):
+                    context = parse_qs(urlparse(detail["pageUrl"]).query)
+                    detail_context_verified &= all(context.get(k) == [v] for k, v in
+                                                   {"shopCode": store.id, "shopType": store_type, "catalogType": "1"}.items())
+                o.store_context_verified = search_context_verified and detail_context_verified
+                if not detail_context_verified:
+                    o.warnings.append("Карточка не подтвердила запрошенный магазин и товар; наличие требует проверки.")
+                else:
+                    # Detail is newer than search. Never let search stock or price
+                    # override the current response for this exact store/product.
+                    detail_price = number(detail.get("price"))
+                    detail_stock = number(detail.get("quantity"))
+                    detail_weighted = detail.get("weighted") or {}
+                    detail_amount, detail_unit = amount_from_name(str(detail_weighted.get("unitLabel") or ""))
+                    if o.price_basis in ("kg", "liter") and number(detail_weighted.get("unitPrice")) and detail_amount and detail_unit == label_unit:
+                        o.price_rub = number(detail_weighted["unitPrice"]) / 100 * 1000 / detail_amount
+                    elif detail_price and detail_price > 0 and o.price_basis == "package":
+                        o.price_rub = detail_price / 100
+                    else:
+                        return None
+                    o.requires_loyalty = any("карт" in clean(b.get("text")).lower() for b in detail.get("badges", p.get("badges", [])))
+                    if listing_bundle or magnit_multibuy_badge(detail):
+                        bundle = magnit_bundle(detail)
+                        if not o.store_context_verified or not bundle or magnit_bundle(p, verified=bundle[1]) != bundle:
+                            return None
+                        o.price_rub, o.quantity_promotion = bundle
+                        o.requires_loyalty = False
+                        o.regular_price_rub = None
+                    elif o.price_basis == "package":
+                        o.regular_price_rub = magnit_regular_price(detail)
+                    if detail_stock is not None:
+                        o.stock = detail_stock
+                        o.availability = "confirmed" if detail_stock > 0 else "unavailable"
+                    if detail.get("isMissing") is True:
+                        o.availability = "unavailable"
+                    o.brand = magnit_brand(detail)
+                    o.nutrition = extract_nutrition(detail)
+                    o.url = magnit_product_url(product_id, store.id, store_type, detail)
+                    o.observed_at = now()
+                    attach_photo(o,detail.get('id'),clean(detail.get('name')),gallery_urls(detail),o.observed_at)
+            except Exception:
+                if listing_bundle:
+                    return None
+                o.nutrition = extract_nutrition(p)
+                o.warnings.append("Подробную карточку получить не удалось; использованы цена и остаток из текущего поиска.")
+            if listing_bundle and not o.quantity_promotion:
+                return None
+            dispute = disputes.get((store.id, product_id))
+            if dispute:
+                price_conflicts.append({**dispute, "name": o.name, "address": store.address,
+                                        "api_price_rub": o.price_rub, "observed_at": o.observed_at,
+                                        "sales_channel": o.sales_channel,
+                                        "excluded_from_recommendations": True})
+                return None
+            return finalize_offer(o)
+
+        pending = []
+        branch_states = {}
+        for store in local:
+            if not store_types.get(store.id):
+                unsupported.append(store.id)
+                branch_states[store.id] = 'unmapped'
+                continue
+            seen = set()
+            successful_sorts = 0
+            # Both are native sorts. The displayed package-price order alone
+            # cannot guarantee the cheapest RUB/kg, so retain relevance too.
+            for sort in ({"order": "asc", "type": "price"}, {"order": "desc", "type": "popularity"}):
+                try:
+                    data = await self.post("/webgate/v2/goods/search", {"term": req.query, "pagination": {"limit": req.per_source_limit, "offset": 0}, "sort": sort, "includeAdultGoods": False, "storeCode": store.id, "storeType": store_types[store.id], "catalogType": "1"})
+                except Exception:
+                    errors.append(store.id)
+                    continue
+                successful_sorts += 1
+                search_observed_at = now()
+                products = data.get("items", [])
+                product_total = number((data.get("pagination") or {}).get("totalCount"))
+                product_search_truncated |= len(products) >= req.per_source_limit or (product_total is not None and product_total > len(products))
+                for product in products:
+                    ident = str(product.get("productId") or product.get("id"))
+                    if ident not in seen:
+                        seen.add(ident)
+                        pending.append((product, store, search_observed_at))
+            if not successful_sorts:
+                branch_states[store.id] = 'unavailable'
+                continue
+            branch_states[store.id] = 'prices_hidden' if seen else 'no_matches'
+        offers = [o for o in await asyncio.gather(*(read_product(*args) for args in pending)) if o is not None]
+        for offer in offers:
+            if offer.store_context_verified:
+                branch_states[offer.store.id] = 'offers'
+        messages = ["Каталог Магнита «В магазине», не онлайн-самовывоз. Использованы нативные выдачи по цене упаковки и популярности; цена за кг/л рассчитывается отдельно. Выборка ограничена."]
+        if price_conflicts:
+            messages.append(f"Исключено предложений с неразрешённым расхождением цены сайта и API: {len(price_conflicts)}. Повторное чтение API само по себе не подтверждает эти цены.")
+        if unsupported:
+            messages.append(f"Формат каталога не подтверждён для {len(unsupported)} магазинов; их цены не подставлены из другого формата.")
+        if errors:
+            messages.append(f"Часть поисковых запросов не ответила в {len(set(errors))} из {len(local)} найденных магазинов в радиусе.")
+        if store_search_truncated:
+            messages.append("Список магазинов ограничен ответом карты; охват всех магазинов не подтверждён.")
+        return SourceResult(source=self.id, status="partial" if errors or unsupported or price_conflicts or store_search_truncated else "ok", offers=offers,
+                            price_conflicts=price_conflicts,
+                            browser_evidence={'branches': [{'store_id': s.id, 'state': branch_states.get(s.id, 'unavailable'),
+                                'store_type': store_types.get(s.id), 'address': s.address} for s in local]},
+                            stores=local, truncated=store_search_truncated or product_search_truncated, message=" ".join(messages))
+
+
+class Globus(Provider):
+    id, name = "globus", "Глобус"
+    base = "https://digitalone.globus.ru/d1-front-bff/api-web/v1/"
+
+    @staticmethod
+    def anonymous_address(req):
+        # The native form's documented fields. Unsupported/free-form address
+        # shapes remain unknown instead of inventing a structured building.
+        parts=[clean(p) for p in req.location.address.split(",")]
+        if len(parts)!=3:
+            return None
+        house=re.sub(r"\b(?:корпус|корп)\b\.?","к",parts[2],flags=re.I)
+        house=re.sub(r"\b(?:строение|стр)\b\.?","стр",house,flags=re.I)
+        house=re.sub(r"\s+","",house)
+        if not re.fullmatch(r"\d+[а-яa-z]?(?:(?:к|стр)\d+)?(?:/\d+)?",house,re.I):
+            return None
+        return {"full_addr":clean(req.location.address),"country":"Россия","location":parts[0],
+                "street":parts[1],"house":house,"apartment":"",
+                "geo_lat":str(req.location.latitude),"geo_long":str(req.location.longitude)}
+
+    @staticmethod
+    def rejected_home(context,zone,req,store_ids):
+        from .ranking import normalized_address
+        c=(context.get("data") or {}).get("context")
+        if not isinstance(c,dict) or c.get("purchase_method")!=2 or c.get("is_default") is not False or c.get("user_uuid") is not None or c.get("im_available") is not False:
+            return False
+        a=c.get("address")
+        if not isinstance(a,dict) or normalized_address(a.get("full_addr"))!=normalized_address(req.location.address):
+            return False
+        lat,lon=number(a.get("geo_lat")),number(a.get("geo_long"))
+        if lat is None or lon is None or distance(req.location.latitude,req.location.longitude,lat,lon)>80 or str(c.get("store_id")) not in store_ids:
+            return False
+        return any(n.get("code")=="not_delivery_zone" for n in zone.get("notifications",[]) if isinstance(n,dict))
+
+    async def check_home_delivery(self,req,headers,store_ids):
+        import httpx
+        address=self.anonymous_address(req)
+        if not address:
+            return False
+        try:
+            # X-App-Id is newly generated for this search. Never update an
+            # authenticated device, saved address, product basket or order.
+            try:
+                initial=await self.t.json(self.base+"context",headers=headers)
+                initial_context=(initial.get("data") or {}).get("context")
+                if isinstance(initial_context,dict) and initial_context.get("user_uuid") is not None:
+                    return "authenticated_context"
+                if not isinstance(initial_context,dict):
+                    return False
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code!=404:
+                    return False
+            await self.t.json(self.base+"context",method="PATCH",headers=headers,
+                json={"context":{"purchase_method":2,"is_default":False,"address":address}})
+            context=await self.t.json(self.base+"context",headers=headers)
+            zone=await self.t.json(self.base+"directories/map-polygons",headers=headers)
+            return self.rejected_home(context,zone,req,store_ids)
+        except Exception:
+            # An inaccessible checker, a missing address or an accepted input
+            # alone cannot establish either delivery availability or rejection.
+            return False
+
+    async def search(self, req):
+        headers = {"X-App-Id": str(uuid.uuid4())}
+        d = await self.t.json(self.base + "directories/stores", headers=headers)
+        raw = (d.get("data") or {}).get("stores", [])
+        pairs = [(store_model(s["id"], s.get("name", self.name), s.get("full_addr"), (s.get("location") or {}).get("latitude"), (s.get("location") or {}).get("longitude"), req), s) for s in raw]
+        pairs = sorted([x for x in pairs if x[0].distance_m is not None], key=lambda x: x[0].distance_m)
+        if not pairs:
+            raise RuntimeError("Не удалось получить координаты гипермаркетов")
+        store, raw_store = next((pair for pair in pairs if "лавка" not in pair[0].name.lower()), pairs[0])
+        near = store.distance_m <= req.location.radius_m
+        delivery_state=await self.check_home_delivery(req,headers,{s.id for s,_ in pairs})
+        if delivery_state=="authenticated_context":
+            return SourceResult(source=self.id,status="error",message="Глобус неожиданно вернул авторизованный контекст вместо изолированного гостевого. Адрес, магазин и корзина не изменялись; каталог не прочитан.")
+        rejected=delivery_state is True
+        # Context mutation is limited to an anonymous device; it never changes an account/cart.
+        await self.t.json(self.base + "context", method="PATCH", headers=headers, json={"context": {"purchase_method": 1, "store_id": int(store.id)}})
+        d = await self.t.json(self.base + "catalog/search:result", method="POST", headers=headers, json={"query": req.query, "sort": "price_asc", "include": ["products"], "pagination": {"per_page": req.per_source_limit, "page": 1}})
+        data = d.get("data") or {}
+        if d.get("errors"):
+            raise RuntimeError("Глобус вернул ошибку поиска")
+        offers = []
+        for p in (data.get("products") or {}).get("items", []):
+            price = number(p.get("price"))
+            if not price or price <= 0:
+                continue
+            name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
+            unit_text = clean(p.get("unit_price_text"))
+            o = Offer(id=str(p["id"]), source=self.id, name=name, price_rub=price / 100, store=store,
+                      price_basis="kg" if "кг" in unit_text.lower() and "100" not in unit_text else "package",
+                      fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
+                      url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
+            o.nutrition = extract_nutrition(p)
+            if not near:
+                o.warnings.append("Гипермаркет за пределами радиуса; собственная доставка Глобуса на дом недоступна по ответу сервиса. Только справочный каталог." if rejected else "Гипермаркет за пределами радиуса; доставка по адресу не подтверждена. Только справочный каталог.")
+            offers.append(finalize_offer(o))
+        return SourceResult(source=self.id, status="partial", offers=offers, stores=[x[0] for x in pairs[:4]], truncated=True,
+                            message="Собственный сервис Глобуса сообщил: «Адрес не входит в зону доставки». Дом и координаты проверены в анонимном контексте; справочный каталог не подтверждает доставку другими сервисами." if rejected else "Наличие доставки по домашнему адресу не подтверждено." if not near else "Наличие товара нужно проверить.")
+
+
+class Winelab(Provider):
+    id, name = "winelab", "ВинЛаб"
+    async def search(self, req):
+        from .winelab import WinelabNative
+        return await WinelabNative().search(req)
+
+
+class FixPrice(Provider):
+    id, name = "fixprice", "Fix Price"
+
+    async def search(self, req):
+        from .fixprice import FixPriceNative
+        return await FixPriceNative().search(req)
+
+
+
+PROVIDERS = [Fasol, ErmolinoReference, Palych, AvokadoPromotions, AvoskaPromotions, Dobryninsky, Magnolia, CoolClever, Vkusvill, Lenta, BackgroundX5, Magnit, Globus, Winelab, FixPrice, LavkaHttp, Dixy,
+             Spar, Perekrestok, ChizhikPromos, BackgroundOzon, Yarche, YarcheRetail, Monetka, Auchan, Metro, Okey, Samokat, KuperAccess, Amwine, Milti, AzbukaEda, Bristol, KrasnoeBeloe]
+
+# These fields describe capability, not current access. Live readiness is derived
+# from each actual search, verified fulfillment context and returned products.
+SOURCE_CATALOG = [
+    {"id": "avoska", "name": "Авоська", "implemented": True, "catalog_implemented": True, "access_mode": "api", "kind": "edadeal_promotions", "sales_channel": "edadeal", "reason": "Опубликованные предложения Едадила для трёх привязанных филиалов. Остальные найденные точки видны как непривязанные. Полный ассортимент и остатки неизвестны."},
+    {"id": "dobryninsky", "name": "Добрынинский", "implemented": True, "catalog_implemented": True, "access_mode": "api", "kind": "multi_channel_api", "sales_channel": "multiple", "sales_channels": ["dobryninsky_online_pickup", "edadeal"], "reason": "Прямой интернет-каталог выбранного филиала для самовывоза и отдельные акции Едадила. ID филиала, адрес и координаты проверяются на каждой странице. Полный ассортимент, кассовая цена и остатки неизвестны."},
+    {"id": "u_palycha", "name": "У Палыча", "implemented": True, "catalog_implemented": True, "access_mode": "api", "kind": "native_http", "sales_channel": "palych_pickup_preorder", "reason": "Прямой каталог предзаказа с получением в выбранном магазине. Все точки в радиусе из официального списка, первая страница поиска. Адрес проверяется в ответе с товарами и после чтения. Цена полки, возможность купить сразу и КБЖУ неизвестны."},
+    {"id": "fasol", "name": "Фасоль", "implemented": True, "catalog_implemented": True, "access_mode": "api", "sales_channel": "fasol_promotions", "reason": "Официальный каталог акций Фасоли для магазинов из её собственного списка: в радиусе дома подтверждён Измайловский б-р 3А. При каждом поиске проверяется привязка точки к ценовому региону и срок акции. Это не каталог METRO; полный ассортимент и цены остальных точек карты неизвестны."},
+    {"id": "okolo", "name": "Около", "implemented": False, "catalog_implemented": False, "access_mode": "unconfigured", "reason": "В Едадиле найдена сеть, но текущий каталог пуст и филиал не привязан. OKOLO.Market — оптовая площадка для бизнеса, её цены не заменяют розничные. Точка карты остаётся без проверенного каталога."},
+    {"id": "avokado", "name": "Авокадо", "implemented": True, "catalog_implemented": True, "access_mode": "api", "kind": "edadeal_promotions", "sales_channel": "edadeal", "reason": "Акции Едадила для трёх адресных каталогов в радиусе дома: Монтажная 9с1, Советская 80с10, Борисовская 18. При каждом поиске сверяются сеть, адрес и фильтр филиала. Полный ассортимент и физический остаток неизвестны; непривязанные точки остаются видимыми."},
+    {"id": "magnolia", "name": "Магнолия", "kind": "native_http", "implemented": True, "catalog_implemented": True, "access_mode": "api", "reason": "Прямой каталог самовывоза конкретного филиала. Свежий список точек, серверный выбор ценового региона, проверка магазина на каждой странице. До четырёх страниц на филиал; КБЖУ неизвестны."},
+    {"id": "coolclever", "name": "КуулКлевер / Мясновъ", "kind": "native_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "reason": "Прямой каталог самовывоза каждого филиала в радиусе. Отдельная анонимная сессия, проверка выбранного адреса до и после чтения. Весовые и условные цены пока исключены."},
+    {"id": "krasnoe_beloe", "name": "Красное & Белое", "kind": "native_api", "implemented": True, "catalog_implemented": True, "access_mode": "http_api", "background_web_supported": False, "reason": "Прямой мобильный HTTP API без браузера. Поиск кандидатов по Москве, затем числовые цены каждой точки в выбранном радиусе с проверкой номера, адреса и координат. До двух страниц поиска и 24 товаров. Товары без раскрытой цены отмечены отдельно; средние цены не используются. КБЖУ пока неизвестны.", "browser_url": "https://krasnoeibeloe.ru/"},
+    {"id": "yarche", "name": "Ярче! — розничные магазины", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "background_web_supported": False, "reason": "Прямые каталоги акций ближайших филиалов; стандартные страницы по 24 товара. При недоступности сайта используются семь отдельных адресных каталогов Едадила в пределах 3 км от дома. Канал цены указан у каждого предложения. Полный ассортимент, КБЖУ и остатки неизвестны.", "browser_url": "https://xn--80akiai2b0bl4e.xn--p1ai/"},
+    {"id": "bristol", "name": "Бристоль", "kind": "native_api", "implemented": True, "catalog_implemented": True, "access_mode": "headless_api", "background_web_supported": False, "reason": "Автономный API через процесс без окон. Филиалы Щёлковское 4 и Тагильская 4В подтверждены официальной картой; скрытые цены и цены «до» исключаются.", "browser_url": "https://bristol.ru/"},
+    {"id": "azbuka", "name": "Азбука вкуса", "kind": "yandex_eda_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "sales_channel": "yandex_eda", "background_web_supported": False, "reason": "HTTP-каталог Яндекс Еды для координат дома; выбранный филиал повторно проверяется. Это цены канала доставки. Прямой av.ru блокирует соединение; цены полки не подтверждены.", "browser_url": "https://av.ru/"},
+    {"id": "milti", "name": "Милти", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "background_web_supported": False, "reason": "Прямой HTTP-каталог выбранного дома с ценами, скидками, весом и КБЖУ. Адрес проверяется в сохранённом ответе сайта. Цены физической точки Амурская 1А к2 отдельно не подтверждены.", "browser_url": "https://www.mealty.ru/"},
+    {"id": "ermolino", "name": "Ермолино", "kind": "brand_reference", "implemented": True, "catalog_implemented": False, "access_mode": "api", "background_web_supported": False, "reason": "Прямой справочник товаров и КБЖУ производителя, до шести карточек на поиск; официальный список магазинов. Цены и ассортимент отдельных филиалов не опубликованы в прочитанных данных. Карточки без цены показаны отдельно и не участвуют в сравнении цен.", "browser_url": "https://www.ermolino-produkty.ru/"},
+    {"id": "buhanka", "name": "Буханка", "kind": "unconfigured", "implemented": False, "catalog_implemented": False, "access_mode": "unconfigured", "background_web_supported": False, "reason": "В официальном приложении найден прямой API каталога api.buhanka.ru/api/catalog. Анонимный запрос возвращает 401 Unauthorized. Рабочая авторизация и цены конкретных пекарен пока не подтверждены.", "browser_url": "https://buhanka.ru/"},
+    {"id": "local_shops", "name": "Другие небольшие магазины", "kind": "unconfigured", "implemented": False, "catalog_implemented": False, "access_mode": "unconfigured", "background_web_supported": False, "reason": "Найдены на карте: Йола-маркет, Stop Express, мясные и продуктовые магазины. Это кандидаты на проверку; ассортимент и цены не подключены."},
+    {"id": "amwine", "name": "Ароматный мир", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "reason": "Поиск для каждого магазина в радиусе; цена заново читается с официальной карточки с проверкой выбранного филиала. До шести карточек на точку."},
+    {"id": "vkusvill", "name": "ВкусВилл", "kind": "official_mcp", "implemented": True, "catalog_implemented": True, "access_mode": "api", "browser_assist": False, "login_supported": True, "reason": "Официальный MCP даёт общий каталог. Для точных товаров, прямо перечисленных в действующем правиле «Базовой корзины», есть отдельный канал: московская цена по правилу сети + свежий остаток конкретного обычного филиала. Прочие цены физических магазинов и личный адрес доставки пока не подтверждены. Это ограниченный перечень, не весь ассортимент."},
+    {"id": "lenta", "name": "Лента", "kind": "official_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Прямой API онлайн-самовывоза locc; для пустых каталогов — изолированная фоновая сессия сайта Ленты. Коды проверяются по официальному справочнику и каждому товару. Цены по карте отмечены. Цена полки и КБЖУ неизвестны."},
+    {"id": "pyaterochka", "name": "Пятёрочка", "kind": "native_api", "implemented": True, "catalog_implemented": True, "access_mode": "headless_api", "browser_assist": False, "agent_browser_primary": False, "login_supported": False, "reason": "Прямой API выбранных розничных филиалов через отдельный процесс без окон. Границы карты рассчитываются по текущему радиусу; Едадил — отдельный ограниченный резервный канал."},
+    {"id": "magnit", "name": "Магнит", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Каталог «В магазине» конкретных филиалов. Онлайн-самовывоз — другой режим. Предложения с неразрешённым расхождением цены сайта и API исключаются."},
+    {"id": "globus", "name": "Глобус", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Каталог выбранного гипермаркета; доставка по адресу не подтверждена."},
+    {"id": "winelab", "name": "ВинЛаб", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": False, "reason": "Выбираются конкретные точки в радиусе; обычная цена BASE и остаток сверяются в независимых анонимных сессиях. Цены GOLD не подставляются вместо обычных."},
+    {"id": "spar", "name": "SPAR", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Нативный поиск и доступные этикетки; адрес доставки и остаток требуют выбора на сайте."},
+    {"id": "perekrestok", "name": "Перекрёсток", "implemented": True, "catalog_implemented": True, "access_mode": "api", "agent_browser_primary": False, "browser_assist": False, "reason": "Прямой розничный каталог всех найденных филиалов через изолированный процесс без окон. Код филиала проверяется в каждом ответе с ценами."},
+    {"id": "lavka", "name": "Яндекс Лавка", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": False, "excluded_by_user": True, "reason": "Исключена пользователем: анонимный каталог не отражает персональные цены его аккаунта. Не использовать в поиске и сравнениях до отдельного разрешения."},
+    {"id": "chizhik", "name": "Чижик", "kind": "edadeal_promotions", "implemented": True, "catalog_implemented": True, "access_mode": "api", "sales_channel": "edadeal", "reason": "Едадил публикует акции 12 найденных магазинов Чижика в пределах 3 км от Амурской; точки фильтруются по текущему радиусу. Полный ассортимент и каталог доставки неизвестны."},
+    {"id": "fixprice", "name": "Fix Price", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": False, "reason": "Фоновый каталог выбранного магазина и КБЖУ. Ближайшие точки в 1,3 км; при радиусе 1 км доступны лишь неподтверждённые региональные цены."},
+    {"id": "ozon_fresh", "background_web_supported": False, "name": "Ozon Fresh", "kind": "native_api", "implemented": True, "catalog_implemented": True, "access_mode": "headless_api", "reason": "Прямой API Fresh через отдельный процесс без окон. Выбранный дом проверяется в поиске и каждой карточке; обычная цена отделена от цены по карте Ozon."},
+    {"id": "yarche_online", "name": "Ярче! — закрытый интернет-магазин", "implemented": True, "catalog_implemented": False, "access_mode": "closed", "service_closed": True, "login_supported": False, "reason": "Официальный интернет-магазин сообщает о прекращении работы с 1 ноября 2026. Розничная сеть продолжает работать; её остатки не подключены."},
+    {"id": "monetka", "name": "Монетка", "kind": "official_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Ограниченная нативная витрина именно Монетки. Ответ московского хаба пустой; это не доказательство отсутствия доставки или товаров."},
+    {"id": "dixy", "name": "Дикси", "kind": "multi_channel_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "sales_channel": "multiple", "sales_channels": ["dixy_web_store", "direct", "edadeal"], "login_supported": False, "reason": "Адресный каталог сайта через изолированный фоновый процесс: официальный список всех физических магазинов, до четырёх подсказок на филиал, продолжение сетевого индекса с проверкой цены каждого артикула. Акции Едадила остаются отдельным каналом. Каталог сайта не подтверждает полный ассортимент, цену на кассе или физический остаток."},
+    {"id": "auchan", "name": "Ашан", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Для ближайших физических магазинов работает нативный сканер по EAN и ID филиала: первые 12 кандидатов, без входа. Остаток и карточки со скидочными условиями пока не подтверждены. Если физических филиалов рядом нет, онлайн-каталог доставки проверяется отдельно."},
+    {"id": "metro", "name": "METRO", "kind": "website_api", "implemented": True, "catalog_implemented": True, "access_mode": "api", "login_supported": True, "reason": "Нативный METRO проверяет выбранный дом, режим доставки и обслуживающий ТЦ перед и после запроса каталога; минимум заказа и неизвестная доставка показываются явно."},
+    {"id": "okey", "name": "О’КЕЙ", "implemented": True, "catalog_implemented": False, "access_mode": "redirect", "alias_of": "lenta", "login_supported": False, "reason": "Официальный сайт доставки перенаправляет в Ленту; предложения Ленты учитываются один раз."},
+    {"id": "samokat", "name": "Самокат", "implemented": True, "catalog_implemented": True, "access_mode": "headless_api", "background_web_supported": False, "reason": "Прямой фоновый адресный каталог с проверкой выбранного дома и склада."},
+    {"id": "kuper", "name": "Купер", "implemented": True, "catalog_implemented": False, "access_mode": "access_guard", "login_supported": False, "reason": "Список точек по координатам доступен через HTTP. Товарный API требует клиентский токен; цены и выбранный дом пока не подтверждены."},
+]

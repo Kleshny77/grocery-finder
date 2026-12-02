@@ -1,0 +1,21 @@
+[
+  {
+    "store_id": "28028",
+    "native_address": "г. Москва, ул. Фортунатовская, д. 33/44",
+    "native_latitude": 55.78377,
+    "native_longitude": 37.73902,
+    "latitude": 55.784489,
+    "longitude": 37.738887,
+    "verified_at": "2026-11-16T02:42:12.744947+00:00",
+    "building_id": "134809250",
+    "map_record_id": "osm:node:13343889431",
+    "method": "native_and_osm_points_in_same_addressed_building_and_current_business_card",
+    "note": "Фортунатовская, 33/44 и Зверинецкая, 44/33 — один угловой дом. Маркер сети находится у другого конца того же здания (3034 м от дома пользователя). Действующая карточка магазина и OSM совпадают в пределах 4 м; для расстояния используется положение магазина.",
+    "source_urls": [
+      "https://vkusvill.ru/shops/",
+      "https://www.openstreetmap.org/way/134809250",
+      "https://www.openstreetmap.org/node/13343889431",
+      "https://yandex.ru/maps/org/5080102582/"
+    ]
+  }
+]

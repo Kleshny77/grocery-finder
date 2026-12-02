@@ -1,0 +1,41 @@
+{
+  "plu": 3634908,
+  "name": "Творог Лебедяньмолоко 9% БЗМЖ",
+  "uom": "шт",
+  "package_quantity": "300 г",
+  "prices": [
+    {
+      "value": "124.98",
+      "price_signature": "от 2 шт",
+      "placement_type": "promotional_primary"
+    },
+    {
+      "value": "139.99",
+      "placement_type": "regular_secondary"
+    }
+  ],
+  "nutrients": [
+    {
+      "value": "16.0",
+      "text": "белки"
+    },
+    {
+      "value": "9.0",
+      "text": "жиры"
+    },
+    {
+      "value": "3.0",
+      "text": "углеводы"
+    },
+    {
+      "value": "157.0",
+      "text": "ккал"
+    }
+  ],
+  "ingredients": "обезжиренное молоко, цельное молоко, закваска",
+  "is_available": true,
+  "_published_label_basis": {
+    "basis": "100g",
+    "evidence_url": "https://5ka-cdn.x5static.net/_next/static/chunks/pages/product/%5BpluWithSlug%5D-9f65a142dc3de28a.js"
+  }
+}

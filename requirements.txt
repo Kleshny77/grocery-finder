@@ -1,0 +1,6 @@
+fastapi==0.162.5
+uvicorn==0.54.0
+httpx==0.28.1
+mcp==1.30.0
+playwright==1.65.1
+curl_cffi==0.14.0

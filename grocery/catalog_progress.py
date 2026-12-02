@@ -1,0 +1,148 @@
+"""Per-pass, per-channel depth. Historical rows never become fresh coverage."""
+import hashlib,json,sqlite3,time,math
+from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+
+def observation_day(stamp):
+    return datetime.fromtimestamp(stamp, ZoneInfo('Europe/Moscow')).date().isoformat()
+
+
+def pass_key(source, store_id, channel, query):
+    return hashlib.sha256(json.dumps([source,store_id,channel,query],ensure_ascii=False).encode()).hexdigest()
+
+
+class CatalogProgress:
+    def __init__(self,runtime):
+        self.path=runtime/'catalog-progress.sqlite3'
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('CREATE TABLE IF NOT EXISTS passes(key TEXT PRIMARY KEY,data TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS page_receipts(id TEXT PRIMARY KEY, applied REAL NOT NULL)')
+        self.path.chmod(0o600)
+
+    def saved_boundary(self, source, store, channel, query, offset):
+        from .ranking import normalized_address
+        from .normalize import distance
+
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('SELECT data FROM passes WHERE key=?',
+                               (pass_key(source,store['id'],channel,query),)).fetchone()
+        if not found:
+            return None
+        state = json.loads(found[0])
+        old = state['store']
+        if (state['day']!=observation_day(time.time()) or state.get('next_offset')!=offset
+                or normalized_address(old.get('address'))!=normalized_address(store.get('address'))):
+            return None
+        coordinates = [point.get(key) for point in (old,store) for key in ('latitude','longitude')]
+        if None in coordinates or distance(*coordinates) > 30:
+            return None
+        return state
+
+    def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
+               complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
+               page_gaps=None):
+        from .ranking import normalized_address
+        from .edadeal import PUBLISHED_WINDOW_LIMIT
+        raw_ids=list(ids)
+        ids={str(i) for i in raw_ids if i not in (None,'','None')}
+        stamp=time.time() if observed_at is None else observed_at
+        day=observation_day(stamp)
+        starts_at_zero=offset in (0,[0,0])
+        scope=scope or ('published_promotions' if channel=='edadeal' else 'search_results' if query else 'published_catalog')
+        k=pass_key(source,store['id'],channel,query)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE');found=db.execute('SELECT data FROM passes WHERE key=?',(k,)).fetchone()
+            old=json.loads(found[0]) if found else {}
+            if batch_id:
+                applied=db.execute('INSERT OR IGNORE INTO page_receipts VALUES(?,?)',(batch_id,time.time()))
+                if not applied.rowcount:
+                    return old
+            if old.get('last_attempt_at',0)>stamp:
+                return old
+            context_changed=old and normalized_address(store.get('address'))!=normalized_address(old['store'].get('address'))
+            reset=(not old or old['day']!=day or starts_at_zero or context_changed
+                   or old.get('scope')!=scope or old.get('accounting_version')!=2)
+            r={'key':k,'source':source,'store':store,'channel':channel,'query':query,'day':day,'started_at':stamp,
+               'ids':[],'pages':0,'starts_at_zero':starts_at_zero,'total':total,'scope':scope,'accounting_version':2,
+               'last_complete_at':old.get('last_complete_at') if not context_changed and old.get('accounting_version')==2 else None} if reset else old
+            if not reset and offset != r.get('next_offset'):r['starts_at_zero']=False
+            if total is not None and r.get('total') not in (None,total):r['total_changed']=True
+            r['total']=total if total is not None else r.get('total')
+            prior=set(r['ids'])
+            if prior & ids or len(raw_ids)!=len(ids):
+                r['duplicate_or_invalid_ids']=True
+            r['ids']=sorted(prior|ids)
+            r['pages']+=pages_read
+            if page_gaps:
+                gaps = {page['offset']: page for page in r.get('page_gaps', [])}
+                gaps.update({page['offset']: page for page in page_gaps})
+                r['page_gaps'] = sorted(gaps.values(), key=lambda page: page['offset'])
+            r.update(last_attempt_at=stamp,next_offset=next_offset,error=error,retry_after=stamp+900 if error else 0)
+            if pages_read:r['last_observed_at']=stamp
+            if elapsed and ids:r['seconds_per_row']=elapsed/len(ids)
+            r['end_reached']=bool(complete and next_offset is None and not error)
+            capped=channel=='edadeal' and (r['total'] or 0)>=PUBLISHED_WINDOW_LIMIT
+            r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
+                and not r.get('duplicate_or_invalid_ids') and not capped and r['total']==len(r['ids']))
+            if r['complete']:r['last_complete_at']=stamp
+            db.execute('INSERT OR REPLACE INTO passes VALUES(?,?)',(k,json.dumps(r,ensure_ascii=False)))
+        return r
+
+    def rows(self):
+        from .edadeal import PUBLISHED_WINDOW_LIMIT
+        with closing(sqlite3.connect(self.path)) as db:rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
+        now=time.time()
+        for r in rows:
+            r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
+            r['fresh']=bool(r.get('last_observed_at')) and 0<=r['age_seconds']<=86400 and now-r['started_at']<=86400
+            r['window_limited'] = r['channel']=='edadeal' and (r.get('total') or 0)>=PUBLISHED_WINDOW_LIMIT
+            if r['window_limited'] or r.get('accounting_version')!=2:
+                r['complete']=False
+                r['last_complete_at']=None
+            # Counts from a tail or a changed total cannot prove a complete scan.
+            known=(r.get('accounting_version')==2 and r.get('total') is not None and r['starts_at_zero']
+                and not r.get('total_changed') and not r.get('duplicate_or_invalid_ids') and not r['window_limited']
+                and r['unique_products_read']<=r['total'])
+            r['percent']=100 if r['complete'] else round(100*r['unique_products_read']/r['total'],1) if known and 0<=r['unique_products_read']<r['total'] else None
+            r['remaining_rows']=max(0,r['total']-r['unique_products_read']) if known else None
+            can_continue = r.get('next_offset') is not None and r['remaining_rows'] is not None
+            r['estimated_remaining_work_seconds']=round(r['remaining_rows']*r['seconds_per_row']) if can_continue and r.get('seconds_per_row') else None
+            work=r['estimated_remaining_work_seconds']
+            page_slots=math.ceil(r['remaining_rows']/800) if r['source']=='magnit' and can_continue else None
+            r['minimum_daily_slots']=max(math.ceil(work/75),page_slots or 0) if work is not None else page_slots
+            r['deadline_status']='cannot_estimate' if r['minimum_daily_slots'] is None else 'exceeds_one_daily_slot' if r['minimum_daily_slots']>1 else 'fits_one_daily_slot_if_prioritized'
+            r['scope']='publisher_window' if r['window_limited'] else r.get('scope') or (
+                'published_promotions' if r['channel']=='edadeal' else 'search_results' if r['query'] else 'published_catalog')
+            r['full_assortment_verified']=False
+            if r.get('accounting_version')!=2:
+                r['remaining_description']='История прежнего учёта. Нужен новый проход'
+                r['pages']=None
+            elif r.get('duplicate_or_invalid_ids') or r.get('total_changed'):
+                r['remaining_description']='Список изменился или содержит повторы'
+            elif r.get('next_offset') is not None:
+                r['remaining_description']='Остались страницы или карточки'
+            elif r['complete']:
+                r['remaining_description']='Проход по этому источнику завершён'
+            elif r.get('end_reached') and r.get('remaining_rows') and r.get('page_gaps'):
+                r['remaining_description']=f"Дошли до конца. Источник пропустил {r['remaining_rows']} строк в прочитанных окнах"
+                r['deadline_status'] = 'source_omitted_rows'
+            elif r.get('end_reached'):
+                r['remaining_description']='Дошли до конца. Полнота прохода неизвестна'
+            else:
+                r['remaining_description']='Полнота прохода неизвестна'
+            rows_label = 'артикулов индекса проверено' if r['scope']=='network_index_then_store_article_prices' else 'товаров прочитано'
+            r['label']=f"{r['unique_products_read']} {rows_label}"+(f" / {r['total']} по источнику" if r.get('total') is not None else '; общий размер неизвестен')+(' · поиск: '+r['query'] if r['query'] else '')+(' · наблюдения устарели' if not r['fresh'] else '')
+            if r['window_limited']:
+                r['remaining_description'] += f' · Едадил ограничил эту выдачу {PUBLISHED_WINDOW_LIMIT} строками'
+        return rows
+
+
+def queue_priority(row,wanted=()):
+    """Aging prevents small/nearby tasks from starving other branches."""
+    age=max(0,time.time()-row.get('last_attempt',0));store=row['state'].get('store') or {}
+    wish=(row['source'],str(store.get('id'))) in wanted
+    remaining=row.get('remaining_rows');small=1/(1+remaining/40) if isinstance(remaining,(int,float)) else 0
+    nearby=max(0,1-(store.get('distance_m') or 3000)/3000)
+    return age/3600+8*wish+2*nearby+small
