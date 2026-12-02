@@ -809,7 +809,8 @@ def install(app,engine):
         eligible=({row['id'] for stop in data['export_plan']['stops'] for row in stop['items']}
                   if data.get('export_plan') else {x['id'] for x in data['items'] if x.get('selected',True) and not x.get('purchased')})
         await media.prepare([x for x in data['items'] if x['id'] in eligible])
-        python=Path(os.environ.get('GROCERY_PDF_PYTHON',sys.executable))
+        local_python=engine.transport.runtime/'pdf-python'
+        python=Path(os.environ.get('GROCERY_PDF_PYTHON',local_python if local_python.is_file() else sys.executable))
         if not python.is_file():raise HTTPException(503,'Средство экспорта PDF недоступно; скачайте HTML-копию')
         directory=engine.transport.runtime/'exports';directory.mkdir(exist_ok=True)
         key=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]

@@ -65,6 +65,7 @@ def diagram(geometry):
 
 def build(data,media_root,output):
     candidates = [Path(p) for p in (os.environ.get('GROCERY_PDF_FONT_DIR'),
+                  Path(__file__).resolve().parents[1] / '.runtime' / 'pdf-fonts',
                   '/usr/share/fonts/truetype/noto', '/usr/share/fonts/truetype/dejavu',
                   str(Path.home() / 'Library/Fonts'), '/Library/Fonts') if p]
     for folder in candidates:

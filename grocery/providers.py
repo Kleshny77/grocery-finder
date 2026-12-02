@@ -288,7 +288,9 @@ class Magnit(Provider):
     def price_disputes():
         # Explicit user reports stay quarantined until independently resolved.
         # A new fetch or the passage of time does not resolve a price conflict.
-        rows = json.loads(Path(__file__).with_name("price-disputes.json").read_text())
+        local = Path(__file__).resolve().parents[1] / '.runtime' / 'price-disputes.json'
+        path = local if local.is_file() else Path(__file__).with_name('price-disputes.json')
+        rows = json.loads(path.read_text())
         return {(r["store_id"], r["product_id"]): r for r in rows
                 if r["source"] == "magnit" and r["status"] == "unresolved"}
 

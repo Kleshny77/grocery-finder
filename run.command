@@ -5,6 +5,9 @@ module=grocery.server
 if [[ "${1:-}" == "--stdio" ]]; then
   module=grocery.proxy
   shift
+elif [[ "${1:-}" == "--update" ]]; then
+  module=ops.update_mac
+  shift
 fi
 if [[ -x ../../work/grocery-venv/bin/python ]]; then
   exec ../../work/grocery-venv/bin/python -m "$module" "$@"

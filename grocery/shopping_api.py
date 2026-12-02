@@ -198,8 +198,10 @@ def install(app,engine,jobs):
     @router.get('/background-status')
     async def background_status():
         managers={'search':jobs,'selected':list_jobs,'continuations':app.state.cursor_jobs}
-        if wishlist_jobs:=getattr(app.state,'wishlist_jobs',None):
-            managers['wishlist']=wishlist_jobs
+        for name,attribute in {'wishlist':'wishlist_jobs','promotions':'promotion_jobs',
+                               'fallbacks':'fallback_jobs','reviews':'item_review_jobs'}.items():
+            if manager:=getattr(app.state,attribute,None):
+                managers[name]=manager
         return {'background_only':True,'headless_workers_limit':1,'running_jobs':{name:sum(not j.task.done() for j in manager.jobs.values()) for name,manager in managers.items()},
                 'resumed_jobs':{name:sum(not j.task.done() and bool(j.progress.get('resumed')) for j in manager.jobs.values())
                                 for name,manager in managers.items()},
