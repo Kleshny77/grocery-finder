@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Глубина проверки каталогов</title>
+<style>
+:root{color-scheme:dark;background:#13201a;color:#e5f1e9}body{font:16px/1.5 system-ui;margin:30px auto;max-width:1100px;padding:16px}
+a{color:#8cbff0}td,th{padding:10px;text-align:left;border-bottom:1px solid #405b49}small{display:block;color:#b0c2b6}
+table{width:100%;border-collapse:collapse}.scroll{overflow:auto}
+button{font:inherit;margin-top:8px;padding:4px 8px}
+</style>
+<a href="/wishlist/map">Карта магазинов</a>
+<h1>Что просмотрено в каталогах</h1>
+<p id="status" role="status">Загружаю состояние.</p>
+<p id="background-status"></p>
+<p id="last-checks"></p>
+<h2>Очередь по сетям</h2>
+<p>Один артикул может встречаться в нескольких запросах и филиалах.</p>
+<div class="scroll"><table>
+<thead><tr><th>Сеть</th><th>Чтений страниц сегодня</th><th>Запросов со страницами впереди</th><th>Неподтверждённые цены</th></tr></thead>
+<tbody id="sources"></tbody></table></div>
+<h2>Прочитанные страницы</h2>
+<div class="scroll"><table>
+<thead><tr><th>Филиал и канал</th><th>Прочитано</th><th>Время</th><th>Что осталось</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<h2>Что ещё в очереди</h2>
+<p>Здесь видны поставленные в очередь запросы. Для филиалов без прохода глубина остаётся неизвестной.</p>
+<p id="retry-status" role="status"></p>
+<div class="scroll"><table>
+<thead><tr><th>Филиал и канал</th><th>Запрос</th><th>Позиция</th><th>Статус</th></tr></thead>
+<tbody id="pending"></tbody></table></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const time=x=>new Date(x*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
+const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки'};
+const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
+const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh'};
+Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
+ catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
+ schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы'});
+const backgroundStates={running:'Читает следующие страницы',processed:'Завершил последнюю задачу',
+ busy:'Ждёт окончания другого поиска',backoff:'Ждёт окончания паузы',empty:'Очередь пуста',
+ fresh_access_probe:'Проверяет доступ к Ozon Fresh',fresh_access_checked:'Проверил доступ к Ozon Fresh',
+ branch_refresh_running:'Обновляет цену в филиале с устаревшими данными',
+ branch_refresh_checked:'Перепроверил филиал с устаревшими данными',
+ magnit_catalog_running:'Читает каталог «Магнита»',magnit_catalog_checked:'Сохранил проход «Магнита»',
+ retry_next_tick:'Повторит после ошибки',daily_check_running:'Ждёт ежедневной проверки',
+ daily_catchup_running:'Догоняет пропущенную ежедневную проверку',daily_catchup_finished:'Выполнил пропущенную ежедневную проверку'};
+const startupErrors={catalog_startup_timeout:'Локальный сервер не успел запуститься',startup_lock_timeout:'Другой процесс ещё запускает локальный сервер',
+ catalog_process_exited:'Локальный сервер завершился при запуске',unexpected_local_service:'Порт занят другим локальным сервисом'};
+const priceFailures={article_not_in_store_response:'Нет точной карточки в ответе',variant_mismatch:'Артикул есть, название или фасовка расходятся',
+ ambiguous_card:'Несколько совпавших карточек',store_context_unverified:'Филиал не подтвердился',
+ price_hidden:'Цена скрыта',numeric_price_missing:'Нет числовой цены',weighted_price_unverified:'Единица цены не подтверждена',
+ card_unverified:'Карточка не подтвердилась'};
+const store=x=>esc(x.store?.name||x.source)+'<small>'+esc(x.store?.address||x.selected_address)+'</small><small>'+esc(x.channel)+'</small>';
+const unresolved=x=>x.unresolved_products+'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>';
+function retryControl(x){
+ if(!x.can_retry_prices)return '';
+ const retry=x.price_retry, paused=retry?.retry_after>Date.now()/1000;
+ const reasons=Object.entries(retry?.reasons||{}).map(([reason,n])=>esc(priceFailures[reason]||'Карточка не подтвердилась')+' · '+esc(n));
+ const result=retry?'<small>Последняя попытка · '+time(retry.checked_at)+' · прочитано '+retry.checked+', подтверждено '+retry.confirmed+
+  (retry.stop_reason?' · '+esc(stops[retry.stop_reason]||'Проверка приостановлена'):'')+'</small>'+
+  (reasons.length?'<small>'+reasons.join(' · ')+'</small>':''):'';
+ if(paused)return result+'<small>Повтор доступен после '+time(retry.retry_after)+'</small>';
+ return result+'<button type="button" data-retry="'+esc(x.queue_id)+'">Перепроверить цены</button>';
+}
+async function retryPrices(button){
+ button.disabled=true;
+ $('retry-status').textContent='Проверяю артикулы в сохранённом филиале…';
+ try{
+  const start=await fetch('/api/catalog-queue/continue',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({queue_id:button.dataset.retry,retry_prices:true,budget_seconds:48,max_requests:50})});
+  if(!start.ok)throw Error();
+  let result=await start.json();
+  const deadline=Date.now()+65000;
+  while(result.status==='running'&&Date.now()<deadline){
+   await new Promise(resolve=>setTimeout(resolve,750));
+   const next=await fetch('/api/catalog-queue/jobs/'+encodeURIComponent(result.job_id),{cache:'no-store'});
+   if(!next.ok)throw Error();
+   result=await next.json();
+  }
+  if(result.status==='running'){
+   $('retry-status').textContent='Проверка продолжается в фоне. Результат появится в очереди.';
+  }else if(result.status==='backoff'){
+   $('retry-status').textContent='Повтор доступен после '+time(result.retry_after)+'.';
+  }else if(result.status==='price_retry_finished'||result.status==='price_retry_paused'){
+   $('retry-status').textContent='Проверено '+result.checked+', подтверждено '+result.confirmed+', без цены осталось '+result.remaining+
+    (result.stop_reason?'. '+(stops[result.stop_reason]||'Проверка приостановлена')+'.':'.');
+  }else{
+   $('retry-status').textContent='Повтор недоступен. Обновляю очередь.';
+  }
+  await load();
+ }catch{
+  $('retry-status').textContent='Не удалось получить результат проверки.';
+ }finally{button.disabled=false}
+}
+function position(next){
+ if(next==null)return 'Дошли до конца выдачи';
+ if(Array.isArray(next))return 'Страница '+(next[0]+1)+(next[1]?', с карточки '+(next[1]+1):'');
+ return 'С позиции '+(next+1);
+}
+async function load(){
+ try{
+  const response=await fetch('/api/catalog-progress',{cache:'no-store'});
+  if(!response.ok)throw Error(response.status);
+  const data=await response.json();
+  const counts=data.queue_counters;
+  $('status').textContent=counts?'Готовы к чтению · '+counts.ready+' запросов. Готовы к перепроверке цен · '+counts.ready_price_retries+
+   (counts.next_attempt_after?' · Ближайшее окончание паузы '+time(counts.next_attempt_after):'')+'. '+data.note:data.note;
+  const background=data.background_maintenance;
+  if(background?.last_tick_at){
+   const active=background.active_job, last=background.last_batch;
+   const detail=active?' · '+(names[active.source]||active.source)+(active.retry_prices?' · перепроверяет цены':''):
+    last?' · последняя задача: '+(names[last.source]||last.source)+(last.price_retry?
+      ', карточек '+last.price_retry.checked+', цен '+last.price_retry.confirmed:
+      ', страниц '+last.pages_read+', цен '+last.price_rows):'';
+   const paused=Object.entries(background.source_paused_until||{}).filter(([,until])=>until>Date.now()/1000)
+    .map(([source,until])=>(names[source]||source)+' до '+time(until));
+   $('background-status').textContent='Фоновая очередь · '+(backgroundStates[background.status]||background.status)+detail+
+    ' · последний запуск '+time(background.last_tick_at)+(paused.length?' · пауза: '+paused.join(', '):'')+
+    (startupErrors[background.startup_error_code]?' · '+startupErrors[background.startup_error_code]:'')+
+    (data.maintenance_overdue?' · фоновая очередь давно не отчитывалась':'')+
+    (last?.reason&&stops[last.reason]?' · '+stops[last.reason]:'');
+   const fresh=background.fresh_access_probe,branch=background.last_branch_refresh,
+    scan=background.last_magnit_scan?.branches?.[0];
+   $('last-checks').textContent=[
+    fresh?.finished_at?'Ozon Fresh · '+time(fresh.finished_at)+' · '+(stops[fresh.reason]||fresh.address_prices+' адресных цен'):'',
+    branch?'Филиал · '+(names[branch.source]||branch.source)+' №'+branch.store_id+' · '+
+     (stops[branch.reason]||branch.price_rows+' адресных цен'):'',
+    scan?.scan?'Магнит · '+scan.address+' · прочитано '+scan.scan.unique_rows_read+' за последнюю попытку':''
+   ].filter(Boolean).join(' • ');
+  }
+  $('sources').innerHTML=data.sources.map(x=>'<tr><td>'+esc(names[x.source]||x.source)+'</td><td>'+x.pages_read+'</td><td>'
+   +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
+   unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
+  $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
+   +'<small>'+esc(scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
+   +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
+   +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
+   +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
+   +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
+  $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.query)+'</td><td>'
+   +position(x.next_position)+'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
+   +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error):x.status==='pending'?'Ожидает продолжения':'Остались неподтверждённые карточки')
+   +'<small>Последняя попытка · '+time(x.last_attempt)+'</small>'
+   +'<small>'+(x.last_price_at?'Последняя подтверждённая цена · '+time(Date.parse(x.last_price_at)/1000):'Цена филиала пока не подтверждена')+'</small>'
+   +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')
+   +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>':'')
+   +(x.unresolved_products_from_prior_days?'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>':'')
+   +retryControl(x)+'</td></tr>').join('');
+  $('pending').querySelectorAll('[data-retry]').forEach(button=>button.onclick=()=>retryPrices(button));
+ }catch(e){$('status').textContent='Не удалось прочитать состояние каталогов.'}
+}
+load();
+</script></html>

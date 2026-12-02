@@ -1,0 +1,706 @@
+{
+  "audited_at": "2026-11-14T13:07:37.015956+00:00",
+  "address": "Москва, Щёлковское шоссе, 21А",
+  "latitude": 55.807946,
+  "longitude": 37.770277,
+  "radius_m": 1000,
+  "distance_kind": "straight_line",
+  "coverage_note": "Сверка OpenStreetMap, Яндекс Карт и официальных списков. Это найденные точки, не гарантированно полный перечень работающих магазинов. Записи без названия могут дублироваться. Адрес на карте не доказывает каталог цен или наличие.",
+  "stores": [
+    {
+      "id": "37PB",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, ул Амурская, д 1А к 3",
+      "latitude": 55.80830824,
+      "longitude": 37.76008857,
+      "distance_m": 638,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/13437528318"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/13437528317",
+      "source": "local_shops",
+      "name": "ПИVO И СИDР",
+      "address": "Амурская улица 1А к3",
+      "latitude": 55.8080624,
+      "longitude": 37.7602537,
+      "distance_m": 626,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/13437528317"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/10654542799",
+      "source": "vkusvill",
+      "name": "ВкусВилл",
+      "address": "Амурская улица 1А к3",
+      "latitude": 55.8081323,
+      "longitude": 37.7606642,
+      "distance_m": 601,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/10654542799"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "1256",
+      "source": "milti",
+      "name": "Милти",
+      "address": "Москва, Амурская улица, 1А к2",
+      "latitude": 55.807977,
+      "longitude": 37.758823,
+      "distance_m": 716,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://www.mealty.ru/shops/"
+      ],
+      "note": "Работает отдельный HTTP-каталог доставки на домашний адрес. Цены и ассортимент этой физической точки пока не подтверждены.",
+      "catalog_evidence": "unverified"
+    },
+    {
+      "id": "osm:node/10654542802",
+      "source": "local_shops",
+      "name": "Продукты без названия",
+      "address": null,
+      "latitude": 55.8079921,
+      "longitude": 37.7587652,
+      "distance_m": 719,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/10654542802"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью. Может дублировать именованную точку поблизости; не объединялось без подтверждения."
+    },
+    {
+      "id": "3743488",
+      "source": "krasnoe_beloe",
+      "name": "Красное & Белое",
+      "address": "ул. Амурская, 1А, к. 2",
+      "latitude": 55.807897,
+      "longitude": 37.758755,
+      "distance_m": 720,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://krasnoeibeloe.ru/api/cities/878/shops/"
+      ],
+      "note": "14 ноября: автономный API выбранного филиала проверен во всех четырёх магазинах. Часть цен магазин не раскрывает (нулевое поле). В сравнение входят только точные положительные цены, с номером этого магазина в ответе.",
+      "catalog_evidence": "headless_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/9755149113",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8087041,
+      "longitude": 37.7585693,
+      "distance_m": 736,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9755149113"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "33BA",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, ул Амурская, д 1А к 1",
+      "latitude": 55.80776552,
+      "longitude": 37.7582679,
+      "distance_m": 751,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/10654542804"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "904",
+      "source": "amwine",
+      "name": "Ароматный мир",
+      "address": "Амурская ул., д.1А, корп.1, г. Москва",
+      "latitude": 55.807719,
+      "longitude": 37.757862,
+      "distance_m": 776,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://amwine.ru/local/components/adinadin/shop.select/ajax_call.php?show_all=Y",
+        "https://www.openstreetmap.org/node/9749102117"
+      ],
+      "note": "Проверено живое чтение до шести карточек на точку. Полный ассортимент и физический остаток неизвестны.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/2141080707",
+      "source": "local_shops",
+      "name": "Шашлык Фуд",
+      "address": null,
+      "latitude": 55.8084842,
+      "longitude": 37.7637311,
+      "distance_m": 413,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/2141080707"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/13391491566",
+      "source": "buhanka",
+      "name": "Буханка",
+      "address": null,
+      "latitude": 55.8071341,
+      "longitude": 37.7560129,
+      "distance_m": 896,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/13391491566"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "3458325",
+      "source": "krasnoe_beloe",
+      "name": "Красное & Белое",
+      "address": "ш. Щелковское, 9",
+      "latitude": 55.805117,
+      "longitude": 37.759654,
+      "distance_m": 735,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://krasnoeibeloe.ru/api/cities/878/shops/",
+        "https://www.openstreetmap.org/node/9919745181"
+      ],
+      "note": "14 ноября: автономный API выбранного филиала проверен во всех четырёх магазинах. Часть цен магазин не раскрывает (нулевое поле). В сравнение входят только точные положительные цены, с номером этого магазина в ответе.",
+      "catalog_evidence": "headless_selected_store_live_verified"
+    },
+    {
+      "id": "3ALS",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, Щёлковское шоссе, д 9",
+      "latitude": 55.80508199,
+      "longitude": 37.75947845,
+      "distance_m": 746,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/8210542227"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "2789",
+      "source": "yarche",
+      "name": "Ярче!",
+      "address": "Город Москва, ул Амурская, д. 2А, к. 2, пом. 4Н",
+      "latitude": 55.80590755900334,
+      "longitude": 37.75618670740421,
+      "distance_m": 909,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://xn--80akiai2b0bl4e.xn--p1ai/get_shops/550",
+        "https://search.edadeal.io/api/v4/shops/771ac61b-7bd3-4711-b929-10eb8563b843"
+      ],
+      "note": "Прямой HTTP-каталог акций филиала подтверждён: молочный раздел и напитки прочитаны полностью стандартными страницами. Едадил остаётся резервным каналом. Полный ассортимент, КБЖУ и остатки неизвестны. Расстояние по официальным координатам 365 м; метка Едадила даёт 432 м.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "4201",
+      "source": "amwine",
+      "name": "Ароматный мир",
+      "address": "Амурская 1/2/1, г. Москва",
+      "latitude": 55.806856,
+      "longitude": 37.754856,
+      "distance_m": 971,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://amwine.ru/local/components/adinadin/shop.select/ajax_call.php?show_all=Y"
+      ],
+      "note": "Проверено живое чтение до шести карточек на точку. Полный ассортимент и физический остаток неизвестны.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/2881868012",
+      "source": "local_shops",
+      "name": "Виктория",
+      "address": null,
+      "latitude": 55.8068729,
+      "longitude": 37.7664246,
+      "distance_m": 269,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/2881868012"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/11905424252",
+      "source": "local_shops",
+      "name": "Высокий градус",
+      "address": null,
+      "latitude": 55.8058672,
+      "longitude": 37.7548129,
+      "distance_m": 994,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11905424252"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/11782559889",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8059678,
+      "longitude": 37.7545078,
+      "distance_m": 1010,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11782559889"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/9802590180",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8045055,
+      "longitude": 37.7618149,
+      "distance_m": 653,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9802590180"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/5580138610",
+      "source": "azbuka",
+      "name": "Азбука Вкуса",
+      "address": "Москва, Щёлковское шоссе, 8",
+      "latitude": 55.8043533,
+      "longitude": 37.7612677,
+      "distance_m": 690,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/5580138610",
+        "https://yandex.ru/maps/org/180574519418/",
+        "https://eda.yandex.ru/retail/azbuka_vkusa?placeSlug=azbukavkusa_shhyolkovskoe_shosse_8"
+      ],
+      "note": "Для филиала проверен каталог Яндекс Еды (137390). Это цены канала доставки, не подтверждённая цена полки; av.ru блокирует соединение.",
+      "catalog_evidence": "store_not_price_verified"
+    },
+    {
+      "id": "4420625",
+      "source": "krasnoe_beloe",
+      "name": "Красное & Белое",
+      "address": "ул. Амурская, 2А, к. 3",
+      "latitude": 55.805094,
+      "longitude": 37.755553,
+      "distance_m": 973,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://krasnoeibeloe.ru/api/cities/878/shops/"
+      ],
+      "note": "14 ноября: автономный API выбранного филиала проверен во всех четырёх магазинах. Часть цен магазин не раскрывает (нулевое поле). В сравнение входят только точные положительные цены, с номером этого магазина в ответе.",
+      "catalog_evidence": "headless_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/11905448572",
+      "source": "local_shops",
+      "name": "Время пива",
+      "address": null,
+      "latitude": 55.8058104,
+      "longitude": 37.7540088,
+      "distance_m": 1044,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11905448572"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/9755097899",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8041694,
+      "longitude": 37.762126,
+      "distance_m": 660,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9755097899"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "G945",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, Щёлковское шоссе, д 4",
+      "latitude": 55.80396151,
+      "longitude": 37.7598524,
+      "distance_m": 788,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/9779357306"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "5408a465-e339-11e8-811c-70106f431230",
+      "name": "Бристоль",
+      "address": "г Москва, ш Щёлковское, д 4",
+      "latitude": 55.803702,
+      "longitude": 37.759713,
+      "distance_m": 811,
+      "distance_kind": "straight_line",
+      "source": "bristol",
+      "location_evidence": "official_api_store_card",
+      "evidence_urls": [
+        "https://bristol.ru/shops",
+        "https://api.mobile.bristol.ru/api/v3/shops/by_square"
+      ],
+      "catalog_evidence": "headless_selected_store_live_verified",
+      "note": "14 ноября: официальный идентификатор филиала и адрес сверены, прямой API вернул цены. Автономный процесс без окон; цены «до» исключаются. КБЖУ и точный остаток неизвестны."
+    },
+    {
+      "id": "osm:node/11905432086",
+      "source": "buhanka",
+      "name": "Буханка",
+      "address": null,
+      "latitude": 55.8052858,
+      "longitude": 37.7538194,
+      "distance_m": 1070,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11905432086"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/9146810348",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8062199,
+      "longitude": 37.7691065,
+      "distance_m": 205,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9146810348"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "30GK",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, Щёлковское шоссе, д 12 к 3",
+      "latitude": 55.80611337,
+      "longitude": 37.7691297,
+      "distance_m": 216,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/9146810349"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/5136116455",
+      "source": "vkusvill",
+      "name": "ВкусВилл",
+      "address": null,
+      "latitude": 55.80645,
+      "longitude": 37.7697428,
+      "distance_m": 170,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/5136116455"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/9146810352",
+      "source": "local_shops",
+      "name": "Хмель & Солод",
+      "address": null,
+      "latitude": 55.8064613,
+      "longitude": 37.7698663,
+      "distance_m": 167,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9146810352"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/2698098293",
+      "source": "dixy",
+      "name": "Дикси",
+      "address": null,
+      "latitude": 55.8064708,
+      "longitude": 37.7700911,
+      "distance_m": 164,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/2698098293"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "5179",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, Сиреневый б-р, д 1 к 5",
+      "latitude": 55.80284269,
+      "longitude": 37.76400266,
+      "distance_m": 690,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/712934537"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/9146810338",
+      "source": "dixy",
+      "name": "Дикси",
+      "address": null,
+      "latitude": 55.807995,
+      "longitude": 37.7707528,
+      "distance_m": 30,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/9146810338"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/12872006719",
+      "source": "magnit",
+      "name": "Магнит",
+      "address": null,
+      "latitude": 55.8061899,
+      "longitude": 37.7500798,
+      "distance_m": 1277,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/12872006719"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/7315092012",
+      "source": "magnit",
+      "name": "Магнит",
+      "address": null,
+      "latitude": 55.8029123,
+      "longitude": 37.7660136,
+      "distance_m": 620,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/7315092012"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/13293687502",
+      "source": "winelab",
+      "name": "Винлаб",
+      "address": null,
+      "latitude": 55.8161125,
+      "longitude": 37.758487,
+      "distance_m": 1169,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/13293687502"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "3B98",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "г Москва, ул Тагильская, д 3 к 4",
+      "latitude": 55.81617345,
+      "longitude": 37.75896617,
+      "distance_m": 1156,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/13293687505"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "5308a1a5-4084-11ee-8206-70106f431230",
+      "name": "Бристоль",
+      "address": "г Москва, ул Тагильская, д 4В, помещ 25Н",
+      "latitude": 55.815232,
+      "longitude": 37.752976,
+      "distance_m": 1351,
+      "distance_kind": "straight_line",
+      "source": "bristol",
+      "location_evidence": "official_api_store_card",
+      "evidence_urls": [
+        "https://bristol.ru/shops",
+        "https://api.mobile.bristol.ru/api/v3/shops/by_square"
+      ],
+      "catalog_evidence": "headless_selected_store_live_verified",
+      "note": "14 ноября: официальный идентификатор филиала и адрес сверены, прямой API вернул цены. Автономный процесс без окон; цены «до» исключаются. КБЖУ и точный остаток неизвестны."
+    },
+    {
+      "id": "osm:node/13293666696",
+      "source": "buhanka",
+      "name": "Буханка",
+      "address": null,
+      "latitude": 55.8165008,
+      "longitude": 37.7577979,
+      "distance_m": 1230,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/13293666696"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "osm:node/13293687501",
+      "source": "magnit",
+      "name": "Магнит",
+      "address": null,
+      "latitude": 55.816615,
+      "longitude": 37.7576191,
+      "distance_m": 1247,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/13293687501"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "D184",
+      "source": "pyaterochka",
+      "name": "Пятёрочка",
+      "address": "Москва г, Никитинская ул, 22 стр.1",
+      "latitude": 55.80587704,
+      "longitude": 37.7743753,
+      "distance_m": 344,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://5ka.ru/shops/",
+        "https://www.openstreetmap.org/node/4415509689"
+      ],
+      "note": "Прямой розничный API X5 прочитан через изолированный фоновый процесс. Свежие результаты — при каждом поиске; наличие на полке не гарантируется.",
+      "catalog_evidence": "http_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/10928207028",
+      "source": "local_shops",
+      "name": "Йола-маркет",
+      "address": null,
+      "latitude": 55.8161067,
+      "longitude": 37.7523709,
+      "distance_m": 1441,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/10928207028"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    },
+    {
+      "id": "3449413",
+      "source": "krasnoe_beloe",
+      "name": "Красное & Белое",
+      "address": "ул. Тагильская, 4В",
+      "latitude": 55.816566,
+      "longitude": 37.754029,
+      "distance_m": 1396,
+      "location_evidence": "official_store_directory",
+      "evidence_urls": [
+        "https://krasnoeibeloe.ru/api/cities/878/shops/"
+      ],
+      "note": "14 ноября: автономный API выбранного филиала проверен во всех четырёх магазинах. Часть цен магазин не раскрывает (нулевое поле). В сравнение входят только точные положительные цены, с номером этого магазина в ответе.",
+      "catalog_evidence": "headless_selected_store_live_verified"
+    },
+    {
+      "id": "osm:node/11908548210",
+      "source": "local_shops",
+      "name": "Пекарня без названия",
+      "address": null,
+      "latitude": 55.8010333,
+      "longitude": 37.7692324,
+      "distance_m": 771,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11908548210"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью. Может дублировать именованную точку поблизости; не объединялось без подтверждения."
+    },
+    {
+      "id": "osm:node/11055757823",
+      "source": "local_shops",
+      "name": "Stop Express",
+      "address": null,
+      "latitude": 55.8119618,
+      "longitude": 37.774679,
+      "distance_m": 524,
+      "location_evidence": "map_candidate",
+      "evidence_urls": [
+        "https://www.openstreetmap.org/node/11055757823"
+      ],
+      "note": "Точка из OpenStreetMap. Текущая работа магазина и цены не подтверждены этой записью."
+    }
+  ],
+  "address_candidates": [
+    {
+      "source": "ermolino",
+      "name": "Ермолино",
+      "address": "Москва, Амурская улица, 1А к1",
+      "evidence_urls": [
+        "https://yandex.ru/maps/org/96227276452/"
+      ],
+      "note": "Адрес найден на карте; координаты конкретного входа и цены не проверены."
+    },
+    {
+      "source": "magnit",
+      "name": "Заряд от Магнита",
+      "address": "Москва, Амурская улица, 1 к1",
+      "evidence_urls": [
+        "https://yandex.ru/maps/org/129817539742/"
+      ],
+      "note": "Не объединять с другими Магнитами без подтверждения точки."
+    },
+    {
+      "source": "auchan",
+      "name": "Ашан",
+      "address": "Москва, Окружной проезд, вл2А с1",
+      "evidence_urls": [
+        "https://yandex.ru/maps/org/147539375665/"
+      ],
+      "note": "Кандидат с карты; расстояние до входа требует уточнения."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "home": {
+    "address": "Москва, Щёлковское шоссе, 21А",
+    "latitude": 55.807946,
+    "longitude": 37.770277,
+    "radius_m": 3000,
+    "source": "https://magnit.ru/shops"
+  },
+  "pokra": {
+    "address": "Москва, площадь Революции",
+    "latitude": 55.7556,
+    "longitude": 37.6182,
+    "radius_m": 2000,
+    "source": "https://www.openstreetmap.org/"
+  }
+}

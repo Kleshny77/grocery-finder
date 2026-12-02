@@ -1,0 +1,193 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Мои покупки</title><style>
+:root{color-scheme:only dark;--bg:#142019;--card:#203127;--ink:#e4f2e8;--muted:#b2c1b6}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui}main{max-width:1400px;margin:auto;padding:24px}a{color:#a3dfc1}nav,.tools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:18px 0}button,select{font:inherit;padding:9px 12px;border:1px solid var(--muted);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}button:disabled{opacity:.5}input[type=checkbox]{width:23px;height:23px;accent-color:#3a9c72}label{display:inline-flex;gap:8px;align-items:center}small{display:block;color:var(--muted);margin-top:4px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:12px;border-bottom:1px solid #78947f55}th{position:sticky;top:0;background:var(--bg)}td.product{min-width:250px}.thumb{width:180px;height:190px;object-fit:contain;background:white;border-radius:8px;display:block}.photo-button{display:block;padding:0;border:0;background:none}.photo-preview{width:min(70vw,460px);max-width:100%;height:auto}.nutrition{min-width:145px}.photo-missing{display:block;width:170px;color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}.card,.notice{background:var(--card);border:1px solid #78947f55;border-radius:12px;padding:16px}.card img{width:100%;height:210px;object-fit:contain;background:white;border-radius:8px}.card h3{font-size:18px}.price{font-size:22px;font-weight:700}.warning{color:#ffbe88}.buy{display:flex;justify-content:space-between;gap:8px;margin-top:12px}#status{min-height:24px}dialog{max-width:720px;max-height:85vh;overflow:auto;background:var(--bg);color:var(--ink);border:1px solid #78947f;border-radius:12px}dialog img{max-height:70vh;max-width:100%;object-fit:contain}[hidden]{display:none!important}@media(max-width:600px){main{padding:12px}h1{font-size:26px}}
+</style><main><nav><a href="/wishlist">Желаемое</a><a href="/wishlist/map">Карта покрытия</a><a href="/notifications">Изменения цен</a><a href="/catalog-progress">Глубина проверки каталогов</a></nav><h1 id="title">Мои покупки</h1><p id="summary"></p><p id="status" role="status">Загружаем сохранённый выбор…</p><button id="resolve" hidden>Применить мои отметки к новой версии</button><div class="tools"><label>Покупка <select id="purchaseMode"><option value="in_store">В зале</option><option value="store_or_pickup">В зале или самовывоз</option></select></label><button id="refresh">Обновить выбранные цены</button><label>Пешком до <input id="walkLimit" type="number" min="0.2" max="10" step="0.1" value="3" style="width:4em"> км</label><label>Старт <select id="walkStart"><option value="">Как в списке</option><option value="home">Дом</option><option value="pokra">Покра</option></select></label><label>Финиш <select id="walkEnd"><option value="">В точке старта</option><option value="home">Дом</option><option value="pokra">Покра</option></select></label><button id="walk">Пересчитать прогулку</button><button id="undo">Отменить последнее изменение</button><a id="export">Скачать для телефона</a><a id="pdf">PDF маршрута</a><button id="print">Печать</button></div><p id="exportNote" hidden class="notice">Это копия списка для телефона. Цены и маршрут сохранены на момент скачивания. Чтобы перенести отметки на Mac, скачай файл отметок и импортируй его в открытом списке.</p><div class="tools"><select id="view"><option value="table">Таблица</option><option value="photos">Фотографии</option><option value="route">По остановкам</option></select><select id="sort"><option value="discount">По проценту скидки</option><option value="saving">По экономии в рублях</option><option value="protein">По цене за грамм белка</option><option value="volume">По цене за мл</option><option value="price">По цене упаковки</option></select><label><input id="selectedOnly" type="checkbox">Только выбранное</label><label><input id="saleOnly" type="checkbox" checked>Только акции</label><button id="downloadChoices">Скачать отметки</button><label>Импорт отметок <input id="importChoices" type="file" accept="application/json" style="max-width:190px"></label></div><div id="content"></div><section id="routes"></section><section id="tripReview" class="notice" hidden>
+<h2>После прогулки</h2><div id="visitReview"></div>
+<label id="receiptControl">Импорт чека в JSON <input id="importReceipt" type="file" accept=".json,application/json"></label>
+<div id="receiptReview"></div></section><p><small>Скидка считается от зачёркнутой цены сети. Рыночная выгода показывается только при точном совпадении товара. Наличие на полке к приходу не гарантируется.</small></p><dialog id="detail"><button onclick="this.parentNode.close()">Закрыть</button><div id="detailBody"></div></dialog></main><script>
+const $=s=>document.querySelector(s),esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),money=x=>x==null?'—':Number(x).toLocaleString('ru-RU',{maximumFractionDigits:2})+' ₽',stamp=x=>x?new Date(x).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'не проверялось';
+const portable=!!window.EXPORTED_DATA, lid=portable?window.EXPORTED_DATA.id:decodeURIComponent(location.pathname.split('/').pop()), key=portable?'shopping-offline-v2:'+lid+':'+window.EXPORTED_DATA.exported_at:'shopping-pending-v2:'+lid;
+let data=null,pending={},saving=false,conflict=false,media={},storageOK=true;
+try{pending=JSON.parse(localStorage.getItem(key)||'{}')||{}}catch{storageOK=false}
+async function api(url,opts={}){const r=await fetch(url,{cache:'no-store',...opts});if(!r.ok){const d=await r.json().catch(()=>({}));const e=Error(Array.isArray(d.detail)?d.detail.map(x=>x.loc.slice(1).join('.')+' — '+x.msg).join('. '):d.detail||'Нет связи с сервером');e.status=r.status;throw e}return r.json()}
+function savePending(){try{localStorage.setItem(key,JSON.stringify(pending));storageOK=true}catch{storageOK=false}}
+const localStatus=()=>storageOK?'Отметки сохранены на этом устройстве. Скачай файл, чтобы перенести их на Mac.':'Отметки пока только в этой вкладке. Скачай файл перед закрытием.';
+function note(text){$('#status').textContent=text}
+function visibleRows(){return data.items.map(x=>({...x,...pending[x.id]?.fields})).filter(x=>(!$('#selectedOnly').checked||x.selected!==false)&&(!$('#saleOnly').checked||x.discount_percent>0)).sort((a,b)=>{const sort=$('#sort').value;if(sort==='discount')return (b.discount_percent||0)-(a.discount_percent||0);if(sort==='saving')return (b.saving_rub||0)-(a.saving_rub||0);if(sort==='protein'||sort==='volume'){const key=sort==='protein'?'price_per_g_protein_rub':'price_per_ml_rub';return (nutrition(a)[key]??Infinity)-(nutrition(b)[key]??Infinity)||0;}return (a.purchase_quote?.best_unit_rub??a.offer.price_rub)-(b.purchase_quote?.best_unit_rub??b.offer.price_rub)})}
+function picture(x){return media[x.id]?.images?.[0]||x.media?.images?.[0]||''}
+function photoBlock(x){
+  const url=picture(x);
+  if(!url)return '<span class="photo-missing">Фото точной упаковки недоступно</span>'+(portable?'':'<button data-photo="'+esc(x.id)+'">Проверить фото</button>');
+  const photo='<img class="thumb" loading="lazy" src="'+esc(url)+'" alt="'+esc(x.offer.name)+'">';
+  return url.startsWith('data:')?'<button class="photo-button" data-preview="'+esc(x.id)+'" aria-label="Увеличить фото">'+photo+'</button>':
+    '<a href="'+esc(url)+'" target="_blank" rel="noopener" aria-label="Открыть фото упаковки">'+photo+'</a>';
+}
+function nutrition(x){return media[x.id]?.nutritionSummary||x.nutrition_summary||{}}
+function nutritionCell(x){
+  const n=nutrition(x),v=n.label||{},basis=({ '100g':'100 г','100ml':'100 мл' })[v.basis];
+  if(!basis||[v.kcal,v.protein,v.fat,v.carbs].every(a=>a==null))return '<small>КБЖУ не получено</small>';
+  return '<b>На '+basis+'</b><small>'+esc(v.kcal??'—')+' ккал</small><small>Б '+esc(v.protein??'—')+' · Ж '+esc(v.fat??'—')+' · У '+esc(v.carbs??'—')+' г</small>';
+}
+function rateCell(x){
+  const n=nutrition(x);
+  return (n.price_per_g_protein_rub==null?'':'<small>'+money(n.price_per_g_protein_rub)+' / г белка</small>')
+    +(n.price_per_ml_rub==null?'':'<small>'+Number(n.price_per_ml_rub).toLocaleString('ru-RU',{maximumFractionDigits:4})+' ₽ / мл</small>');
+}
+function freshness(x){const o=x.offer,age=(Date.now()-Date.parse(o.observed_at))/1000;return (x.observation.state==='unread'?x.observation.label+'; последняя цена':age>300?'Старое наблюдение':x.observation.label)+' · '+stamp(o.observed_at)}
+function visitControls(x){if(portable)return '';return '<small><select data-visit="'+esc(x.id)+'"><option value="">Отметить после визита…</option><option value="not_found">Не нашёл на полке</option><option value="shelf_price_question">На ценнике другая цена; не сканировал</option><option value="found">Теперь нашёл на полке</option><option value="checkout_match">Цена на кассе совпала</option><option value="checkout_mismatch">На кассе другая цена</option><option value="withdrawn">Предыдущее замечание ошибочно</option></select></small>'}
+function importance(x){return '<small><label>Приоритет <select data-priority="'+esc(x.id)+'">'+[[1,'Если по пути'],[2,'Хочу'],[3,'Очень хочу']].map(([n,t])=>'<option value="'+n+'" '+((x.priority||2)===n?'selected':'')+'>'+t+'</option>').join('')+'</select></label></small>'}
+function controls(x){return '<div class="buy"><label><input data-id="'+esc(x.id)+'" data-field="selected" type="checkbox" '+(x.selected!==false?'checked':'')+'>В прогулку</label><label><input data-id="'+esc(x.id)+'" data-field="purchased" type="checkbox" '+(x.purchased?'checked':'')+'>Куплено</label><label>Шт. <input data-id="'+esc(x.id)+'" data-field="quantity" type="number" min="1" max="100" value="'+esc(x.quantity)+'" style="width:4em"></label></div>'+importance(x)+visitControls(x)+(!portable?'<button data-fallback="'+esc(x.id)+'">Другие варианты</button>':'')}
+function price(x){const q=x.purchase_quote,c=q?.conditional,unit=q?.best_unit_rub??x.offer.price_rub;let s='<b class="price">'+money(unit)+'</b>'+(c?'<small>'+(c.set_only?'Набор из ':'От ')+c.minimum+' шт. · '+money(c.minimum_total_rub)+' за набор'+(c.requires_loyalty?' · по карте':'')+(q.single_unit_rub!=null?' · одна упаковка '+money(q.single_unit_rub):'')+'</small>':'')+(q&&x.quantity>1?'<small>'+x.quantity+' шт. · '+(q.total_rub==null?'сумма не подтверждена':money(q.total_rub)+' всего')+'</small>':'')+'<small>'+esc(x.offer.unit_price?money(x.offer.unit_price)+' / '+x.offer.unit_price_unit:'Цена за единицу не определена')+'</small><small>'+esc(freshness(x))+' · '+esc(({in_store:'каталог магазина',online_pickup:'самовывоз',published:'опубликованная акция',delivery:'доставка',unknown:'способ покупки неизвестен'})[x.purchase_channel]||'')+'</small>';s+='<small>'+esc(x.shelf_assessment?.label||'Наличие на полке не проверено')+'</small>';if(x.route_access?.status==='restricted')s+='<small class="warning">'+esc(x.route_access.note)+'</small>';if(x.field_feedback?.blocks_recommendation)s+='<small class="warning">'+esc(x.field_feedback.label)+' · '+esc(stamp(x.field_feedback.last_report.reported_at))+'</small><small>Не включаем в маршрут, пока замечание не разрешено.</small>';if(x.catalog_progress?.length)s+='<small>'+esc(x.catalog_progress.map(r=>r.label).join('; '))+'</small>';if(x.receipt_checks?.length){const r=x.receipt_checks.toSorted((a,b)=>b.purchased_at.localeCompare(a.purchased_at))[0];s+='<small>По чеку '+esc(stamp(r.purchased_at))+': '+money(r.unit_paid_rub)+' за упаковку; '+esc(r.quantity)+' шт. Это прошлая покупка.</small>'}if(x.offer.requires_loyalty)s+='<small>По карте сети</small>';if(x.offer.applied_min_quantity)s+='<small>От '+x.offer.applied_min_quantity+' шт.</small>';if(x.anomalous_price)s+='<small class="warning">Необычно низкая цена: перепроверь перед походом</small>';return s}
+function compare(x){const c=x.comparison,m=x.market||{},h=x.history||{};let s='При выборе: '+money(c.original.price_rub)+'<small>'+esc(c.original.store?.name||c.original.source)+' · '+esc(c.original.store?.address||'')+'</small>';if(c.relation==='other_store'){s+='<small class="warning">Здесь другой филиал; исходная акция не считается закончившейся</small>';s+='<small>Последняя проверка исходного: '+money(x.original_latest?.price_rub)+' · '+esc(stamp(x.original_latest?.observed_at))+'</small>'}else if(c.price_change_rub!=null)s+='<small>Изменение в том же филиале: '+money(c.price_change_rub)+'</small>';s+='<small>'+esc(m.other_chain_min_rub!=null?'Точный аналог в другой найденной сети: '+money(m.other_chain_min_rub):'Рыночная выгода: нет свежего точного сравнения')+'</small>';s+='<small>'+esc(h.median_daily_price_rub!=null?'Медиана собственных наблюдений: '+money(h.median_daily_price_rub):'История: недостаточно дней для вывода о выгоде')+'</small>';return s}
+function packageText(x){const p=x.package_info||{};return '<small><b>'+esc(p.amount?p.amount+' '+({g:'г',ml:'мл',piece:'шт.'}[p.unit]||p.unit):'Фасовка: см. название')+'</b></small><small>'+esc(p.department||'Отдел неизвестен')+' · ориентир по названию</small><small>Штрихкод: '+esc(p.barcode||'не получен')+'</small>'}
+function name(x){if(portable)return esc(x.offer.name);return '<a href="'+esc(x.product_url||'#')+'" target="_blank" rel="noopener">'+esc(x.offer.name)+'</a>'}
+function card(x){
+  return '<article class="card">'+photoBlock(x)+'<h3>'+name(x)+'</h3>'+packageText(x)+price(x)+rateCell(x)
+    +'<p>'+nutritionCell(x)+'</p><p>'+esc(x.offer.store?.name||x.offer.source)+'<small>'+esc(x.offer.store?.address)+'</small></p>'
+    +controls(x)+(portable?'':'<button data-detail="'+esc(x.id)+'">Состав и отзывы</button>')+'</article>';
+}
+function render(){
+  if(!data)return;
+  renderTripReview();
+  $('#title').textContent=data.name;
+  const all=data.items.map(x=>({...x,...pending[x.id]?.fields}));
+  $('#summary').textContent='В списке '+all.length+' · в прогулку '+all.filter(x=>x.selected!==false&&!x.purchased).length+' · куплено '+all.filter(x=>x.purchased).length;
+  const rows=visibleRows();
+  const view=$('#view').value;
+  $('#content').innerHTML=view==='table'?'<div class="scroll"><table><thead><tr><th>Отметки</th><th>Фото</th><th>Товар</th><th>КБЖУ</th><th>Магазин</th><th>Цена</th><th>Скидка сети</th><th>Сравнение</th></tr></thead><tbody>'
+    +rows.map(x=>'<tr><td>'+controls(x)+'</td><td>'+photoBlock(x)+'</td><td class="product">'+name(x)+packageText(x)
+      +(portable?'':'<small><button data-detail="'+esc(x.id)+'">Состав и отзывы</button></small>')
+      +'</td><td class="nutrition">'+nutritionCell(x)+'</td><td>'+esc(x.offer.store?.name||x.offer.source)+'<small>'+esc(x.offer.store?.address||x.offer.catalog_verified_address)+'</small></td>'
+      +'<td>'+price(x)+rateCell(x)+'</td><td>'+(x.discount_percent!=null?x.discount_percent+'%<small>'+money(x.purchase_quote?.reference_rub??x.offer.regular_price_rub)+' → '+money(x.purchase_quote?.best_unit_rub??x.offer.price_rub)+'</small>':'Не указана')
+      +'</td><td>'+compare(x)+'</td></tr>').join('')+'</tbody></table></div>':view==='photos'?'<div class="cards">'+rows.map(card).join('')+'</div>':'';
+  renderRoutes();bind();imageErrors();
+}
+function routeTime(seconds){return Number.isFinite(seconds)?(seconds>0&&seconds<60?'< 1 мин':Math.round(seconds/60)+' мин'):''}
+function arrivalTime(value){return value?new Date(value).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Moscow'})+' МСК':''}
+function routeDiagram(g){
+  if(!g)return '<small>Схема пути сейчас недоступна.</small>';
+  const last=g.stops.length-1,loop=JSON.stringify(g.stops[0])===JSON.stringify(g.stops[last]);
+  const markers=g.stops.map(([x,y],i)=>{
+    if(loop&&i===last)return '';
+    const label=i===0?(loop?'С/Ф':'С'):i===last?'Ф':i;
+    return '<circle cx="'+x+'" cy="'+y+'" r="10" fill="'+(i===0||i===last?'#a9d8fa':'#a8edba')+'"/>'+
+      '<text x="'+x+'" y="'+(y+3)+'" text-anchor="middle" fill="#121d18" font-size="8" font-weight="700">'+label+'</text>';
+  }).join('');
+  return '<svg viewBox="0 0 '+g.size.join(' ')+'" style="max-width:560px;width:100%;background:#20332a;border-radius:8px" role="img" aria-label="Схема пешеходного маршрута">'+
+    '<polyline points="'+g.path.map(p=>p.join(',')).join(' ')+'" fill="none" stroke="#a8edba" stroke-width="2.3" stroke-linecap="round"/>'+markers+'</svg>';
+}
+function renderRoutePlan(p){
+  const stops=p.stops.map((s,i)=>{
+    const info=[];
+    if(s.arrival_at)info.push('Приход около '+arrivalTime(s.arrival_at));
+    if(Number.isFinite(s.extra_distance_m))info.push('Крюк +'+s.extra_distance_m+' м'+(Number.isFinite(s.extra_walking_seconds)?' · '+routeTime(s.extra_walking_seconds):''));
+    if(s.reason_item)info.push('Зайти за '+s.reason_item);
+    const value=s.known_market_saving_rub;
+    const saving=value==null?'Рыночное сравнение пока отсутствует':
+      (value>=0?'Экономия по сопоставимым ценам ':'Дороже сопоставимых цен на ')+money(Math.abs(value));
+    const hours=s.hours_source?.startsWith('https://')?' · <a target="_blank" rel="noopener" href="'+esc(s.hours_source)+'">Источник часов</a>':'';
+    return '<h3>'+(i+1)+'. '+esc(s.store.name)+' · '+esc(s.store.address)+'</h3><small>'+esc(info.join(' · '))+'</small><small>'+esc(s.opening_note)+hours+'</small>'+
+      '<small>'+esc(s.access?.note||'Вход не проверен')+' · '+esc(saving)+'</small><div class="cards">'+
+      s.items.map(saved=>{const x=data.items.find(x=>x.id===saved.id)||saved;return card({...x,...pending[x.id]?.fields})}).join('')+'</div>';
+  }).join('');
+  const alternatives=(p.alternatives||[]).filter(entry=>entry.options.length).map(entry=>'<div><strong>Если нет «'+esc(entry.name)+'»</strong>'+
+    entry.options.map(row=>'<p>'+esc(row.offer.name)+' · '+money(row.purchase_quote.unit_rub)+' за шт.'+
+      (row.purchase_quote.requires_loyalty?' · по карте':'')+(row.offer.ingredients?'<small>Состав · '+esc(row.offer.ingredients)+'</small>':'')+'</p>').join('')+'</div>').join('');
+  return '<section class="notice"><h2>'+esc(p.label)+'</h2><p>'+Math.round(p.distance_m/100)/10+' км пешком · '+money(p.total_rub)+' · '+p.item_count+' покупок'+
+    (p.trip_seconds!=null?' · около '+routeTime(p.trip_seconds)+' с заходами':'')+(p.status==='over_budget'?' · превышает заданный предел':'')+'</p>'+
+    (p.status==='ok'?'<p><a target="_blank" rel="noopener" href="'+esc(p.map_url)+'">Открыть пешеходный маршрут</a></p>'+routeDiagram(p.geometry):'')+
+    stops+(alternatives?'<h3>Запасные варианты в том же магазине</h3>'+alternatives:'')+'</section>';
+}
+function renderRoutes(){
+  const target=$('#routes'),r=data.route;
+  target.hidden=$('#view').value!=='route';
+  if(data.route_blocked_by_feedback){target.innerHTML='<p class="warning">После визита появились замечания к товарам или филиалам. Пересчитай прогулку.</p>';return}
+  const expired=r?.plans.some(p=>p.stops.some(s=>s.items.some(saved=>{
+    const row=data.items.find(x=>x.id===saved.id),at=Date.parse(row?.offer?.observed_at);
+    return !Number.isFinite(at)||Date.now()-at>300000;
+  })));
+  if(data.route_stale||!portable&&(Object.keys(pending).length||expired)){target.innerHTML='<p class="warning">Маршрут устарел. Обнови цены и пересчитай прогулку.</p>';return}
+  if(!r){target.innerHTML='<p>Нажми «Пересчитать прогулку».</p>';return}
+  const optional=(r.optional_stops||[]).map(x=>'<li><b>'+esc(x.store.name)+' · '+esc(x.store.address)+'</b><small>'+
+    esc(x.reason==='restricted_access'?x.access.note:(data.route_reasons||{})[x.reason])+'</small><small>'+
+    x.items.map(i=>esc(i.name)).join(', ')+'</small></li>').join('');
+  const optionalIds=new Set((r.optional_stops||[]).flatMap(x=>x.items.map(i=>i.id)));
+  const skipped=(r.skipped||[]).filter(x=>!optionalIds.has(x.id));
+  target.innerHTML=(portable?'<p class="warning">Маршрут сохранён '+esc(stamp(data.exported_at))+'.</p>':'')+(r.plans||[]).map(renderRoutePlan).join('')+(optional?'<h3>Необязательные заходы</h3><ul>'+optional+'</ul>':'')+
+    (skipped.length?'<p>Не включены: '+skipped.map(x=>esc(x.name)+' · '+esc((data.route_reasons||{})[x.reason]||x.reason)).join('; ')+'</p>':'')+'<p>'+esc(r.note||r.message||r.status)+'</p>';
+}
+const listApi=()=>'/api/lists/'+encodeURIComponent(lid);
+const postJson=(path,value)=>api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
+const visitLabels={visited:'Был в магазине',not_visited:'Не заходил',unreported:'Визит не отмечен',not_found:'Не нашёл',found:'Нашёл',shelf_price_question:'Другой ценник',checkout_match:'Цена совпала на кассе',checkout_mismatch:'Другая цена на кассе'};
+const receiptLabels={matched:'Цена совпала',price_difference:'Другая цена',terms_not_met:'Условия акции не выполнены',terms_unconfirmed:'Условия акции не подтверждены',ambiguous:'Выбери совпадение',needs_confirmation:'Подтверди товар по названию',related_line_pending:'Дождись сопоставления второй строки этого товара',not_matched:'Нет совпадения',incompatible_units:'Разные единицы'};
+function renderTripReview(){
+  const review=data.visit_review,docs=data.receipts||[];
+  $('#tripReview').hidden=portable&&!review&&!docs.length;
+  $('#receiptControl').hidden=portable;
+  $('#visitReview').innerHTML=review?'<p>Найдено позиций: '+review.counts.found+' · цена совпала: '+review.counts.checkout_matches+' · другая цена на кассе: '+review.counts.checkout_differences+' · не нашлось: '+review.counts.not_found+' · другой ценник: '+review.counts.shelf_disagreements+'</p>'
+    +review.stops.map((stop,i)=>'<details><summary>'+esc(stop.store.name)+' · '+esc(stop.store.address)+' · '+visitLabels[stop.outcome]+'</summary>'
+      +(!portable?'<button data-visit-stop="'+i+'" data-kind="visited">Был</button> <button data-visit-stop="'+i+'" data-kind="not_visited">Не заходил</button>':'')
+      +'<ul>'+stop.items.filter(x=>x.kind!=='unreported').map(x=>'<li>'+esc(x.name)+' · '+visitLabels[x.kind]+(x.paid_price_rub==null?'':' · '+money(x.paid_price_rub))+'</li>').join('')+'</ul></details>').join('')
+    +(review.optional_stops.length?'<h3>Необязательные заходы</h3><ul>'+review.optional_stops.map(x=>'<li>'+esc(x.store.name)+' · '+esc(x.store.address)+'<small>'+esc(x.access?.note||data.route_reasons?.[x.reason]||'')+'</small></li>').join('')+'</ul>':''):'';
+  $('#receiptReview').innerHTML=docs.map((d,i)=>'<details open><summary>'+esc(d.address)+' · '+esc(stamp(d.purchased_at))+'</summary><ul>'+d.lines.map((line,j)=>'<li>'+esc(line.name)+' · '+esc(line.quantity)+' шт. · '+money(line.total_paid_rub)+'<small>'+esc(receiptLabels[line.status]||line.status)+(line.recommended_total_rub==null?'':' · по рекомендации за '+esc(line.checked_quantity||line.quantity)+' шт. '+money(line.recommended_total_rub))+'</small>'
+    +(!portable?(line.candidates||[]).map((c,k)=>'<button data-receipt-choice="'+i+' '+j+' '+k+'">'+esc(c.offer.name)+' · '+money(c.offer.price_rub)+' · '+esc(c.offer.sales_channel)+'</button>').join(''):'')+'</li>').join('')+'</ul></details>').join('');
+  document.querySelectorAll('[data-visit-stop]').forEach(button=>button.onclick=async()=>{
+    const stop=review.stops[Number(button.dataset.visitStop)];
+    try{
+      data=await postJson(listApi()+'/visits',{source:stop.source,store_id:String(stop.store.id),route_calculated_at:review.calculated_at,kind:button.dataset.kind});
+      render();note('Визит отмечен.');
+    }catch(error){note(error.message)}
+  });
+  document.querySelectorAll('[data-receipt-choice]').forEach(button=>button.onclick=async()=>{
+    const [i,j,k]=button.dataset.receiptChoice.split(' ').map(Number);
+    try{
+      await postJson(listApi()+'/receipts/'+docs[i].receipt_id+'/lines/'+j,{candidate:k});
+      await load();note('Товар в чеке сопоставлен.');
+    }catch(error){note(error.message)}
+  });
+}
+$('#importReceipt').onchange=async e=>{
+  const file=e.target.files[0];
+  if(!file)return;
+  try{
+    if(file.size>500000)throw Error('Файл чека слишком большой');
+    const receipt=JSON.parse(await file.text());
+    await postJson(listApi()+'/receipts',receipt);
+    await load();note('Чек сохранён. Спорные товарные строки ждут подтверждения.');
+  }catch(error){note(error.message)}
+  finally{e.target.value=''}
+};
+async function reportVisit(id,kind){const x=data.items.find(x=>x.id===id);const body={kind,event_id:crypto.randomUUID(),expected_version:x.field_feedback?.version||0};if(kind==='checkout_mismatch'){const v=prompt('Фактическая цена одной упаковки по чеку, ₽');if(v===null)return;body.paid_price_rub=Number(v.replace(',','.'));if(!(body.paid_price_rub>0)){note('Нужна положительная числовая цена');return}}try{const r=await api('/api/lists/'+encodeURIComponent(lid)+'/items/'+id+'/field-report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});data=r.list;render();note('Проверка на месте сохранена. Галочки желаемого не изменены.')}catch(e){note(e.message)}}
+async function findFallback(id){try{note('Проверяем варианты в этом магазине и тот же товар в других филиалах…');let r=await api('/api/lists/'+encodeURIComponent(lid)+'/items/'+id+'/fallback',{method:'POST'});while(r.status==='running')r=await api('/api/fallback-jobs/'+r.job_id);$('#detailBody').innerHTML='<h2>Что можно взять вместо этого</h2>'+((r.variants||[]).length?'<h3>Другие варианты в этом магазине</h3>'+r.variants.map(x=>'<p><b>'+esc(x.offer.name)+'</b><br>'+money(x.offer.price_rub)+(x.offer.requires_loyalty?' · по карте':'')+'<small>'+esc(stamp(x.offer.observed_at))+' · цена каталога, полка не проверена</small></p>').join(''):'')+'<h3>Тот же товар в других магазинах</h3><p>'+esc(r.note||r.status)+'</p>'+(r.options||[]).map(x=>'<p><b>'+esc(x.offer.store.name)+' · '+esc(x.offer.store.address)+'</b><br>'+money(x.offer.price_rub)+' · '+(x.extra_walking_m==null?'Дополнительный путь неизвестен':x.extra_walking_m+' м дополнительно пешком'+(x.extra_walking_seconds!=null?' · '+routeTime(x.extra_walking_seconds):''))+'<small>'+esc(stamp(x.offer.observed_at))+' · наличие на полке не проверено</small></p>').join('')+(!(r.options||[]).length?'<p>Для этого артикула цены в других филиалах сейчас не подтверждены.</p>':'')+(r.checks||[]).map(c=>'<small>'+esc(c.store?.name)+' · '+esc(c.store?.address)+': '+esc(({refreshed:'свежая цена',unavailable:'каталог сообщил об отсутствии',unconfirmed:'ответ не подтвердил товар',error:'ошибка чтения',budget_exhausted:'не хватило времени',identity_changed:'другой вариант товара',context_changed:'магазин не подтверждён'})[c.status]||c.status)+'</small>').join('');$('#detail').showModal();note('Исходный выбор сохранён.')}catch(e){note(e.message)}}
+function bind(){document.querySelectorAll('[data-preview]').forEach(button=>button.onclick=()=>{
+  const x=data.items.find(row=>row.id===button.dataset.preview);
+  $('#detailBody').innerHTML='<h2>'+esc(x.offer.name)+'</h2><img class="photo-preview" src="'+esc(picture(x))+'" alt="'+esc(x.offer.name)+'">';
+  imageErrors($('#detailBody'));$('#detail').showModal();
+});document.querySelectorAll('[data-fallback]').forEach(b=>b.onclick=()=>findFallback(b.dataset.fallback));document.querySelectorAll('[data-priority]').forEach(c=>c.onchange=()=>{const x=data.items.find(x=>x.id===c.dataset.priority),p=pending[x.id]||{version:x.version||0,fields:{}};p.fields.priority=Number(c.value);pending[x.id]=p;savePending();render();flush()});document.querySelectorAll('[data-visit]').forEach(s=>s.onchange=()=>{if(s.value)reportVisit(s.dataset.visit,s.value)});document.querySelectorAll('input[data-field]').forEach(c=>c.onchange=()=>{if(c.dataset.field==='quantity'&&(!c.validity.valid||!c.value)){render();return}const x=data.items.find(x=>x.id===c.dataset.id);const prior=pending[x.id]||{version:x.version||0,fields:{}};prior.fields[c.dataset.field]=c.dataset.field==='quantity'?Number(c.value):c.checked;pending[x.id]=prior;savePending();render();flush()});document.querySelectorAll('[data-photo],[data-detail]').forEach(b=>b.onclick=()=>detail(b.dataset.photo||b.dataset.detail,!!b.dataset.detail))}
+async function flush(){if(saving||conflict)return;if(portable){note(localStatus());return}saving=true;try{while(Object.keys(pending).length){const id=Object.keys(pending)[0],p=JSON.parse(JSON.stringify(pending[id])),body={versions:{[id]:p.version}};for(const [field,v] of Object.entries(p.fields))body[field==='priority'?'priorities':field==='quantity'?'quantities':field]={[id]:v};const res=await api('/api/shopping-lists/'+encodeURIComponent(lid),{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const updated=res.items.find(x=>x.id===id);if(JSON.stringify(pending[id])===JSON.stringify(p))delete pending[id];else if(updated)pending[id].version=updated.version;data.version=res.version;for(const x of res.items){const row=data.items.find(y=>y.id===x.id);if(row)Object.assign(row,x)}data.route_stale=true;savePending()}note('Все отметки сохранены на Mac.');render()}catch(e){if(e.status===409){conflict=true;$('#resolve').hidden=false;note('В другой вкладке выбор изменился. Твои новые отметки сохранены здесь; подтверди их применение к новой версии.')}else note(storageOK?'Нет связи. Отметки сохранены на устройстве.':'Нет связи. Отметки пока только в этой вкладке. Скачай файл перед закрытием.')}finally{saving=false}}
+async function load(){data=portable?window.EXPORTED_DATA:await api('/api/lists/'+encodeURIComponent(lid));render();if(Object.keys(pending).length)flush();else note(portable?'Переносимая копия; время цен указано у товаров.':'Отметки загружены с Mac.')}
+$('#resolve').onclick=async()=>{const latest=await api('/api/lists/'+encodeURIComponent(lid));for(const [id,p] of Object.entries(pending)){const x=latest.items.find(x=>x.id===id);if(x)p.version=x.version||0;else{note('Одна позиция удалена на Mac. Скачай отметки, чтобы сохранить её выбор.');return}}data=latest;conflict=false;$('#resolve').hidden=true;savePending();await flush()};
+function labelNutrition(n){const v=n.label||{},basis=v.basis==='100g'?'На 100 г':v.basis==='100ml'?'На 100 мл':'База КБЖУ не подтверждена';return '<h3>'+basis+'</h3><p>'+[['ккал',v.kcal],['Белки, г',v.protein],['Жиры, г',v.fat],['Углеводы, г',v.carbs],['Клетчатка, г',v.fiber]].map(([label,value])=>esc(label)+': '+esc(value??'нет данных')).join(' · ')+'</p><p>Калории упаковки: '+esc(n.package_kcal??'неизвестно')+'; цена 10 г белка: '+money(n.price_per_10g_protein_rub)+'</p><small>'+esc(n.note)+'</small>'}
+function imageErrors(root=document){root.querySelectorAll('img').forEach(img=>img.onerror=()=>{const label=document.createElement('span');label.textContent='Фото сейчас не загрузилось';img.replaceWith(label)})}
+async function detail(id,show){const x=data.items.find(x=>x.id===id);if(portable){if(show){$('#detailBody').innerHTML=card(x);imageErrors($('#detailBody'));$('#detail').showModal()}return}note('Читаем карточку одного товара…');try{const d=await api('/api/lists/'+encodeURIComponent(lid)+'/items/'+id+'/detail');media[id]={...d.content,nutritionSummary:d.nutrition};render();if(show){const images=d.content.images||[];$('#detailBody').innerHTML='<h2>'+esc(x.offer.name)+'</h2>'+(images.length?images.map(u=>'<a href="'+esc(u)+'" target="_blank"><img src="'+esc(u)+'"></a>').join(''):'<p>Фото точного товара сейчас не получено.</p>')+(d.content.sections||[]).map(s=>'<h3>'+esc(s.title)+'</h3><p>'+esc(s.text||(s.rows||[]).map(r=>r.name+': '+r.value).join(' · '))+'</p>').join('')+(d.ingredients_status==='unknown'?'<p>Состав не получен.</p>':'')+labelNutrition(d.nutrition)+'<button id="reviews">Прочитать отзывы</button><div id="reviewText"></div>';imageErrors($('#detailBody'));$('#reviews').onclick=async()=>{const button=$('#reviews');button.disabled=true;try{let r=await api('/api/lists/'+encodeURIComponent(lid)+'/items/'+id+'/reviews?wait_seconds=0',{method:'POST'});while(r.status==='running'){r=await api('/api/item-review-jobs/'+r.job_id)}$('#reviewText').innerHTML='<p>'+esc(r.message||'Результат чтения отзывов')+' · '+esc(stamp(r.observed_at))+'</p><p>Оценка: '+esc(r.rating??'нет данных')+'; оценок: '+esc(r.rating_count??'неизвестно')+'; отзывов всего: '+esc(r.review_count??'неизвестно')+'; текстов прочитано: '+(r.reviews||[]).length+'</p><small>'+esc(r.rating_scope||'')+(r.sample_latest_date?' · последний в выборке '+esc(r.sample_latest_date):'')+'</small>'+(r.reviews||[]).map(v=>'<p>'+esc(v.text)+'<small>'+esc(v.published_at||'Дата не указана')+'</small></p>').join('')}catch(e){$('#reviewText').textContent=e.message}finally{button.disabled=false}};$('#detail').showModal()}note('Карточка прочитана. Цены списка обновляются отдельной кнопкой.')}catch(e){note(e.message)}}
+$('#refresh').onclick=async()=>{if(Object.keys(pending).length){await flush();if(Object.keys(pending).length)return}$('#refresh').disabled=true;try{let r=await api('/api/shopping-lists/'+encodeURIComponent(lid)+'/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({purchase_mode:$('#purchaseMode').value})});while(r.status==='running'){note('Цены обновляются в фоне…');r=await api('/api/shopping-refresh-jobs/'+r.job_id)}await load();note(r.status==='empty_selection'?'Нет некупленных выбранных товаров.':'Проверка завершена. Непрочитанные и старые цены отмечены отдельно.')}catch(e){note(e.message)}finally{$('#refresh').disabled=false}};
+$('#walk').onclick=async()=>{if(Object.keys(pending).length){await flush();if(Object.keys(pending).length)return}$('#walk').disabled=true;try{note('Считаем пешеходный путь…');const r=await api('/api/lists/'+encodeURIComponent(lid)+'/walk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({discounts_only:$('#saleOnly').checked,purchase_mode:$('#purchaseMode').value,max_distance_m:Math.round(Number($('#walkLimit').value)*1000),start_zone:$('#walkStart').value||null,end_zone:$('#walkEnd').value||null})});await load();$('#view').value='route';render();note(r.status==='ok'?'Маршруты пересчитаны.':'Маршрут: '+(r.message||({no_fresh_selected_items:'подходящих остановок пока нет, причины ниже',no_walk_in_window:'в пределах часов работы маршрут не получился',routing_unavailable:'пешеходный сервис сейчас не ответил',selection_changed:'выбор изменился во время расчёта; пересчитай снова',over_budget:'маршрут превышает заданную длину'}[r.status]||'расчёт не завершён'))+'. Обнови выбранные цены при необходимости.')}catch(e){note(e.message)}finally{$('#walk').disabled=false}};
+$('#undo').onclick=async()=>{try{await api('/api/shopping-lists/'+encodeURIComponent(lid)+'/undo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:data.version})});await load()}catch(e){note(e.message)}};
+function download(value,name){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(value)],{type:'application/json'}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
+$('#downloadChoices').onclick=()=>download({format:'grocery-choices-v1',list_id:lid,changes:pending,exported_at:new Date().toISOString()},'shopping-choices.json');
+$('#importChoices').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{
+    if(portable)throw Error('Импорт выполняется в открытом списке на Mac.');
+    if(file.size>500000)throw Error('Файл отметок слишком большой.');
+    const d=JSON.parse(await file.text());
+    if(d.format!=='grocery-choices-v1'||d.list_id!==lid)throw Error('Это отметки другого списка.');
+    const changes=Object.fromEntries(Object.entries(d.changes||{}).filter(([id])=>!(id in pending)));
+    const local=Object.keys(d.changes||{}).length-Object.keys(changes).length;
+    const r=await postJson('/api/shopping-lists/'+encodeURIComponent(lid)+'/import-choices',{...d,changes});
+    await load();
+    note('Перенесено: '+r.applied.length+' · уже совпадали: '+r.unchanged.length+' · оставлены свежие отметки или пропущены удалённые: '+(Object.keys(r.skipped).length+local)+'.');
+  }catch(error){note(error.message)}
+  finally{e.target.value=''}
+};
+$('#export').href='/api/lists/'+encodeURIComponent(lid)+'/export';$('#pdf').href='/api/lists/'+encodeURIComponent(lid)+ '/export.pdf?route_only=true';$('#pdf').onclick=async e=>{e.preventDefault();try{if(Object.keys(pending).length){await flush();if(Object.keys(pending).length)return}const r=await fetch($('#pdf').href);if(!r.ok){const issue=await r.json();throw Error(issue.detail||'PDF сейчас недоступен')}const url=URL.createObjectURL(await r.blob());const link=document.createElement('a');link.href=url;link.download='shopping-route.pdf';link.click();setTimeout(()=>URL.revokeObjectURL(url),2000)}catch(e){note(e.message)}};$('#print').onclick=()=>window.print();['view','sort','selectedOnly','saleOnly'].forEach(id=>$('#'+id).onchange=render);window.addEventListener('online',flush);setInterval(()=>{if(!portable&&!conflict&&Object.keys(pending).length)flush();render()},60000);if(portable){$('#exportNote').hidden=false;['refresh','walk','undo','export','pdf'].forEach(id=>$('#'+id).hidden=true);['purchaseMode','walkLimit','walkStart','walkEnd'].forEach(id=>$('#'+id).parentNode.hidden=true)}if(portable||innerWidth<700||new URLSearchParams(location.search).get('view')==='photos')$('#view').value='photos';if(portable){$('#importChoices').parentNode.hidden=true;document.querySelector('nav').hidden=true;}load().catch(e=>note(e.message));
+</script></html>

@@ -1,0 +1,86 @@
+"""Use the site's own read API client inside an isolated headless session."""
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+from camoufox.async_api import AsyncCamoufox
+
+from grocery.browser_cache import limit_firefox_cache
+from camoufox.utils import get_env_vars
+
+OUTPUT = sys.stdout
+
+
+def send(value):
+    OUTPUT.write(json.dumps(value, ensure_ascii=False) + '\n')
+    OUTPUT.flush()
+
+
+async def main():
+    os.umask(0o077)
+    runtime = Path(__file__).resolve().parent / '.runtime'
+    identity = runtime / 'background-bristol-options.json'
+    if not identity.is_file():
+        send({'ready': False, 'error': 'needs_setup'})
+        return
+    options = json.loads(identity.read_text())
+    options.update(headless=True, executable_path=sys.argv[1])
+    chunks = sorted((int(k.rsplit('_', 1)[1]), v) for k, v in options['env'].items() if k.startswith('CAMOU_CONFIG_'))
+    config = json.loads(''.join(value for _, value in chunks))
+    config['allowMainWorld'] = True
+    options['env'] = get_env_vars(config, 'mac', Path(sys.argv[1]))
+    options['env'] = {**os.environ, **options.get('env', {})}
+    limit_firefox_cache(options)
+    async with AsyncCamoufox(from_options=options, persistent_context=True, headless=True) as context:
+        page = await context.new_page()
+        for previous in context.pages:
+            if previous != page:
+                await previous.close()
+        await page.goto('https://bristol.ru/', wait_until='domcontentloaded', timeout=30000)
+        await page.locator('input[placeholder="Поиск по товарам"]:visible').first.wait_for(timeout=15000)
+        capabilities = await page.evaluate('''mw:() => {const app=window.$nuxt || document.querySelector('#__nuxt')?.__vue__;
+          return {axios:!!app?.$axios,config:!!app?.$axiosConfigLocator,
+          repositories:!!app?.$repositories,keys:app?Object.keys(app).filter(k=>k.startsWith('$')).slice(-24):[],
+          roots:[...document.querySelectorAll('[id]')].map(x=>x.id).slice(0,10)}}''')
+        if not capabilities['axios'] or not capabilities['config']:
+            send({'ready':False,'error':'missing_client','capabilities':capabilities})
+            return
+        send({'ready': True})
+        while True:
+            line = await asyncio.to_thread(sys.stdin.readline)
+            if not line:
+                break
+            request = json.loads(line)
+            if request.get('close'):
+                break
+            path = request.get('path', '')
+            if not re.fullmatch(r'/api/(?:v3/(?:shops/by_square|products|products/search|products/[0-9]+)|v2/(?:shops/[0-9]+|promo/catalog/categories))', path):
+                send({'error': 'unsupported_read_route'})
+                continue
+            try:
+                result = await page.evaluate('''mw:async ({path,params}) => {
+                  const app=window.$nuxt || document.querySelector('#__nuxt')?.__vue__;
+                  const config=app.$axiosConfigLocator.demoApi;
+                  if(config.baseURL!=='https://api.mobile.bristol.ru')return {error:'unexpected_api'};
+                  try{
+                    const r=await app.$axios.request({...config,method:'GET',url:path,
+                      params:{...config.params,...params},timeout:15000});
+                    return {status:r.status,data:r.data};
+                  }catch(e){return {status:e.response?.status || 0,error:'read_failed'}}
+                }''', {'path':path,'params':request.get('params') or {}})
+                send(result)
+            except Exception:
+                send({'error': 'read_failed'})
+        await context.close()
+
+
+with contextlib.redirect_stdout(sys.stderr):
+    try:
+        asyncio.run(main())
+    except Exception as error:
+        send({'ready': False, 'error': 'worker_failed', 'type':type(error).__name__,
+              'detail':str(error).splitlines()[0][:180]})

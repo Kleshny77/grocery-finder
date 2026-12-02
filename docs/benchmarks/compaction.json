@@ -1,0 +1,10 @@
+{
+  "database": "promotion-jobs.sqlite3",
+  "before_mib": 161.36,
+  "after_mib": 137.54,
+  "quick_check": "ok",
+  "logical_records_equal": true,
+  "job_counts": {
+    "finished": 189
+  }
+}

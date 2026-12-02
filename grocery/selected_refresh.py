@@ -1,0 +1,541 @@
+"""Refresh selected identities only; never fall back to an all-store search."""
+import asyncio
+import re
+from urllib.parse import urlsplit,parse_qs,urlencode
+
+import httpx
+from .models import Offer, SourceResult, SearchRequest, now
+from .normalize import clean,number,finalize_offer,amount_from_name,distance
+from .ranking import normalized_address
+from .market import canonical_text
+from .shopping import allowed,reference_key
+from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
+from .background_x5 import BackgroundX5
+from .x5 import ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,package_title
+from .background_ozon import BackgroundOzon,selected_address,fresh_page
+from .ozon_fresh import parse_product
+from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
+from .offer_state import observation
+from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
+from .transport import NetworkBlocked
+
+
+REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia'})
+
+
+def same_variant(old,new):
+    package = (old.amount, old.amount_unit, old.price_basis)
+    if package != (new.amount, new.amount_unit, new.price_basis):
+        return False
+
+    def tokens(offer):
+        name = canonical_text(offer.name)
+        suffix = re.search(r'(?<![a-zа-я0-9])\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л|шт)\.?$', name)
+        if suffix and package[0] is not None and amount_from_name(suffix[0]) == package[:2]:
+            name = name[:suffix.start()]
+        return re.findall(r'[a-zа-я]+|\d+(?:\.\d+)?|%', name)
+
+    left, right = tokens(old), tokens(new)
+    if left == right:
+        return True
+    # Magnit's listing and detail can move the brand within the same SKU title.
+    return (old.source == new.source == 'magnit' and old.id == new.id
+            and len(left) >= 4 and sorted(left) == sorted(right))
+
+
+def context_equal(old,new):
+    if old.source!=new.source or old.sales_channel!=new.sales_channel:return False
+    if old.store:
+        a,b=old.store,new.store
+        return bool(b and a.id==b.id and normalized_address(a.address)==normalized_address(b.address)
+            and all(x is not None for x in (a.latitude,a.longitude,b.latitude,b.longitude))
+            and distance(a.latitude,a.longitude,b.latitude,b.longitude)<=30 and new.store_context_verified)
+    return bool(old.catalog_verified_address and new.catalog_context_verified and
+        normalized_address(old.catalog_verified_address)==normalized_address(new.catalog_verified_address))
+
+
+async def read_kb(reader,client,old):
+    if not old.store or not old.catalog_product_id or not old.catalog_product_id.isdigit():return None
+    pid=old.catalog_product_id
+    # The saved offer's evidence binds product ID; the returned branch is validated again.
+    code=old.store.id.removeprefix('mobile:') if old.store.id.startswith('mobile:') else None
+    if code is None:
+        # Public locator only, one per short client session, never a whole-price sweep.
+        if not hasattr(reader,'refresh_directory'):
+            d=await reader.get(client,'/v1/shops/find_by_city/664');reader.refresh_directory=d.get('shops',[])
+        found=[r for r in reader.refresh_directory if same_shop(r,old.store,str(r.get('shop_id')))]
+        if len(found)!=1:return None
+        code=str(found[0]['shop_id'])
+    product=await reader.get(client,'/v2/products/'+pid,city_id=664,shop_id=code)
+    data=await reader.get(client,'/v1/products/'+pid+'/where_buy/664',**{'shop_ids[0]':code})
+    if str(product.get('product_id'))!=pid or str(data.get('product_id'))!=pid:return None
+    rows=[r for r in data.get('shops',[]) if str(r.get('shop_id'))==code]
+    return shop_offer(product,rows[0],old.store,code,now()) if len(rows)==1 else None
+
+
+async def read_x5(reader,old,request,stores_by_id=None):
+    if not old.store or old.sales_channel!='direct' or not old.id.isdigit():return None
+    if stores_by_id is None:
+        stores_by_id = {}
+    if old.store.id not in stores_by_id:
+        stores,_=reader.parse_stores(await reader.store_payload(request.model_copy(update={'pyaterochka_store':old.store.id})),request)
+        stores_by_id[old.store.id] = next((s for s in stores if s.id==old.store.id),None)
+    selected=stores_by_id[old.store.id]
+    if selected is None:return None
+    data=await reader.get(f'{reader.catalog_base}/catalog/v2/stores/{old.store.id}/products/{old.id}',mode='store',include_restrict='true')
+    data=data.get('data',data)
+    if str(data.get('plu') or data.get('id'))!=old.id or conflicting_store(data,old.store.id):return None
+    if data.get('uom')!='шт':return None
+    name=clean(data.get('name') or data.get('title'))
+    if not name:return None
+    name=package_title(name,data)
+    if name is None:return None
+    stock=number(data.get('stock'));available=data.get('is_available')
+    price=ordinary_price(data.get('prices'))
+    explicitly_unavailable = available is False or stock == 0
+    if not price and not explicitly_unavailable:
+        return None
+    ingredients=clean(data.get('composition') or data.get('ingredients')) or None
+    attributes={clean(obj.get('name')).casefold():clean(obj.get('value'))
+                for obj in data.get('attributes') or [] if isinstance(obj,dict) and obj.get('name') and obj.get('value')}
+    return finalize_offer(old.model_copy(update={'name':name,
+        'url':pyaterochka_product_url(old.id) if old.source == 'pyaterochka' else old.url,
+        'live_catalog_url':live_pyaterochka_url(old.id, selected.id) if old.source == 'pyaterochka' else old.live_catalog_url,
+        'amount':None,'amount_unit':'unknown','price_rub':price or old.price_rub,
+        'price_is_reference_only':not bool(price),
+        'regular_price_rub':single_item_sale(data.get('prices'))[1] if single_item_sale(data.get('prices')) else None,
+        'requires_loyalty':False,'applied_min_quantity':None,'quantity_promotion':quantity_promotion(data.get('prices')),
+        'store':selected,'store_context_verified':True,'stock':stock,
+        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if available is True else 'unknown',
+        'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':now() if ingredients else None,
+        'brand':attributes.get('бренд') or old.brand,
+        'observed_at':now(),'cache_hit':False,'metrics':{'x5_variant':{
+            'brand':attributes.get('бренд'),'kind':attributes.get('тип продукта'),
+            'taste':attributes.get('вкус/добавка') or attributes.get('вкус')}}}))
+
+
+def magnit_store_type(old):
+    if not old.store:
+        return None
+    st=None
+    for url in old.evidence_urls:
+        p=urlsplit(url)
+        if p.hostname=='magnit.ru' and p.path==f'/webgate/v2/goods/{old.id}/stores/{old.store.id}':
+            q=parse_qs(p.query);st=(q.get('storetype') or [None])[0]
+    if st is None and old.store_context_verified and 'https://magnit.ru/webgate/v2/goods/search' in old.evidence_urls:
+        st=(old.metrics.get('catalog_read') or {}).get('store_type')
+        product_url = urlsplit(old.url or '')
+        query = parse_qs(product_url.query)
+        if (st is None and product_url.scheme == 'https' and product_url.netloc == 'magnit.ru'
+                and re.fullmatch(r'/product/' + old.id + r'(?:-[^/]+)?/?', product_url.path)
+                and query.get('shopCode') == [old.store.id] and query.get('catalogType') == ['1']
+                and len(query.get('shopType', [])) == 1):
+            st = query['shopType'][0]
+    from .providers import Magnit
+    return st if st in set(Magnit.OFFLINE_TYPES.values()) else None
+
+
+async def read_magnit(t,old):
+    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis!='package' or not old.id.isdigit():return None
+    if not (st:=magnit_store_type(old)):return None
+    endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
+    params = {'storetype':st,'catalogtype':'1'}
+    data=await t.json(endpoint,params=params)
+    if str(data.get('storeCode'))!=old.store.id or str(data.get('id'))!=old.id:return None
+    if data.get('pageUrl'):
+        q=parse_qs(urlsplit(data['pageUrl']).query)
+        if any(q.get(k) not in (None,[v]) for k,v in {'shopCode':old.store.id,'shopType':st,'catalogType':'1'}.items()):return None
+    if data.get('weighted',{}).get('isWeighted'):return None
+    from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge
+    from .magnit_promotions import magnit_bundle
+    condition = magnit_multibuy_badge(data)
+    bundle = magnit_bundle(data) if condition else None
+    if condition and not bundle:return None
+    if (old.store.id,old.id) in Magnit.price_disputes():return None
+    price=number(data.get('price'))
+    if not price or price<=0:return None
+    stock=number(data.get('quantity'))
+    ingredients=next((clean(entry.get('value')) for entry in data.get('details',[])
+                      if entry.get('type')=='stringType' and clean(entry.get('name')).casefold()=='состав'),None)
+    taste=next((clean(attr.get('value')) for entry in data.get('details',[]) if entry.get('type')=='tableType'
+                for attr in entry.get('parameters',[]) if clean(attr.get('name')).casefold()=='вкус/добавка'),None)
+    categories=[str(code) for code in data.get('categories',[]) if str(code).isdigit()]
+    stamp=now()
+    offer=finalize_offer(old.model_copy(update={'name':clean(data.get('name') or old.name),'amount':None,'amount_unit':'unknown',
+        'brand':magnit_brand(data) or old.brand,
+        'url':magnit_product_url(old.id,old.store.id,st,data),
+        'price_rub':bundle[0] if bundle else price/100,'regular_price_rub':magnit_regular_price(data),
+        'quantity_promotion':bundle[1] if bundle else None,'applied_min_quantity':None,
+        'requires_loyalty':not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges',[])),
+        'nutrition':extract_nutrition(data),'stock':stock,'availability':'unavailable' if data.get('isMissing') is True or stock==0 else 'confirmed' if stock and stock>0 else 'unknown',
+        'observed_at':stamp,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
+        'metrics':{'magnit_variant':{'categories':categories,'taste':taste}},
+        'evidence_urls':list(dict.fromkeys([endpoint+'?'+urlencode(params), *old.evidence_urls]))}))
+    from .product_media import attach_photo,gallery_urls,saved_photo
+    if photo:=saved_photo(old):
+        attach_photo(offer,photo['sku'],photo['name'],photo['images'],photo['observed_at'])
+    attach_photo(offer,data.get('id'),clean(data.get('name')),gallery_urls(data),stamp)
+    return offer
+
+
+class OzonSelected(BackgroundOzon):
+    async def read_catalog(self,items):
+        found=[]
+        for old in items:
+            if not old.id.isascii() or not old.id.isdigit():found.append(None);continue
+            data=await self.page('/product/'+old.id+'/?miniapp=supermarket')
+            if not fresh_page(data,sku=old.id) or not selected_address(data,old.catalog_verified_address or ''):found.append(None);continue
+            detail=parse_product(data,old.id)
+            if not detail:found.append(None);continue
+            found.append(finalize_offer(old.model_copy(update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+                'price_rub':detail['price'],'regular_price_rub':detail['regular_price'],'requires_loyalty':detail['requires_loyalty'],
+                'bank_price_rub':detail.get('bank_price_rub'),'nutrition':detail['nutrition'],'ingredients':detail.get('ingredients'),
+                'ingredients_observed_at':now() if detail.get('ingredients') else None,
+                'observed_at':now(),'cache_hit':False,'metrics':{},'quantity_promotion':None,'applied_min_quantity':None,
+                'availability':'unavailable' if detail.get('available') is False else 'unknown','stock':None})))
+        return found
+
+
+async def read_lenta(t,old):
+    from .lenta import BASE,CHANNEL,parse_product,parse_product_detail
+    params = {'stores':old.store.id, 'channel':CHANNEL, 'retailBrand':'lo'}
+    if old.id.isdecimal() and old.store.id.isdecimal():
+        try:
+            detail = await t.json(BASE+'/catalog/v1/items/'+old.id, params=params)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code not in {404, 405}:
+                raise
+        else:
+            if isinstance(detail, dict) and detail.get('id') is not None:
+                if str(detail['id']) != old.id or str(detail.get('storeId')) != old.store.id:
+                    return None, 'context_changed'
+                return parse_product_detail(detail, old.store, now(), old.name), 'unconfirmed'
+    data = await t.json(BASE+'/catalog/v1/items', params={**params, 'query':old.name, 'limit':40, 'offset':0})
+    rows = data.get('items') if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None, 'error'
+    if any(str(row.get('storeId')) != old.store.id for row in rows):
+        return None, 'context_changed'
+    matches = [row for row in rows if str(row.get('id')) == old.id]
+    if not matches:
+        return None, 'sku_not_in_results'
+    offer = parse_product(matches[0], old.store, now(), old.name) if len(matches) == 1 else None
+    return offer, 'unconfirmed'
+
+
+from .dixy_native import DixyNative
+from .dixy import Dixy, AJAX, product_detail
+from .lenta_native import LentaNative,parse_native_product
+
+
+class DixySelected(DixyNative):
+    async def read_catalog(self,items):
+        from .dixy import Dixy,SUGGESTIONS
+        from .dixy_native import product_rows
+        from urllib.parse import urlencode
+        result=[];selected=None
+        req=SearchRequest(query='товар')
+        directory=await self.read({'action':'stores'})
+        stores={s.id:s for raw in directory.get('items',[]) if (s:=Dixy._store(raw,req))}
+        for old in items:
+            store=stores.get(old.store.id) if old.store else None
+            if not store or not old.url or old.sales_channel!='dixy_web_store':result.append(None);continue
+            article=re.search(r'-((?:tst)?[A-Za-z0-9]{1,24})/?$',urlsplit(old.url).path)
+            if not article:result.append(None);continue
+            query=article[1]
+            if selected!=store.id:await self.read({'action':'select','store_id':store.id});selected=store.id
+            raw=product_rows(await self.read({'action':'search','query':query}),query)
+            raw=[dict(r,_observed_at=now(),_evidence=SUGGESTIONS+'?'+urlencode({'block':'quickSearch','searchQuery':query})) for r in raw if str(r.get('id'))==old.id]
+            offers,_,_=Dixy.parse_offers(store,req.model_copy(update={'query':old.name}),raw,note='Точечная проверка артикула выбранного магазина')
+            for o in offers:o.sales_channel='dixy_web_store';o.availability='unknown'
+            result.append(offers[0] if len(offers)==1 else None)
+        return result
+
+
+class LentaSelected(LentaNative):
+    def __init__(self,t):super().__init__(t,[])
+    async def read_catalog(self,items):
+        directory=await self.read({'action':'stores'});results=[];selected=None
+        for old in items:
+            matches=[r for r in directory.get('items',[]) if old.store and 'PICKUP' in r.get('features',[]) and normalized_address(r.get('addressFull'))==normalized_address(old.store.address)
+                     and all(v is not None for v in (old.store.latitude,old.store.longitude,(r.get('coordinates') or {}).get('latitude'),(r.get('coordinates') or {}).get('longitude')))
+                     and distance(old.store.latitude,old.store.longitude,r['coordinates']['latitude'],r['coordinates']['longitude'])<=30]
+            if len(matches)!=1:results.append((None, 'unconfirmed'));continue
+            native=matches[0]
+            try:
+                if selected != native['id']:
+                    selected = None
+                    answer = await self.read({'action':'select','store_id':native['id']})
+                    if answer.get('storeId') != native['id'] or answer.get('type') != 'pickup':
+                        results.append((None, 'context_changed'))
+                        continue
+                    selected = native['id']
+                data = await self.read({'action':'search','query':old.name,'limit':40})
+                rows = data.get('items')
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    results.append((None, 'error'))
+                    continue
+                if any(str(row.get('storeId')).lstrip('0') != str(native.get('alias')).lstrip('0') for row in rows):
+                    results.append((None, 'context_changed'))
+                    continue
+                found = [row for row in rows if str(row.get('id')) == old.id]
+                offer = parse_native_product(found[0], old.store, native, now(), old.name) if len(found) == 1 else None
+                results.append((offer, 'unconfirmed' if found else 'sku_not_in_results'))
+            except NetworkBlocked:
+                results.append((None, 'network_blocked'))
+        return results
+
+
+async def read_dixy(transport, old, request):
+    url = urlsplit(old.url or '')
+    article = re.fullmatch(r'/product/[a-zA-Z0-9_-]+-([a-zA-Z0-9]{1,24})/', url.path)
+    if (not old.store or not old.store_context_verified or old.store.latitude is None or old.store.longitude is None
+            or url.scheme != 'https' or url.netloc != 'dixy.ru' or not article):
+        return None
+    if old.sales_channel == 'direct' and AJAX not in old.evidence_urls:
+        return None
+    store = old.store
+    async with Dixy(transport)._client() as client:
+        (await client.get('/')).raise_for_status()
+        selected = await client.post('/ajax/ajax.php', data={
+            'action':'saveStore', 'isDelivery':'false', 'store_id':store.id,
+            'coords':f'{store.latitude},{store.longitude}', 'address':store.address,
+        })
+        selected.raise_for_status()
+        response = await client.get(url.path)
+        response.raise_for_status()
+    if response.url.host != url.hostname or response.url.path != url.path:
+        return None
+    raw = product_detail(response.text, old.id, article[1])
+    if raw is None:
+        return None
+    raw.update(_observed_at=now(), _evidence=str(response.url))
+    offers, _, _ = Dixy.parse_offers(store, request.model_copy(update={'query':old.name}), [raw],
+        note='Точечная проверка карточки выбранного филиала Дикси.')
+    if len(offers) != 1 or not offers[0].store_context_verified:
+        return None
+    offer = offers[0]
+    # Preserve the saved website observation key for older reports.
+    offer.sales_channel = old.sales_channel
+    return offer
+
+
+async def read_magnolia(transport, pairs, results):
+    by_store = {}
+    for i, old in pairs:
+        path = product_path(old.url)
+        if (not allowed(old) or old.sales_channel not in {'direct', 'magnolia_online_pickup'}
+                or not old.store or not old.store_context_verified or not old.store.id.isdecimal()
+                or not (old.catalog_product_id or '').isdecimal()
+                or old.id != old.store.id+':'+old.catalog_product_id
+                or not path):
+            results[i] = (None, 'not_supported')
+            continue
+        by_store.setdefault(old.store.id, []).append((i, old, path))
+
+    reader = Magnolia(transport)
+    for group in by_store.values():
+        async with reader.client() as client:
+            try:
+                await select_pickup(client, group[0][1].store)
+            except (httpx.HTTPError, ValueError):
+                for i, _, _ in group:
+                    results[i] = (None, 'unconfirmed')
+                continue
+            for i, old, path in group:
+                status = 'unconfirmed'
+                try:
+                    response = await client.get(path)
+                    if (response.status_code == 404 and response.url.host == 'shop.mgnl.ru'
+                            and response.url.path == path):
+                        status = 'product_page_missing'
+                        current_path = None
+                        for query in (old.name,old.catalog_product_id):
+                            listing = await client.get('/catalog/',params={'q':query})
+                            listing.raise_for_status()
+                            if listing.url.host != 'shop.mgnl.ru' or listing.url.path != '/catalog/':
+                                raise ValueError('Wrong catalog page')
+                            candidate = selected_product_path(listing.text,old.store,old.catalog_product_id)
+                            if candidate and candidate!=path:
+                                current_path = candidate
+                                break
+                        if not current_path or current_path == path:
+                            results[i] = (None,status)
+                            continue
+                        response = await client.get(current_path)
+                    response.raise_for_status()
+                    if not product_path(str(response.url)):
+                        raise ValueError('Wrong product page')
+                    offer = parse_selected_product(response.text, old, now())
+                    if offer:
+                        offer.url = str(response.url.copy_with(query=None,fragment=None))
+                    results[i] = (offer,status)
+                except (httpx.HTTPError, ValueError):
+                    results[i] = (None,status)
+
+
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
+    if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
+    start=asyncio.get_running_loop().time();output=[]
+    groups={}
+    for i,o in enumerate(items):groups.setdefault(o.source,[]).append((i,o))
+    results={}
+    lock=engine.search_lock.priority(0) if hasattr(engine.search_lock,'priority') else engine.search_lock
+    async with lock:
+        for source,pairs in groups.items():
+            channels={'dixy':{'direct','dixy_web_store'},'lenta':{'lenta_online_pickup'}}
+            rejected=[(i,o) for i,o in pairs if source in channels and o.sales_channel not in channels[source]]
+            for i,_ in rejected:results[i]=(None,'not_supported')
+            pairs=[(i,o) for i,o in pairs if (i,o) not in rejected]
+            if not pairs:continue
+            remaining=budget_seconds-(asyncio.get_running_loop().time()-start)
+            if remaining<=0:
+                for i,_ in pairs:results[i]=(None,'budget_exhausted')
+                continue
+            if source not in REFRESH_SOURCES:
+                for i,_ in pairs:results[i]=(None,'not_supported')
+                continue
+            async def batch():
+                if source=='krasnoe_beloe':
+                    reader=KBMobile(engine.transport)
+                    async with reader.client() as client:
+                        for i,o in pairs:results[i]=(await read_kb(reader,client,o) if allowed(o) else None,'unconfirmed')
+                elif source=='pyaterochka':
+                    async def operation(reader):
+                        stores = {}
+                        for i, o in pairs:
+                            try:
+                                results[i] = (await read_x5(reader, o, request, stores) if allowed(o) else None, 'unconfirmed')
+                            except httpx.HTTPStatusError as error:
+                                if error.response.status_code in {401, 403, 429}:
+                                    raise
+                                results[i] = (None, 'unconfirmed' if error.response.status_code == 404 else 'error')
+                            except (ValueError, httpx.TransportError):
+                                results[i] = (None, 'error')
+                    failure = await BackgroundX5(engine.transport).operation(request,operation)
+                    if isinstance(failure, SourceResult):
+                        for i, _ in pairs:
+                            results.setdefault(i, (None, failure.status))
+                elif source=='magnolia':
+                    await read_magnolia(engine.transport, pairs, results)
+                elif source=='perekrestok':
+                    from .perekrestok import Perekrestok
+                    reader = Perekrestok(engine.transport)
+                    failure = await reader.with_worker(lambda: reader.read_saved(
+                        request, [(i,o) for i,o in pairs if allowed(o)], results))
+                    if isinstance(failure,SourceResult):
+                        for i,_ in pairs:
+                            results.setdefault(i,(None, failure.status if failure.error_code!='context_unverified' else 'context_changed'))
+                elif source=='dixy':
+                    fallback = []
+                    for i, o in pairs:
+                        if not allowed(o):
+                            continue
+                        try:
+                            row = await read_dixy(engine.transport, o, request)
+                        except httpx.HTTPStatusError as error:
+                            if error.response.status_code != 404 or o.sales_channel != 'dixy_web_store':
+                                results[i] = (None, 'error')
+                                continue
+                            row = None
+                        except (httpx.HTTPError, ValueError):
+                            results[i] = (None, 'error')
+                            continue
+                        results[i] = (row, 'unconfirmed')
+                        if row is None and o.sales_channel == 'dixy_web_store':
+                            fallback.append((i, o))
+                    if fallback:
+                        rows = await DixySelected(engine.transport).search([o for _, o in fallback])
+                        if isinstance(rows, list):
+                            for (i, _), row in zip(fallback, rows):
+                                results[i] = (row, 'unconfirmed')
+                        elif isinstance(rows, SourceResult):
+                            for i, _ in fallback:
+                                results[i] = (None, rows.status)
+                elif source=='ozon_fresh':
+                    safe=[(i,o) for i,o in pairs if allowed(o)]
+                    if safe:
+                        rows=await OzonSelected(engine.transport).search([o for _,o in safe])
+                        if isinstance(rows,list):
+                            for (i,_),row in zip(safe,rows):results[i]=(row,'unconfirmed')
+                elif source=='lenta':
+                    missing=[]
+                    for i, old in pairs:
+                        if not allowed(old) or not old.store or not old.store_context_verified:
+                            results[i] = (None, 'not_supported')
+                            continue
+                        try:
+                            result = (None, 'unconfirmed') if any(
+                                urlsplit(u).netloc == 'lenta.com' and urlsplit(u).path.startswith('/api-gateway/')
+                                for u in old.evidence_urls
+                            ) else await read_lenta(engine.transport, old)
+                        except NetworkBlocked:
+                            result = (None, 'network_blocked')
+                        except (httpx.HTTPError, ValueError):
+                            result = (None, 'error')
+                        results[i] = result
+                        if result[0] is None:
+                            missing.append((i, old))
+                    if missing:
+                        rows = await LentaSelected(engine.transport).search([o for _, o in missing])
+                        if isinstance(rows, list):
+                            for (i, _), result in zip(missing, rows):
+                                if result[0] is not None or results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
+                                    results[i] = result
+                        elif isinstance(rows, SourceResult):
+                            for i, _ in missing:
+                                if results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
+                                    results[i] = (None, rows.status)
+                else:
+                    for i, o in pairs:
+                        try:
+                            results[i] = (await read_magnit(engine.transport, o) if allowed(o) else None, 'unconfirmed')
+                        except httpx.HTTPStatusError as error:
+                            if error.response.status_code in {401, 403, 429}:
+                                raise
+                            results[i] = (None, 'unconfirmed' if error.response.status_code == 404 else 'error')
+                        except (ValueError, httpx.TransportError):
+                            results[i] = (None, 'error')
+            try:await asyncio.wait_for(batch(),remaining)
+            except asyncio.TimeoutError:
+                for i,_ in pairs:results.setdefault(i,(None,'budget_exhausted'))
+            except Exception:
+                for i,_ in pairs:results.setdefault(i,(None,'error'))
+    for i,old in enumerate(items):
+        new,status=results.get(i,(None,'unconfirmed'))
+        if new:
+            if not context_equal(old,new):status='context_changed';new=None
+            elif not same_variant(old,new):status='identity_changed';new=None
+            else:status='unavailable' if new.availability=='unavailable' else 'refreshed'
+        output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
+            'current':new.model_dump() if new else None,
+            'price_change_rub':round(new.price_rub-old.price_rub,2)
+                if new and not new.price_is_reference_only and not old.price_is_reference_only else None,
+            'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
+            'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
+            'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+    return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
+
+
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None):
+    """One bounded refresh, yielding completed batches for durable partial results."""
+    if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
+    from .progress import current_progress
+    start=asyncio.get_running_loop().time();output=[]
+    for offset in range(0,len(items),20):
+        remaining=budget_seconds-(asyncio.get_running_loop().time()-start)
+        chunk=items[offset:offset+20]
+        if remaining<=0:
+            rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
+        else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining))['items']
+        for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
+        output.extend(rows)
+        if on_batch is not None:on_batch(offset,rows)
+        good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and r['status']=='refreshed']
+        for source in {o.source for o in good}:
+            result=SourceResult(source=source,status='partial',offers=[o for o in good if o.source==source],message='Точечная проверка выбранного товара')
+            if hasattr(engine,'price_history'):engine.price_history.record(request,result)
+            if hasattr(engine,'coverage_journal'):engine.coverage_journal.record(request,result)
+        progress=current_progress.get()
+        if progress is not None:progress.update(phase='refreshing_selected',partial={'items':output.copy()},items_completed=len(output),items_total=len(items))
+    return {'status':'complete','items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}

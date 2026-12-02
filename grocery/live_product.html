@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Карточка товара</title>
+<style>
+:root{color-scheme:only dark;--bg:light-dark(#f7faf7,#14201b);--fg:light-dark(#1d3025,#e4efe8);--muted:light-dark(#596d60,#adbbb2);--line:light-dark(#d3ddd6,#3d5044);--accent:light-dark(#235b40,#b4dfc6);--selected:light-dark(#e7f1e8,#263e30)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:28px 22px}a{color:var(--accent)}h1{font-size:clamp(24px,4vw,34px);line-height:1.2;max-width:900px;margin:18px 0}h2{font-size:22px}p{margin:10px 0}.muted,small{color:var(--muted)}small{display:block}button{font:inherit;padding:10px 16px;background:var(--accent);color:var(--bg);border:0;border-radius:8px;cursor:pointer}button:disabled{opacity:.6;cursor:wait}.toolbar{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:20px 0}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:14px 10px}th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}td.address{min-width:200px}td.price{min-width:125px;font-size:20px;font-weight:650}td.price small{font-size:13px;font-weight:400}td.price s{display:block;font-size:14px;font-weight:400;color:var(--muted)}.selected{background:var(--selected)}.tag{font-size:13px;font-weight:500}details{margin:20px 0}summary{cursor:pointer}#best{font-size:24px;font-weight:650}#note{max-width:850px}#message{min-height:24px}time{white-space:nowrap}.nowrap{white-space:nowrap}@media(max-width:600px){main{padding:18px 14px}th,td{padding:12px 8px}td.price{font-size:18px}}
+
+.hero{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:36px;margin:24px 0 36px;align-items:start}.photo{width:100%;height:480px;object-fit:contain;background:white;border-radius:18px;cursor:zoom-in}.photo-frame{background:white;border-radius:18px;min-height:400px;display:grid;place-items:center;color:#596d60}.photo-frame img[hidden]{display:none}.thumbs{display:flex;gap:10px;margin-top:12px;overflow-x:auto}.thumbs button{padding:3px;border:2px solid transparent;background:white;border-radius:10px;flex-shrink:0}.thumbs button[aria-pressed=true]{border-color:var(--accent)}.thumbs img{width:64px;height:76px;object-fit:contain}.hero h1{margin-top:8px;font-size:clamp(24px,3vw,34px)}.description{white-space:pre-line;line-height:1.65}.eyebrow{font-size:14px}.rating{color:var(--accent);margin:18px 0}#attributes{max-width:850px}#attributes dl{display:grid;grid-template-columns:minmax(110px,1fr) 2fr;gap:12px 20px}dt{color:var(--muted)}dd{margin:0}.secondary{background:transparent;border:1px solid var(--line);color:var(--accent)}#compare{border-top:1px solid var(--line);margin-top:32px;padding-top:22px}#zoom{border:0;background:white;padding:12px;max-width:95vw;max-height:95vh;border-radius:16px}#zoom::backdrop{background:#000b}#zoom img{display:block;max-width:85vw;max-height:80vh;object-fit:contain}#zoom button{position:absolute;right:12px;top:12px;background:#14201b;color:white}.loading{color:var(--muted)}[hidden]{display:none!important}@media(max-width:700px){.hero{grid-template-columns:1fr;gap:22px}.photo{height:360px}.photo-frame{min-height:320px}.hero h1{font-size:26px}}
+</style>
+</head>
+<body><main>
+<a href="/">Продукты рядом</a>
+<p id="productMessage" class="loading" role="status">Загружаем фото и описание товара…</p>
+<button id="retry" class="secondary" hidden>Попробовать ещё раз</button>
+<section class="hero" id="productCard" hidden>
+ <div><div class="photo-frame"><img id="mainPhoto" class="photo" alt="" hidden><span id="noPhoto" hidden>Фотографии не опубликованы</span></div><div class="thumbs" id="thumbs"></div><small id="photoCredit"></small></div>
+ <div><p class="muted eyebrow" id="retailer"></p><h1 id="name"></h1><p id="rating" class="rating"></p><div id="description" class="description"></div><p id="article" class="muted"></p><button id="refresh" class="secondary" type="button">Сравнить цены в магазинах рядом</button></div>
+</section>
+<section id="attributes"></section>
+<section id="compare" hidden>
+ <h2>Цены в магазинах рядом</h2><p id="area"></p><p id="message" role="status" aria-live="polite"></p>
+ <p id="best"></p><p id="coverage" class="muted"></p><p id="highlightNote"></p>
+ <p id="note" class="muted">Цены режима «В магазине». Остаток может измениться к приходу. Расстояние указано по прямой.</p>
+ <section id="results" hidden><div class="table-scroll"><table><thead><tr><th>Магнит · адрес</th><th>Цена</th><th>Скидка</th><th>Наличие и время</th></tr></thead><tbody id="prices"></tbody></table></div></section>
+ <p id="empty" hidden></p>
+ <details id="other" hidden><summary id="otherTitle"></summary><div class="table-scroll"><table><thead><tr><th>Магазин</th><th>Результат проверки</th><th>Время</th></tr></thead><tbody id="otherRows"></tbody></table></div></details>
+</section>
+<dialog id="zoom"><button id="closeZoom" aria-label="Закрыть фото">✕</button><img id="zoomPhoto" alt=""></dialog>
+</main>
+<script>
+const $=s=>document.querySelector(s),params=new URLSearchParams(location.search);
+const pathParts=location.pathname.split('/').filter(Boolean),product=pathParts.at(-1);
+const source=pathParts.at(-2)==='pyaterochka'?'pyaterochka':'magnit',brand=source==='pyaterochka'?'Пятёрочка':'Магнит';
+$('#retailer').textContent=brand+' · карточка товара';
+$('#photoCredit').textContent='Фото из каталога '+(source==='pyaterochka'?'Пятёрочки':'Магнита')+' · нажми, чтобы увеличить';
+$('#refresh').hidden=source!=='magnit';
+const zone=params.get('zone')==='pokra'?'pokra':'home';
+const radius=Math.min(3000,Math.max(100,Number(params.get('radius_m'))||3000));
+const highlight=(source==='pyaterochka'?/^[A-Z0-9]{4}$/:/^\d+$/).test(params.get('store')||'')?params.get('store'):null;
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=n=>Number(n).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽';
+const time=s=>s?new Date(s).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' МСК':'—';
+const distance=s=>s.distance_m<1000?s.distance_m+' м':(s.distance_m/1000).toLocaleString('ru-RU',{maximumFractionDigits:2})+' км';
+const states={quantity_required:'Цена за одну упаковку не подтверждена: акция на несколько штук',unavailable:'Каталог сообщает: недоступен',request_failed:'Магазин не ответил; наличие неизвестно',context_mismatch:'Ответ не подтвердил товар и магазин',price_missing:'Цена не опубликована',not_checked:'Не успели проверить',unsupported_format:'Формат магазина не поддерживается',unsupported_price_basis:'Не удалось подтвердить единицу цены',price_conflict:'Цена ранее оспорена; нужна дополнительная проверка'};
+let running=false;
+function render(data,partial=false){
+ $('#name').textContent=data.name;document.title=data.name+' · Магнит';
+ $('#area').textContent=data.location.address+' · до '+(data.location.radius_m/1000).toLocaleString('ru-RU')+' км';
+ const good=data.branches.filter(r=>r.status==='priced'&&r.offer),other=data.branches.filter(r=>r.status!=='priced'),c=data.coverage;
+ $('#coverage').textContent=`Проверено ${c.checked} из ${c.map_found} найденных филиалов: с ценой ${c.priced}, недоступен ${c.unavailable}, не удалось подтвердить ${c.unknown}.`+(c.truncated?' Список найденных магазинов неполный.':'');
+ $('#best').textContent=good.length?'Самая низкая из полученных цен — '+money(good[0].offer.price_rub):'';
+ $('#results').hidden=!good.length;$('#empty').hidden=!!good.length;
+ $('#empty').textContent=partial?'Проверка продолжается; подтверждённых цен пока нет.':'Сейчас подтверждённых цен нет. Причины по каждому магазину указаны ниже.';
+ $('#prices').innerHTML=good.map(r=>{const o=r.offer,s=r.store,selected=s.id===highlight;
+  const discount=o.regular_price_rub?Math.round((1-o.price_rub/o.regular_price_rub)*1000)/10:null;
+  const stock=o.stock!=null?'В каталоге: '+o.stock+' шт.':'Остаток неизвестен';
+  const unit={kg:'кг',liter:'л',piece:'шт.'}[o.unit_price_unit]||'';
+  const native=o.url&&o.url.startsWith('https://magnit.ru/product/')?`<small><a href="${esc(o.url)}" target="_blank" rel="noopener noreferrer">Сайт сети · проверь выбранный магазин</a></small>`:'';
+  return `<tr class="${selected?'selected':''}"><td class="address"><strong>${esc(s.address)}</strong><small>${esc(distance(s))}${selected?' · магазин из подборки':''}</small>${native}</td><td class="price">${money(o.price_rub)}${o.regular_price_rub?'<s>'+money(o.regular_price_rub)+'</s>':''}${o.unit_price!=null?'<small>'+money(o.unit_price)+' / '+unit+'</small>':''}<small>${o.requires_loyalty?'По карте сети':'Карта в данных не указана'}</small></td><td>${discount==null?'—':'−'+discount.toLocaleString('ru-RU')+'%'}</td><td>${esc(stock)}<small>${esc(time(o.observed_at))}</small></td></tr>`;
+ }).join('');
+ $('#other').hidden=!other.length;$('#otherTitle').textContent='Остальные филиалы — '+other.length;
+ $('#otherRows').innerHTML=other.map(r=>`<tr><td>${esc(r.store.address)}<small>${esc(distance(r.store))}</small></td><td>${esc(r.status==='quantity_required' && r.condition ? r.condition+' · цена одной упаковки неизвестна' : states[r.status]||'Не удалось проверить')}</td><td class="nowrap">${esc(time(r.observed_at))}</td></tr>`).join('');
+ const selected=data.branches.find(r=>r.store.id===highlight);
+ $('#highlightNote').textContent=selected&&selected.status!=='priced'?'Магазин из подборки: '+selected.store.address+' — '+(states[selected.status]||'нет подтверждённой цены')+'.':'';
+}
+async function request(url,options){const r=await fetch(url,{cache:'no-store',...options});if(!r.ok)throw Error('Не удалось получить данные ('+r.status+').');return r.json();}
+async function load(){
+ if(running)return;running=true;$('#refresh').disabled=true;$('#results').hidden=true;$('#other').hidden=true;$('#empty').hidden=true;$('#best').textContent='';$('#coverage').textContent='';$('#highlightNote').textContent='';$('#message').textContent='Получаем свежие данные магазинов…';
+ try{
+  let d=await request('/api/products/magnit/'+encodeURIComponent(product)+'/start?radius_m='+radius+'&zone='+zone,{method:'POST'});
+  while(d.status==='running'){
+   if(d.progress?.partial?.branches)render(d.progress.partial,true);
+   if(d.progress?.total_stores)$('#message').textContent='Проверено '+(d.progress.completed_stores||0)+' из '+d.progress.total_stores+' магазинов…';
+   d=await request('/api/product-jobs/'+encodeURIComponent(d.job_id));
+  }
+  if(d.status==='stopped'&&d.partial?.branches){render(d.partial);$('#message').textContent='Проверка остановлена по времени. Показаны только полученные свежие ответы.';}
+  else if(d.status==='complete'){render(d);$('#message').textContent='Свежие ответы получены. Время указано у каждой цены.';}
+  else throw Error(d.message||'Не удалось закончить проверку. Попробуй обновить цены.');
+ }catch(e){$('#message').textContent=e.message;}
+ finally{running=false;$('#refresh').disabled=false;}
+}
+
+async function loadProduct(){
+ $('#retry').hidden=true;$('#productMessage').hidden=false;$('#productMessage').textContent='Загружаем фото и описание товара…';
+ try{
+  const detailParams=new URLSearchParams();
+  if(highlight)detailParams.set('store',highlight);
+  if(source==='magnit' && params.has('store_type'))detailParams.set('store_type',params.get('store_type'));
+  const d=await request('/api/products/'+source+'/'+encodeURIComponent(product)+'/detail?'+detailParams);
+  $('#name').textContent=d.name;document.title=d.name+' · '+brand;$('#article').textContent=(d.package_quantity?d.package_quantity+' · ':'')+'Артикул '+d.id;
+  $('#rating').textContent=d.rating!=null?'★ '+d.rating.toLocaleString('ru-RU')+(d.ratings_count?' · '+d.ratings_count+' оценок':''):'';
+  const primary=d.sections.find(s=>s.title==='Описание')||d.sections.find(s=>s.text);
+  $('#description').innerHTML=primary?(primary.title==='Описание'?'':'<h2>'+esc(primary.title)+'</h2>')+esc(primary.text):'';
+  $('#attributes').innerHTML=d.sections.filter(s=>s!==primary).map(s=>'<h2>'+esc(s.title)+'</h2>'+(s.rows?.length?'<dl>'+s.rows.map(r=>'<dt>'+esc(r.name)+'</dt><dd>'+esc(r.value)+'</dd>').join('')+'</dl>':'<p class="description">'+esc(s.text)+'</p>')).join('');
+  const images=d.images||[];
+  $('#thumbs').replaceChildren();$('#mainPhoto').hidden=!images.length;$('#noPhoto').hidden=!!images.length;
+  function showPhoto(index){$('#mainPhoto').src=images[index];$('#mainPhoto').alt=d.name+' — фото '+(index+1);$('#mainPhoto').hidden=false;$('#noPhoto').hidden=true;$('#thumbs').querySelectorAll('button').forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));}
+  images.forEach((src,i)=>{const b=document.createElement('button');b.type='button';b.setAttribute('aria-label','Фото '+(i+1));const img=document.createElement('img');img.src=src;img.alt='';img.loading='lazy';b.append(img);b.onclick=()=>showPhoto(i);$('#thumbs').append(b)});
+  if(images.length)showPhoto(0);
+  $('#mainPhoto').onerror=()=>{$('#mainPhoto').hidden=true;$('#noPhoto').hidden=false;$('#noPhoto').textContent='Фотография не загрузилась. Попробуй другое фото или обнови страницу.'};
+  $('#productCard').hidden=false;$('#productMessage').hidden=true;
+ }catch(e){$('#productMessage').textContent=e.message;$('#retry').hidden=false;}
+}
+$('#mainPhoto').onclick=()=>{$('#zoomPhoto').src=$('#mainPhoto').src;$('#zoomPhoto').alt=$('#mainPhoto').alt;$('#zoom').showModal()};
+$('#closeZoom').onclick=()=>$('#zoom').close();
+$('#zoom').onclick=e=>{if(e.target===$('#zoom'))$('#zoom').close()};
+$('#retry').onclick=loadProduct;
+$('#refresh').addEventListener('click',()=>{$('#compare').hidden=false;load()});
+window.addEventListener('pageshow',e=>{if(e.persisted)loadProduct()});
+loadProduct();
+</script></body></html>

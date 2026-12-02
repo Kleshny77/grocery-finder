@@ -1,0 +1,294 @@
+"""Native branch-specific Perekrestok retail catalog, using an isolated HTTP worker."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import time
+
+from .background_x5 import BackgroundX5
+from .models import Offer, SourceResult, Store, now
+from .normalize import clean, distance, finalize_offer, number
+from .ranking import normalized_address, relevance
+from .transport import NetworkBlocked
+from .product_media import attach_photo
+
+BASE='https://www.perekrestok.ru'
+API=BASE+'/api/customer/1.4.1.0/'
+MAX_CATALOG_REQUESTS=25
+
+def prioritize_branches(points, req, journal):
+    """Rotate bounded reads so the far end of the radius is not starved."""
+    def key(point):
+        entry = journal.get('branches', {}).get('perekrestok:' + str(point['id']), {})
+        attempt = entry.get('last_attempt') or {}
+        stamp = (attempt.get('observed_at') if attempt.get('state') != 'not_checked' else None)
+        stamp = stamp or (entry.get('last_price_example') or {}).get('observed_at') or ''
+        xy = point['location']['coordinates']
+        return stamp, distance(req.location.latitude, req.location.longitude, xy[1], xy[0])
+    return sorted(points, key=key)
+
+def store_model(row,req):
+    xy=(row.get('location') or {}).get('coordinates') or []
+    if len(xy)!=2 or not row.get('id') or not row.get('address'):raise ValueError('Incomplete branch')
+    return Store(id=str(row['id']),name='Перекрёсток',address=clean(row['address']),
+        latitude=xy[1],longitude=xy[0],distance_m=distance(req.location.latitude,req.location.longitude,xy[1],xy[0]))
+
+def verify_selection(data,store,sap=None):
+    selected=data.get('shop') or {}
+    if (data.get('mode')!='catalog' or str(selected.get('id'))!=store.id or
+        normalized_address(selected.get('address'))!=normalized_address(store.address) or
+        not selected.get('sapId') or sap is not None and str(selected['sapId'])!=str(sap)):
+        raise ValueError('Selected retail branch mismatch')
+    return str(selected['sapId'])
+
+
+def selected_store(data, point, req):
+    """The selector binds today's map identity to the retail address and SAP."""
+    shop=data.get('shop') or {}
+    if data.get('mode')!='catalog' or str(shop.get('id'))!=str(point.get('id')):
+        raise ValueError('Selected retail branch mismatch')
+    if shop.get('isCatalogAvailable') is False:
+        raise ValueError('Retail catalog unavailable for this branch')
+    store=store_model({'id':point['id'],'address':shop.get('address'),'location':point.get('location')},req)
+    verify_selection(data,store)
+    return store
+
+def parse_product(row,store,stamp):
+    md=row.get('masterData') or {};tag=row.get('priceTag') or {};price=number(tag.get('price'))
+    if (not md.get('plu') or not md.get('slug') or not row.get('title') or md.get('unitName')!='шт' or
+        number(md.get('quantum'))!=1000 or (row.get('primaryCategory') or {}).get('isAdultContent') or
+        price is None or price<=0 or number(tag.get('discountMinimumAmount') or 0)>1):return None
+    # Native amounts are kopecks. medianPrice and conditional/card prices are never substituted.
+    gross=number(tag.get('grossPrice'))
+    state=row.get('balanceState')
+    offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
+        source='perekrestok',name=clean(row['title']),price_rub=price/100,
+        regular_price_rub=gross/100 if gross and gross>price else None,
+        url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
+        store=store,store_context_verified=True,fulfillment='pickup',observed_at=stamp,
+        availability='confirmed' if state in {'many','few'} else 'unavailable' if state=='none' else 'unknown',
+        evidence_urls=[API+'shop/'+store.id,API+'catalog/product/feed'],
+        warnings=['Розничный каталог выбранного магазина; точный остаток и КБЖУ не сообщены этой выдачей.']))
+    image=row.get('image') or {}
+    if isinstance(image,dict):
+        template=image.get('cropUrlTemplate')
+        scaled=template.replace('%s','800x800',1) if isinstance(template,str) else None
+        attach_photo(offer,md['plu'],clean(row['title']),[scaled,image.get('publicUrl')],stamp)
+    return offer
+
+class Perekrestok(BackgroundX5):
+    id,name='perekrestok','Перекрёсток'
+    async def rpc(self,route,method='GET',body=None):
+        if getattr(self, 'access_blocked', False):
+            raise NetworkBlocked('Перекрёсток: проверка доступа; повторные запросы остановлены')
+        async with self.rpc_lock:
+            from .budget import consume
+            consume()
+            # Keep requests below an ordinary page interaction cadence.
+            await asyncio.sleep(1.7)
+            self.process.stdin.write((json.dumps(dict(route=route,method=method,body=body))+'\n').encode())
+            await self.process.stdin.drain()
+            started=time.monotonic()
+            try:raw=await self.receive(16)
+            finally:
+                from .worker_limit import add_worker_time
+                add_worker_time('worker_read_seconds', started)
+        if raw.get('status') in {401,403,429}:
+            self.access_blocked=True
+            self.access_http_status=raw['status']
+            self.access_scope='source' if route=='shop/points' else 'branch'
+        if raw.get('status')!=200 or not isinstance(raw.get('data'),dict):raise NetworkBlocked('Перекрёсток: '+route+' HTTP '+str(raw.get('status','transport_error')))
+        data=raw['data'].get('content')
+        if not isinstance(data,dict):raise ValueError('Invalid catalog response')
+        return data
+
+    async def search_with_worker(self,req):
+        return await self._run_worker(lambda: self.read_catalog(req), ready_timeout=45)
+
+    async def with_worker(self, operation, *, ready_timeout=45):
+        from .worker_limit import catalog_slot
+        async with catalog_slot(self.t.runtime, self.t.background_catalog_lock):
+            return await self._run_worker(operation, ready_timeout=ready_timeout)
+
+    async def _run_worker(self, operation, *, ready_timeout):
+        from .background_worker import access_code
+        from .worker_limit import add_worker_time
+        runtime=self.t.runtime;path=runtime/'background-x5.json'
+        self.access_blocked=False
+        self.access_http_status=None
+        self.access_scope='source'
+        startup_issue=None
+        self.search_deadline=time.monotonic()+85
+        cooldown=runtime/'background-perekrestok-cooldown.json'
+        try:
+            until=json.loads(cooldown.read_text()).get('until',0)
+        except (OSError,ValueError):until=0
+        if until>time.time():
+            return SourceResult(source=self.id,status='network_blocked',read_method='access_check',error_code='cooldown',
+                message='Перекрёсток показал проверку доступа. Повторные фоновые запуски ограничены на 15 минут.')
+        if not path.exists():return SourceResult(source=self.id,status='disabled',message='Фоновый транспорт не настроен.')
+        config=json.loads(path.read_text())
+        if not config.get('enabled'):return SourceResult(source=self.id,status='disabled',message='Фоновый транспорт отключён.')
+        env={k:v for k,v in os.environ.items() if not any(s in k.upper() for s in ('API_KEY','TOKEN','PASSWORD'))}
+        fd=os.open(runtime/'background-perekrestok.log',os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600);os.fchmod(fd,0o600)
+        try:
+            with os.fdopen(fd,'ab') as log:
+                started=time.monotonic()
+                self.process=await asyncio.create_subprocess_exec(config['python'],
+                    str(Path(__file__).resolve().parents[1]/'background-perekrestok-worker.py'),config['browser'],
+                    stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=log,
+                    env=env,start_new_session=True,limit=16*1024*1024)
+                try:ready=await self.receive(ready_timeout)
+                finally:add_worker_time('worker_startup_seconds', started)
+                if not ready.get('ready'):
+                    self.access_blocked=True
+                    startup_issue='catalog_layout_unverified' if ready.get('error')=='bootstrap_incomplete' else 'access_check'
+                    statuses = [ready.get('navigation_status'), *(ready.get('bootstrap_status') or [])]
+                    self.access_http_status=next((status for status in statuses if status in {401,403,429}), None)
+                    reason=('страница не инициализировала каталог' if ready.get('error')=='bootstrap_incomplete'
+                        else 'сайт отклонил доступ' if ready.get('error')=='access_blocked' else 'фоновая сессия не открылась')
+                    raise NetworkBlocked('Перекрёсток: '+reason+'. HTTP страницы: '+str(ready.get('navigation_status','не определён'))+
+                        '; ответы каталога: '+str(ready.get('bootstrap_status',[])))
+                return await operation()
+        except (NetworkBlocked, ValueError, asyncio.TimeoutError, OSError) as error:
+            code = (access_code(self.access_http_status, startup_issue or 'access_check') if self.access_blocked else
+                    'timeout' if isinstance(error, asyncio.TimeoutError) else
+                    'context_unverified' if isinstance(error, ValueError) else 'network_blocked')
+            return SourceResult(source=self.id, status='network_blocked', error_code=code,
+                browser_evidence={'failure_scope':self.access_scope, 'http_status':self.access_http_status},
+                message='Прямой каталог Перекрёстка не прочитан.')
+        finally:
+            if self.access_blocked and self.access_scope=='source':
+                cooldown.write_text(json.dumps({'until':time.time()+900}));cooldown.chmod(0o600)
+            await self.close()
+
+    async def read_saved(self, request, pairs, results):
+        """Recheck only the saved SKU in its selected retail branch."""
+        from .selected_refresh import context_equal
+
+        grouped = {}
+        for index, offer in pairs:
+            store = offer.store
+            sku = offer.catalog_product_id or ''
+            if (offer.sales_channel != 'direct' or not offer.store_context_verified or not store
+                    or not store.id.isdecimal() or not sku.isdecimal() or offer.id != store.id+':'+sku):
+                results[index] = (None, 'not_supported')
+                continue
+            grouped.setdefault(store.id, []).append((index, offer))
+        if not grouped:
+            return
+        directory = (await self.rpc('shop/points')).get('items')
+        if not isinstance(directory,list) or not all(isinstance(point,dict) for point in directory):
+            raise ValueError('Missing retail branch directory')
+        for store_id, pending in grouped.items():
+            points = [point for point in directory if str(point.get('id'))==store_id]
+            try:
+                if len(points) != 1:
+                    raise ValueError('Branch missing or ambiguous')
+                selected = await self.rpc('delivery/mode/pickup/'+store_id,'PUT')
+                store = selected_store(selected,points[0],request)
+                sap = verify_selection(selected,store)
+            except ValueError:
+                for index,_ in pending:results[index] = (None,'context_changed')
+                continue
+            for index,old in pending:
+                if not context_equal(old,old.model_copy(update={'store':store})):
+                    results[index] = (None,'context_changed')
+                    continue
+                # The native feed is search-only. Missing from this page
+                # leaves the saved offer unconfirmed.
+                data = await self.rpc('catalog/product/feed','POST',{'filter':{'textQuery':old.name},
+                    'page':1,'perPage':24,'withBestProductReviews':False})
+                items = data.get('items')
+                if (str(data.get('sapId')) != sap or (data.get('paginator') or {}).get('current') != 1
+                        or not isinstance(items,list) or not all(isinstance(item,dict) for item in items)):
+                    results[index] = (None,'context_changed')
+                    continue
+                matches = [item for item in items if str((item.get('masterData') or {}).get('plu'))==old.catalog_product_id]
+                if len(matches) != 1:
+                    results[index] = (None,'sku_not_in_results')
+                    continue
+                results[index] = (parse_product(matches[0],store,now()),'unconfirmed')
+
+    async def read_catalog(self,req):
+        deadline=min(time.monotonic()+65,getattr(self,'search_deadline',float('inf')))
+        rows=(await self.rpc('shop/points')).get('items')
+        if not isinstance(rows,list):raise ValueError('No shop list')
+        nearby=[]
+        for row in rows:
+            xy=(row.get('location') or {}).get('coordinates') or []
+            if len(xy)==2 and distance(req.location.latitude,req.location.longitude,xy[1],xy[0])<=req.location.radius_m:
+                nearby.append(row)
+        from .coverage_journal import load_journal
+        runtime = getattr(getattr(self, 't', None), 'runtime', None)
+        journal = load_journal(runtime / 'coverage-observations.json') if runtime else {}
+        nearby = prioritize_branches(nearby, req, journal)
+        states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,
+                 'branch':{'store_id':str(point['id']),'state':'not_checked','reason':'Каталог ещё не прочитан',
+                    'rows_read':0,'excluded_unit_count':0,'truncated':True}} for point in nearby]
+        requests=1;current=None
+        # Read one page from every nearby branch before spending the remaining
+        # request budget on further pages. Each feed must echo this branch's SAP.
+        while any(s['next_page'] is not None for s in states):
+            progressed=False
+            for state in states:
+                page=state['next_page'];branch=state['branch'];code=branch['store_id']
+                if page is None:continue
+                needed=1 if current==code else 2
+                if self.access_blocked or requests+needed>MAX_CATALOG_REQUESTS or time.monotonic()+8>deadline:
+                    if branch['state']=='not_checked':
+                        branch['reason']='Сайт отказал в доступе' if self.access_blocked else 'Ограничение запросов или времени; нужен отдельный поиск'
+                    continue
+                progressed=True
+                try:
+                    if current!=code:
+                        requests+=1
+                        selection=await self.rpc('delivery/mode/pickup/'+code,'PUT')
+                        store=selected_store(selection,state['point'],req)
+                        if state['store'] is not None:verify_selection(selection,state['store'],state['sap'])
+                        state['store']=store;state['sap']=verify_selection(selection,store);current=code
+                        branch.update(address=store.address,distance_m=store.distance_m,sap_id=state['sap'])
+                    requests+=1
+                    data=await self.rpc('catalog/product/feed','POST',{'filter':{'textQuery':req.query},
+                        'page':page,'perPage':24,'withBestProductReviews':False})
+                    pager=data.get('paginator') or {}
+                    if str(data.get('sapId'))!=state['sap'] or pager.get('current')!=page or not isinstance(data.get('items'),list):
+                        raise ValueError('Search ignored selected branch or pagination')
+                    stamp=now();branch['rows_read']+=len(data['items'])
+                    processed=[];taken=0
+                    for product in data['items']:
+                        taken+=1;processed.append(str((product.get('masterData') or {}).get('plu')))
+                        offer=parse_product(product,state['store'],stamp)
+                        if offer and relevance(offer,req):state['found'][offer.id]=offer
+                        if offer is None:branch['excluded_unit_count']+=1
+                        if len(state['found'])>=req.per_source_limit:break
+                    more=bool(pager.get('nextPageExists'))
+                    rest=taken<len(data['items'])
+                    prior=state.get('cursor',{})
+                    state['cursor']={'source':self.id,'query':req.query,'store':state['store'].model_dump(),'sap_id':state['sap'],
+                        'page':page,'next_page':page if rest else page+1 if more else None,'next_detail_offset':taken if rest else 0,
+                        'product_ids':[str((p.get('masterData') or {}).get('plu')) for p in data['items']],
+                        'processed_product_ids':processed,
+                        'initial_processed_ids':prior.get('initial_processed_ids',[])+processed,
+                        'pages_read':prior.get('pages_read',0)+1}
+                    state['next_page']=page+1 if more and page<5 and len(state['found'])<req.per_source_limit else None
+                    branch.update(state='offers' if state['found'] else 'no_matches',reason=None,
+                        offers_count=min(len(state['found']),req.per_source_limit),truncated=more or rest)
+                except (NetworkBlocked,ValueError,asyncio.TimeoutError,KeyError,TypeError) as error:
+                    current=None;state['next_page']=None;branch['truncated']=True
+                    branch['reason']=str(error)[:180]
+                    if not branch['rows_read']:branch['state']='unavailable'
+            if not progressed or self.access_blocked:break
+        branches=[s['branch'] for s in states]
+        checked=sum(b['state'] in {'offers','no_matches'} for b in branches)
+        offers=[o for s in states for o in list(s['found'].values())[:req.per_source_limit]]
+        stores=[s['store'] for s in states if s['store'] is not None]
+        return SourceResult(source=self.id,status='partial' if checked else 'network_blocked' if nearby else 'unsupported_region',
+            offers=offers,stores=stores,truncated=any(b['truncated'] or b['excluded_unit_count'] for b in branches),read_method='native_browser',
+            browser_evidence={'transport':'headless_camoufox_api','scope':'selected_store_retail','branches':branches,
+                'pagination':[s['cursor'] for s in states if s.get('cursor')],
+                'locator_total':len(rows),'locator_nearby':len(nearby),'catalog_requests':requests,
+                'request_budget':MAX_CATALOG_REQUESTS},message=
+                f'Перекрёсток: прямой розничный каталог {checked} из {len(nearby)} филиалов в радиусе. '
+                'Сначала первая страница каждого магазина, затем дополнительные в пределах лимита. '
+                'Филиал подтверждён кодом магазина в каждом ответе с ценами. КБЖУ и весовые товары пока не подключены.')

@@ -1,0 +1,377 @@
+"""Local shopping workflow routes shared by chat tools and HTTP clients."""
+import asyncio
+from typing import Literal
+from fastapi import APIRouter,HTTPException
+from pydantic import BaseModel,ConfigDict,Field,StrictBool
+from .shopping import SaveList,TasteRequest,Need,BasketRequest,Reference,Selection,SelectionConflict,resolve,quantity_comparison,optimize
+from .selected_refresh import refresh
+from .alternatives import AlternativeRequest,find
+from .continuation import ContinueRequest,more,options,SUPPORTED_SOURCES
+from .models import Offer,SearchRequest,SourceResult
+from .jobs import AttemptKey, SearchJobs
+from .purchase_mode import PurchaseMode,purchase_mode_issue
+
+
+class RefreshRequest(BaseModel):
+    items:list[Reference]=Field(min_length=1,max_length=20)
+    budget_seconds:int=Field(default=90,ge=10,le=120)
+
+
+class RefreshList(BaseModel):
+    item_ids:list[str]|None=Field(default=None,max_length=50)
+    budget_seconds:int=Field(default=90,ge=10,le=120)
+    purchase_mode:PurchaseMode='store_or_pickup'
+
+
+class EditList(BaseModel):
+    name:str|None=Field(default=None,min_length=1,max_length=100)
+    quantities:dict[str,int]=Field(default_factory=dict)
+    remove_item_ids:list[str]=Field(default_factory=list,max_length=50)
+    selected:dict[str,bool]=Field(default_factory=dict)
+    purchased:dict[str,bool]=Field(default_factory=dict)
+    versions:dict[str,int]=Field(default_factory=dict)
+    priorities:dict[str,int]=Field(default_factory=dict)
+
+
+class PortableFields(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    selected:StrictBool|None=None
+    purchased:StrictBool|None=None
+    quantity:int|None=Field(default=None,ge=1,le=100,strict=True)
+    priority:int|None=Field(default=None,ge=1,le=3,strict=True)
+
+
+class PortableChange(BaseModel):
+    version:int=Field(ge=0,strict=True)
+    fields:PortableFields
+
+
+class PortableChoices(BaseModel):
+    format:Literal['grocery-choices-v1']
+    list_id:str
+    changes:dict[str,PortableChange]=Field(max_length=1000)
+
+class RefreshListJob(RefreshList):
+    list_id:str
+    max_requests:int=300
+
+class UndoList(BaseModel):
+    version:int=Field(ge=0)
+
+class QueueRequest(BaseModel):
+    queue_id:str|None=None
+    retry_prices:bool=False
+    max_pages:int=Field(default=1,ge=1,le=3)
+    budget_seconds:int=Field(default=45,ge=10,le=90)
+    max_requests:int=150
+    idle_only:bool=False
+    expected_last_attempt:float|None=None
+
+
+def install(app,engine,jobs):
+    router=APIRouter(prefix='/api')
+    @router.get('/source-policies')
+    async def policies():
+        from .preferences import source_policy,EXCLUDED_SALES_CHANNELS
+        return {'sources':{s['id']:source_policy(s['id']) for s in engine.sources()},'excluded_sales_channels':sorted(EXCLUDED_SALES_CHANNELS)}
+    @router.get('/shopping-capabilities')
+    async def capabilities():
+        return {'saved_lists':True,'quantity_comparison':True,'basket_max_stores':3,'basket_max_candidates':12,
+            'personal_preferences':True,'alternatives':'Только уже найденные товары с явными обязательными признаками',
+            'selected_refresh':{'krasnoe_beloe':'native_mobile','pyaterochka':'direct','magnit':'magnit_in_store','ozon_fresh':'selected_address','dixy':'exact_article_selected_store','lenta':'exact_sku_pickup','magnolia':'exact_product_selected_pickup'},
+            'selected_refresh_max_items':50,'selected_refresh_async':True,'notification_delivery':'durable_outbox_with_user_receipt',
+            'pagination':list(SUPPORTED_SOURCES),'review_texts':['krasnoe_beloe','ozon_fresh','magnit','perekrestok'],
+            'rating_only':['pyaterochka'],
+            'review_texts_when_published':['pyaterochka'],
+            'catalog_scopes':{'dixy':'Страницы поискового индекса сети, затем свежие цены точных артикулов выбранного магазина. Неподтверждённые артикулы видны отдельно; полнота ассортимента филиала не гарантируется.'},
+            'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
+                'dixy_store_assortment':'Прямой listing-json.php отвечает 403. Постраничный поиск работает через индекс сети и адресные цены; часть индексных артикулов не разрешается в карточку магазина.',
+                'other_selected_refresh':'Точечное обновление остальных источников пока не подключено'},
+            'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
+                'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
+            'background_only':True,'model_calls_on_search':False}
+
+    async def checked(call):
+        try:
+            result=call()
+            return await result if hasattr(result,'__await__') else result
+        except SelectionConflict as e:raise HTTPException(409,str(e)) from None
+        except ValueError as e:raise HTTPException(400,str(e)) from None
+
+    @router.post('/search-jobs/{job_id}/cancel')
+    async def cancel(job_id:str):return await jobs.cancel(job_id)
+
+    @router.post('/shopping-lists')
+    async def save(request:SaveList):return await checked(lambda:engine.shopping.save_list(engine,request))
+
+    @router.get('/shopping-lists')
+    async def lists():return {'lists':[engine.shopping.list_view(r['id']) for r in engine.shopping.read('lists')]}
+
+    @router.get('/shopping-lists/{list_id}')
+    async def get_list(list_id:str):return await checked(lambda:engine.shopping.list_view(list_id))
+
+    @router.delete('/shopping-lists/{list_id}')
+    async def delete_list(list_id:str):return engine.shopping.delete('lists',list_id)
+
+    @router.patch('/shopping-lists/{list_id}')
+    async def edit_list(list_id:str,request:EditList):
+        return await checked(lambda:engine.shopping.edit_list(list_id,request))
+
+    @router.post('/shopping-lists/{list_id}/import-choices')
+    async def import_choices(list_id:str,request:PortableChoices):
+        if request.list_id!=list_id:
+            raise HTTPException(400,'Это отметки другого списка')
+        try:
+            current=engine.shopping.read('lists',list_id)
+        except ValueError as exc:
+            raise HTTPException(404,str(exc)) from None
+        by_id={row['id']:row for row in current['items']}
+        defaults={'selected':True,'purchased':False,'quantity':1,'priority':2}
+        names={'selected':'selected','purchased':'purchased','quantity':'quantities','priority':'priorities'}
+        edit=EditList()
+        skipped={}
+        unchanged=[]
+        for key,change in request.changes.items():
+            row=by_id.get(key)
+            fields=change.fields.model_dump(exclude_none=True)
+            if row is None:
+                skipped[key]='removed'
+            elif all(value==row.get(name,defaults[name]) for name,value in fields.items()):
+                unchanged.append(key)
+            elif change.version!=row.get('version',0):
+                skipped[key]='newer_choice_on_mac'
+            else:
+                edit.versions[key]=change.version
+                for name,value in fields.items():
+                    getattr(edit,names[name])[key]=value
+        if edit.versions:
+            await checked(lambda:engine.shopping.edit_list(list_id,edit))
+        return {'applied':list(edit.versions),'unchanged':unchanged,'skipped':skipped}
+
+    @router.post('/shopping-lists/{list_id}/undo')
+    async def undo_list(list_id:str,request:UndoList):
+        return await checked(lambda:engine.shopping.undo_list(list_id,request.version))
+
+    async def run_refresh(request):
+        data=engine.shopping.read('lists',request.list_id);known={x['id'] for x in data['items']}
+        if request.item_ids is not None and not set(request.item_ids).issubset(known):raise ValueError('Нет такой позиции в списке')
+        selected=[x for x in data['items'] if x.get('selected',True) and not x.get('purchased',False) and (request.item_ids is None or x['id'] in request.item_ids)]
+        skipped=[{'id':x['id'],'reason':reason} for x in selected
+                 if (reason:=purchase_mode_issue(x['offer'],request.purchase_mode))]
+        skip_ids={x['id'] for x in skipped}
+        selected=[x for x in selected if x['id'] not in skip_ids]
+        if not selected:return {'status':'no_matching_channel' if skipped else 'empty_selection','items':[],'skipped':skipped,'list':engine.shopping.list_view(request.list_id)}
+        persisted=False
+        def persist(offset,rows):
+            nonlocal persisted
+            def change(latest):
+                by_id={x['id']:x for x in latest['items']}
+                for original,row in zip(selected[offset:],rows):
+                    item=by_id.get(original['id'])
+                    if item is None:continue
+                    item.setdefault('original_offer',item['offer'])
+                    item['refresh_status']=row['status'];item['last_refresh_at']=row['checked_at']
+                    if row['current']:item['offer']=row['current']
+                latest['route_stale']=True
+            engine.shopping.mutate_list(request.list_id,change)
+            persisted=True
+        result=await refresh(engine,[Offer.model_validate(x['offer']) for x in selected],SearchRequest.model_validate(data['request']),budget_seconds=max(1,request.budget_seconds-2),on_batch=persist)
+        # Also supports readers returning a completed batch without callbacks.
+        if not persisted:persist(0,result['items'])
+        good=[Offer.model_validate(r['current']) for r in result['items'] if r['current'] and r['status']=='refreshed']
+        result['search_id']=save_refresh_snapshot(data['request'],good)
+        result['list']=engine.shopping.list_view(request.list_id)
+        result['skipped']=skipped
+        return result
+
+    list_jobs=SearchJobs(run_refresh,capacity=2,storage_path=engine.transport.runtime/'shopping-jobs.sqlite3')
+    app.state.shopping_refresh_jobs=list_jobs
+
+    @router.post('/shopping-lists/{list_id}/refresh')
+    async def refresh_list(list_id:str,request:RefreshList):
+        engine.shopping.read('lists',list_id)
+        return await checked(lambda:list_jobs.start(RefreshListJob(list_id=list_id,**request.model_dump()),wait_seconds=0))
+
+    @router.get('/shopping-refresh-jobs/{job_id}')
+    async def poll_refresh(job_id:str):return await list_jobs.poll(job_id,wait_seconds=5)
+
+    @router.get('/background-status')
+    async def background_status():
+        managers={'search':jobs,'selected':list_jobs,'continuations':app.state.cursor_jobs}
+        if wishlist_jobs:=getattr(app.state,'wishlist_jobs',None):
+            managers['wishlist']=wishlist_jobs
+        return {'background_only':True,'headless_workers_limit':1,'running_jobs':{name:sum(not j.task.done() for j in manager.jobs.values()) for name,manager in managers.items()},
+                'resumed_jobs':{name:sum(not j.task.done() and bool(j.progress.get('resumed')) for j in manager.jobs.values())
+                                for name,manager in managers.items()},
+                'job_results_retained_days':7,'selected_priority':'ahead_of_queued_discovery_without_interrupting_running_work'}
+
+    def save_refresh_snapshot(request,offers):
+        if not offers:return None
+        sources=list(dict.fromkeys(o.source for o in offers))
+        req=SearchRequest.model_validate(request).model_copy(update={'sources':sources,'pyaterochka_store':None})
+        rows=[SourceResult(source=s,status='partial',offers=[o for o in offers if o.source==s],stores=[o.store for o in offers if o.source==s and o.store],message='Только выбранные позиции') for s in sources]
+        return engine._save_snapshot(req,rows)
+
+    @router.post('/search/{search_id}/refresh-selected')
+    async def refresh_selected(search_id:str,request:RefreshRequest):
+        async def run():
+            snapshot=engine._get_snapshot(search_id)
+            old=[resolve(snapshot,r) for r in request.items]
+            result=await refresh(engine,old,snapshot.request,budget_seconds=request.budget_seconds)
+            good=[Offer.model_validate(r['current']) for r in result['items'] if r['current'] and r['status']=='refreshed']
+            result['search_id']=save_refresh_snapshot(snapshot.request.model_dump(),good)
+            return result
+        return await checked(run)
+
+    @router.post('/search/{search_id}/quantity')
+    async def quantity(search_id:str,request:Need):return await checked(lambda:quantity_comparison(engine,search_id,request))
+
+    @router.post('/search/{search_id}/basket')
+    async def basket(search_id:str,request:BasketRequest):return await checked(lambda:optimize(engine,search_id,request))
+
+    @router.post('/search/{search_id}/alternatives')
+    async def alternatives(search_id:str,request:AlternativeRequest):return await checked(lambda:find(engine,search_id,request))
+
+    @router.get('/search/{search_id}/continuations')
+    async def continuations(search_id:str):return await checked(lambda:{'pages':options(engine._get_snapshot(search_id)),'supported_sources':list(SUPPORTED_SOURCES)})
+
+    @router.post('/search/{search_id}/continue')
+    async def continuation(search_id:str,request:ContinueRequest):return await checked(lambda:more(engine,search_id,request))
+
+    async def run_cursor(request):
+        import time
+        from .continuation import retry_prices
+        from .progress import current_progress
+        if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
+            try:
+                expected = engine.catalog_queue.get(request.queue_id)
+            except ValueError:
+                return {'status':'cursor_expired'}
+            if expected['last_attempt'] != request.expected_last_attempt:
+                return {'status':'cursor_already_advanced'}
+        if request.retry_prices:
+            if request.queue_id is None:
+                return {'status':'price_retry_requires_cursor'}
+            return await retry_prices(engine,request.queue_id,request.budget_seconds)
+        from .wishlist import Wishlist
+        from .catalog_queue import cursor_position
+        from .background_maintenance import read_status
+        from .progress import save_progress
+        progress=current_progress.get()
+        origin=(progress or {}).get('catalog_origin')
+        queue=engine.catalog_queue
+        if origin:
+            row = None
+            for key in dict.fromkeys((origin['id'],origin['canonical_id'])):
+                try:
+                    row = queue.get(key)
+                    break
+                except ValueError:
+                    continue
+            if row is None:
+                return {'status':'cursor_expired'}
+            following=cursor_position(row['state'],following=True)
+            if following!=origin['position']:
+                return {'status':'cursor_already_advanced','next_position':following,
+                        'message':'Страница была сохранена до перезапуска. Очередь продолжится со следующей позиции.'}
+        elif request.queue_id:
+            row=queue.get(request.queue_id)
+        else:
+            wanted={(x['original']['source'],str((x['original'].get('store') or {}).get('id')))
+                    for x in Wishlist(engine.transport.runtime).selected()}
+            row=queue.next(wanted,read_status(engine.transport.runtime))
+        if not row:return {'status':'no_pending_pages'}
+        if row.get('retry_after',0)>time.time():return {'status':'backoff','retry_after':row['retry_after']}
+        req=SearchRequest.model_validate(row['request']);state=row['state']
+        if progress is not None and not origin:
+            progress['catalog_origin']={'id':row['id'],'canonical_id':queue.key(state,req),
+                                        'position':cursor_position(state,following=True)}
+            if save:=save_progress.get():
+                save()
+        sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
+        return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
+            max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True))
+    cursor_jobs=SearchJobs(run_cursor,capacity=1,storage_path=engine.transport.runtime/'cursor-jobs.sqlite3',
+                           resume_model=QueueRequest,diagnostics_path=engine.transport.runtime/'cursor-job-errors.json')
+    app.state.cursor_jobs=cursor_jobs
+    @app.get('/catalog-progress')
+    async def progress_page():
+        from fastapi.responses import HTMLResponse
+        from pathlib import Path
+        return HTMLResponse(Path(__file__).with_name('catalog_progress.html').read_text(),headers={'Cache-Control':'no-store'})
+
+    @router.get('/catalog-progress')
+    async def catalog_progress():
+        import time
+        from .background_maintenance import INTERVAL_SECONDS, read_status
+        from .coverage_journal import load_journal
+        from .catalog_progress import CatalogProgress
+        from .catalog_queue import can_retry_prices,cursor_channel,cursor_position,price_retry_backoff,queue_by_source,queue_status as count_queue,scheduled_at
+        rows=engine.catalog_queue.rows()
+        runtime = engine.transport.runtime
+        background = read_status(runtime)
+        branches = load_journal(runtime / 'coverage-observations.json')['branches']
+        pending=[]
+        for row in rows:
+            saved=row['state']
+            if row['status']=='complete' and not row.get('unresolved_ids'):
+                continue
+            retry=row.get('price_retry')
+            if retry:
+                retry={**retry,'retry_after':price_retry_backoff(retry)}
+            store_id = (saved.get('store') or {}).get('id')
+            price = branches.get(f"{row['source']}:{store_id}", {}).get('last_price_example') or {}
+            next_attempt = scheduled_at(row, background, retry_prices=row['status']=='complete')
+            pending.append({'source':row['source'],'store':saved.get('store'),
+                'selected_address':saved.get('selected_address'),'channel':cursor_channel(saved),
+                'query':saved['query'],'next_position':cursor_position(saved,following=True),
+                'remaining_rows':row.get('remaining_rows'),'unresolved_products':len(row.get('unresolved_ids',[])),
+                'unresolved_products_from_prior_days':row['unresolved_products_from_prior_days'],
+                'queue_id':row['id'],'can_retry_prices':can_retry_prices(row),'price_retry':retry,
+                'status':row['status'],'last_error':row.get('last_error'),'last_attempt':row['last_attempt'],
+                'last_price_at':price.get('observed_at'),'next_attempt_after':next_attempt or None})
+        last_tick = background.get('last_tick_at')
+        return {'passes':CatalogProgress(runtime).rows(),'pending_reads':pending,
+                'sources':queue_by_source(rows),'target_age_hours':24,
+                'queue_counters':count_queue(rows,background,time.time()),
+                'background_maintenance':background,
+                'maintenance_overdue': bool(last_tick and time.time()-last_tick>3*INTERVAL_SECONDS),
+                'note':'Процент показывает глубину прочитанной выдачи. Неподтверждённые цены сохраняются в очереди после смены дня.'}
+
+    @router.get('/catalog-queue')
+    async def queue_status(summary_only:bool=False):
+        import time
+        from .background_maintenance import read_status
+        from .catalog_queue import queue_by_source,queue_status as count_queue
+        rows=engine.catalog_queue.rows()
+        counts=count_queue(rows,read_status(engine.transport.runtime),time.time())
+        return {**counts,'full_assortment_verified':False,
+                **({} if summary_only else {'cursors':rows,'sources':queue_by_source(rows)}),
+                'note':'Страницы и артикулы считаются за текущий день по Москве. Позиции продолжения и неподтверждённые цены сохраняются между днями.'}
+    @router.post('/catalog-queue/continue')
+    async def continue_queue(request:QueueRequest, attempt_key:AttemptKey=None):
+        try:
+            existing = cursor_jobs.attempt_job(request, attempt_key)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        if request.idle_only and not existing:
+            managers=(jobs, list_jobs, cursor_jobs, getattr(app.state,'wishlist_jobs',None),
+                      getattr(app.state,'promotion_jobs',None))
+            if engine.search_lock.busy or any(
+                not job.task.done() for manager in managers if manager is not None for job in manager.jobs.values()
+            ):
+                return {'status':'busy'}
+        return await cursor_jobs.start_http(request,attempt_key=attempt_key)
+    @router.get('/catalog-queue/jobs/{job_id}')
+    async def queue_poll(job_id:str):return await cursor_jobs.poll(job_id,wait_seconds=5)
+
+    @router.get('/taste-preferences')
+    async def tastes():return {'preferences':engine.shopping.read('tastes')}
+
+    @router.post('/taste-preferences')
+    async def save_taste(request:TasteRequest):return await checked(lambda:engine.shopping.save_taste(engine,request))
+
+    @router.delete('/taste-preferences/{preference_id}')
+    async def delete_taste(preference_id:str):return engine.shopping.delete('tastes',preference_id)
+
+    app.include_router(router)

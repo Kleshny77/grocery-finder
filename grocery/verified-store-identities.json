@@ -1,0 +1,1590 @@
+[
+  {
+    "source": "fasol",
+    "record_id": "483",
+    "catalog_store_id": "478",
+    "record_address": "Москва г, Измайловский б-р, дом № 3А",
+    "catalog_address": "Москва г, Измайловский б-р, дом № 3А",
+    "map_latitude": 55.797923,
+    "map_longitude": 37.783249,
+    "catalog_latitude": 55.797923,
+    "catalog_longitude": 37.783249,
+    "verification_method": "reviewed_provider_id_reassignment_same_branch_address",
+    "verified_at": "2026-11-30T18:43:22.386059+00:00",
+    "resolution_note": "Исторический ID 483 и текущий ID 478 имеют один адрес и координаты. Публичный список акции и каталог Москвы сейчас возвращают 478.",
+    "source_urls": ["https://metro-cc.ru/fasol", "https://metro-cc.ru/fasol/action"]
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:39320335-314e-4f80-9bc0-d81791f5a43e",
+    "catalog_store_id": "5224",
+    "record_address": "Москва, Измайловская площадь, 8",
+    "catalog_address": "105037, Город Москва, вн.тер.г. муниципальный округ Измайлово, пл Измайловская, д. 8",
+    "map_latitude": 55.794944,
+    "map_longitude": 37.775831,
+    "catalog_latitude": 55.79474,
+    "catalog_longitude": 37.776177,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "resolution_note": "Официальный магазин и издатель указывают один адрес. Цены для магазина читаются и хранятся отдельно по каналам.",
+    "source_urls": [
+      "https://dixy.ru/shop-map/",
+      "https://edadeal.ru/moskva/offers/1179ec2c-83a0-5911-a39d-3c8ad0ee787d"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:564712267",
+    "catalog_store_id": "1791823",
+    "catalog_address": "ул. Прядильная 2-я, 4",
+    "catalog_latitude": 55.79516,
+    "catalog_longitude": 37.7769155,
+    "map_latitude": 55.7952531,
+    "map_longitude": 37.7771846,
+    "building_address": "2-я Прядильная улица, 4",
+    "building_id": "29696360",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.555681+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/564712267",
+      "https://www.openstreetmap.org/way/29696360"
+    ]
+  },
+  {
+    "source": "pyaterochka",
+    "record_id": "osm:node:1603239149",
+    "catalog_store_id": "H054",
+    "catalog_address": "г Москва, ул Просторная, д 11",
+    "catalog_latitude": 55.80650343,
+    "catalog_longitude": 37.72009708,
+    "map_latitude": 55.8062286,
+    "map_longitude": 37.7190702,
+    "building_address": "Просторная улица, 11",
+    "building_id": "312016065",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.557608+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/1603239149",
+      "https://www.openstreetmap.org/way/312016065"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:1691836932",
+    "catalog_store_id": "3553055",
+    "catalog_address": "ул. 2-я Парковая, 13",
+    "catalog_latitude": 55.791132,
+    "catalog_longitude": 37.780033,
+    "map_latitude": 55.7914392,
+    "map_longitude": 37.7800007,
+    "building_address": "2-я Парковая улица, 13",
+    "building_id": "44559981",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.558916+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/1691836932",
+      "https://www.openstreetmap.org/way/44559981"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:2006205788",
+    "catalog_store_id": "M531",
+    "catalog_address": "г. Москва, ул. Уральская, д. 11, 107241",
+    "catalog_latitude": 55.817648,
+    "catalog_longitude": 37.797379,
+    "map_latitude": 55.817919,
+    "map_longitude": 37.7976191,
+    "building_address": "Уральская улица, 11",
+    "building_id": "32742383",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.559561+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/2006205788",
+      "https://www.openstreetmap.org/way/32742383"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:2007252300",
+    "catalog_store_id": "1864764",
+    "catalog_address": "ул. Первомайская, 9",
+    "catalog_latitude": 55.791658,
+    "catalog_longitude": 37.774957,
+    "map_latitude": 55.7915192,
+    "map_longitude": 37.774596,
+    "building_address": "Первомайская улица, 9",
+    "building_id": "44682279",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.560425+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/2007252300",
+      "https://www.openstreetmap.org/way/44682279"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:2013524971",
+    "catalog_store_id": "O684",
+    "catalog_address": "г. Москва, бул. Маршала Рокоссовского, д. 8, к. 2, 107370",
+    "catalog_latitude": 55.811511,
+    "catalog_longitude": 37.726984,
+    "map_latitude": 55.8114101,
+    "map_longitude": 37.7270252,
+    "building_address": "бульвар Маршала Рокоссовского, 8 к2",
+    "building_id": "620857825",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.561475+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/2013524971",
+      "https://www.openstreetmap.org/way/620857825"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:2480988865",
+    "catalog_store_id": "2328788",
+    "catalog_address": "ул. Первомайская, 24",
+    "catalog_latitude": 55.791997,
+    "catalog_longitude": 37.778811,
+    "map_latitude": 55.7919085,
+    "map_longitude": 37.7782569,
+    "building_address": "Первомайская улица, 24",
+    "building_id": "44559979",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.564368+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/2480988865",
+      "https://www.openstreetmap.org/way/44559979"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:3374656829",
+    "catalog_store_id": "2026525",
+    "catalog_address": "ул. Парковая 6-я, 20/53",
+    "catalog_latitude": 55.793268,
+    "catalog_longitude": 37.7914148,
+    "map_latitude": 55.7932809,
+    "map_longitude": 37.7913951,
+    "building_address": "6-я Парковая улица, 20/53",
+    "building_id": "50061861",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.567631+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/3374656829",
+      "https://www.openstreetmap.org/way/50061861"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:3991818022",
+    "catalog_store_id": "7976",
+    "catalog_address": "пр-д Измайловский, 9, к. 2",
+    "catalog_latitude": 55.798081,
+    "catalog_longitude": 37.768435,
+    "map_latitude": 55.797963,
+    "map_longitude": 37.7686222,
+    "building_address": "Измайловский проезд, 9 к2",
+    "building_id": "658517641",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.568587+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/3991818022",
+      "https://www.openstreetmap.org/way/658517641"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:4569224282",
+    "catalog_store_id": "2306594",
+    "catalog_address": "ул. Халтуринская, 19",
+    "catalog_latitude": 55.804501,
+    "catalog_longitude": 37.725191,
+    "map_latitude": 55.8046814,
+    "map_longitude": 37.7251662,
+    "building_address": "Халтуринская улица, 19",
+    "building_id": "28859875",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.571912+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/4569224282",
+      "https://www.openstreetmap.org/way/28859875"
+    ]
+  },
+  {
+    "source": "vkusvill",
+    "record_id": "osm:node:5010093697",
+    "catalog_store_id": "3081",
+    "catalog_address": "г. Москва, ул. Халтуринская, д. 17",
+    "catalog_latitude": 55.80339,
+    "catalog_longitude": 37.72439,
+    "map_latitude": 55.80353,
+    "map_longitude": 37.7256429,
+    "building_address": "Халтуринская улица, 17",
+    "building_id": "51254752",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.573138+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/5010093697",
+      "https://www.openstreetmap.org/way/51254752"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:5198789462",
+    "catalog_store_id": "M481",
+    "catalog_address": "г. Москва, ул. 2-я Прядильная, д. 4, 105037",
+    "catalog_latitude": 55.795159,
+    "catalog_longitude": 37.776574,
+    "map_latitude": 55.7951525,
+    "map_longitude": 37.7764804,
+    "building_address": "2-я Прядильная улица, 4",
+    "building_id": "29696360",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.575017+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/5198789462",
+      "https://www.openstreetmap.org/way/29696360"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:5490964356",
+    "catalog_store_id": "165712",
+    "catalog_address": "ш. Щелковское, 79, к. 1",
+    "catalog_latitude": 55.811229,
+    "catalog_longitude": 37.806051,
+    "map_latitude": 55.8111535,
+    "map_longitude": 37.8061023,
+    "building_address": "Щёлковское шоссе, 79 к1",
+    "building_id": "1211542616",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.585787+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/5490964356",
+      "https://www.openstreetmap.org/way/1211542616"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:6586931491",
+    "catalog_store_id": "1589824",
+    "catalog_address": "ш. Щёлковское, 66",
+    "catalog_latitude": 55.809995,
+    "catalog_longitude": 37.8061195,
+    "map_latitude": 55.8100104,
+    "map_longitude": 37.8056063,
+    "building_address": "Щёлковское шоссе, 66",
+    "building_id": "451551899",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.587321+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/6586931491",
+      "https://www.openstreetmap.org/way/451551899"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:6696024563",
+    "catalog_store_id": "M331",
+    "catalog_address": "г. Москва, ул. Халтуринская, д. 19, 107392",
+    "catalog_latitude": 55.804501,
+    "catalog_longitude": 37.725191,
+    "map_latitude": 55.8045403,
+    "map_longitude": 37.7252202,
+    "building_address": "Халтуринская улица, 19",
+    "building_id": "28859875",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.587822+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/6696024563",
+      "https://www.openstreetmap.org/way/28859875"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:8078724019",
+    "catalog_store_id": "1548974",
+    "catalog_address": "ш. Открытое, 24, к. 12",
+    "catalog_latitude": 55.823798,
+    "catalog_longitude": 37.7582755,
+    "map_latitude": 55.8238444,
+    "map_longitude": 37.7582844,
+    "building_address": "Открытое шоссе, 24 к12",
+    "building_id": "58473215",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.589339+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/8078724019",
+      "https://www.openstreetmap.org/way/58473215"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9146810348",
+    "catalog_store_id": "M366",
+    "catalog_address": "г. Москва, ш. Щёлковское, д. 12, к. 3, 105122",
+    "catalog_latitude": 55.80612,
+    "catalog_longitude": 37.769136,
+    "map_latitude": 55.8062199,
+    "map_longitude": 37.7691065,
+    "building_address": "Щёлковское шоссе, 12 к3",
+    "building_id": "703457103",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.590393+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9146810348",
+      "https://www.openstreetmap.org/way/703457103"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9726937811",
+    "catalog_store_id": "O428",
+    "catalog_address": "г. Москва, ул. Тагильская, д. 4А, 107143",
+    "catalog_latitude": 55.818049,
+    "catalog_longitude": 37.752882,
+    "map_latitude": 55.8177056,
+    "map_longitude": 37.7536932,
+    "building_address": "Тагильская улица, 4А",
+    "building_id": "14411253",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.591325+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9726937811",
+      "https://www.openstreetmap.org/relation/14411253"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755097899",
+    "catalog_store_id": "M671",
+    "catalog_address": "г. Москва, ш. Щелковское, д. 10, 105122",
+    "catalog_latitude": 55.804273,
+    "catalog_longitude": 37.76221,
+    "map_latitude": 55.8041694,
+    "map_longitude": 37.762126,
+    "building_address": "Щёлковское шоссе, 10",
+    "building_id": "658517673",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.591795+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755097899",
+      "https://www.openstreetmap.org/way/658517673"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755149113",
+    "catalog_store_id": "C055",
+    "catalog_address": "г. Москва, ул. Амурская, д. 1А, к. 4, 107553",
+    "catalog_latitude": 55.808678,
+    "catalog_longitude": 37.758341,
+    "map_latitude": 55.8087041,
+    "map_longitude": 37.7585693,
+    "building_address": "Амурская улица, 1А к4",
+    "building_id": "10904165",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.592433+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755149113",
+      "https://www.openstreetmap.org/relation/10904165"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755153243",
+    "catalog_store_id": "O241",
+    "catalog_address": "г. Москва, ул. Верхняя Первомайская, д. 36, с. 2, 105264",
+    "catalog_latitude": 55.79867,
+    "catalog_longitude": 37.798896,
+    "map_latitude": 55.7986599,
+    "map_longitude": 37.7987344,
+    "building_address": "Верхняя Первомайская улица, 36 с2",
+    "building_id": "108236483",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.592914+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755153243",
+      "https://www.openstreetmap.org/way/108236483"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755154265",
+    "catalog_store_id": "O105",
+    "catalog_address": "г. Москва, бул. Маршала Рокоссовского, д. 31, 101000",
+    "catalog_latitude": 55.81563,
+    "catalog_longitude": 37.715579,
+    "map_latitude": 55.8154149,
+    "map_longitude": 37.7154073,
+    "building_address": "бульвар Маршала Рокоссовского, 31",
+    "building_id": "27585064",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.593410+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755154265",
+      "https://www.openstreetmap.org/way/27585064"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755169463",
+    "catalog_store_id": "O213",
+    "catalog_address": "г. Москва, пр-д Тюменский, д. 3, к. 6, 107370",
+    "catalog_latitude": 55.810527,
+    "catalog_longitude": 37.740366,
+    "map_latitude": 55.8105168,
+    "map_longitude": 37.7403036,
+    "building_address": "Тюменский проезд, 3 к6",
+    "building_id": "13937446",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.594046+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755169463",
+      "https://www.openstreetmap.org/relation/13937446"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755203177",
+    "catalog_store_id": "O280",
+    "catalog_address": "г. Москва, ш. Открытое, д. 25, к. 2, 141005",
+    "catalog_latitude": 55.826789,
+    "catalog_longitude": 37.761854,
+    "map_latitude": 55.8268772,
+    "map_longitude": 37.7618954,
+    "building_address": "Открытое шоссе, 25 к2",
+    "building_id": "52463041",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.594503+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755203177",
+      "https://www.openstreetmap.org/way/52463041"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9755230794",
+    "catalog_store_id": "O438",
+    "catalog_address": "г. Москва, пр-д Измайловский, д. 5А, 105037",
+    "catalog_latitude": 55.795818,
+    "catalog_longitude": 37.765839,
+    "map_latitude": 55.7958563,
+    "map_longitude": 37.7658248,
+    "building_address": "Измайловский проезд, 5А",
+    "building_id": "15748614",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.594966+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9755230794",
+      "https://www.openstreetmap.org/relation/15748614"
+    ]
+  },
+  {
+    "source": "bristol",
+    "record_id": "osm:node:9779357305",
+    "catalog_store_id": "5408a465-e339-11e8-811c-70106f431230",
+    "catalog_address": "г Москва, ш Щёлковское, д 4",
+    "catalog_latitude": 55.803702,
+    "catalog_longitude": 37.759713,
+    "map_latitude": 55.8039209,
+    "map_longitude": 37.759713,
+    "building_address": "Щёлковское шоссе, 4",
+    "building_id": "658517676",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.595059+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9779357305",
+      "https://www.openstreetmap.org/way/658517676"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:9797367432",
+    "catalog_store_id": "2247094",
+    "catalog_address": "ул. Просторная, 2",
+    "catalog_latitude": 55.804599,
+    "catalog_longitude": 37.714063,
+    "map_latitude": 55.8045131,
+    "map_longitude": 37.7141286,
+    "building_address": "Просторная улица, 2",
+    "building_id": "312008993",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.595706+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9797367432",
+      "https://www.openstreetmap.org/way/312008993"
+    ]
+  },
+  {
+    "source": "coolclever",
+    "record_id": "osm:node:9797367434",
+    "catalog_store_id": "92",
+    "catalog_address": "Просторная ул, 4, Москва",
+    "catalog_latitude": 55.804127,
+    "catalog_longitude": 37.71521,
+    "map_latitude": 55.8046555,
+    "map_longitude": 37.7147582,
+    "building_address": "Просторная улица, 4",
+    "building_id": "312008994",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.595845+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9797367434",
+      "https://www.openstreetmap.org/way/312008994"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:9797367437",
+    "catalog_store_id": "C021",
+    "catalog_address": "г. Москва, ул. Просторная, д. 6, 107392",
+    "catalog_latitude": 55.804797,
+    "catalog_longitude": 37.716163,
+    "map_latitude": 55.8048847,
+    "map_longitude": 37.7162388,
+    "building_address": "Просторная улица, 6",
+    "building_id": "312016066",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.596291+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9797367437",
+      "https://www.openstreetmap.org/way/312016066"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:9919745181",
+    "catalog_store_id": "3458325",
+    "catalog_address": "ш. Щелковское, 9",
+    "catalog_latitude": 55.805117,
+    "catalog_longitude": 37.759654,
+    "map_latitude": 55.8050737,
+    "map_longitude": 37.7596415,
+    "building_address": "Щёлковское шоссе, 9",
+    "building_id": "29694688",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.596944+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/9919745181",
+      "https://www.openstreetmap.org/way/29694688"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:10089345844",
+    "catalog_store_id": "M560",
+    "catalog_address": "г. Москва, ул. Большая Черкизовская, д. 12, к. 1, 107061",
+    "catalog_latitude": 55.797078,
+    "catalog_longitude": 37.725388,
+    "map_latitude": 55.797078,
+    "map_longitude": 37.725388,
+    "building_address": "Большая Черкизовская улица, 12 к1",
+    "building_id": "49043235",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.597454+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10089345844",
+      "https://www.openstreetmap.org/way/49043235"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:10655245858",
+    "catalog_store_id": "3569783",
+    "catalog_address": "ул. Тагильская, 4А",
+    "catalog_latitude": 55.818103,
+    "catalog_longitude": 37.752868,
+    "map_latitude": 55.8179881,
+    "map_longitude": 37.7529703,
+    "building_address": "Тагильская улица, 4А",
+    "building_id": "14411253",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.598163+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10655245858",
+      "https://www.openstreetmap.org/relation/14411253"
+    ]
+  },
+  {
+    "source": "amwine",
+    "record_id": "osm:node:10655245862",
+    "catalog_store_id": "7038",
+    "catalog_address": "Тагильская ул., д.4А, г. Москва",
+    "catalog_latitude": 55.818103,
+    "catalog_longitude": 37.752868,
+    "map_latitude": 55.8186851,
+    "map_longitude": 37.7520932,
+    "building_address": "Тагильская улица, 4А",
+    "building_id": "14411253",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.598376+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10655245862",
+      "https://www.openstreetmap.org/relation/14411253"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:10697420421",
+    "catalog_store_id": "O713",
+    "catalog_address": "г. Москва, ул. Первомайская, д. 35/18, 105043",
+    "catalog_latitude": 55.793094,
+    "catalog_longitude": 37.783281,
+    "map_latitude": 55.7930925,
+    "map_longitude": 37.7831894,
+    "building_address": "Первомайская улица, 35/18",
+    "building_id": "168840452",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.598833+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10697420421",
+      "https://www.openstreetmap.org/way/168840452"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:10949973571",
+    "catalog_store_id": "3230583",
+    "catalog_address": "пр-д Измайловский, 5а",
+    "catalog_latitude": 55.795818,
+    "catalog_longitude": 37.765839,
+    "map_latitude": 55.7968493,
+    "map_longitude": 37.7653592,
+    "building_address": "Измайловский проезд, 5А",
+    "building_id": "15748614",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.599505+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10949973571",
+      "https://www.openstreetmap.org/relation/15748614"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:10949980515",
+    "catalog_store_id": "O802",
+    "catalog_address": "г. Москва, ул. Никитинская, д. 10, 105425",
+    "catalog_latitude": 55.799391,
+    "catalog_longitude": 37.776287,
+    "map_latitude": 55.7993386,
+    "map_longitude": 37.776922,
+    "building_address": "Никитинская улица, 10",
+    "building_id": "14599261",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.600151+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10949980515",
+      "https://www.openstreetmap.org/relation/14599261"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:11144471605",
+    "catalog_store_id": "3736598",
+    "catalog_address": "ул. Просторная, 7",
+    "catalog_latitude": 55.805542,
+    "catalog_longitude": 37.715146,
+    "map_latitude": 55.8055051,
+    "map_longitude": 37.7150548,
+    "building_address": "Просторная улица, 7",
+    "building_id": "867108388",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.600784+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11144471605",
+      "https://www.openstreetmap.org/way/867108388"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:11304359583",
+    "catalog_store_id": "O908",
+    "catalog_address": "г. Москва, ул. Ивантеевская, д. 28, к. 1, 107150",
+    "catalog_latitude": 55.815787,
+    "catalog_longitude": 37.728972,
+    "map_latitude": 55.815845,
+    "map_longitude": 37.7286344,
+    "building_address": "Ивантеевская улица, 28 к1",
+    "building_id": "28859371",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.601421+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11304359583",
+      "https://www.openstreetmap.org/way/28859371"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:11397567868",
+    "catalog_store_id": "O958",
+    "catalog_address": "г. Москва, ш. Щелковское, д. 29, 107241",
+    "catalog_latitude": 55.810579,
+    "catalog_longitude": 37.780926,
+    "map_latitude": 55.8102024,
+    "map_longitude": 37.7806091,
+    "building_address": "Щёлковское шоссе, 29",
+    "building_id": "99189956",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.601923+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11397567868",
+      "https://www.openstreetmap.org/way/99189956"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:11459382791",
+    "catalog_store_id": "O986",
+    "catalog_address": "г. Москва, ул. 4-я Гражданская, д. 43, к. 2, 107370",
+    "catalog_latitude": 55.807223,
+    "catalog_longitude": 37.720771,
+    "map_latitude": 55.8071379,
+    "map_longitude": 37.720879,
+    "building_address": "4-я Гражданская улица, 43 к2",
+    "building_id": "28859888",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.602834+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11459382791",
+      "https://www.openstreetmap.org/way/28859888"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:11782559889",
+    "catalog_store_id": "Q055",
+    "catalog_address": "г. Москва, ул. Амурская, д. 2А, к. 2, 105122",
+    "catalog_latitude": 55.805832,
+    "catalog_longitude": 37.754727,
+    "map_latitude": 55.8059678,
+    "map_longitude": 37.7545078,
+    "building_address": "Амурская улица, 2А к2",
+    "building_id": "1021159773",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.603305+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11782559889",
+      "https://www.openstreetmap.org/way/1021159773"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:11991812365",
+    "catalog_store_id": "O990",
+    "catalog_address": "г. Москва, ул. Ткацкая, д. 46, 105187",
+    "catalog_latitude": 55.786734,
+    "catalog_longitude": 37.740631,
+    "map_latitude": 55.7866822,
+    "map_longitude": 37.7405911,
+    "building_address": "Ткацкая улица, 46",
+    "building_id": "29601257",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.604043+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/11991812365",
+      "https://www.openstreetmap.org/way/29601257"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:12497911169",
+    "catalog_store_id": "Q430",
+    "catalog_address": "г. Москва, ш. Открытое, д. 30, 107143",
+    "catalog_latitude": 55.82784985432129,
+    "catalog_longitude": 37.77044034017309,
+    "map_latitude": 55.8276716,
+    "map_longitude": 37.7707453,
+    "building_address": "Открытое шоссе, 30",
+    "building_id": "17604283",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.605080+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/12497911169",
+      "https://www.openstreetmap.org/relation/17604283"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:12696044884",
+    "catalog_store_id": "3684171",
+    "catalog_address": "ул. Верхняя Первомайская, 6, к. 3",
+    "catalog_latitude": 55.799083,
+    "catalog_longitude": 37.787445,
+    "map_latitude": 55.7989972,
+    "map_longitude": 37.7874277,
+    "building_address": "Верхняя Первомайская улица, 6 к3",
+    "building_id": "29696412",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.606207+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/12696044884",
+      "https://www.openstreetmap.org/way/29696412"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:12696065605",
+    "catalog_store_id": "4466752",
+    "catalog_address": "ул. Верхняя Первомайская, 2/32",
+    "catalog_latitude": 55.798969,
+    "catalog_longitude": 37.783219,
+    "map_latitude": 55.7989271,
+    "map_longitude": 37.7830448,
+    "building_address": "Верхняя Первомайская улица, 2/32",
+    "building_id": "29696411",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.606874+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/12696065605",
+      "https://www.openstreetmap.org/way/29696411"
+    ]
+  },
+  {
+    "source": "magnit",
+    "record_id": "osm:node:12872006719",
+    "catalog_store_id": "431066",
+    "catalog_address": "г Москва, ул Амурская, д 1 к 1",
+    "catalog_latitude": 55.806171,
+    "catalog_longitude": 37.75007,
+    "map_latitude": 55.8061899,
+    "map_longitude": 37.7500798,
+    "building_address": "Амурская улица, 1 к1",
+    "building_id": "17824685",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.607445+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/12872006719",
+      "https://www.openstreetmap.org/relation/17824685"
+    ]
+  },
+  {
+    "source": "yarche",
+    "record_id": "osm:node:13051304808",
+    "catalog_store_id": "edadeal:8a175744-4552-4dee-b071-40a1faa9e254",
+    "catalog_address": "Москва, Измайловский проезд, 5/1к1",
+    "catalog_latitude": 55.796347,
+    "catalog_longitude": 37.764609,
+    "map_latitude": 55.796349,
+    "map_longitude": 37.7645217,
+    "building_address": "Измайловский проезд, 5/1к1",
+    "building_id": "15748613",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.607616+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/13051304808",
+      "https://www.openstreetmap.org/relation/15748613"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:13589357876",
+    "catalog_store_id": "4554424",
+    "catalog_address": "ш. Открытое, 30",
+    "catalog_latitude": 55.828019,
+    "catalog_longitude": 37.770217,
+    "map_latitude": 55.8281158,
+    "map_longitude": 37.7702471,
+    "building_address": "Открытое шоссе, 30",
+    "building_id": "17604283",
+    "building_type": "relation",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.609834+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/13589357876",
+      "https://www.openstreetmap.org/relation/17604283"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:14152396118",
+    "catalog_store_id": "3862776",
+    "catalog_address": "ул. 11-я Парковая, 52",
+    "catalog_latitude": 55.808625,
+    "catalog_longitude": 37.80723,
+    "map_latitude": 55.8085724,
+    "map_longitude": 37.8072081,
+    "building_address": "11-я Парковая улица, 52",
+    "building_id": "330009231",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:35:38.611132+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/14152396118",
+      "https://www.openstreetmap.org/way/330009231"
+    ]
+  },
+  {
+    "source": "pyaterochka",
+    "record_id": "osm:way:414367023",
+    "catalog_store_id": "Q318",
+    "catalog_address": "г Москва, ул Уральская, д 13А",
+    "catalog_latitude": 55.8184455,
+    "catalog_longitude": 37.79711884,
+    "map_latitude": 55.819176,
+    "map_longitude": 37.797386,
+    "building_address": "Уральская улица, 13А",
+    "building_id": "414367023",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T00:47:23.793302+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/way/414367023",
+      "https://posuda.5ka.ru/shops.pdf"
+    ]
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:6eb6bb28-0f95-4b2d-9580-2431cc10d144",
+    "catalog_store_id": "5387",
+    "record_address": "Москва, Щёлковское шоссе, 6",
+    "catalog_address": "105122, Город Москва, вн.тер.г. муниципальный округ Северное Измайлово, ш Щёлковское, д. 6",
+    "map_latitude": 55.80417,
+    "map_longitude": 37.7605,
+    "catalog_latitude": 55.804175,
+    "catalog_longitude": 37.760407,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T00:49:16.988117+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/6eb6bb28-0f95-4b2d-9580-2431cc10d144",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Сопоставлены полный адрес, номер дома/корпуса и координаты двух каталогов одной сети; каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:ebb20a83-164e-4652-b9b8-3ed1b9c941bd",
+    "catalog_store_id": "1380",
+    "record_address": "Москва, Открытое шоссе, 21, корп. 13",
+    "catalog_address": "107143, Москва г, Открытое ш, д.21, 13",
+    "map_latitude": 55.825441,
+    "map_longitude": 37.758725,
+    "catalog_latitude": 55.825045,
+    "catalog_longitude": 37.758752,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T00:49:17.021352+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/ebb20a83-164e-4652-b9b8-3ed1b9c941bd",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Сопоставлены полный адрес, номер дома/корпуса и координаты двух каталогов одной сети; каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:c8f8801d-3d19-4cc1-a88b-c343acdb25dc",
+    "catalog_store_id": "1320",
+    "record_address": "Москва, Большая Черкизовская улица, 26, корп. 6",
+    "catalog_address": "107553, Москва г, Черкизовская Б. ул, д.26, 6",
+    "map_latitude": 55.796212,
+    "map_longitude": 37.73876,
+    "catalog_latitude": 55.796204,
+    "catalog_longitude": 37.738779,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T00:49:17.050212+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/c8f8801d-3d19-4cc1-a88b-c343acdb25dc",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Сопоставлены полный адрес, номер дома/корпуса и координаты двух каталогов одной сети; каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:691a59af-37b1-4358-9ba5-232727ca1fa0",
+    "catalog_store_id": "1487",
+    "record_address": "Москва, бульвар Маршала Рокоссовского, 6, корп. 1",
+    "catalog_address": "107370, Москва г, Маршала Рокоссовского б-р, д.6, 1",
+    "map_latitude": 55.810869,
+    "map_longitude": 37.72802,
+    "catalog_latitude": 55.810869,
+    "catalog_longitude": 37.72802,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T00:49:17.079735+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/691a59af-37b1-4358-9ba5-232727ca1fa0",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Сопоставлены полный адрес, номер дома/корпуса и координаты двух каталогов одной сети; каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:12084683889",
+    "catalog_store_id": "Q199",
+    "catalog_address": "г. Москва, ш. Открытое, д. 18А, к. 4, 107143",
+    "catalog_latitude": 55.817117,
+    "catalog_longitude": 37.746166,
+    "map_latitude": 55.816988,
+    "map_longitude": 37.746224,
+    "building_id": "20684625",
+    "building_type": "relation",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "Q199",
+    "independent_business": {
+      "id": "149838120046",
+      "title": "Винлаб",
+      "address": "Открытое ш., 18А, корп. 4",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/149838120046/"
+    },
+    "resolution_note": "OSM и каталог расположены в одном здании. Адрес Открытое, 18А к4 совпадает у сети и действующей карточки бизнеса; у здания OSM указан другой корпус.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T01:21:59.077983+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/relation/20684625",
+      "https://yandex.ru/maps/org/149838120046/"
+    ]
+  },
+  {
+    "source": "winelab",
+    "record_id": "osm:node:12638668377",
+    "catalog_store_id": "Q483",
+    "catalog_address": "г. Москва, ш. Щёлковское, д. 69, с. 2, 107241",
+    "catalog_latitude": 55.810491,
+    "catalog_longitude": 37.795304,
+    "map_latitude": 55.810404,
+    "map_longitude": 37.795065,
+    "building_id": "620857928",
+    "building_type": "way",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "Q483",
+    "independent_business": {
+      "id": "11526473170",
+      "title": "Винлаб",
+      "address": "Щёлковское ш., 69, стр. 2",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/11526473170/"
+    },
+    "resolution_note": "OSM и каталог расположены в одном здании. Сеть и действующая карточка бизнеса указывают Щёлковское, 69 стр.2; в адресе здания OSM строение пропущено.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T01:21:59.081649+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/way/620857928",
+      "https://yandex.ru/maps/org/11526473170/"
+    ]
+  },
+  {
+    "source": "krasnoe_beloe",
+    "record_id": "osm:node:7196424385",
+    "catalog_store_id": "766408",
+    "catalog_address": "ул. Большая Черкизовская, 26/6",
+    "catalog_latitude": 55.796176,
+    "catalog_longitude": 37.7386641,
+    "map_latitude": 55.796184,
+    "map_longitude": 37.738599,
+    "building_id": "62060926",
+    "building_type": "way",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "766408",
+    "independent_business": {
+      "id": "162469889072",
+      "title": "Красное&Белое",
+      "address": "Большая Черкизовская ул., 26, корп. 6",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/162469889072/"
+    },
+    "resolution_note": "OSM и каталог расположены в одном здании, единственный филиал К&Б. Каталог пишет Большая Черкизовская, 26/6; здание и действующая карточка бизнеса — 26 к6. Оба написания сохранены.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T01:21:59.083901+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/way/62060926",
+      "https://yandex.ru/maps/org/162469889072/"
+    ]
+  },
+  {
+    "source": "magnit",
+    "record_id": "osm:node:13051018691",
+    "catalog_store_id": "680282",
+    "catalog_address": "г Москва, б-р Сиреневый, д 4/7",
+    "catalog_latitude": 55.797683,
+    "catalog_longitude": 37.762485,
+    "map_latitude": 55.797751,
+    "map_longitude": 37.762385,
+    "building_id": "1176599500",
+    "building_type": "way",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "680282",
+    "independent_business": {
+      "id": "184021624499",
+      "title": "Заряд от Магнита",
+      "address": "Сиреневый бул., 4/7",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/184021624499/"
+    },
+    "resolution_note": "OSM и каталог расположены в одном здании без адреса в OSM. Действующая карточка «Заряд от Магнита» и официальный каталог подтверждают Сиреневый бульвар, 4/7; второй точки группы внутри здания не найдено.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T01:21:59.086125+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/way/1176599500",
+      "https://yandex.ru/maps/org/184021624499/"
+    ]
+  },
+  {
+    "source": "yarche",
+    "record_id": "3082",
+    "catalog_store_id": "edadeal:8a175744-4552-4dee-b071-40a1faa9e254",
+    "record_address": " Город Москва, вн.тер.г. муниципальный округ Измайлово, проезд Измайловский, д. 5/1, к. 1, пом. 12Н",
+    "catalog_address": "Москва, Измайловский проезд, 5/1к1",
+    "map_latitude": 55.79686360301905,
+    "map_longitude": 37.76879124226848,
+    "catalog_latitude": 55.796347,
+    "catalog_longitude": 37.764609,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T01:24:31.235984+00:00",
+    "coordinate_discrepancy_m": 268,
+    "resolution_note": "Один адрес: Измайловский проезд, 5/1 к1. В свежем официальном списке Москвы ровно один магазин Ярче с этим адресом — 3082 (М304, пом.12Н). Его адрес совпадает с Едадилом и карточкой бизнеса 94974198364. Координаты прямого сайта расходятся на 273 м: обе исходные записи сохранены. Для опубликованных цен используется филиал Едадила; прямой каталог всё ещё закрыт капчей.",
+    "source_urls": [
+      "https://xn--80akiai2b0bl4e.xn--p1ai/get_shops/550",
+      "https://search.edadeal.io/api/v4/shops/8a175744-4552-4dee-b071-40a1faa9e254",
+      "https://yandex.ru/maps/org/94974198364/"
+    ]
+  },
+  {
+    "source": "coolclever",
+    "record_id": "osm:node:910429058",
+    "catalog_store_id": "6",
+    "catalog_address": "Алтайская ул, 4, Москва",
+    "catalog_latitude": 55.819678,
+    "catalog_longitude": 37.80241,
+    "map_latitude": 55.819666,
+    "map_longitude": 37.8024375,
+    "building_id": "376815189",
+    "building_type": "way",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "6",
+    "independent_business": {
+      "id": "185971286450",
+      "title": "КуулКлевер МясновЪ Отдохни",
+      "address": "Алтайская ул., 4",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/185971286450/"
+    },
+    "resolution_note": "Официальный маркер расположен у другого конца того же дома. Точка действующего магазина на Яндекс Картах совпадает с OSM в пределах 2 м; адрес Алтайская, 4 совпадает. Используется положение магазина, исходный маркер сохранён.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T02:22:37.731775+00:00",
+    "source_urls": [
+      "https://www.coolclever.ru/apiCC/data/shops",
+      "https://www.openstreetmap.org/way/376815189",
+      "https://www.openstreetmap.org/node/910429058",
+      "https://yandex.ru/maps/org/185971286450/"
+    ]
+  },
+  {
+    "source": "vkusvill",
+    "record_id": "osm:node:13343889431",
+    "catalog_store_id": "28028",
+    "catalog_address": "г. Москва, ул. Фортунатовская, д. 33/44",
+    "catalog_latitude": 55.784489,
+    "catalog_longitude": 37.738887,
+    "map_latitude": 55.78445,
+    "map_longitude": 37.738887,
+    "building_id": "134809250",
+    "building_type": "way",
+    "both_points_in_building": true,
+    "unique_catalog_store_in_building": "28028",
+    "independent_business": {
+      "id": "5080102582",
+      "title": "ВкусВилл",
+      "address": "Зверинецкая улица, 44/33",
+      "status": "open",
+      "url": "https://yandex.ru/maps/org/5080102582/"
+    },
+    "resolution_note": "Фортунатовская, 33/44 и Зверинецкая, 44/33 — один угловой дом. Маркер сети находится у другого конца того же здания (3034 м от дома пользователя). Действующая карточка магазина и OSM совпадают в пределах 4 м; для расстояния используется положение магазина.",
+    "verification_method": "reviewed_same_building_and_current_business_card",
+    "verified_at": "2026-11-16T02:59:24.090257+00:00",
+    "source_urls": [
+      "https://vkusvill.ru/shops/",
+      "https://www.openstreetmap.org/way/134809250",
+      "https://www.openstreetmap.org/node/13343889431",
+      "https://yandex.ru/maps/org/5080102582/"
+    ]
+  },
+  {
+    "source": "dobryninsky",
+    "record_id": "osm:node:2504931712",
+    "catalog_store_id": "28",
+    "catalog_address": "Большая Черкизовская улица, 5, корп. 1",
+    "catalog_latitude": 55.797405,
+    "catalog_longitude": 37.720681,
+    "map_latitude": 55.797398,
+    "map_longitude": 37.720733,
+    "building_id": "391940001",
+    "building_type": "way",
+    "building_address": "Большая Черкизовская улица, 5 к1",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T02:59:24.090741+00:00",
+    "source_urls": [
+      "https://dobryninski.ru/stores/",
+      "https://www.openstreetmap.org/way/391940001",
+      "https://www.openstreetmap.org/node/2504931712",
+      "https://yandex.ru/maps/org/2379187344/"
+    ]
+  },
+  {
+    "source": "dobryninsky",
+    "record_id": "5adb3457-1b36-4bf2-a19b-6041b6716d57",
+    "catalog_store_id": "126",
+    "record_address": "Москва, Открытое шоссе, 3, стр. 14",
+    "catalog_address": "Открытое шоссе, 3 стр. 14",
+    "catalog_latitude": 55.813632,
+    "catalog_longitude": 37.729916,
+    "map_latitude": 55.813657,
+    "map_longitude": 37.729781,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T02:59:24.090746+00:00",
+    "source_urls": [
+      "https://dobryninski.ru/stores/",
+      "https://search.edadeal.io/api/v4/shops/5adb3457-1b36-4bf2-a19b-6041b6716d57"
+    ],
+    "note": "Полный адрес, номер дома/строения и координаты одной точки совпадают. Каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "dobryninsky",
+    "record_id": "95a2d004-8b67-4bf8-b460-35470c850f80",
+    "catalog_store_id": "60",
+    "record_address": "Москва, 9-я Парковая улица, 59, корп. 2",
+    "catalog_address": "9-я Парковая улица, 59, корп. 2",
+    "catalog_latitude": 55.808185,
+    "catalog_longitude": 37.797984,
+    "map_latitude": 55.808181,
+    "map_longitude": 37.798013,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T02:59:24.090751+00:00",
+    "source_urls": [
+      "https://dobryninski.ru/stores/",
+      "https://search.edadeal.io/api/v4/shops/95a2d004-8b67-4bf8-b460-35470c850f80"
+    ],
+    "note": "Полный адрес, номер дома/строения и координаты одной точки совпадают. Каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "dobryninsky",
+    "record_id": "08fcd2c8-9b4b-4b63-ba15-447770080ab0",
+    "catalog_store_id": "81",
+    "record_address": "Москва, Измайловский проспект, вл54",
+    "catalog_address": "Измайловский проспект, вл.54",
+    "catalog_latitude": 55.788221,
+    "catalog_longitude": 37.787084,
+    "map_latitude": 55.7882213398836,
+    "map_longitude": 37.78708445416436,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-16T02:59:24.090754+00:00",
+    "source_urls": [
+      "https://dobryninski.ru/stores/",
+      "https://search.edadeal.io/api/v4/shops/08fcd2c8-9b4b-4b63-ba15-447770080ab0"
+    ],
+    "note": "Полный адрес, номер дома/строения и координаты одной точки совпадают. Каналы цен сохраняются отдельно."
+  },
+  {
+    "source": "auchan",
+    "record_id": "osm:node:2108805177",
+    "catalog_store_id": "591",
+    "catalog_address": "г. Москва, ул. Ивантеевская, д. 25А",
+    "catalog_latitude": 55.816811,
+    "catalog_longitude": 37.735396,
+    "map_latitude": 55.8170191,
+    "map_longitude": 37.7356846,
+    "building_address": "Ивантеевская улица, 25А",
+    "building_id": "106922721",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T10:29:25.320580+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/2108805177",
+      "https://www.openstreetmap.org/way/106922721",
+      "https://mobile.auchan.ru/api/stores"
+    ],
+    "note": "Точка Ашана находится внутри адресного здания. В свежем официальном справочнике этому полному адресу соответствует один филиал; внешний ID подтверждён запросом сканера."
+  },
+  {
+    "source": "auchan",
+    "record_id": "osm:node:10001921938",
+    "catalog_store_id": "574",
+    "catalog_address": "г. Москва, Окружной проезд, владение 2А, строение 1",
+    "catalog_latitude": 55.80398,
+    "catalog_longitude": 37.744756,
+    "map_latitude": 55.8042923,
+    "map_longitude": 37.7445434,
+    "building_address": "Окружной проезд, 2А c1",
+    "building_id": "62116253",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T10:29:25.321081+00:00",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/10001921938",
+      "https://www.openstreetmap.org/way/62116253",
+      "https://mobile.auchan.ru/api/stores"
+    ],
+    "note": "Точка Ашана находится внутри адресного здания. В свежем официальном справочнике этому полному адресу соответствует один филиал; внешний ID подтверждён запросом сканера."
+  },
+  {
+    "source": "dixy",
+    "record_id": "osm:node:13898487675",
+    "catalog_store_id": "1523",
+    "catalog_address": "107553, Москва г, Черкизовская Б. ул, д.16/2",
+    "catalog_latitude": 55.797912,
+    "catalog_longitude": 37.728153,
+    "map_latitude": 55.7979069,
+    "map_longitude": 37.7282953,
+    "building_address": "Большая Черкизовская улица, 16/2",
+    "building_id": "49043240",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T11:04:24+00:00",
+    "source_urls": [
+      "https://dixy.ru/ajax/stores-json.php",
+      "https://www.openstreetmap.org/node/13898487675",
+      "https://www.openstreetmap.org/way/49043240"
+    ]
+  },
+  {
+    "source": "dixy",
+    "record_id": "osm:node:3209839699",
+    "catalog_store_id": "1475",
+    "catalog_address": "107392, Москва г, Черкизовская Б. ул, д.9, 1",
+    "catalog_latitude": 55.798288,
+    "catalog_longitude": 37.723682,
+    "map_latitude": 55.7982877,
+    "map_longitude": 37.7235118,
+    "building_address": "Большая Черкизовская улица, 9 к1",
+    "building_id": "391845256",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T11:04:24+00:00",
+    "source_urls": [
+      "https://dixy.ru/ajax/stores-json.php",
+      "https://www.openstreetmap.org/node/3209839699",
+      "https://www.openstreetmap.org/way/391845256"
+    ]
+  },
+  {
+    "source": "dixy",
+    "record_id": "osm:node:2617630145",
+    "catalog_store_id": "1357",
+    "catalog_address": "107258, Москва г, Гражданская 3-я ул, д.70",
+    "catalog_latitude": 55.808011,
+    "catalog_longitude": 37.713782,
+    "map_latitude": 55.8080299,
+    "map_longitude": 37.7138095,
+    "building_address": "3-я Гражданская улица, 70",
+    "building_id": "29612049",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-11-16T11:04:24+00:00",
+    "source_urls": [
+      "https://dixy.ru/ajax/stores-json.php",
+      "https://www.openstreetmap.org/node/2617630145",
+      "https://www.openstreetmap.org/way/29612049"
+    ]
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:091c7c00-a32e-4f82-a69e-28630e52d163",
+    "catalog_store_id": "5225",
+    "record_address": "Москва, Амурская улица, 1/2/3",
+    "catalog_address": "107553, Город Москва, вн.тер.г. муниципальный округ Гольяново, ул Амурская, д. 1/2/3",
+    "map_latitude": 55.80657,
+    "map_longitude": 37.751485,
+    "catalog_latitude": 55.806599,
+    "catalog_longitude": 37.751574,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.016953+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/091c7c00-a32e-4f82-a69e-28630e52d163",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:65328f17-e7c4-4aa0-bfd5-29789a3ddcc8",
+    "catalog_store_id": "5410",
+    "record_address": "Москва, Амурская улица, 2, корп. 1",
+    "catalog_address": "105122, Город Москва, вн.тер.г. муниципальный округ Гольяново, ул. Амурская, д. 2, к. 1",
+    "map_latitude": 55.804761,
+    "map_longitude": 37.75011,
+    "catalog_latitude": 55.804812,
+    "catalog_longitude": 37.750043,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017324+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/65328f17-e7c4-4aa0-bfd5-29789a3ddcc8",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:f076e37a-cebf-4a71-a51f-0218e62f7049",
+    "catalog_store_id": "1354",
+    "record_address": "Москва, Щёлковское шоссе, 12, корп. 1",
+    "catalog_address": "105122, Москва г, Щелковское ш, д.12, 1",
+    "map_latitude": 55.806509,
+    "map_longitude": 37.77012,
+    "catalog_latitude": 55.806509,
+    "catalog_longitude": 37.77012,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017343+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/f076e37a-cebf-4a71-a51f-0218e62f7049",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:bb0984be-ffaf-4c29-bf61-e5f12f8af61d",
+    "catalog_store_id": "1512",
+    "record_address": "Москва, Щёлковский проезд, 13",
+    "catalog_address": "105425, Москва г, Щелковский проезд, д.13",
+    "map_latitude": 55.807083,
+    "map_longitude": 37.777326,
+    "catalog_latitude": 55.807083,
+    "catalog_longitude": 37.777333,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017359+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/bb0984be-ffaf-4c29-bf61-e5f12f8af61d",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:68caf27b-47ec-440a-9cd4-089e9d4d2e7d",
+    "catalog_store_id": "1432",
+    "record_address": "Москва, Щёлковское шоссе, 30",
+    "catalog_address": "105425, Москва г, Щелковское ш, д.30,",
+    "map_latitude": 55.809403,
+    "map_longitude": 37.78394,
+    "catalog_latitude": 55.809487,
+    "catalog_longitude": 37.784017,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017375+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/68caf27b-47ec-440a-9cd4-089e9d4d2e7d",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:c382029f-93b5-4d0d-a065-63c77e9b567e",
+    "catalog_store_id": "2452",
+    "record_address": "Москва, Большая Черкизовская улица, 22, корп. 1",
+    "catalog_address": "107553, Город Москва, вн.тер.г. муниципальный округ Преображенское, ул. Большая Черкизовская, д. 22, к. 1",
+    "map_latitude": 55.798942,
+    "map_longitude": 37.735068,
+    "catalog_latitude": 55.79895,
+    "catalog_longitude": 37.735089,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017390+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/c382029f-93b5-4d0d-a065-63c77e9b567e",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:54a06b7a-dd30-4654-9c59-cf759f6caa7a",
+    "catalog_store_id": "1616",
+    "record_address": "Москва, бульвар Маршала Рокоссовского, 6",
+    "catalog_address": "107370, Москва г, Маршала Рокоссовского б-р, д.6",
+    "map_latitude": 55.811519,
+    "map_longitude": 37.729383,
+    "catalog_latitude": 55.811607,
+    "catalog_longitude": 37.729203,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017416+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/54a06b7a-dd30-4654-9c59-cf759f6caa7a",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "edadeal:898b1137-3498-4907-b3d6-0cd682a683df",
+    "catalog_store_id": "1489",
+    "record_address": "Москва, Верхняя Первомайская улица, 29",
+    "catalog_address": "105264, Москва г, Первомайская Верхн. ул, д.29",
+    "map_latitude": 55.799337340974205,
+    "map_longitude": 37.788355764790914,
+    "catalog_latitude": 55.79934,
+    "catalog_longitude": 37.788358,
+    "verification_method": "reviewed_native_and_publisher_same_branch_address",
+    "verified_at": "2026-11-17T23:13:49.017443+00:00",
+    "source_urls": [
+      "https://search.edadeal.io/api/v4/shops/898b1137-3498-4907-b3d6-0cd682a683df",
+      "https://dixy.ru/shop-map/"
+    ],
+    "note": "Проверены улица, номер дома, корпус и координаты магазина в двух справочниках Дикси. Цены каналов хранятся раздельно."
+  },
+  {
+    "source": "dixy",
+    "record_id": "osm:node:4114658093",
+    "catalog_store_id": "1660",
+    "catalog_address": "105043, Москва г, Парковая 3-я ул, д.22",
+    "catalog_latitude": 55.794109,
+    "catalog_longitude": 37.782997,
+    "map_latitude": 55.7943057,
+    "map_longitude": 37.7833657,
+    "building_address": "3-я Парковая улица, 22",
+    "building_id": "642976111",
+    "building_type": "way",
+    "verification_method": "osm_point_within_addressed_building_and_unique_same_brand_catalog_address",
+    "verified_at": "2026-12-01T21:53:56.495985+00:00",
+    "resolution_note": "Обе точки внутри одного адресованного здания. В официальном справочнике этому дому соответствует единственный Дикси 1660 (ДИКСИ 77629). Статус работы и цены из объединения не выводятся.",
+    "source_urls": [
+      "https://www.openstreetmap.org/node/4114658093",
+      "https://www.openstreetmap.org/way/642976111",
+      "https://dixy.ru/shop-map/"
+    ]
+  }
+]

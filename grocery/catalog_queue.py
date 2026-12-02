@@ -1,0 +1,372 @@
+"""Persistent cursors, not cached claims of complete assortments."""
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import closing
+from .catalog_progress import CatalogProgress, observation_day
+from .preferences import source_policy
+from .ranking import normalized_address
+
+DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
+DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
+CURSOR_FAILURE_COOLDOWN = 15 * 60
+
+def cursor_channel(state):
+    return state.get('sales_channel') or (
+        'delivery_catalog' if state.get('selected_address') else
+        'dixy_delivery_index' if state.get('fulfillment')=='delivery_candidate' else
+        'dixy_web_store' if state['source']=='dixy' and state.get('fulfillment')=='pickup' else 'direct')
+
+
+def cursor_position(state, *, following=False):
+    if 'page' in state:
+        page=state['next_page'] if following else state['page']
+        detail=state.get('next_detail_offset' if following else 'detail_offset',0)
+        return [page-1,detail] if page is not None else None
+    return state.get('next_offset') if following else state.get('offset',0)
+
+
+def processed_ids(state):
+    return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
+
+
+def unresolved_days(row):
+    if 'unresolved_days' in row:
+        return dict(row['unresolved_days'])
+    # Older cursors kept unresolved articles only for their last recorded day.
+    return dict.fromkeys(row.get('unresolved_ids', []), row.get('read_day'))
+
+
+def can_retry_prices(row):
+    return (row['source']=='dixy' and row['status']=='complete'
+            and cursor_channel(row['state'])=='dixy_web_store' and bool(row['unresolved_ids']))
+
+
+def price_retry_backoff(retry):
+    # A missing or malformed index can be retried on demand. Apply a delay
+    # when the source rejects access or a whole sweep has just finished.
+    return retry.get('retry_after',0) if retry.get('stop_reason') in {None,'access_check','captcha','http_forbidden','rate_limited'} else 0
+
+
+def scheduled_at(row, state, *, retry_prices=False):
+    source = row['source']
+    if not source_policy(source)['scheduled_discovery']:
+        return None
+    store = (row.get('state') or {}).get('store') or {}
+    branch = f"{source}:{store.get('id')}"
+    pause = max(state.get('source_paused_until', {}).get(source, 0),
+                state.get('branch_paused_until', {}).get(branch, 0),
+                state.get('cursor_paused_until', {}).get(row['id'], 0))
+    if retry_prices:
+        if not can_retry_prices(row):
+            return None
+        retry = row.get('price_retry') or {}
+        checked = retry.get('checked_at', 0)
+        return max(pause, price_retry_backoff(retry), checked+CURSOR_FAILURE_COOLDOWN if checked else 0)
+    if row['status'] != 'complete':
+        return max(pause, row.get('retry_after', 0))
+    return None
+
+
+def queue_status(rows, state, clock):
+    page_times = [due for row in rows if (due := scheduled_at(row, state)) is not None]
+    price_times = [due for row in rows if (due := scheduled_at(row, state, retry_prices=True)) is not None]
+    return {'ready':sum(due <= clock for due in page_times),
+            'ready_price_retries':sum(due <= clock for due in price_times),
+            'next_attempt_after':min((due for due in page_times+price_times if due > clock),default=None),
+            'pending':sum(row['status']=='pending' for row in rows),
+            'paused':sum(row['status']=='paused' for row in rows)}
+
+
+def queue_by_source(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row['source'], []).append(row)
+    return [{
+        'source': source,
+        'unique_catalog_ids_observed': len({sku for row in group for sku in row['seen_ids']}),
+        'pages_read': sum(row['pages_read'] for row in group),
+        'unfinished_queries': sum(row['status'] != 'complete' for row in group),
+        'paused_queries': sum(row['status'] == 'paused' for row in group),
+        'completed_queries_with_unresolved': sum(
+            row['status'] == 'complete' and bool(row['unresolved_ids']) for row in group),
+        'unresolved_products': sum(len(row['unresolved_ids']) for row in group),
+        'unresolved_products_from_prior_days': sum(
+            row['unresolved_products_from_prior_days'] for row in group),
+        'full_assortment_verified': False,
+    } for source, group in sorted(groups.items())]
+
+
+class CatalogQueue:
+    def __init__(self,runtime):
+        self.path=runtime/'catalog-queue.sqlite3'
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('CREATE TABLE IF NOT EXISTS cursors(id TEXT PRIMARY KEY,data TEXT,updated REAL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS catalog_batches(
+                id TEXT PRIMARY KEY, job_id TEXT, created REAL NOT NULL, depth TEXT,
+                offers TEXT NOT NULL, depth_done INTEGER NOT NULL, events_done INTEGER NOT NULL)''')
+            db.execute('CREATE INDEX IF NOT EXISTS batches_job ON catalog_batches(job_id)')
+            db.execute('''CREATE TABLE IF NOT EXISTS catalog_observations(
+                batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL)''')
+        self.path.chmod(0o600)
+
+    @staticmethod
+    def key(state,request,*,legacy=False):
+        context=(state['source'],(state.get('store') or {}).get('id'),state.get('selected_address'),state['query'],request.location.model_dump())
+        if not legacy:
+            context+= (cursor_channel(state),)
+        return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
+
+    def _find(self,db,state,request):
+        found=db.execute('SELECT data FROM cursors WHERE id=?',(self.key(state,request),)).fetchone()
+        if not found and cursor_channel(state)==cursor_channel({k:v for k,v in state.items() if k!='sales_channel'}):
+            found=db.execute('SELECT data FROM cursors WHERE id=?',(self.key(state,request,legacy=True),)).fetchone()
+        return json.loads(found[0]) if found else {}
+
+    def current(self,request,state):
+        with closing(sqlite3.connect(self.path)) as db:
+            row=self._find(db,state,request)
+        if not row:
+            return None
+        row['state'].setdefault('read_at',row['last_attempt'])
+        return row
+
+    @staticmethod
+    def _commit_batch(db, batch_id, stamp, *, depth=None, offers=(), observation=None):
+        from .progress import current_job_id
+        prices = [offer.model_dump(mode='json') for offer in offers if offer.store_context_verified
+                  and offer.store and not offer.price_is_reference_only and not offer.cache_hit]
+        db.execute('INSERT INTO catalog_batches VALUES(?,?,?,?,?,?,?)',
+                   (batch_id, current_job_id.get(), stamp, json.dumps(depth) if depth else None,
+                    json.dumps(prices, ensure_ascii=False), not depth, not prices))
+        if observation:
+            request, result = observation
+            safe_result = result.model_dump(include={'source','status','read_method','observed_at',
+                'truncated','error_code','stores','offers'}, mode='json')
+            safe_result['browser_evidence'] = {'branches': result.browser_evidence.get('branches', [])}
+            db.execute('INSERT INTO catalog_observations VALUES(?,?)',
+                       (batch_id, json.dumps([request.model_dump(mode='json'), safe_result], ensure_ascii=False)))
+        db.execute('DELETE FROM catalog_batches WHERE depth_done AND events_done AND created<? '
+                   'AND id NOT IN (SELECT batch_id FROM catalog_observations)',
+                   (stamp-7*86400,))
+
+    def batches(self, *, pending=None, job_id=None, limit=32):
+        condition = {'depth': 'depth_done=0', 'events': 'events_done=0'}.get(pending, '1')
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(f'''SELECT id,job_id,created,depth,offers,events_done FROM catalog_batches
+                WHERE {condition} AND (? IS NULL OR job_id=?) ORDER BY rowid LIMIT ?''',
+                (job_id, job_id, limit)).fetchall()
+        return [{'id': key, 'job_id': job, 'created': created, 'depth': json.loads(depth) if depth else None,
+                 'offers': json.loads(prices), 'events_done': bool(events_done)}
+                for key, job, created, depth, prices, events_done in rows]
+
+    def acknowledge_batch(self, batch_id, projection):
+        field = {'depth': 'depth_done', 'events': 'events_done'}[projection]
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute(f'UPDATE catalog_batches SET {field}=1 WHERE id=?',(batch_id,))
+
+    def project_depth(self, limit=32):
+        batches = self.batches(pending='depth', limit=limit)
+        if batches:
+            progress = CatalogProgress(self.path.parent)
+            for batch in batches:
+                progress.record(**batch['depth'], batch_id=batch['id'])
+                self.acknowledge_batch(batch['id'], 'depth')
+
+    def project_observations(self, limit=32):
+        from .coverage_journal import CoverageJournal
+        from .models import SearchRequest, SourceResult
+        from .price_history import PriceHistory
+
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute('SELECT batch_id,payload FROM catalog_observations ORDER BY rowid LIMIT ?', (limit,)).fetchall()
+        if not rows:
+            return
+        coverage = CoverageJournal(self.path.parent)
+        history = PriceHistory(self.path.parent)
+        for batch_id, payload in rows:
+            request, result = json.loads(payload)
+            request = SearchRequest.model_validate(request)
+            result = SourceResult.model_validate(result)
+            coverage.record(request, result)
+            history.record(request, result)
+            with closing(sqlite3.connect(self.path)) as db,db:
+                db.execute('DELETE FROM catalog_observations WHERE batch_id=?', (batch_id,))
+
+    def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,offers=(),observation=None):
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok'}:return
+        key=self.key(state,request)
+        stamp=time.time()
+        observed_at=state.get('read_at',stamp)
+        day=observation_day(observed_at)
+        following=cursor_position(state,following=True)
+        processed=processed_ids(state)
+        pages_read=state.get('pages_read',1) if pages_read is None else pages_read
+        error=error or state.get('stop_reason')
+        position=cursor_position(state)
+        batch_id=hashlib.sha256(json.dumps([key, observed_at, position, following, processed]).encode()).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            old=self._find(db,state,request)
+            if pages_read and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
+                return old
+            old_key=old.get('id')
+            old_store=old.get('state',{}).get('store') or {}
+            store=state.get('store') or {}
+            same_address=normalized_address(old_store.get('address'))==normalized_address(store.get('address'))
+            unresolved=unresolved_days(old) if same_address else {}
+            # Repeating a first-page search never resets an unconsumed continuation.
+            if old and not advance:
+                if old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400:return
+                old={}
+            same_day=old.get('read_day')==day and same_address and not restart_index
+            ids=set(old.get('seen_ids',[])) if same_day else set()
+            if pages_read:
+                attempted={str(i) for i in processed if i not in (None,'','None')}
+                ids.update(attempted)
+                if 'unresolved_product_ids' in state:
+                    failed={str(i) for i in state['unresolved_product_ids']} & attempted
+                    for sku in attempted - failed:
+                        if sku in unresolved and (unresolved[sku] or day) <= day:
+                            del unresolved[sku]
+                    for sku in failed:
+                        unresolved[sku]=max(unresolved.get(sku) or day, day)
+            total=state.get('total_index_hits')
+            remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
+            if following is None and not error and isinstance(total,int):
+                remaining=0
+            row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
+                 'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
+                 'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'remaining_rows':remaining,
+                 'pages_read':(old.get('pages_read',0) if same_day else 0)+pages_read,
+                 'status':'paused' if error else 'pending' if following is not None else 'complete',
+                 'last_error':error,'retry_after':stamp+900 if error else 0,'last_attempt':stamp,
+                 'full_assortment_verified':False}
+            if old_key and old_key!=key:
+                db.execute('DELETE FROM cursors WHERE id=?',(old_key,))
+            db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
+            catalog_store=state.get('store')
+            scope=state.get('scope')
+            if not catalog_store and (address:=state.get('selected_address')):
+                catalog_store={'id':'delivery:'+normalized_address(address),'address':address,'name':'Ozon Fresh · доставка'}
+                scope='delivery_search'
+            if pages_read and catalog_store:
+                depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
+                    query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
+                    next_offset=following,total=total,complete=row['status']=='complete',error=error,
+                    pages_read=pages_read,observed_at=observed_at,scope=scope)
+                self._commit_batch(db, batch_id, stamp, depth=depth, offers=offers, observation=observation)
+            # Keep all unfinished work, including completed indexes whose exact prices need another check.
+            db.execute("""
+                DELETE FROM cursors WHERE id IN (
+                    SELECT id FROM cursors
+                    WHERE json_extract(data, '$.status')='complete'
+                      AND COALESCE(json_array_length(data, '$.unresolved_ids'), 0)=0
+                    ORDER BY updated DESC LIMIT -1 OFFSET 500
+                )
+            """)
+        try:
+            self.project_depth()
+            if observation:
+                self.project_observations()
+        except (sqlite3.Error, OSError):
+            # The committed page remains available to the maintenance process.
+            pass
+        return row
+
+    def restart_dixy_index(self,request,state,total=None):
+        state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
+               'unresolved_product_ids':[],'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
+        self.record(request,state,advance=True,pages_read=0,restart_index=True)
+        return state
+
+    def restart_paged_index(self, request, state):
+        state = {**state, 'page': 1, 'next_page': 1, 'detail_offset': 0, 'next_detail_offset': 0,
+                 'product_ids': [], 'processed_product_ids': [], 'seen_ids': [],
+                 'read_at': time.time(), 'stop_reason': None}
+        for key in ('initial_processed_ids', 'pages_read'):
+            state.pop(key, None)
+        self.record(request, state, advance=True, pages_read=0, restart_index=True)
+        return state
+
+    @staticmethod
+    def _read_row(data,today):
+        row = json.loads(data)
+        row['state'].setdefault('read_at',row['last_attempt'])
+        if row.get('read_day')!=today:
+            row.update(seen_ids=[],unique_products_read=0,pages_read=0)
+        days=unresolved_days(row)
+        row['unresolved_ids']=sorted(days)
+        row['unresolved_products_from_prior_days']=sum(day != today for day in days.values())
+        if (row.get('last_error')=='catalog_total_changed' and row['source']=='dixy'
+                and cursor_channel(row['state'])=='dixy_web_store'):
+            row['retry_after']=0
+        return row
+
+    def rows(self):
+        today=observation_day(time.time())
+        with closing(sqlite3.connect(self.path)) as db:
+            return [self._read_row(data,today) for data, in db.execute('SELECT data FROM cursors ORDER BY updated')]
+
+    def get(self,key):
+        with closing(sqlite3.connect(self.path)) as db:
+            row=db.execute('SELECT data FROM cursors WHERE id=?',(key,)).fetchone()
+        if not row:raise ValueError('Продолжение не найдено')
+        return self._read_row(row[0],observation_day(time.time()))
+
+    def finish_price_retry(self, previous, retry, *, offers=(), observation=None):
+        key=previous['id']
+        stamp=time.time()
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            raw=db.execute('SELECT data FROM cursors WHERE id=?',(key,)).fetchone()
+            row=json.loads(raw[0]) if raw else None
+            if (not row or row['last_attempt']!=previous['last_attempt']
+                    or row.get('price_retry')!=previous.get('price_retry')):
+                return {'status':'price_retry_state_changed'}
+            days=unresolved_days(row)
+            attempted=set(retry['attempted_ids']) & days.keys()
+            failed=set(retry['unresolved_ids']) & attempted
+            for sku in attempted - failed:
+                del days[sku]
+            for sku in failed:
+                days[sku]=observation_day(stamp)
+            reason=retry['stop_reason']
+            following=retry['next_offset']
+            previous_retry = row.get('price_retry') or {}
+            dry_sweeps = previous_retry.get('dry_sweeps', 0)
+            confirmed = len(attempted - failed)
+            earlier_confirmations = previous_retry.get('confirmed_in_sweep', previous_retry.get('confirmed', 0)
+                                                       if previous_retry.get('new_index_position') else 0)
+            confirmed_in_sweep = earlier_confirmations + confirmed
+            finished_sweep = following is None and reason is None
+            summary={'status':'price_retry_paused' if reason else 'price_retry_finished',
+                     'checked':len(attempted),'confirmed':confirmed,'remaining':len(days),
+                     'new_index_position':following,'checked_at':stamp,'stop_reason':reason,
+                     'retry_after':0}
+            if retry.get('reasons'):
+                summary['reasons'] = retry['reasons']
+            if finished_sweep:
+                dry_sweeps = 0 if confirmed_in_sweep or not days else min(4, dry_sweeps + 1)
+                if days:
+                    delay = (min(DIXY_EMPTY_SWEEP_MAX_DELAY,DIXY_EMPTY_SWEEP_FIRST_DELAY * 2**(dry_sweeps-1))
+                             if dry_sweeps else 900)
+                    summary['retry_after'] = stamp + delay
+                confirmed_in_sweep = 0
+            elif reason:
+                summary['retry_after']=price_retry_backoff({**summary,'retry_after':stamp+900})
+            summary.update(dry_sweeps=dry_sweeps,confirmed_in_sweep=confirmed_in_sweep)
+            row.update(unresolved_days=days,unresolved_ids=sorted(days),price_retry=summary)
+            # Keep the original cursor, pass day and page counters untouched.
+            db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
+            if offers or observation:
+                self._commit_batch(db, f'retry:{key}:{stamp}', stamp, offers=offers, observation=observation)
+        return summary
+
+    def next(self,wanted=(),state=None):
+        clock=time.time()
+        rows=[r for r in self.rows() if (due:=scheduled_at(r,state or {})) is not None and due<=clock]
+        # Oldest attempted source first, then its oldest cursor.
+        from .catalog_progress import queue_priority
+        return max(rows,key=lambda r:queue_priority(r,wanted),default=None)

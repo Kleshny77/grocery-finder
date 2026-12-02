@@ -1,0 +1,103 @@
+{
+  "id": "420193",
+  "stamp": 1794826654,
+  "xml_id": "2000654911",
+  "title": "Молоко безлактозное Protein Max ультрапастеризованное 0,5% 450г",
+  "weight": "480 гр",
+  "url": "/product/moloko-bezlaktoznoe-protein-max-ultrapasterizovannoe-05-450g-2000654911/",
+  "ratio": 1,
+  "realRatio": 1,
+  "src": "/upload/iblock/ad0/q0dw19e7tcjaw57yh5lv3o2e5se4v8iu.webp",
+  "amount": 6,
+  "symbol": "шт",
+  "realSymbol": "шт",
+  "quantity": 0,
+  "bskState": [
+    "not"
+  ],
+  "isAlko": null,
+  "isGift": false,
+  "clickableAddressLink": true,
+  "isEnergyDrink": false,
+  "hideAlko": false,
+  "hideEnergy": false,
+  "canBeFavorite": false,
+  "canBeFavoriteListing": false,
+  "bs-not": true,
+  "bs-in": false,
+  "bs-del": false,
+  "bs-limit": false,
+  "tpl_path": "/local/templates/dixy_ru",
+  "section": "Молоко",
+  "section_id": "11",
+  "parent_section": "",
+  "index": 1,
+  "variant": "штучный",
+  "store": {
+    "storeAddress": "107553, Москва г, Черкизовская Б. ул, д.16/2"
+  },
+  "brand": "Molvest",
+  "type": "Молоко",
+  "rating": null,
+  "rating_listing": "",
+  "is_limit_favorites": null,
+  "isWUI": null,
+  "recQuantum": null,
+  "showBlur": false,
+  "detail_src": "/local/templates/dixy_ru/images/img-product.webp",
+  "previews": [
+    {
+      "src": "/upload/iblock/ad0/q0dw19e7tcjaw57yh5lv3o2e5se4v8iu.webp"
+    },
+    {
+      "src": "/upload/iblock/50d/0vfk20icoycif5yrxw7yzumaeb9rcte2.webp"
+    },
+    {
+      "src": "/upload/iblock/deb/g8w6e30czhrvmvt6tz2mfyeqnw2lc8tz.webp"
+    },
+    {
+      "src": "/upload/iblock/13c/6k4vt94o4ci0dly8hkq2ez87eya6ql7b.webp"
+    },
+    {
+      "src": "/upload/iblock/703/q1ez1dxre85lqwaopexlq2tj50p4dph1.webp"
+    },
+    {
+      "src": "/upload/iblock/c8f/l43ffusv5onfmdo4v2ckoykb7296fymd.webp"
+    },
+    {
+      "src": "/upload/iblock/5ec/sb3ulj8ou1cif97jj2hodioj7tpy804s.webp"
+    },
+    {
+      "src": "/upload/iblock/98f/t9w6umfvij64h7k30awozyz5kt146fvp.webp"
+    },
+    {
+      "src": "/upload/iblock/d99/dtzai7xg92lxp9rscgd3iqkz4ju3z6cp.webp"
+    },
+    {
+      "src": "/upload/iblock/811/dztv6vy6g7ffbnae1pnj6a3tsvtfunfi.webp"
+    },
+    {
+      "src": "/upload/iblock/6b3/h410a8sprl29npy6m8ixjgba4pvx3qb1.webp"
+    },
+    {
+      "src": "/upload/iblock/ab3/xaibimsvrm4fv8t2oiem4lpbhbojzigx.webp"
+    }
+  ],
+  "details": {
+    "src": "/local/templates/dixy_ru/images/img-product.webp"
+  },
+  "canBuy": true,
+  "hidePrice": false,
+  "showNoticeInfo": false,
+  "isEnoughText": "Товар скоро закончится",
+  "bskFields": "420193 1 6 шт 0",
+  "price": "119.<span>99</span><span class='rub'>руб.</span>",
+  "crossPrice": false,
+  "priceSimple": "119.99",
+  "oldPriceSimple": "119.99",
+  "priceAll": "0.<span>00</span><span class='rub'>руб.</span>",
+  "oldPriceAll": "0.<span>00</span><span class='rub'>руб.</span>",
+  "oldPrice": "119.<span>99</span><span class='rub'>руб.</span>",
+  "subTitle": "",
+  "noLazy": true
+}
