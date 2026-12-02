@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from .catalog_progress import queue_priority
+from .catalog_progress import observation_day, queue_priority
 from .catalog_queue import CatalogQueue, CURSOR_FAILURE_COOLDOWN, can_retry_prices, scheduled_at
 from .coverage import branch_groups
 from .coverage_journal import load_journal
@@ -55,6 +55,27 @@ def save_status(runtime, state):
     with os.fdopen(fd, 'w') as stream:
         json.dump(state, stream, ensure_ascii=False)
     temp.replace(path)
+
+
+def sample_job_storage(runtime, state, stamp):
+    samples = state.get('job_storage_samples', {})
+    day = observation_day(stamp)
+    if day in samples:
+        return
+    sizes = {}
+    for path in sorted(runtime.glob('*-jobs.sqlite3')):
+        try:
+            sizes[path.name] = path.stat().st_size
+        except OSError:
+            continue
+        wal = path.with_name(path.name + '-wal')
+        try:
+            sizes[path.name] += wal.stat().st_size
+        except OSError:
+            pass
+    if sizes:
+        samples[day] = {'observed_at': stamp, 'bytes_by_database': sizes, 'total_bytes': sum(sizes.values())}
+        state['job_storage_samples'] = {key: samples[key] for key in sorted(samples)[-14:]}
 
 
 def branch_key(row):
@@ -436,6 +457,7 @@ def tick(runtime):
         state.pop('startup_error_code', None)
         ledger = Ledger(runtime)
         try:
+            sample_job_storage(runtime, state, state['last_tick_at'])
             ledger.sync_wishlist_events()
             ensure_server()
             with watch_lock(runtime) as acquired:

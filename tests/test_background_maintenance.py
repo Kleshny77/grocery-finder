@@ -8,6 +8,26 @@ from grocery.background_maintenance import catalog_tick, home_prices, oldest_bra
 from grocery.deal_watch import Ledger, scheduled_run_due
 
 
+def test_job_storage_samples_once_per_moscow_day_and_ignores_non_job_databases(tmp_path):
+    from grocery.background_maintenance import sample_job_storage
+
+    database = tmp_path / 'search-jobs.sqlite3'
+    database.write_bytes(b'123')
+    (tmp_path / 'search-jobs.sqlite3-wal').write_bytes(b'45678')
+    (tmp_path / 'wishlist.sqlite3').write_bytes(b'ignored')
+    before_midnight = datetime(2026, 12, 2, 20, 59, tzinfo=timezone.utc).timestamp()
+    state = {}
+
+    sample_job_storage(tmp_path, state, before_midnight)
+    database.write_bytes(b'123456')
+    sample_job_storage(tmp_path, state, before_midnight + 10)
+    sample_job_storage(tmp_path, state, before_midnight + 70)
+
+    samples = state['job_storage_samples']
+    assert samples['2026-12-02']['bytes_by_database'] == {'search-jobs.sqlite3': 8}
+    assert samples['2026-12-03']['total_bytes'] == 11
+
+
 def test_scheduled_catchup_waits_then_skips_a_completed_moscow_day():
     before_grace = datetime(2026, 12, 2, 7, 14, tzinfo=timezone.utc)
     after_grace = datetime(2026, 12, 2, 7, 15, tzinfo=timezone.utc)
