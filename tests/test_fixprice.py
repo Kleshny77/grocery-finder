@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from grocery.budget import Budget, BudgetClient, current_budget
-from grocery.fixprice import FixPriceNative
+from grocery.fixprice import FixPriceNative, product_nutrition
 from grocery.models import SearchRequest
 from grocery.ranking import rank
 
@@ -102,7 +102,7 @@ async def test_branch_catalog_uses_verified_card_and_native_selection_headers():
     offer = result.offers[0]
     assert offer.store_context_verified and offer.store.id == "736"
     assert offer.availability == "unknown" and offer.stock is None
-    assert offer.nutrition.basis == "100g" and offer.amount_unit == "ml"
+    assert offer.nutrition.basis == "unknown" and offer.amount_unit == "ml"
     assert offer.nutrition.fiber is None
     assert rank(result.offers, req)["winners"]["price"]["liter"].price_rub == 29.5
     assert result.browser_evidence["checked_store_ids"] == ["736"]
@@ -110,6 +110,14 @@ async def test_branch_catalog_uses_verified_card_and_native_selection_headers():
     assert len(variants) == 1 and variants[0]["id"] == "12"
     assert variants[0]["labels"] == ["Негазированная"] and variants[0]["catalog_quantity"] == 4
     assert variants[0]["published_price_rub"] == 29.5 and offer.stock is None
+
+
+def test_structured_per_ml_nutrients_do_not_inherit_calories_per_gram():
+    label = product_nutrition({"extraDescriptions":[
+        {"alias":"nutritionalValue","value":"На 100 г: 55 ккал."},
+        {"alias":"nutritionalValueSeparated","value":{"description":"На 100 мл", "protein":2}},
+    ]})
+    assert label.basis == "100ml" and label.protein == 2 and label.kcal is None
 
 
 @pytest.mark.asyncio

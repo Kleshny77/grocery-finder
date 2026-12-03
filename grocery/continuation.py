@@ -13,6 +13,7 @@ from .magnolia import Magnolia
 from .bristol import Bristol
 from .winelab import WinelabNative
 from .amwine import Amwine
+from .fixprice import FixPriceNative
 from .kb_mobile import KBMobile, CatalogError as KBError
 from .budget import BudgetExceeded
 from .perekrestok_continuation import PerekrestokContinuation
@@ -21,11 +22,12 @@ from .normalize import distance
 from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
-                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress)
+                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
+                            fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab', 'amwine')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab', 'amwine', 'fixprice')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -48,6 +50,8 @@ def same_cursor(a,b):
                 state.get('kb_selection_key'),state.get('am_internal_id') if state['source']=='amwine' else None)
         if state['source']=='amwine' and state.get('am_category'):
             value += (state['am_category'],)
+        if state['source']=='fixprice':
+            value += (state.get('fp_pfm'),state.get('fp_page_size'))
         return value
     return identity(a)==identity(b)
 
@@ -168,7 +172,8 @@ async def more(engine,search_id,request):
         bristol=request.source=='bristol'
         winelab=request.source=='winelab'
         amwine=request.source=='amwine'
-        packet_reader = winelab or amwine
+        fixprice=request.source=='fixprice'
+        packet_reader = winelab or amwine or fixprice
         local_budget_stops = {'request_budget','time_limit'}
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
@@ -187,7 +192,7 @@ async def more(engine,search_id,request):
                     'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
         if amwine and state.get('am_manifest_day') not in (None,observation_day(time.time())):
             state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
-        if ((dixy_addressed or lenta or magnolia or bristol or winelab) and cursor_position(state,following=True)
+        if ((dixy_addressed or lenta or magnolia or bristol or winelab or fixprice) and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
                    engine.catalog_queue.restart_offset_index)(snapshot.request,state)
@@ -228,6 +233,9 @@ async def more(engine,search_id,request):
                 elif amwine:
                     expected=Store.model_validate(state['store'])
                     reader=Amwine(engine.transport)
+                elif fixprice:
+                    expected=Store.model_validate(state['store'])
+                    reader=FixPriceNative()
                 elif kb:
                     reader, native_client = active_worker
                 else:
@@ -257,7 +265,7 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_offset = ((dixy_addressed or lenta or bristol or winelab or amwine) and len(result.stores) == 1
+                restart_offset = ((dixy_addressed or lenta or bristol or winelab or amwine or fixprice) and len(result.stores) == 1
                     and (same_winelab_branch(result.stores[0], expected,state.get('winelab_locator_only',False))
                          if winelab else same_branch(result.stores[0], expected))
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
@@ -286,9 +294,11 @@ async def more(engine,search_id,request):
                     if details := result.browser_evidence.get('read_failure'):
                         state = state | {'read_failure':details}
                     break
-                if (bristol or packet_reader) and result.error_code:
+                terminal_label_stop = (fixprice and next_state.get('next_offset') is None
+                                       and result.error_code and result.error_code==next_state.get('fp_label_error'))
+                if (bristol or packet_reader) and result.error_code and not terminal_label_stop:
                     next_state={**next_state,'stop_reason':next_state.get('stop_reason') or result.error_code}
-                if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia','bristol','amwine'}:
+                if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia','bristol','amwine','fixprice'}:
                     actual=Store.model_validate(next_state['store'])
                     valid=same_branch(actual, expected)
                     if bristol:
@@ -304,6 +314,22 @@ async def more(engine,search_id,request):
                 if not valid:reason='context_unverified';break
                 position=cursor_position(state,following=True)
                 following=cursor_position(next_state,following=True)
+                if fixprice:
+                    try:
+                        fixprice_progress(next_state,state)
+                        if next_state['pages_read'] > request.max_pages:
+                            raise ValueError('fixprice_budget_unverified')
+                    except (KeyError,TypeError,ValueError):
+                        reason='pagination_unverified'
+                        break
+                    stop=next_state.get('stop_reason') or result.error_code
+                    if (next_state['pages_read']==0 and not processed_ids(next_state)
+                            and cursor_position(next_state)==position and following==position
+                            and stop in local_budget_stops):
+                        state={**next_state,'read_at':next_state.get('read_at',time.time())}
+                        engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0)
+                        reason=stop
+                        break
                 if amwine:
                     cards = next_state.get('pages_read')
                     if type(cards) is not int or not 0 <= cards <= 6 * request.max_pages:
@@ -363,7 +389,7 @@ async def more(engine,search_id,request):
                     pages.clear()
                     reason='index_restarted'
                     break
-                if (bristol or winelab) and not same_day and position != 0:
+                if (bristol or winelab or fixprice) and not same_day and position != 0:
                     state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
                     pages.clear()
                     reason='index_restarted'
@@ -371,7 +397,7 @@ async def more(engine,search_id,request):
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
                 if same_day and previous_total!=next_total and not ((dixy_addressed or lenta or bristol or packet_reader) and previous_total is None):
-                    if (dixy_addressed or bristol or winelab) and isinstance(next_total,int):
+                    if (dixy_addressed or bristol or winelab or fixprice) and isinstance(next_total,int):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -383,7 +409,7 @@ async def more(engine,search_id,request):
                     reason='pagination_gap'
                     break
                 if seen.intersection(observed) or len(set(observed))!=len(observed):
-                    if (dixy_addressed or bristol or winelab) and not restarted and len(set(observed))==len(observed):
+                    if (dixy_addressed or bristol or winelab or fixprice) and not restarted and len(set(observed))==len(observed):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -391,13 +417,19 @@ async def more(engine,search_id,request):
                     break
                 if not same_day:
                     pages.clear()
+                if fixprice:
+                    accepted=exact_branch_price_offers(next_state,result,set(observed))
+                    accepted_ids={id(offer) for offer in accepted}
+                    result=result.model_copy(update={
+                        'offers':[offer for offer in result.offers if id(offer) in accepted_ids],
+                        'catalog_price_evidence':[offer for offer in result.catalog_price_evidence if id(offer) in accepted_ids]})
                 next_state.update(seen_ids=sorted(seen|set(observed)),
                                   read_at=next_state.get('read_at',stamp) if packet_reader else stamp)
                 state=next_state;pages.append(result)
                 reason=state.get('stop_reason') or (result.error_code if kb or bristol or packet_reader else None)
                 saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,
                                                          pages_read=state.get('pages_read',0) if packet_reader else len(observed) if kb else 1,
-                                                         error=None if (kb or bristol or packet_reader) and reason in local_budget_stops else reason,
+                                                         error=None if terminal_label_stop or (kb or bristol or packet_reader) and reason in local_budget_stops else reason,
                                                          offers=result.offers,observation=(req,result))
                 if amwine and listing is not None:
                     listing_pages_read = listing['pages_read']
@@ -458,7 +490,10 @@ async def more(engine,search_id,request):
                     'next_position':cursor_position(state, following=True),
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {}),
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
-        if reason and (not pages or reason!=state.get('stop_reason')) and not ((kb or bristol or packet_reader) and reason in local_budget_stops):
+        finished_label_stop = (fixprice and pages and cursor_position(state,following=True) is None
+                               and reason==state.get('fp_label_error'))
+        if (reason and (not pages or reason!=state.get('stop_reason')) and not finished_label_stop
+                and not ((kb or bristol or packet_reader) and reason in local_budget_stops)):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
@@ -475,13 +510,26 @@ async def more(engine,search_id,request):
             branches = {row['store_id']:row for row in
                         (*original.browser_evidence.get('branches',[]),*latest.browser_evidence.get('branches',[]))}
             original.stores = list(stores.values())
-            verified = sum(bool(branch.get('verified_product_cards')) for branch in branches.values()) if amwine else len(stores)
+            if fixprice:
+                checked=set(original.browser_evidence.get('checked_store_ids',[]))
+                checked.update(latest.browser_evidence.get('checked_store_ids',[]))
+                checked.add(state['store']['id'])
+                original.browser_evidence['checked_store_ids']=sorted(checked)
+                verified=len(checked)
+            else:
+                verified = sum(bool(branch.get('verified_product_cards')) for branch in branches.values()) if amwine else len(stores)
             original.browser_evidence.update(branches=list(branches.values()),verified_branch_count=verified)
         same_pass = not restarted and observation_day(state['read_at'])==previous_day
         merged={reference_key(o):o for o in original.offers
                 if same_pass or packet_reader and o.store and o.store.id!=request.store_id}
         for result in pages:
             for o in result.offers:merged[reference_key(o)]=o
+        if fixprice:
+            evidence={reference_key(o):o for o in original.catalog_price_evidence
+                      if same_pass or o.store and o.store.id!=request.store_id}
+            for result in pages:
+                for o in result.catalog_price_evidence:evidence[reference_key(o)]=o
+            original.catalog_price_evidence=list(evidence.values())
         original.offers=list(merged.values())
         original.browser_evidence['pagination']=[p for p in original.browser_evidence.get('pagination',[]) if not same_cursor(p,state)]+[state]
         response=engine._comparison(snapshot.request,snapshot.results,search_id)

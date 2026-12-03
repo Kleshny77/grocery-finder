@@ -33,7 +33,7 @@ const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const time=x=>new Date(x*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
 const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки',suggestions_then_branch_cards:'Карточки филиала из подсказок',published_product_category:'Опубликованный список категории',category_then_branch_cards:'Прочитанные карточки категории'};
 const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
-const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh'};
+const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
  schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы',
@@ -157,6 +157,10 @@ async function load(){
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
    +(x.sku_price_observations?'<small>Сохранены адресные цены для '
      +x.sku_price_observations.with_saved_price_evidence+' из '+x.unique_products_read+' прочитанных артикулов</small>':'')
+   +(x.sku_price_observations?.outside_food_scope?'<small>Вне продовольственной части · '+x.sku_price_observations.outside_food_scope+'</small>':'')
+   +(x.sku_nutrition_observations?.with_label_values?'<small>КБЖУ из карточек продавца · '
+     +x.sku_nutrition_observations.with_complete_macros+' полных из '+x.sku_nutrition_observations.priced_skus
+     +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
    +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')

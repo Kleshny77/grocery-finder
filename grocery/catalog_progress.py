@@ -201,6 +201,17 @@ class CatalogProgress:
                     'with_saved_price_evidence':len(saved_prices),
                     'without_saved_price_evidence':r['unique_products_read']-len(saved_prices),
                 }
+                if r['source']=='fixprice':
+                    r['sku_price_observations']['outside_food_scope'] = sum(
+                        reason=='outside_food_scope' for reason in r.get('sku_price_gaps',{}).values())
+                    labels = [price['nutrition'] for price in saved_prices.values()
+                              if price.get('nutrition_observed_at') and price.get('nutrition_scope') in ('product','variant')]
+                    r['sku_nutrition_observations'] = {
+                        'with_label_values':len(labels),
+                        'with_complete_macros':sum(all(label.get(field) is not None for field in ('kcal','protein','fat','carbs'))
+                                                   for label in labels),
+                        'priced_skus':len(saved_prices),
+                    }
             if (saved_cards := r.pop('sku_card_observations',None)) is not None:
                 counts = Counter(card['published_availability'] for card in saved_cards.values())
                 r['card_observations'] = {
