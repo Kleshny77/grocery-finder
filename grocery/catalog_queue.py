@@ -117,6 +117,16 @@ def dixy_price_evidence(state, result, verified):
     return evidence
 
 
+def price_sku(offer):
+    if offer.source == 'amwine':
+        read = offer.metrics.get('catalog_read') or {}
+        if not isinstance(read,dict):
+            return None
+        article = read.get('retailer_article') if read.get('scope') == 'branch_product_card' else None
+        return article if isinstance(article,str) and article else None
+    return offer.catalog_product_id
+
+
 def exact_branch_price_offers(state, result, skus):
     source = state['source']
     if (result is None or result.source != source or result.status not in {'ok','partial'}
@@ -128,12 +138,19 @@ def exact_branch_price_offers(state, result, skus):
     accepted = []
     for offer in (*result.offers, *result.catalog_price_evidence):
         actual = offer.store
-        if (offer.source != source or offer.sales_channel != 'direct' or offer.catalog_product_id not in skus
+        if (offer.source != source or offer.sales_channel != 'direct' or price_sku(offer) not in skus
                 or not actual or actual.id != store['id'] or not offer.store_context_verified
                 or normalized_address(actual.address) != normalized_address(store.get('address'))
                 or offer.fulfillment != 'pickup' or offer.cache_hit or offer.price_is_reference_only
                 or offer.price_audience == 'personal' or not math.isfinite(offer.price_rub) or offer.price_rub <= 0):
             continue
+        if source == 'amwine':
+            candidates = state.get('am_candidates')
+            matches = [row for row in candidates if isinstance(row,dict) and row.get('article') == price_sku(offer)] \
+                      if isinstance(candidates,list) else []
+            if (len(matches) != 1 or str(matches[0].get('id')) != offer.catalog_product_id
+                    or offer.id != store['id'] + ':' + offer.catalog_product_id):
+                continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
                 or distance(*coords) > 30):
@@ -149,9 +166,13 @@ def exact_branch_price_evidence(offers):
               'quantity_promotion','store','store_context_verified','fulfillment','evidence_urls'}
     evidence = {}
     for offer in offers:
-        sku = offer.catalog_product_id
+        sku = price_sku(offer)
+        if sku is None:
+            continue
         if offer.observed_at >= (evidence.get(sku) or {}).get('observed_at',''):
             evidence[sku] = offer.model_dump(include=fields, mode='json', exclude_none=True)
+            if offer.source == 'amwine':
+                evidence[sku]['retailer_article'] = sku
     return evidence
 
 
@@ -288,6 +309,8 @@ class CatalogQueue:
             context+= (cursor_channel(state),)
         if state['source']=='krasnoe_beloe':
             context+= (state.get('kb_scope_key'),state.get('kb_manifest_day'),state.get('kb_selection_key'))
+        if state['source']=='amwine':
+            context+= (state.get('am_internal_id'),)
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -378,7 +401,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
@@ -390,8 +413,8 @@ class CatalogQueue:
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         error=error or state.get('stop_reason')
         branch_prices = None
-        if state['source'] in {'bristol','winelab'}:
-            state = {**state, 'scope': 'search_results'}
+        if state['source'] in {'bristol','winelab','amwine'}:
+            state = {**state, 'scope': 'suggestions_then_branch_cards' if state['source']=='amwine' else 'search_results'}
             result = observation[1] if observation else catalog_result
             if result is not None and state['source'] == 'bristol':
                 error = error or result.error_code or (result.status if result.status not in {'ok','partial'} else None)
@@ -399,7 +422,8 @@ class CatalogQueue:
             branch_prices = exact_branch_price_evidence(accepted)
             gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
                     for sku in set(processed)-branch_prices.keys()}
-            state.update(unresolved_product_ids=sorted(gaps),unresolved_reasons=gaps)
+            if state['source'] != 'amwine' or pages_read:
+                state.update(unresolved_product_ids=sorted(gaps),unresolved_reasons=gaps)
             if error in {'request_budget','time_limit'}:
                 error = None
             accepted_ids = {id(offer) for offer in accepted}
@@ -478,11 +502,13 @@ class CatalogQueue:
                 result = observation[1] if observation else catalog_result
                 depth = kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
                 self._commit_batch(db,batch_id,stamp,depth=depth,offers=offers,observation=observation)
-            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab'})):
+            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab','amwine'})):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
+                if state['source'] == 'amwine':
+                    depth.update(total=None,pass_context=state.get('am_internal_id'))
                 if pages_read and 'sku_categories' in state:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -517,12 +543,14 @@ class CatalogQueue:
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
                'unresolved_product_ids':[],'sku_categories':{},
                'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
-        if state['source'] in {'bristol','winelab'}:
+        if state['source'] in {'bristol','winelab','amwine'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):
                 state.pop(key,None)
             if state['source'] == 'winelab':
                 state['winelab_next_page'] = 0
+            elif state['source'] == 'amwine':
+                state.update(am_candidates=None,am_manifest_day=None,total_index_hits=None)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 

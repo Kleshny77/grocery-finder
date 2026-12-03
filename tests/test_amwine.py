@@ -3,9 +3,26 @@ import json
 import httpx
 import pytest
 
-from grocery.amwine import Amwine
+from grocery.amwine import Amwine, manifest_rows
 from grocery.budget import Budget, BudgetClient, current_budget
 from grocery.models import SearchRequest
+
+
+def test_suggestion_manifest_cannot_mix_article_paths_or_reuse_an_identity():
+    def candidate(index, article, path):
+        return {"id":index,"attributes":{"article":[article]},"link_url":path}
+
+    candidates = [
+        candidate(1,"0001","/catalog/chocolate-1/"),
+        candidate(1,"0002","/catalog/chocolate-2/"),
+        candidate(3,"0003","/catalog/chocolate-3/"),
+        candidate(4,"0003","/catalog/chocolate-4/"),
+        candidate(5,"0005","https://example.test/catalog/chocolate-5/"),
+        candidate(6,"0006","/catalog/%2e%2e/example"),
+        candidate(7,"0007","/catalog/chocolate-7/"),
+        candidate(8,"0007","/catalog/chocolate-7/"),
+    ]
+    assert manifest_rows(candidates)==[{"id":"7","article":"0007","path":"/catalog/chocolate-7/"}]
 
 
 @pytest.mark.asyncio
