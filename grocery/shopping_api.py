@@ -311,7 +311,9 @@ def install(app,engine,jobs):
         from .background_maintenance import INTERVAL_SECONDS, read_status
         from .coverage_journal import load_journal
         from .catalog_progress import CatalogProgress
-        from .catalog_queue import can_retry_prices,cursor_channel,cursor_in_sales_scope,cursor_position,price_retry_backoff,queue_by_source,queue_status as count_queue,scheduled_at
+        from .catalog_queue import (DIXY_STORE_CHANNELS, can_retry_prices, cursor_channel, cursor_in_sales_scope,
+                                    cursor_position, price_retry_backoff, queue_by_source, queue_status as count_queue,
+                                    scheduled_at)
         from .preferences import sales_scope_allowed
         saved_rows=engine.catalog_queue.rows()
         rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
@@ -327,12 +329,18 @@ def install(app,engine,jobs):
             if retry:
                 retry={**retry,'retry_after':price_retry_backoff(retry)}
             store_id = (saved.get('store') or {}).get('id')
-            price = branches.get(f"{row['source']}:{store_id}", {}).get('last_price_example') or {}
+            branch = branches.get(f"{row['source']}:{store_id}", {})
+            channel = cursor_channel(saved)
+            price = branch.get('last_price_example') or {}
+            if row['source'] == 'dixy' and channel in DIXY_STORE_CHANNELS:
+                price_channel = 'direct' if channel == 'dixy_http_store' else channel
+                price = ((branch.get('last_prices_by_channel') or {}).get(price_channel)
+                         or (price if price.get('sales_channel') == price_channel else {}))
             if not sales_scope_allowed(row['source'], price.get('sales_channel')):
                 price = {}
             next_attempt = scheduled_at(row, background, retry_prices=row['status']=='complete')
             pending.append({'source':row['source'],'store':saved.get('store'),
-                'selected_address':saved.get('selected_address'),'channel':cursor_channel(saved),
+                'selected_address':saved.get('selected_address'),'channel':channel,
                 'query':saved['query'],'next_position':cursor_position(saved,following=True),
                 'remaining_rows':row.get('remaining_rows'),'unresolved_products':len(row.get('unresolved_ids',[])),
                 'unresolved_products_from_prior_days':row['unresolved_products_from_prior_days'],

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -106,6 +106,23 @@ def article_failure(rows, exact, candidate, store):
     return 'card_unverified'
 
 
+def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
+    offset = discovery['offset']
+    end = offset + len(discovery['products'])
+    result = {'attempted_ids': attempted, 'unresolved_ids': unresolved,
+              'next_offset': offset if failed else end if end < discovery['total'] else None, 'stop_reason': failed}
+    if unresolved:
+        result['reasons'] = dict(Counter(reasons[sku] for sku in unresolved))
+    return result
+
+
+def article_read_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return {401:'access_check', 403:'http_forbidden', 429:'rate_limited'}.get(
+            error.response.status_code, 'article_read_failed')
+    return 'request_budget' if isinstance(error, BudgetExceeded) else 'article_read_failed'
+
+
 def product_detail(text, product_id, article):
     """Read only the site's product initializer, not recommendations or metadata."""
     products = []
@@ -126,6 +143,7 @@ class Dixy:
 
     def __init__(self, transport):
         self.t = transport
+        self.price_retry_ids = None
 
     def _client(self):
         # Every store gets its own anonymous session. Do not share a mutable
@@ -160,7 +178,21 @@ class Dixy:
             response.raise_for_status()
             return index_page(response.json(), offset, limit)
 
+    async def index_boundary_matches(self, req, cursor):
+        offset = cursor['next_offset']
+        tail = [str(sku) for sku in cursor.get('product_ids', [])[-min(offset, 3):]] if offset else []
+        if not tail:
+            return True
+        anchor = await self._index(req, offset-len(tail), len(tail))
+        return [str(row['id']) for row in anchor['products']] == tail
+
     async def _offers(self, store: Store, req: SearchRequest, *, delivery=False, discovery=None):
+        price_retry = self.price_retry_ids is not None
+        candidates = discovery['products'] if discovery is not None else [None]
+        if price_retry:
+            candidates = [row for row in candidates if str(row['id']) in self.price_retry_ids]
+            if not candidates:
+                return [], 0, 0, price_retry_evidence(discovery, [], [], {}, None)
         async with self._client() as client:
             (await client.get("/")).raise_for_status()
             coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
@@ -175,7 +207,6 @@ class Dixy:
             # Product responses below, not this response, verify the context.
             products, attempted, failures, failed = [], [], {}, None
             note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
-            candidates = discovery['products'] if discovery is not None else [None]
             for candidate in candidates:
                 params = {"block": "quickSearch", "searchQuery": candidate['id'] if candidate else req.query}
                 try:
@@ -197,7 +228,7 @@ class Dixy:
                 except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
                     if discovery is None:
                         raise
-                    failed = 'request_budget' if isinstance(error, BudgetExceeded) else 'article_read_failed'
+                    failed = article_read_error(error)
                     break
                 observed = now()
                 evidence = SUGGESTIONS + "?" + urlencode(params)
@@ -213,7 +244,10 @@ class Dixy:
             state = None
             if discovery is not None:
                 offers, wrong, weighted, unresolved = self.article_page_offers(
-                    store, req, products, attempted, delivery=delivery, note=note)
+                    store, req, products, attempted, delivery=delivery, note=note, exact_retry=price_retry)
+                if price_retry:
+                    return ([offer for offer in offers if offer.store_context_verified], wrong, weighted,
+                            price_retry_evidence(discovery, attempted, unresolved, failures, failed))
                 end = discovery['offset'] + len(attempted)
                 more = bool(candidates) and (len(attempted) < len(candidates) or end < discovery['total'])
                 state = {'source': self.id, 'store': store.model_dump(), 'query': req.query,
@@ -288,6 +322,7 @@ class Dixy:
                 requires_loyalty="карт" in badges, amount=amount, amount_unit=unit,
                 url=urljoin(BASE, raw.get("url") or "/catalog/"), store=store,
                 store_context_verified=verified, availability='unknown', stock=None,
+                price_context_method='dixy_http_address_card' if verified and not delivery else None,
                 metrics={'catalog_read': evidence} if evidence else {},
                 fulfillment="delivery_candidate" if delivery else "pickup",
                 observed_at=raw["_observed_at"], evidence_urls=[raw["_evidence"], AJAX], warnings=warnings,
@@ -343,7 +378,8 @@ class Dixy:
                 ambiguous = [s for s in ambiguous if s.id == str(continuation['store']['id'])]
             context_checks = [dict(store_id=s.id, address=s.address, state='context_mismatch',
                                    sales_channel='direct', observed_at=now()) for s in ambiguous]
-            delivery = not stores and not ambiguous
+            delivery = (not stores and not ambiguous
+                        and (not continuation or cursor_channel(continuation)=='dixy_delivery_index'))
             if delivery:
                 response = await client.post("/ajax/ajax.php", data={
                     "action": "getNearestStore", "lat": str(req.location.latitude),
@@ -365,6 +401,7 @@ class Dixy:
                                     browser_evidence={'branches':context_checks, 'store_map_status':map_status},
                                     message='Адрес карточки не различает записи филиалов в официальном локаторе.')
             return SourceResult(source=self.id, status="partial", stores=all_stores[:3],
+                                error_code='store_context_unverified' if continuation else None,
                                 truncated=True, browser_evidence={'store_map_status':map_status},
                                 message=LIMIT_NOTE + " Магазины рядом и доставка не подтверждены.")
         if continuation:
@@ -378,11 +415,21 @@ class Dixy:
                                     message='Контекст филиала Дикси изменился; продолжение остановлено.')
         discovery = None
         try:
+            if (continuation and self.price_retry_ids is None and getattr(self, 'verify_boundary', False)
+                    and not await self.index_boundary_matches(req, continuation)):
+                return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
+                                    browser_evidence={'pagination_restart_store_id':stores[0].id})
             discovery = await self._index(req, continuation['next_offset'] if continuation else 0,
                                           continuation['limit'] if continuation else INDEX_PAGE_SIZE)
+            if (continuation and self.price_retry_ids is None
+                    and continuation.get('total_index_hits') not in (None, discovery['total'])):
+                return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
+                    browser_evidence={'pagination_restart_store_id':stores[0].id,
+                                      'pagination_restart_total':discovery['total']})
         except (httpx.HTTPError, ValueError):
             if continuation:
-                return SourceResult(source=self.id, status='partial', message='Следующая страница индекса Дикси не прочитана; старые цены сохранены.')
+                return SourceResult(source=self.id, status='partial', error_code='index_unverified',
+                                    message='Следующая страница индекса Дикси не прочитана; старые цены сохранены.')
         semaphore = asyncio.Semaphore(3)
         async def read(store):
             async with semaphore:
@@ -391,20 +438,24 @@ class Dixy:
                     for offer in found:
                         if offer.store_context_verified:
                             offer.evidence_urls.append(STORE_MAP)
-                            offer.price_context_method = 'native_store_directory_and_product_address'
                             offer.metrics.setdefault('catalog_read', {})['directory'] = 'official_store_map'
                             offer.warnings.append('Филиал из официальной карты. Оформление самовывоза не подтверждено.')
                 return found, wrong, skipped, state
         results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
         offers, failures, mismatches, weighted = [], 0, 0, 0
-        pagination = []
+        pagination, price_retry = [], None
         for result in results:
             if isinstance(result, BaseException):
                 failures += 1
+                if self.price_retry_ids is not None:
+                    price_retry = price_retry_evidence(discovery, [], [], {}, article_read_error(result))
                 continue
             found, wrong, skipped, state = result
             if state:
-                pagination.append(state)
+                if self.price_retry_ids is None:
+                    pagination.append(state)
+                else:
+                    price_retry = state
                 if state.get("stop_reason"): failures += 1
             offers.extend(found)
             mismatches += wrong
@@ -424,4 +475,6 @@ class Dixy:
         return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",
                             offers=offers, stores=stores + ambiguous, truncated=True, message=message,
                             browser_evidence={"pagination": pagination, 'branches':context_checks, 'store_map_status':map_status,
+                                              'price_retry':price_retry,
+                                              'failure_scope':'branch' if price_retry and price_retry['stop_reason'] else None,
                                               "catalog_scope": "network_index_with_store_prices" if discovery is not None else "suggestions"})

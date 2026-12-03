@@ -11,7 +11,8 @@ from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
 from .shopping import reference_key
-from .catalog_queue import can_retry_prices,cursor_channel,cursor_in_sales_scope,cursor_position,price_retry_backoff,processed_ids
+from .catalog_queue import (DIXY_STORE_CHANNELS, can_retry_prices, cursor_channel, cursor_in_sales_scope,
+                            cursor_position, price_retry_backoff, processed_ids)
 from .catalog_progress import observation_day
 from .preferences import sales_scope_allowed
 
@@ -78,7 +79,8 @@ async def retry_prices(engine, queue_id, budget_seconds):
             'sources':['dixy'],'query':state['query'],'match_queries':[],'refresh':True,
         })
         offset=last_retry.get('new_index_position') or 0
-        reader=DixyNative(engine.transport,target_ids=[state['store']['id']])
+        reader=(DixyNative(engine.transport,target_ids=[state['store']['id']])
+                if cursor_channel(state)=='dixy_web_store' else Dixy(engine.transport))
         reader.continuation_state={**state,'next_offset':offset,'limit':INDEX_PAGE_SIZE}
         reader.price_retry_ids=set(row['unresolved_ids'])
         result = None
@@ -112,10 +114,11 @@ async def more(engine,search_id,request):
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
         if len(states)>1:raise ValueError('Выберите также запрос query: в подборке несколько категорий.')
         state=dict(states[0]);pages=[];reason=None
-        native_dixy=request.source=='dixy' and cursor_channel(state)=='dixy_web_store'
+        dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
+        native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
-            if native_dixy and saved.get('last_error')=='catalog_total_changed':
+            if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
                 saved['state']=engine.catalog_queue.restart_dixy_index(snapshot.request,saved['state'])
                 saved.update(retry_after=0,seen_ids=[])
             if saved.get('retry_after',0)>time.time():
@@ -125,6 +128,9 @@ async def more(engine,search_id,request):
                 return {'status':'no_next_page','pages_read':0,'search_id':search_id}
             if saved.get('read_day')==observation_day(time.time()):
                 state['seen_ids']=saved['seen_ids']
+        if (dixy_addressed and cursor_position(state,following=True)
+                and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
+            state=engine.catalog_queue.restart_dixy_index(snapshot.request,state)
         deadline=asyncio.get_running_loop().time()+request.budget_seconds
         restarted = False
         failure_scope = None
@@ -150,7 +156,7 @@ async def more(engine,search_id,request):
                 else:
                     reader=active_worker or BackgroundOzon(engine.transport)
                     reader.continuation_state=state
-                if request.source in {'perekrestok','ozon_fresh'} or native_dixy:
+                if request.source in {'perekrestok','ozon_fresh'} or dixy_addressed:
                     reader.verify_boundary = not pages
                 remaining=deadline-asyncio.get_running_loop().time()
                 if remaining<=0:reason='time_limit';break
@@ -167,12 +173,13 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_dixy = (native_dixy and len(result.stores) == 1
+                restart_dixy = (dixy_addressed and len(result.stores) == 1
                     and same_branch(result.stores[0], expected)
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
                 if (result.source == request.source and result.error_code == 'page_changed'
                         and not restarted and (restart_branch or restart_address or restart_dixy)):
-                    state = (engine.catalog_queue.restart_dixy_index(snapshot.request, state) if restart_dixy
+                    state = (engine.catalog_queue.restart_dixy_index(snapshot.request, state,
+                                 result.browser_evidence.get('pagination_restart_total')) if restart_dixy
                              else engine.catalog_queue.restart_paged_index(snapshot.request, state))
                     pages.clear()
                     reason = 'index_restarted'
@@ -198,8 +205,8 @@ async def more(engine,search_id,request):
                 same_day=observation_day(state.get('read_at',stamp))==observation_day(stamp)
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
-                if same_day and previous_total!=next_total and not (native_dixy and previous_total is None):
-                    if native_dixy and isinstance(next_total,int):
+                if same_day and previous_total!=next_total and not (dixy_addressed and previous_total is None):
+                    if dixy_addressed and isinstance(next_total,int):
                         state=engine.catalog_queue.restart_dixy_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -211,7 +218,7 @@ async def more(engine,search_id,request):
                     reason='pagination_gap'
                     break
                 if seen.intersection(observed) or len(set(observed))!=len(observed):
-                    if native_dixy and not restarted and len(set(observed))==len(observed):
+                    if dixy_addressed and not restarted and len(set(observed))==len(observed):
                         state=engine.catalog_queue.restart_dixy_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break

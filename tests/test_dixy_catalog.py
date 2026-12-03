@@ -1,4 +1,5 @@
 import asyncio
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -8,7 +9,8 @@ from grocery.dixy import Dixy,index_page,matches_article
 from grocery.dixy_native import DixyNative
 from grocery.models import SearchRequest,SourceResult,Store
 from grocery.engine import Engine
-from grocery.continuation import ContinueRequest,more
+from grocery.continuation import ContinueRequest,more,retry_prices
+from grocery.catalog_progress import CatalogProgress
 from grocery.eda import MultiCatalog
 from grocery.budget import Budget,BudgetExceeded,current_budget
 from grocery.transport import NetworkBlocked
@@ -28,7 +30,11 @@ def connect(monkeypatch,mode=None):
         calls.append(req)
         if req.url.host=='sort.diginetica.net':
             start=int(req.url.params['offset'])
-            return httpx.Response(200,json={'products':candidates(start),'totalHits':30})
+            items=candidates(start)[:int(req.url.params['size'])]
+            if mode=='changed_boundary' and start==7:
+                items[0]={'id':'200','name':'Творог марка 200 200г'}
+            total = 31 if mode=='changed_total' and start==10 else 30
+            return httpx.Response(200,json={'products':items,'totalHits':total})
         if req.url.path=='/':return httpx.Response(200)
         if req.url.path=='/ajax/stores-json.php':return httpx.Response(200,json=[])
         if req.method=='POST':
@@ -98,6 +104,74 @@ async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tm
         assert recorded['id'] in {o.id for o in snap.results[0].offers[10:]}
         assert recorded['observed_at'] >= stamp
     finally:await e.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('mode','last_offset','next_total'), [('changed_boundary',7,None), ('changed_total',10,31)])
+async def test_http_dixy_restarts_before_reading_prices_from_a_changed_index(tmp_path, monkeypatch, mode, last_offset, next_total):
+    calls = connect(monkeypatch, mode)
+    engine = Engine(tmp_path)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    try:
+        first = await Dixy(engine.transport).search(req)
+        sid = engine._save_snapshot(req, [first])
+        old_cursor = first.browser_evidence['pagination'][0]
+        result = await more(engine, sid, ContinueRequest(source='dixy',store_id='1'))
+        assert result['status'] == 'index_restarted' and result['next_position'] == 0
+        assert int(calls[-1].url.params['offset']) == last_offset
+        saved = engine.catalog_queue.current(req, old_cursor)
+        assert saved['state']['next_offset'] == 0 and not saved['seen_ids']
+        assert saved['state']['total_index_hits'] == next_total
+        progress, = CatalogProgress(tmp_path).rows()
+        assert progress['unique_products_read'] == 0 and not progress['fresh']
+        assert not progress['full_assortment_verified']
+        assert len(engine._get_snapshot(sid).results[0].offers) == len(first.offers)
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_http_dixy_does_not_finish_todays_index_on_yesterdays_tail(tmp_path, monkeypatch):
+    calls = connect(monkeypatch)
+    engine = Engine(tmp_path)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    try:
+        first = await Dixy(engine.transport).search(req)
+        cursor = first.browser_evidence['pagination'][0]
+        cursor['read_at'] = time.time() - 86400
+        sid = engine._save_snapshot(req, [first])
+        calls.clear()
+        result = await more(engine, sid, ContinueRequest(source='dixy',store_id='1'))
+        reads = [int(call.url.params['offset']) for call in calls if call.url.host=='sort.diginetica.net']
+        assert reads == [0]
+        assert result['continuation']['cursor']['next_offset'] == 10
+        assert engine.catalog_queue.current(req, cursor)['unique_products_read'] == 10
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_cursor(tmp_path, monkeypatch):
+    calls = connect(monkeypatch, 'missing')
+    engine = Engine(tmp_path)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
+    state = {'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_http_store',
+             'query':req.query,'offset':0,'next_offset':None,'limit':10,'total_index_hits':3,
+             'product_ids':['100','102','110'],'unresolved_product_ids':['100','102','110']}
+    row = engine.catalog_queue.record(req,state)
+    try:
+        result = await retry_prices(engine,row['id'],45)
+        searched = [call.url.params['searchQuery'] for call in calls if call.url.path=='/ajax/json.php']
+        assert searched == ['100','102']
+        assert (result['checked'],result['confirmed'],result['remaining']) == (2,1,2)
+        assert result['reasons'] == {'article_not_in_store_response':1}
+        assert result['new_index_position'] == 10
+        saved = engine.catalog_queue.get(row['id'])
+        assert saved['state']['next_offset'] is None and saved['unresolved_ids'] == ['102','110']
+        assert saved['pages_read'] == row['pages_read'] and saved['last_attempt'] == row['last_attempt']
+    finally:
+        await engine.transport.close()
 
 
 def test_article_and_package_must_both_match_and_index_shape_is_bounded():
@@ -211,3 +285,35 @@ async def test_http_capabilities_and_continuation_sources_agree(tmp_path):
             assert 'perekrestok' in caps['review_texts']
             assert 'pyaterochka' in caps['review_texts_when_published']
     finally:await jobs.close();await e.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_progress_uses_price_timestamp_from_each_dixy_cursor_channel(tmp_path):
+    from fastapi import FastAPI
+    from grocery.jobs import SearchJobs
+    from grocery.models import Offer
+    from grocery.shopping_api import install
+
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    req = SearchRequest(query='творог')
+    store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
+    quotes = [('dixy_http_store','direct','2026-12-03T10:00:00+00:00'),
+              ('dixy_web_store','dixy_web_store','2026-12-03T10:01:00+00:00')]
+    try:
+        for cursor_channel, offer_channel, stamp in quotes:
+            offer = Offer(id='100',name='Творог 200 г',source='dixy',price_rub=90,store=store,
+                          store_context_verified=True,fulfillment='pickup',sales_channel=offer_channel,observed_at=stamp)
+            engine.coverage_journal.record(req,SourceResult(source='dixy',status='partial',offers=[offer],observed_at=stamp))
+            engine.catalog_queue.record(req,{'source':'dixy','store':store.model_dump(),'query':req.query,
+                'sales_channel':cursor_channel,'offset':0,'next_offset':1,'limit':10,'total_index_hits':2,'product_ids':['100']})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            data=(await client.get('/api/catalog-progress')).json()
+        assert {row['channel']:row['last_price_at'] for row in data['pending_reads']} == {
+            channel:stamp for channel,_,stamp in quotes}
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()

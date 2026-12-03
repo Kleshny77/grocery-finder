@@ -270,7 +270,9 @@ class DixySelected(DixyNative):
             raw=product_rows(await self.read({'action':'search','query':query}),query)
             raw=[dict(r,_observed_at=now(),_evidence=SUGGESTIONS+'?'+urlencode({'block':'quickSearch','searchQuery':query})) for r in raw if str(r.get('id'))==old.id]
             offers,_,_=Dixy.parse_offers(store,req.model_copy(update={'query':old.name}),raw,note='Точечная проверка артикула выбранного магазина')
-            for o in offers:o.sales_channel='dixy_web_store'
+            for o in offers:
+                o.sales_channel='dixy_web_store'
+                o.price_context_method='native_store_directory_and_product_address'
             result.append(offers[0] if len(offers)==1 else None)
         return result
 

@@ -14,6 +14,7 @@ from .ranking import normalized_address
 
 PRICE_EVIDENCE = {'sample_prices', 'historical_sample'}
 PRICE_SCOPE_LABELS = {
+    'dixy_http_address_card': 'Дикси · адресная карточка сайта',
     'vkusvill_base_basket': '«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле',
     'edadeal': 'Опубликованные акции Едадила',
     'fasol_promotions': 'Опубликованные акции ценового региона',
