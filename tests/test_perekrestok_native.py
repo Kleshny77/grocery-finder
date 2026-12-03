@@ -773,3 +773,51 @@ async def test_c04_widget_group_count_is_not_the_length_of_the_product_preview()
     assert result["catalog_ids"] == ["1","2"]
     assert result["scope"] == "general_category_widgets" and not result["category_branch_verified"]
     assert not result["category_product_counts_verified"] and not result["full_assortment_verified"]
+
+
+def test_category_records_stock_and_raw_terms_when_a_price_is_unconfirmed():
+    from collections import Counter
+
+    row = deepcopy(ROW)
+    row["balanceState"] = "none"
+    row["catalogPrimaryCategory"] = {"id": 117}
+    row["priceTag"].update(discountMinimumAmount=2, unitPriceWithConditionalDiscount=9999,
+                           discountCondition={"code": "private-fixture-sentinel"})
+    stamp = "2026-12-03T15:22:30Z"
+    rejections = Counter()
+    offers, observations = catalog.category_product_evidence([row], ["4274867"], STORE, stamp, rejections)
+    assert offers == [] and rejections == {"quantity_terms_unconfirmed": 1}
+    assert observations == [{
+        "sku": "4274867", "availability": "unavailable", "stock_observed_at": stamp,
+        "stock_evidence": "perekrestok_retail_feed_balance_state", "catalog_primary_category_id": "117",
+        "price_rejection": "quantity_terms_unconfirmed",
+        "source_price_fields": {"price": 14499, "grossPrice": 19499, "discountMinimumAmount": 2,
+                                "unitPriceWithConditionalDiscount": 9999},
+        "discount_condition_shape": {"root_type": "object", "fields": {"code": "string"}, "fields_truncated": False},
+        "source_quantity_condition": {},
+    }]
+
+
+@pytest.mark.parametrize("changes", [None, {"minQuantity": 3}, {"discountPercent": 15},
+                                     {"basePriceType": "loyaltyPrice"}, {"requiresCard": True}])
+def test_perekrestok_distinguishes_single_price_from_verified_quantity_terms(changes):
+    from grocery.discounts import apply_quantity_promotion, checkout_prices
+
+    row = deepcopy(ROW)
+    row["priceTag"] = {"price": 5199, "grossPrice": None, "discountMinimumAmount": 2000,
+                       "pricePerQuantum": None, "grossPricePerQuantum": None,
+                       "unitPriceWithConditionalDiscount": 4523,
+                       "discountCondition": {"basePriceType": "price", "minQuantity": 2,
+                                             "discountPercent": 13, "finalUnitPrice": 4523}}
+    if changes:
+        row["priceTag"]["discountCondition"].update(changes)
+    offer = parse_product(row,STORE,"2026-12-03T15:40:00Z")
+    if changes:
+        assert offer is None
+        return
+    assert offer.price_rub == 51.99 and offer.quantity_promotion.price_rub == 45.23
+    assert offer.quantity_promotion.minimum_quantity == 2
+    assert checkout_prices(offer.model_dump(),1)["unit_rub"] == 51.99
+    assert checkout_prices(offer.model_dump(),2)["total_rub"] == 90.46
+    for quantity, price in ((1,51.99),(2,45.23)):
+        assert apply_quantity_promotion(offer,SearchRequest(query="творог",quantity=quantity)).price_rub == price

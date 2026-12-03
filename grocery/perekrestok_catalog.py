@@ -14,7 +14,8 @@ import re
 from .budget import Budget, BudgetExceeded, current_budget
 from .models import SearchRequest, SourceResult, now
 from .normalize import clean
-from .perekrestok import API, Perekrestok, parse_product, product_categories, product_sku, selected_store, verify_selection
+from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_sku, retail_availability,
+                          selected_store, verify_selection)
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .transport import NetworkBlocked
@@ -26,6 +27,9 @@ PUBLIC_FIELDS = {"id", "name", "title", "parentId", "isAdultContent", "hasAvaila
 CATEGORY_PAGE_SIZE = 48
 PAGE_COUNTER_FIELDS = {"current", "firstPage", "lastPage", "perPage", "total", "totalCount", "totalItems", "itemsCount",
                        "nextPageExists", "prevPageExists", "step"}
+PRICE_TERM_FIELDS = {"price", "grossPrice", "pricePerQuantum", "grossPricePerQuantum", "discountMinimumAmount",
+                     "unitPriceWithConditionalDiscount"}
+QUANTITY_CONDITION_FIELDS = {"discountPercent", "finalUnitPrice", "minQuantity"}
 
 
 def response_shape(data):
@@ -199,6 +203,47 @@ def saved_category_boundary(previous, store_id, category_id):
     return page, skus, seen
 
 
+def category_product_evidence(items, sku_rows, store, observed_at, rejections):
+    offers = []
+    observations = []
+    fields = {"catalog_product_id", "name", "url", "price_rub", "price_basis", "regular_price_rub",
+              "amount", "amount_unit", "observed_at", "availability", "stock_observed_at", "stock_evidence",
+              "quantity_promotion"}
+    for item, sku in zip(items, sku_rows, strict=True):
+        row_rejections = Counter()
+        offer = parse_product(item, store, observed_at, rejections=row_rejections)
+        if offer is not None:
+            offers.append(offer.model_dump(include=fields, exclude_none=True))
+        rejections.update(row_rejections)
+        if sku is None:
+            continue
+        availability = retail_availability(item)
+        observation = {"sku": sku, "availability": availability, "price_rejection": next(iter(row_rejections), None)}
+        if availability != "unknown":
+            observation.update(stock_observed_at=observed_at, stock_evidence="perekrestok_retail_feed_balance_state")
+        retail_category = item.get("catalogPrimaryCategory")
+        if isinstance(retail_category, dict) and type(retail_category.get("id")) in (str,int):
+            observation["catalog_primary_category_id"] = str(retail_category["id"])
+        tag = item.get("priceTag")
+        has_quantity_terms = (offer is not None and offer.quantity_promotion is not None
+                              or "quantity_terms_unconfirmed" in row_rejections)
+        if has_quantity_terms and isinstance(tag, dict):
+            observation["source_price_fields"] = {
+                field: tag[field] for field in sorted(PRICE_TERM_FIELDS & tag.keys())
+                if tag[field] is None or type(tag[field]) is int or (type(tag[field]) is float and math.isfinite(tag[field]))
+            }
+            condition = tag.get("discountCondition")
+            observation["discount_condition_shape"] = response_shape(condition)
+            if isinstance(condition, dict):
+                facts = {field: condition[field] for field in sorted(QUANTITY_CONDITION_FIELDS & condition.keys())
+                         if type(condition[field]) is int or (type(condition[field]) is float and math.isfinite(condition[field]))}
+                if isinstance(basis := condition.get("basePriceType"), str) and re.fullmatch(r"[A-Za-z_]{1,48}", basis):
+                    facts["basePriceType"] = basis
+                observation["source_quantity_condition"] = facts
+        observations.append(observation)
+    return offers, observations
+
+
 async def read_category_products(reader, store_id, category_id, *, max_pages, previous=None):
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -241,9 +286,7 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
         observed_at = now()
         sku_rows = [product_sku(item) for item in items]
         skus = {sku for sku in sku_rows if sku is not None}
-        offers = [offer for item in items if (offer := parse_product(item, store, observed_at, rejections=rejections))]
-        fields = {"catalog_product_id", "name", "url", "price_rub", "price_basis", "regular_price_rub",
-                  "amount", "amount_unit", "observed_at", "availability", "stock_observed_at", "stock_evidence"}
+        offers, observations = category_product_evidence(items, sku_rows, store, observed_at, rejections)
         pages.append({
             "page": page, "observed_at": observed_at, "rows_returned": len(items), "sku_rows": sku_rows,
             "duplicate_sku_rows": len(items) - sku_rows.count(None) - len(skus),
@@ -252,7 +295,7 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
                           if type(pager[key]) in {int, bool}},
             "paginator_shape": response_shape(pager), "response_shape": response_shape(data),
             "example_product_shape": response_shape(items[0]) if items else None,
-            "offers": [offer.model_dump(include=fields, exclude_none=True) for offer in offers],
+            "offers": offers, "product_observations": observations,
         })
         seen.update(skus)
         if pages[-1]["overlap_with_previous_pages"] or pages[-1]["duplicate_sku_rows"]:

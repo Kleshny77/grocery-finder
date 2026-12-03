@@ -1,13 +1,14 @@
 """Native branch-specific Perekrestok retail catalog, using an isolated HTTP worker."""
 import asyncio
 from collections import Counter
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 from pathlib import Path
 import time
 
 from .background_x5 import BackgroundX5
-from .models import Offer, SourceResult, Store, now
+from .models import Offer, QuantityPromotion, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
@@ -16,6 +17,7 @@ from .product_media import attach_photo
 BASE='https://www.perekrestok.ru'
 API=BASE+'/api/customer/1.4.1.0/'
 MAX_CATALOG_REQUESTS=25
+QUANTITY_TERMS = {'basePriceType','discountPercent','finalUnitPrice','minQuantity'}
 
 def prioritize_branches(points, req, journal):
     """Rotate bounded reads so the far end of the radius is not starved."""
@@ -65,6 +67,31 @@ def retail_basis(md):
     return None
 
 
+def retail_quantity_promotion(tag, basis):
+    condition = tag.get('discountCondition')
+    if (basis != 'package' or not isinstance(condition,dict) or condition.keys() != QUANTITY_TERMS
+            or condition['basePriceType'] != 'price'
+            or any(tag.get(key) is not None for key in ('grossPrice','pricePerQuantum','grossPricePerQuantum'))):
+        return None
+    minimum = condition['minQuantity']
+    raw_minimum = tag.get('discountMinimumAmount')
+    percent = condition['discountPercent']
+    single = tag.get('price')
+    conditional = condition['finalUnitPrice']
+    repeated = tag.get('unitPriceWithConditionalDiscount')
+    if (type(minimum) is not int or not 2 <= minimum <= 100
+            or type(raw_minimum) is not int or raw_minimum != 1000 * minimum
+            or type(percent) not in (int,float) or not 0 < percent < 100
+            or type(single) is not int or type(conditional) is not int or not 0 < conditional < single
+            or type(repeated) is not int or repeated != conditional):
+        return None
+    derived = (single * (100 - Decimal(str(percent))) / 100).quantize(Decimal(1),rounding=ROUND_HALF_UP)
+    if derived != conditional:
+        return None
+    return QuantityPromotion(price_rub=conditional / 100,minimum_quantity=minimum,
+                             condition=f'При покупке от {minimum} шт.')
+
+
 def retail_price(row, md):
     tag = row.get('priceTag')
     if not product_sku(row) or not md.get('slug') or not clean(row.get('title')):
@@ -78,25 +105,32 @@ def retail_price(row, md):
         return None, 'ordinary_price_missing'
     minimum = tag.get('discountMinimumAmount')
     quantity = number(minimum) if minimum is not None else 0
-    if quantity is None or not 0 <= quantity <= 1:
-        return None, 'quantity_terms_unconfirmed'
-    gross = number(tag.get('grossPrice'))
     basis = retail_basis(md)
+    promotion = None
+    if quantity is None or not 0 <= quantity <= 1:
+        promotion = retail_quantity_promotion(tag,basis)
+        if promotion is None:
+            return None, 'quantity_terms_unconfirmed'
+    gross = number(tag.get('grossPrice'))
     if basis is None:
         return None, 'sale_unit_unverified'
     # A separate portion quote or condition needs its own contract.
     if basis == 'kg' and (type(tag.get('price')) is not int or quantity != 0 or tag.get('discountCondition')
                          or tag.get('pricePerQuantum') is not None or tag.get('grossPricePerQuantum') is not None):
         return None, 'weighted_rate_unverified'
-    return (basis, price, gross), None
+    return (basis, price, gross, promotion), None
+
+
+def retail_availability(row):
+    return {'many':'confirmed','few':'confirmed','none':'unavailable'}.get(str(row.get('balanceState')),'unknown')
 
 
 def parse_product(row,store,stamp,*,rejections=None,prior=None):
     raw_master = row.get('masterData')
     md = raw_master if isinstance(raw_master, dict) else {}
     quote, reason = retail_price(row, md)
-    state = row.get('balanceState')
-    availability = 'confirmed' if state in ('many', 'few') else 'unavailable' if state == 'none' else 'unknown'
+    availability = retail_availability(row)
+    promotion = None
     if quote is None:
         if rejections is not None:
             rejections[reason] += 1
@@ -108,12 +142,12 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
         basis, price, regular = prior.price_basis, prior.price_rub, None
         price_stamp = prior.observed_at
     else:
-        basis, kopecks, gross = quote
+        basis, kopecks, gross, promotion = quote
         price, regular = kopecks / 100, gross / 100 if gross and gross > kopecks else None
         price_stamp = stamp
     offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
         source='perekrestok',name=clean(row['title']),price_rub=price,price_basis=basis,
-        regular_price_rub=regular,price_is_reference_only=quote is None,
+        regular_price_rub=regular,price_is_reference_only=quote is None,quantity_promotion=promotion,
         url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
         store=store,store_context_verified=True,fulfillment='pickup',observed_at=price_stamp,
         availability=availability,stock_observed_at=stamp if availability!='unknown' else None,
