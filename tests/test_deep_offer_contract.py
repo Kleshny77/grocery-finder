@@ -63,6 +63,15 @@ def test_product_trade_item_sku_and_branch_identity():
     assert not same_product(generic, generic.model_copy(update={'id':'different'}))
 
 
+@pytest.mark.parametrize('source', ['pyaterochka', 'ozon_fresh'])
+def test_native_sku_keeps_old_selection_for_the_same_channel_and_variant(source):
+    old = product('Творог мягкий классический 200 г', source=source, sales_channel='direct')
+    current = old.model_copy(update={'catalog_product_id': old.id})
+    assert same_product(old, current)
+    assert not same_product(old, current.model_copy(update={'sales_channel':'edadeal'}))
+    assert not same_product(old, current.model_copy(update={'amount':180}))
+
+
 def test_weighted_magnit_card_and_386g_purchase_use_the_rate_per_kg():
     raw = {'id':'123', 'storeCode':'1', 'name':'Батат', 'quantity':10, 'price':3600,
            'weighted':{'isWeighted':True, 'unitLabel':'1 кг', 'unitPrice':35999}}

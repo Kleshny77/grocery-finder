@@ -13,12 +13,15 @@ from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked
 
 def selected_address(data, expected):
     """Only the retailer's selected text cell proves the address, never our input."""
+    expected_key = normalized_address(expected)
+    if not any(c.isdigit() for c in expected_key) or not any(c.isalpha() for c in expected_key):
+        return None
     for state in widgets(data, 'addressBookBarWeb'):
         for cell in (state.get('customCell') or {}).get('cells') or []:
             if cell.get('type') != 'text':
                 continue
             address = clean((cell.get('text') or {}).get('text'))
-            if address and normalized_address(address) == normalized_address(expected):
+            if address and normalized_address(address) == expected_key:
                 return address
     return None
 
@@ -26,6 +29,8 @@ def selected_address(data, expected):
 def fresh_page(data, *, sku=None, query=None):
     info = data.get('pageInfo') or {}
     path = urlsplit(info.get('url') or '')
+    if (path.scheme or path.netloc) and (path.scheme != 'https' or path.netloc.lower() not in {'www.ozon.ru', 'ozon.ru'}):
+        return False
     params = parse_qs(path.query)
     if params.get('miniapp') != ['supermarket']:
         return False
@@ -119,7 +124,7 @@ class BackgroundOzon(BackgroundCatalogWorker):
                 unresolved.append(tile['id'])
                 continue
             amount, unit = amount_from_name(detail['name'] or tile['name'])
-            offer = finalize_offer(Offer(id=tile['id'], source=self.id,
+            offer = finalize_offer(Offer(id=tile['id'], catalog_product_id=tile['id'], source=self.id,
                 name=detail['name'] or tile['name'], price_rub=detail['price'],
                 regular_price_rub=detail['regular_price'], requires_loyalty=detail['requires_loyalty'],
                 amount=amount, amount_unit=unit, nutrition=detail['nutrition'], url=BASE + detail_path,
@@ -141,6 +146,7 @@ class BackgroundOzon(BackgroundCatalogWorker):
         return SourceResult(source=self.id, status='ok' if offers else 'partial', offers=offers,
             observed_at=observed, read_method='native_browser', truncated=True,
             browser_evidence={'transport': 'headless_camoufox_api', 'selected_address': address,
+                              'scope': 'delivery_search', 'warehouse_context': 'unknown',
                               'pagination':[cursor],
                               'tiles_received': len(tiles), 'detail_failures': len(unresolved), 'detail_limit': cap},
             message=f'Прямой каталог Ozon Fresh: {address}. Страница поиска {page_number}, до {cap} карточек; '

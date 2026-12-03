@@ -28,9 +28,13 @@ def offer_identity(value):
 
 
 def product_keys(value):
-    keys = offer_identity(value)
-    return [json.dumps(k, ensure_ascii=False, separators=(',', ':'))
-            for k in (keys['retailer_sku'], keys['package']) if k is not None]
+    offer = value if isinstance(value, Offer) else Offer.model_validate(value)
+    identities = offer_identity(offer)
+    keys = [identities['retailer_sku'], identities['package']]
+    if offer.catalog_product_id == offer.id:
+        # Older records may only have the identifier in the channel-local field.
+        keys.append(listing_sku(offer.model_copy(update={'catalog_product_id': None})))
+    return [json.dumps(key, ensure_ascii=False, separators=(',', ':')) for key in keys if key is not None]
 
 
 def same_product(first,second):

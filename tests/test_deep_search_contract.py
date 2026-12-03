@@ -200,3 +200,22 @@ async def test_search_discloses_branch_failures_and_unchecked_directory_points(t
         assert next(row for row in report['branches'] if row['store']['id']=='new')['observed_at'] is None
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_promotions_match_does_not_imply_ordinary_branch_catalog(tmp_path, monkeypatch):
+    source = SourceResult(source='chizhik', status='partial', stores=[STORE],
+        offers=[local_offer('promotion', 'Батат', source='chizhik', sales_channel='edadeal')],
+        browser_evidence={'scope':'published_promotions', 'branches':[{'store_id':STORE.id, 'state':'offers'}]})
+    engine = make_engine(tmp_path, monkeypatch, [registry_item('chizhik')], {'chizhik':source})
+    monkeypatch.setattr(coverage_module, 'coverage_inventory', lambda sources, observations: {'stores':[]})
+    request = SearchRequest(query='батат', sources=['chizhik'])
+    try:
+        result = await engine.search(request)
+        check, = result['sources']
+        assert check['catalog_scope'] == 'published_promotions'
+        assert check['branch_checks'][0]['state'] == 'prices_observed'
+        assert not check['assortment_complete']
+        assert result['comparison_gaps']['sources'][0]['reasons'] == ['published_promotions']
+    finally:
+        await engine.transport.close()
