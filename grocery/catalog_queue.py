@@ -40,6 +40,36 @@ def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
 
 
+def kb_lookup_depths(state, row, processed, position, following, stamp, pages_read, result):
+    """Project one city lookup into separate mobile-store evidence in the same commit."""
+    channel = cursor_channel(state)
+    store_prices = {}
+    if result is not None and not result.cache_hit and result.source=='krasnoe_beloe':
+        for offer in (*result.offers, *result.catalog_price_evidence):
+            if (offer.source=='krasnoe_beloe' and offer.sales_channel==channel and offer.store
+                    and offer.store_context_verified and offer.fulfillment=='pickup' and not offer.cache_hit
+                    and not offer.price_is_reference_only and math.isfinite(offer.price_rub) and offer.price_rub>0):
+                store_prices[(offer.store.id,offer.catalog_product_id)] = offer
+    depths = []
+    for code, store in state['kb_targets'].items():
+        statuses = state.get('kb_batch_outcomes',{}).get(code,{})
+        prices, gaps = {}, {}
+        for sku in processed:
+            offer = store_prices.get((store['id'],sku))
+            if (sku in statuses and statuses[sku] is None and offer
+                    and normalized_address(offer.store.address)==normalized_address(store['address'])):
+                prices[sku] = offer.model_dump(include={'catalog_product_id','name','amount','amount_unit',
+                    'price_rub','price_basis','observed_at','sales_channel','url'},mode='json')
+            else:
+                gaps[sku] = statuses.get(sku) or 'price_evidence_missing'
+        depths.append(dict(source=state['source'],store=store,channel=channel,query=state['query'],
+            ids=processed,offset=position,next_offset=following,total=None,scope=state['scope'],
+            complete=row['status']=='complete',error=row['last_error'],pages_read=pages_read,
+            observed_at=stamp,sku_prices=prices,sku_price_gaps=gaps,
+            pass_context=state['kb_scope_key']+':'+state['kb_selection_key']))
+    return {'pages_read':pages_read,'branch_depths':depths}
+
+
 def dixy_price_article(state, offer):
     store = state['store']
     channel = 'direct' if cursor_channel(state)=='dixy_http_store' else 'dixy_web_store'
@@ -152,6 +182,8 @@ def scheduled_at(row, state, *, retry_prices=False):
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
         return None
     cursor = row.get('state') or {}
+    if source=='krasnoe_beloe' and cursor.get('kb_manifest_day')!=observation_day(time.time()):
+        return None
     store = cursor.get('store') or {}
     branch = f"{source}:{store.get('id')}"
     pause = max(state.get('source_paused_until', {}).get(source, 0),
@@ -215,6 +247,8 @@ class CatalogQueue:
         context=(state['source'],(state.get('store') or {}).get('id'),state.get('selected_address'),state['query'],request.location.model_dump())
         if not legacy:
             context+= (cursor_channel(state),)
+        if state['source']=='krasnoe_beloe':
+            context+= (state.get('kb_scope_key'),state.get('kb_manifest_day'),state.get('kb_selection_key'))
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -274,7 +308,10 @@ class CatalogQueue:
             progress = CatalogProgress(self.path.parent)
             for batch in batches:
                 depth = batch['depth']
-                if depth.pop('price_evidence_only',False):
+                if 'branch_depths' in depth:
+                    for entry in depth['branch_depths']:
+                        progress.record(**entry,batch_id=batch['id']+':'+entry['store']['id'])
+                elif depth.pop('price_evidence_only',False):
                     progress.record_price_evidence(**depth,batch_id=batch['id'])
                 else:
                     progress.record(**depth,batch_id=batch['id'])
@@ -302,7 +339,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
@@ -360,12 +397,15 @@ class CatalogQueue:
             remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
             if following is None and not error and isinstance(total,int):
                 remaining=0
+            retry_after=stamp+CURSOR_FAILURE_COOLDOWN if error else 0
+            if state['source']=='krasnoe_beloe' and error=='rate_limited':
+                retry_after=max(retry_after,state.get('kb_retry_after',0))
             row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
                  'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
                  'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'unresolved_reasons':reasons,'remaining_rows':remaining,
                  'pages_read':(old.get('pages_read',0) if same_day else 0)+pages_read,
                  'status':'paused' if error else 'pending' if following is not None else 'complete',
-                 'last_error':error,'retry_after':stamp+CURSOR_FAILURE_COOLDOWN if error else 0,'last_attempt':stamp,
+                 'last_error':error,'retry_after':retry_after,'last_attempt':stamp,
                  'full_assortment_verified':False}
             if old_key and old_key!=key:
                 db.execute('DELETE FROM cursors WHERE id=?',(old_key,))
@@ -375,7 +415,11 @@ class CatalogQueue:
             if not catalog_store and (address:=state.get('selected_address')):
                 catalog_store={'id':'delivery:'+normalized_address(address),'address':address,'name':'Ozon Fresh · доставка'}
                 scope='delivery_search'
-            if catalog_store and (pages_read or (restart_index and state['source']=='dixy')):
+            if state['source']=='krasnoe_beloe' and pages_read:
+                result = observation[1] if observation else catalog_result
+                depth = kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
+                self._commit_batch(db,batch_id,stamp,depth=depth,offers=offers,observation=observation)
+            elif catalog_store and (pages_read or (restart_index and state['source']=='dixy')):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,

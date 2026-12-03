@@ -11,8 +11,11 @@ def observation_day(stamp):
     return datetime.fromtimestamp(stamp, ZoneInfo('Europe/Moscow')).date().isoformat()
 
 
-def pass_key(source, store_id, channel, query):
-    return hashlib.sha256(json.dumps([source,store_id,channel,query],ensure_ascii=False).encode()).hexdigest()
+def pass_key(source, store_id, channel, query, context=None):
+    identity = [source,store_id,channel,query]
+    if context is not None:
+        identity.append(context)
+    return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
 
 class CatalogProgress:
@@ -45,7 +48,7 @@ class CatalogProgress:
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
-               page_gaps=None,sku_categories=None,sku_prices=None):
+               page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -54,7 +57,7 @@ class CatalogProgress:
         day=observation_day(stamp)
         starts_at_zero=offset in (0,[0,0])
         scope=scope or ('published_promotions' if channel=='edadeal' else 'search_results' if query else 'published_catalog')
-        k=pass_key(source,store['id'],channel,query)
+        k=pass_key(source,store['id'],channel,query,pass_context)
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE');found=db.execute('SELECT data FROM passes WHERE key=?',(k,)).fetchone()
             old=json.loads(found[0]) if found else {}
@@ -84,6 +87,13 @@ class CatalogProgress:
             if sku_prices is not None:
                 saved_prices = r.setdefault('sku_prices', {})
                 saved_prices.update({sku:sku_prices[sku] for sku in ids & sku_prices.keys()})
+            if sku_price_gaps is not None:
+                saved_gaps = r.setdefault('sku_price_gaps', {})
+                for sku in ids:
+                    if sku in sku_price_gaps:
+                        saved_gaps[sku] = sku_price_gaps[sku]
+                    else:
+                        saved_gaps.pop(sku,None)
             r['pages']+=pages_read
             if page_gaps:
                 gaps = {page['offset']: page for page in r.get('page_gaps', [])}
@@ -168,6 +178,8 @@ class CatalogProgress:
                     'with_saved_price_evidence':len(saved_prices),
                     'without_saved_price_evidence':r['unique_products_read']-len(saved_prices),
                 }
+            if (saved_gaps := r.pop('sku_price_gaps',None)) is not None:
+                r['unresolved_price_reasons'] = dict(sorted(Counter(saved_gaps.values()).items()))
             r['fresh']=bool(r.get('last_observed_at')) and 0<=r['age_seconds']<=86400 and now-r['started_at']<=86400
             r['window_limited'] = r['channel']=='edadeal' and (r.get('total') or 0)>=PUBLISHED_WINDOW_LIMIT
             if r['window_limited'] or r.get('accounting_version')!=2:
