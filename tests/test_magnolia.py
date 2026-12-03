@@ -7,6 +7,7 @@ import httpx
 from grocery.models import Offer, SearchRequest, Store, now
 from grocery.magnolia import BASE,Magnolia,native_shops,validate_context,Cards,parse_card,parse_selected_product
 from grocery.selected_refresh import refresh
+from grocery.budget import BudgetExceeded
 
 def test_official_locator_and_retailer_selected_context():
     raw={'ID':185,'ACTIVE':'Y','ADDRESS':'Открытое шоссе, 18А к3','POINT':['55.817042','37.746260']}
@@ -43,6 +44,9 @@ def test_pickup_card_revalidates_branch_product_and_ignores_recommendation_price
     assert parse_selected_product(page.replace('data-m-product="76183"', 'data-m-product="1"'), old, now()) is None
     with pytest.raises(ValueError):
         parse_selected_product(page.replace('"id":9', '"id":128'), old, now())
+    with pytest.raises(ValueError):
+        parse_selected_product(page.replace('"hasStore":true', '"hasStore":true,"regionId":100'),
+                               old, now(), region='99')
 
 
 def test_native_magnolia_photo_and_nutrition_are_bound_to_product_and_label_basis():
@@ -144,3 +148,130 @@ async def test_saved_magnolia_404_recovers_only_the_same_package(monkeypatch,lis
         assert item['current']['price_rub']==39.99 and item['observation']['price_fresh']
     else:
         assert item['current'] is None and item['observation']['state']=='unread'
+
+
+PICKUP_TEST_STORE = dict(ID=9, ACTIVE='Y', ADDRESS='Москва, Тестовая улица, 9', POINT=[55.8,37.7])
+PICKUP_REQUEST = {'query':'молоко','sources':['magnolia'],'per_source_limit':10,
+                  'location':{'latitude':55.8,'longitude':37.7,'radius_m':100}}
+LAST_PAGE = (
+    '<nav class="m-pager" aria-label="Страницы каталога">'
+    '<span class="m-pager__item is-disabled" aria-hidden="true">'
+    '<svg><use href="/icons.svg#chevron-right"/></svg></span></nav>'
+)
+
+
+def pickup_page(ids, *, store=9, region=0, navigation=LAST_PAGE):
+    state = json.dumps({'hasStore':True,'store':{'id':store},'pickup':True,'regionId':region})
+    cards = ''.join(f'<article data-m-product="{sku}" data-price="91" data-measure="шт">'
+                    '<a class="m-card__title" href="/catalog/milk/">Молоко 900 г</a></article>' for sku in ids)
+    return f'<script id="mgnl-state">{state}</script>{cards}{navigation}'
+
+
+@pytest.mark.asyncio
+async def test_magnolia_preserves_validated_boundaries_and_prices_when_budget_runs_out(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith('delivery.php'):
+            return httpx.Response(200, text='"STORES":'+json.dumps([PICKUP_TEST_STORE]))
+        if request.url.path.endswith('regionality.php'):
+            return httpx.Response(200, text="$.cookie('current_region', 99,")
+        if request.url.params.get('PAGEN_2') == '2':
+            raise BudgetExceeded
+        return httpx.Response(200, text=pickup_page([1, 2],
+            navigation='<link rel="next" href="/catalog/?q=молоко&amp;PAGEN_2=2">'))
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(base_url=BASE,transport=httpx.MockTransport(handle)))
+    result = await Magnolia(None).search(SearchRequest.model_validate(PICKUP_REQUEST))
+    branch, = result.browser_evidence['branches']
+    cursor, = result.browser_evidence['pagination']
+    assert branch['stop_reason'] == 'request_budget' and branch['verified_pages'] == 1
+    assert cursor['page'] == 1 and cursor['next_page'] == 2 and 'stop_reason' not in cursor
+    assert {offer.catalog_product_id for offer in result.offers} == {'1','2'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected_status', [
+    (None,None), ('changed_boundary','index_restarted'), ('overlap','overlapping_pages'),
+    ('wrong_branch','context_unverified'), ('conflicting_region','context_unverified'),
+    ('pager_changed','pagination_context_changed'), ('query_filter_added','pagination_context_changed'),
+    ('next_missing','pagination_unverified'), ('redirect','page_unavailable'),
+])
+async def test_magnolia_continues_saved_api_queue_in_a_new_engine(tmp_path, monkeypatch, fault, expected_status):
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    accesses = []
+    selections = []
+    verified_next = '<link rel="next" href="/catalog/?q=молоко&amp;PAGEN_2=2">'
+
+    def handle(request):
+        assert request.url.host == 'shop.mgnl.ru'
+        if request.url.path.endswith('delivery.php'):
+            return httpx.Response(200, text='"STORES":'+json.dumps([PICKUP_TEST_STORE]))
+        if request.url.path.endswith('regionality.php'):
+            selections.append(request.url.params['action'])
+            return httpx.Response(200, text="$.cookie('current_region', 99,")
+        number = int(request.url.params.get('PAGEN_2','1'))
+        accesses.append(number)
+        if number == 1:
+            ids = list(range(1,11))
+            if fault == 'changed_boundary' and accesses.count(1) == 2:
+                ids.reverse()
+            return httpx.Response(200,text=pickup_page(ids,navigation=verified_next))
+        if fault == 'redirect':
+            return httpx.Response(302,headers={'Location':'https://example.net/'})
+        navigation = LAST_PAGE
+        if fault == 'pager_changed':
+            navigation = '<link rel="next" href="/catalog/?q=молоко&amp;PAGEN_1=3">'
+        elif fault == 'query_filter_added':
+            navigation = '<link rel="next" href="/catalog/?q=молоко&amp;PAGEN_2=3&amp;sort=price">'
+        elif fault == 'next_missing':
+            navigation = ''
+        return httpx.Response(200,text=pickup_page([10,12] if fault=='overlap' else [11,12],
+            store=21 if fault=='wrong_branch' else 9, region=100 if fault=='conflicting_region' else 0,
+            navigation=navigation))
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(handle), follow_redirects=True))
+    original = Engine(tmp_path)
+    try:
+        initial = await original.search(SearchRequest.model_validate(PICKUP_REQUEST))
+        assert initial['search_id'] and original.catalog_queue.rows()[0]['state']['next_page'] == 2
+    finally:
+        await original.transport.close()
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as api:
+            row, = (await api.get('/api/catalog-queue')).json()['cursors']
+            continuation = (await api.post('/api/catalog-queue/continue',json={'queue_id':row['id']})).json()
+            while continuation.get('status') == 'running':
+                continuation = (await api.get(f"/api/catalog-queue/jobs/{continuation['job_id']}")).json()
+            progress = (await api.get('/api/catalog-progress')).json()
+        cursor, = engine.catalog_queue.rows()
+        catalog_pass, = progress['passes']
+        assert not cursor['full_assortment_verified'] and not catalog_pass['complete']
+        assert catalog_pass['scope']=='search_results' and catalog_pass['total'] is None
+        assert selections == ['9','9']
+        assert accesses == ([1,1] if fault=='changed_boundary' else [1,1,2])
+        if expected_status:
+            assert continuation['status'] == expected_status
+            assert not catalog_pass['end_reached'] and catalog_pass['unique_products_read'] == 10
+            if expected_status == 'index_restarted':
+                assert cursor['state']['next_page'] == 1 and not cursor['seen_ids']
+            else:
+                assert cursor['state']['next_page'] == 2 and cursor['last_error'] == expected_status
+        else:
+            assert continuation['continuation']['pages_read'] == 1
+            assert cursor['status']=='complete' and catalog_pass['end_reached']
+            assert catalog_pass['unique_products_read']==12
+            offers = engine._get_snapshot(continuation['search_id']).results[0].offers
+            assert {offer.catalog_product_id for offer in offers} == {'11','12'}
+            assert all(o.store.id=='9' and o.stock is None for o in offers)
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()

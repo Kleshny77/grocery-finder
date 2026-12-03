@@ -1,18 +1,21 @@
 """Read the native Magnolia pickup catalog with a separate session per shop."""
 import asyncio
-import html
 import json
 import re
+from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import parse_qs,urljoin,urlsplit
+from urllib.parse import parse_qs,urlencode,urljoin,urlsplit
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient,BudgetExceeded
 from .models import Nutrition,Offer,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
 from .ranking import relevance
 
 BASE='https://shop.mgnl.ru'
 SELECTOR='/bitrix/js/ctweb.yandexdelivery.custom/'
+CATALOG=BASE+'/catalog/'
+PAGER_KEY='PAGEN_2'
+ACCESS_STOPS={401:'needs_login',403:'http_forbidden',429:'rate_limited'}
 
 
 def native_shops(text,req):
@@ -31,12 +34,14 @@ def native_shops(text,req):
     return sorted(result,key=lambda s:s.distance_m)
 
 
-def validate_context(text,store):
-    m=re.search(r'<script[^>]*id="mgnl-state"[^>]*>(.*?)</script>',text,re.S)
-    if not m:raise ValueError('No selected catalog state')
-    state=json.loads(m[1])
-    if not state.get('hasStore') or str((state.get('store') or {}).get('id'))!=store.id or state.get('pickup') is not True:
+def validate_context(text,store,region=None):
+    states=re.findall(r'<script[^>]*id="mgnl-state"[^>]*>(.*?)</script>',text,re.S)
+    if len(states)!=1:raise ValueError('No unique selected catalog state')
+    state=json.loads(states[0])
+    if state.get('hasStore') is not True or str((state.get('store') or {}).get('id'))!=store.id or state.get('pickup') is not True:
         raise ValueError('Wrong selected branch or mode')
+    if region and state.get('regionId') not in (0, '0', None, '', region, int(region)):
+        raise ValueError('Returned region differs from the selector')
     return state
 
 
@@ -44,7 +49,8 @@ async def select_pickup(client, store):
     # The native selector stores the anonymous pickup choice in these cookies.
     for key in ('current_store', 'mgnl_pickup_store'):
         client.cookies.set(key, store.id, domain='shop.mgnl.ru', path='/')
-    response = await client.post(SELECTOR+'regionality.php', params={'action':store.id,'expires':30})
+    response = await client.post(SELECTOR+'regionality.php', params={'action':store.id,'expires':30},
+                                 follow_redirects=False)
     response.raise_for_status()
     region = re.search(r"\$\.cookie\('current_region',\s*(\d+),", response.text)
     if not region:
@@ -118,9 +124,9 @@ def nutrition_label(text, url):
     return Nutrition(basis='100g' if basis[1].casefold()=='г' else '100ml',evidence=url,**values) if values else Nutrition()
 
 
-def parse_selected_product(text, old, stamp):
+def parse_selected_product(text, old, stamp, *, region=None):
     from .product_media import attach_photo
-    validate_context(text, old.store)
+    validate_context(text, old.store, region)
     page = ProductPage()
     page.feed(text)
     buy = page.buy or {}
@@ -146,13 +152,17 @@ def parse_selected_product(text, old, stamp):
 
 
 class Cards(HTMLParser):
-    def __init__(self):super().__init__();self.cards=[];self.current=None;self.title=False;self.next=None
+    def __init__(self):super().__init__();self.cards=[];self.current=None;self.title=False;self.next_links=[]
+    @property
+    def next(self):
+        return self.next_links[0] if self.next_links else None
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
         if tag=='article' and a.get('data-m-product'):self.current={**a,'name':''}
         if self.current is not None and tag=='a' and 'm-card__title' in a.get('class','').split():
             self.title=True;self.current['url']=a.get('href','')
-        if tag=='link' and a.get('rel')=='next':self.next=a.get('href')
+        if (tag=='link' and a.get('rel')=='next') or (tag=='a' and a.get('aria-label')=='Следующая страница'):
+            self.next_links.append(a.get('href'))
     def handle_data(self,data):
         if self.current is not None and self.title:self.current['name']+=data
     def handle_endtag(self,tag):
@@ -168,8 +178,8 @@ def product_path(url):
     return None
 
 
-def selected_product_path(text, store, sku):
-    validate_context(text,store)
+def selected_product_path(text, store, sku, *, region=None):
+    validate_context(text,store,region)
     parser=Cards()
     parser.feed(text)
     paths={path for row in parser.cards if row.get('data-m-product')==sku
@@ -181,89 +191,229 @@ def parse_card(row,store,stamp):
     price=number(row.get('data-price'));unit=row.get('data-measure')
     if unit not in {'шт','кг','л'} or price is None or price<=0 or not row.get('name'):return None
     # Whole-package display prices only; ratio is an order step, not a package weight.
+    path=product_path(row.get('url'))
     return finalize_offer(Offer(id=store.id+':'+row['data-m-product'],source='magnolia',sales_channel='direct',
         catalog_product_id=row['data-m-product'],name=clean(row['name']),price_rub=price,
         price_basis={'шт':'package','кг':'kg','л':'liter'}[unit],store=store,store_context_verified=True,
-        fulfillment='pickup',availability='unknown',observed_at=stamp,url=urljoin(BASE,row['url']),
+        fulfillment='pickup',availability='unknown',observed_at=stamp,url=BASE+path if path else None,
         evidence_urls=[BASE+'/catalog/',BASE+SELECTOR+'delivery.php',BASE+SELECTOR+'regionality.php'],
         warnings=['Прямой каталог самовывоза выбранного филиала. Кассовая цена и физический остаток не проверялись.']))
 
 
 def search_page_matches(url, query, page):
     parts = urlsplit(url)
-    if parts.scheme != 'https' or parts.netloc != 'shop.mgnl.ru' or parts.path != '/catalog/':
+    if parts.scheme != 'https' or parts.netloc != 'shop.mgnl.ru' or parts.path != '/catalog/' or parts.fragment:
         return False
-    params = parse_qs(parts.query)
-    positions = [values for key, values in params.items() if re.fullmatch(r'PAGEN_\d+', key)]
-    return params.get('q') == [query] and (positions == [[str(page)]] or (page == 1 and not positions))
+    params = parse_qs(parts.query, keep_blank_values=True)
+    return (set(params) <= {'q', PAGER_KEY} and params.get('q') == [query]
+            and params.get(PAGER_KEY, ['1']) == [str(page)])
+
+
+def published_last_page(text):
+    pager = re.search(r'<nav\b[^>]*class="m-pager"[^>]*>(.*?)</nav>',text,re.S)
+    if not pager:
+        return False
+    disabled = re.findall(r'<span class="m-pager__item is-disabled"[^>]*>(.*?)</span>',pager[1],re.S)
+    return any('#chevron-right"' in item for item in disabled)
+
+
+@dataclass
+class CatalogPage:
+    number: int
+    url: str
+    following: str | None
+    ids: list[str]
+    prices: list[Offer]
+    observed_at: str
+    region_confirmed: bool
+    stop: str | None = None
+
+    def cursor(self, store, query, region):
+        return {'source':'magnolia','store':store.model_dump(),'sales_channel':'direct','scope':'search_results',
+                'query':query,'selector_region_id':region, 'page':self.number,
+                'next_page':self.number+1 if self.following else None,
+                'page_url':self.url,'next_url':self.following,'product_ids':self.ids,
+                'unresolved_product_ids':sorted(set(self.ids) - {o.catalog_product_id for o in self.prices}),
+                'region_confirmed_on_pages':self.region_confirmed}
+
+
+async def read_catalog_page(client, store, query, region, page, url):
+    if not search_page_matches(url, query, page):
+        raise ValueError('Wrong search cursor')
+    response = await client.get(url, follow_redirects=False)
+    response.raise_for_status()
+    if not search_page_matches(str(response.url), query, page):
+        raise ValueError('Returned search or page did not match')
+    state = validate_context(response.text, store, region)
+    parser = Cards()
+    parser.feed(response.text)
+    ids = [row['data-m-product'] for row in parser.cards]
+    stamp = now()
+    prices = [offer for row in parser.cards if (offer := parse_card(row, store, stamp))]
+    links = {urljoin(BASE,link) if link else '' for link in parser.next_links}
+    terminal = published_last_page(response.text)
+    following = next(iter(links)) if len(links) == 1 else None
+    stop = None
+    if links and (len(links) != 1 or not search_page_matches(following, query, page+1) or terminal):
+        stop, following = 'pagination_context_changed', None
+    elif not following and not terminal:
+        stop = 'pagination_unverified'
+    if not ids and (page > 1 or following):
+        stop, following = 'pagination_unverified', None
+    return CatalogPage(page, str(response.url), following, ids, prices, stamp,
+                       str(state.get('regionId')) == region, stop)
+
+
+def search_start_url(query):
+    return CATALOG+'?'+urlencode({'q':query})
+
+
+async def read_directory(client, req):
+    response = await client.post(SELECTOR+'delivery.php', headers={'X-Requested-With':'XMLHttpRequest'},
+                                 follow_redirects=False)
+    response.raise_for_status()
+    return native_shops(response.text,req)
 
 
 class Magnolia:
     id,name='magnolia','Магнолия'
     background_http=True
-    def __init__(self,transport):self.t=transport
+    def __init__(self,transport,*,continuation_client=None):
+        self.t=transport
+        self.continuation_client=continuation_client
+        self.continuation_state=None
+        self.verify_boundary=True
+        self.pickup=None
+
     def client(self):return BudgetClient(base_url=BASE,timeout=15,follow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
+
+    def failure(self, reason):
+        return SourceResult(source=self.id,status='partial',error_code=reason,truncated=True)
+
+    def changed(self, store):
+        return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=[store],
+                            browser_evidence={'pagination_restart_store_id':store.id})
+
+    async def read_catalog(self, req):
+        from .continuation import same_branch
+
+        client = self.continuation_client
+        state = self.continuation_state
+        expected = Store.model_validate(state['store'])
+        following = state['next_page']
+        try:
+            if self.pickup is None:
+                matches = [s for s in await read_directory(client, req) if same_branch(s, expected)]
+                if len(matches) != 1:
+                    return self.failure('context_unverified')
+                store, = matches
+                self.pickup = store, await select_pickup(client, store)
+            store, region = self.pickup
+            if not same_branch(store, expected):
+                return self.failure('context_unverified')
+            if following > 1 and region != state['selector_region_id']:
+                return self.changed(store)
+            if following > 1 and self.verify_boundary:
+                boundary = await read_catalog_page(client, store, req.query, region, state['page'], state['page_url'])
+                if boundary.stop:
+                    return self.failure(boundary.stop)
+                if boundary.ids != state['product_ids'] or boundary.following is None:
+                    return self.changed(store)
+            url = search_start_url(req.query) if following == 1 else state['next_url']
+            page = await read_catalog_page(client, store, req.query, region, following, url)
+        except BudgetExceeded:
+            return self.failure('request_budget')
+        except httpx.HTTPStatusError as error:
+            return self.failure(ACCESS_STOPS.get(error.response.status_code, 'page_unavailable'))
+        except (httpx.HTTPError,ValueError,KeyError,TypeError):
+            return self.failure('context_unverified')
+        if page.stop:
+            return self.failure(page.stop)
+        if len(set(page.ids)) != len(page.ids) or set(page.ids) & set(state.get('seen_ids', ())):
+            return self.failure('overlapping_pages')
+        cursor = page.cursor(store,req.query,region)
+        cursor['region_confirmed_on_pages'] &= following == 1 or state['region_confirmed_on_pages']
+        offers = [o for o in page.prices if relevance(o,req)]
+        branch = {'store_id':store.id,'address':store.address,'distance_m':store.distance_m,
+                  'state':'offers' if offers else 'prices_unverified' if page.ids and not page.prices else 'no_matches',
+                  'observed_at':page.observed_at,'selector_region_id':region,
+                  'region_confirmed_on_pages':cursor['region_confirmed_on_pages']}
+        return SourceResult(source=self.id,status='partial',offers=offers,stores=[store],
+                            truncated=page.following is not None,catalog_price_evidence=page.prices,
+                            browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup',
+                                              'branches':[branch],'pagination':[cursor]})
+
+    async def read_branch(self, req, store):
+        branch = {'store_id':store.id,'address':store.address,'distance_m':store.distance_m,'state':'unavailable'}
+        prices, offers, seen, pages, checkpoint = [], [], set(), [], None
+        attempts, duplicates, reason = 0, 0, None
+        url = search_start_url(req.query)
+        async with self.client() as client:
+            try:
+                region = await select_pickup(client, store)
+                branch['selector_region_id'] = region
+                for number in range(1,5):
+                    page = await read_catalog_page(client, store, req.query, region, number, url)
+                    attempts += 1
+                    duplicates = len(page.ids) - len(set(page.ids) - seen)
+                    if duplicates:
+                        reason = 'repeated_page' if set(page.ids) <= seen else 'overlapping_pages'
+                        break
+                    seen.update(page.ids)
+                    pages.append(page)
+                    prices.extend(page.prices)
+                    offers.extend(offer for offer in page.prices if relevance(offer, req))
+                    if page.stop:
+                        reason = page.stop
+                        break
+                    checkpoint = page.cursor(store,req.query,region)
+                    checkpoint.update(initial_processed_ids=sorted(seen), pages_read=len(pages),
+                        unresolved_product_ids=sorted(seen - {o.catalog_product_id for o in prices}),
+                        region_confirmed_on_pages=all(p.region_confirmed for p in pages))
+                    if page.following is None or len(offers) >= req.per_source_limit:
+                        break
+                    url = page.following
+            except BudgetExceeded:
+                reason = 'request_budget'
+            except httpx.HTTPStatusError as error:
+                reason = ACCESS_STOPS.get(error.response.status_code, 'page_unavailable')
+            except (httpx.HTTPError,ValueError,KeyError,TypeError):
+                reason = 'context_unverified'
+        truncated = bool(reason or (checkpoint and checkpoint['next_page']) or len(offers)>req.per_source_limit)
+        if pages and (seen or not reason):
+            branch.update(state='offers' if offers else 'prices_unverified' if seen and not prices else 'no_matches',
+                          observed_at=pages[-1].observed_at,
+                          region_confirmed_on_pages=all(p.region_confirmed for p in pages))
+        branch.update(pages_read=attempts, verified_pages=checkpoint['pages_read'] if checkpoint else 0,
+                      unique_skus_returned=len(seen), duplicate_sku_rows=duplicates, stop_reason=reason,
+                      truncated=truncated, offers_count=min(len(offers),req.per_source_limit))
+        if checkpoint and reason and reason != 'request_budget':
+            checkpoint['stop_reason'] = reason
+        return branch, offers[:req.per_source_limit], prices, checkpoint
+
     async def search(self,req):
-        async with self.client() as c:
-            r=await c.post(SELECTOR+'delivery.php',headers={'X-Requested-With':'XMLHttpRequest'});r.raise_for_status()
-            stores=native_shops(r.text,req)
-        if not stores:return SourceResult(source=self.id,status='unsupported_region',message='Официальный список самовывоза Магнолии не содержит точек в заданном радиусе.')
+        try:
+            async with self.client() as client:
+                stores=await read_directory(client, req)
+        except BudgetExceeded:
+            return self.failure('request_budget')
+        except httpx.HTTPStatusError as error:
+            return self.failure(ACCESS_STOPS.get(error.response.status_code, 'directory_unavailable'))
+        if not stores:
+            return SourceResult(source=self.id,status='unsupported_region',
+                message='Официальный список самовывоза Магнолии не содержит точек в заданном радиусе.')
         semaphore=asyncio.Semaphore(2)
         async def read(store):
             async with semaphore:
-                try:
-                    async with self.client() as c:
-                        region = await select_pickup(c, store)
-                        path='/catalog/';params={'q':req.query};offers={};pages=0;limited=False
-                        seen, echoed_regions = set(), set()
-                        duplicates = 0
-                        stop_reason = None
-                        while pages<4:
-                            try:
-                                r=await c.get(path,params=params)
-                                r.raise_for_status()
-                                state = validate_context(r.text, store)
-                                if not search_page_matches(str(r.url), req.query, pages+1):
-                                    raise ValueError('Returned search or page did not match')
-                            except (httpx.HTTPError,ValueError,KeyError,TypeError):
-                                if not pages:
-                                    raise
-                                limited, stop_reason = True, 'page_unavailable'
-                                break
-                            parser=Cards();parser.feed(r.text);stamp=now();pages+=1
-                            page_region = state.get('regionId')
-                            echoed_regions.add(str(page_region) if page_region else None)
-                            ids = [row['data-m-product'] for row in parser.cards]
-                            fresh_ids = set(ids) - seen
-                            duplicates += len(ids) - len(fresh_ids)
-                            if ids and not fresh_ids:
-                                limited, stop_reason = True, 'repeated_page'
-                                break
-                            seen.update(ids)
-                            for row in parser.cards:
-                                offer=parse_card(row,store,stamp)
-                                if offer and relevance(offer,req):offers[offer.id]=offer
-                            limited=bool(parser.next)
-                            if not parser.next or len(offers)>=req.per_source_limit:break
-                            next_url=urljoin(BASE,html.unescape(parser.next))
-                            if not search_page_matches(next_url, req.query, pages+1):
-                                stop_reason = 'pagination_context_changed'
-                                break
-                            path=next_url;params=None
-                        evidence = {'pages_read':pages, 'selector_region_id':region, 'region_confirmed_on_pages':echoed_regions=={region},
-                                    'unique_skus_returned':len(seen), 'duplicate_sku_rows':duplicates, 'stop_reason':stop_reason}
-                        return list(offers.values())[:req.per_source_limit],limited or bool(duplicates) or len(offers)>req.per_source_limit,evidence
-                except (httpx.HTTPError,ValueError,KeyError,TypeError):return None
-        results=await asyncio.gather(*(read(s) for s in stores));offers=[];branches=[];truncated=False
-        for s,result in zip(stores,results):
-            b={'store_id':s.id,'address':s.address,'distance_m':s.distance_m}
-            if result is None:b.update(state='unavailable');truncated=True
-            else:
-                found,limited,evidence=result;offers.extend(found);truncated|=limited
-                b.update(state='offers' if found else 'no_matches',offers_count=len(found),truncated=limited,**evidence)
-            branches.append(b)
-        checked=sum(x is not None for x in results)
-        return SourceResult(source=self.id,status='partial' if checked else 'error',offers=offers,stores=stores,
-            truncated=truncated,browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup','branches':branches},
+                return await self.read_branch(req,store)
+        results=await asyncio.gather(*(read(s) for s in stores))
+        branches=[row[0] for row in results]
+        checked=sum(branch['state']!='unavailable' for branch in branches)
+        return SourceResult(source=self.id,status='partial' if checked else 'error',stores=stores,
+            offers=[offer for _,offers,_,_ in results for offer in offers],
+            catalog_price_evidence=[offer for _,_,prices,_ in results for offer in prices],
+            truncated=any(branch['truncated'] for branch in branches),
+            browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup','branches':branches,
+                              'pagination':[cursor for _,_,_,cursor in results if cursor is not None]},
             message=f'Магнолия: каталог самовывоза прочитан для {checked} из {len(stores)} филиалов в радиусе. '
                 'Магазин подтверждается на каждой странице. Код региона из селектора отмечен отдельно. До четырёх страниц на филиал; КБЖУ и физические остатки неизвестны.')

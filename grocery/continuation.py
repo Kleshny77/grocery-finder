@@ -8,6 +8,7 @@ from .background_ozon import BackgroundOzon
 from .dixy import Dixy
 from .dixy_native import DixyNative
 from .lenta import Lenta
+from .magnolia import Magnolia
 from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
@@ -18,7 +19,7 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -144,6 +145,7 @@ async def more(engine,search_id,request):
         dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         lenta=request.source=='lenta'
+        magnolia=request.source=='magnolia'
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
             if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
@@ -156,9 +158,10 @@ async def more(engine,search_id,request):
                 return {'status':'no_next_page','pages_read':0,'search_id':search_id}
             if saved.get('read_day')==observation_day(time.time()):
                 state['seen_ids']=saved['seen_ids']
-        if ((dixy_addressed or lenta) and cursor_position(state,following=True)
+        if ((dixy_addressed or lenta or magnolia) and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
-            state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
+            state=(engine.catalog_queue.restart_paged_index if magnolia else
+                   engine.catalog_queue.restart_offset_index)(snapshot.request,state)
         state = {key:value for key,value in state.items() if key != 'read_failure'}
         deadline=asyncio.get_running_loop().time()+request.budget_seconds
         restarted = False
@@ -186,10 +189,14 @@ async def more(engine,search_id,request):
                     expected=Store.model_validate(state['store'])
                     reader=Lenta(engine.transport)
                     reader.continuation_state=state
+                elif magnolia:
+                    expected=Store.model_validate(state['store'])
+                    reader=active_worker
+                    reader.continuation_state=state
                 else:
                     reader=active_worker or BackgroundOzon(engine.transport)
                     reader.continuation_state=state
-                if request.source in {'perekrestok','ozon_fresh'} or dixy_addressed or lenta:
+                if request.source in {'perekrestok','ozon_fresh'} or dixy_addressed or lenta or magnolia:
                     reader.verify_boundary = not pages
                 remaining=deadline-asyncio.get_running_loop().time()
                 if remaining<=0:reason='time_limit';break
@@ -209,8 +216,10 @@ async def more(engine,search_id,request):
                 restart_offset = ((dixy_addressed or lenta) and len(result.stores) == 1
                     and same_branch(result.stores[0], expected)
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
+                restart_magnolia = (magnolia and len(result.stores) == 1 and same_branch(result.stores[0], expected)
+                    and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
                 if (result.source == request.source and result.error_code == 'page_changed'
-                        and not restarted and (restart_branch or restart_address or restart_offset)):
+                        and not restarted and (restart_branch or restart_address or restart_offset or restart_magnolia)):
                     state = (engine.catalog_queue.restart_offset_index(snapshot.request, state,
                                  result.browser_evidence.get('pagination_restart_total')) if restart_offset
                              else engine.catalog_queue.restart_paged_index(snapshot.request, state))
@@ -225,7 +234,7 @@ async def more(engine,search_id,request):
                     if details := result.browser_evidence.get('read_failure'):
                         state = state | {'read_failure':details}
                     break
-                if request.source in {'pyaterochka','dixy','perekrestok','lenta'}:
+                if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia'}:
                     actual=Store.model_validate(next_state['store'])
                     valid=same_branch(actual, expected)
                 else:
@@ -241,6 +250,11 @@ async def more(engine,search_id,request):
                     break
                 stamp=time.time()
                 same_day=observation_day(state.get('read_at',stamp))==observation_day(stamp)
+                if magnolia and not same_day and position != [0,0]:
+                    state=engine.catalog_queue.restart_paged_index(snapshot.request,state)
+                    pages.clear()
+                    reason='index_restarted'
+                    break
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
                 if same_day and previous_total!=next_total and not ((dixy_addressed or lenta) and previous_total is None):
@@ -288,7 +302,10 @@ async def more(engine,search_id,request):
                 worker=PerekrestokContinuation(engine.transport)
             elif request.source=='ozon_fresh':
                 worker=BackgroundOzon(engine.transport)
-        if worker:
+        if magnolia:
+            async with Magnolia(engine.transport).client() as client:
+                await read_pages(Magnolia(engine.transport, continuation_client=client))
+        elif worker:
             ready_limit=55 if native_dixy else 45
             failure=await worker.with_worker(lambda: read_pages(worker),ready_timeout=min(ready_limit,request.budget_seconds))
             if isinstance(failure,SourceResult):

@@ -379,7 +379,7 @@ async def read_magnolia(transport, pairs, results):
     for group in by_store.values():
         async with reader.client() as client:
             try:
-                await select_pickup(client, group[0][1].store)
+                region = await select_pickup(client, group[0][1].store)
             except (httpx.HTTPError, ValueError):
                 for i, _, _ in group:
                     results[i] = (None, 'unconfirmed')
@@ -397,7 +397,7 @@ async def read_magnolia(transport, pairs, results):
                             listing.raise_for_status()
                             if listing.url.host != 'shop.mgnl.ru' or listing.url.path != '/catalog/':
                                 raise ValueError('Wrong catalog page')
-                            candidate = selected_product_path(listing.text,old.store,old.catalog_product_id)
+                            candidate = selected_product_path(listing.text,old.store,old.catalog_product_id,region=region)
                             if candidate and candidate!=path:
                                 current_path = candidate
                                 break
@@ -408,7 +408,7 @@ async def read_magnolia(transport, pairs, results):
                     response.raise_for_status()
                     if not product_path(str(response.url)):
                         raise ValueError('Wrong product page')
-                    offer = parse_selected_product(response.text, old, now())
+                    offer = parse_selected_product(response.text, old, now(), region=region)
                     if offer:
                         offer.url = str(response.url.copy_with(query=None,fragment=None))
                     results[i] = (offer,status)
