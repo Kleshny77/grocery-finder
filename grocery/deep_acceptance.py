@@ -38,7 +38,7 @@ def validate_manifest(m):
         raise ValueError(f"{m['id']} missing shelf reference")
 
 
-def render(manifests, journal, basket, baseline):
+def verify_evidence(manifests, journal, basket):
     by_id = {m['id']:m for m in manifests}
     if len(by_id) != len(manifests):
         raise ValueError('duplicate manifest')
@@ -58,6 +58,12 @@ def render(manifests, journal, basket, baseline):
         for row in case['matched_two_branches']:
             if set(row['prices_rub']) != branch_ids or any(price <= 0 for price in row['prices_rub'].values()):
                 raise ValueError(f"{row['sku']} inconsistent branch prices")
+    return by_id, matched
+
+
+def render(manifests, journal, basket, baseline):
+    by_id, matched = verify_evidence(manifests, journal, basket)
+    cases = basket['cases']
     lines = [
         '# Приёмка глубокого покрытия · два филиала «Магнита»', '',
         'Время в отчёте указано по Москве. Источник данных — сохранённые снимки и журнал артикулов.',
@@ -114,15 +120,83 @@ def render(manifests, journal, basket, baseline):
     return '\n'.join(lines) + '\n'
 
 
+def count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError('invalid_export_count')
+    return value
+
+
+def ratio(numerator, denominator):
+    return fraction(count(numerator), count(denominator) if denominator is not None else None)
+
+
+def indicator(value):
+    if type(value) is not bool:
+        raise ValueError('invalid_export_flag')
+    return 'да' if value else 'нет'
+
+
+def render_shared(manifests, journal, basket, baseline):
+    """Project acceptance evidence onto counts, times, enums and report-local aliases."""
+    _, matched = verify_evidence(manifests, journal, basket)
+    branches = {}
+    channels = {}
+    channel_names = {'magnit_in_store':'В магазине (Магнит)', 'direct':'Прямой каталог',
+                     'address_catalog':'Адресная витрина', 'online_pickup':'Самовывоз',
+                     'delivery':'Доставка', 'edadeal':'Опубликованные акции Edadeal'}
+    gap_names = {'source_short_page':'короткая страница источника', 'not_requested':'страница не запрошена'}
+    lines = ['# Сводка приёмки покрытия каталога', '',
+             'Время указано по Москве. Номера филиалов, каналов и категорий действуют в пределах этого отчёта.', '',
+             f"Контрольные запросы с сопоставимыми ценами в обоих филиалах: **{ratio(matched, len(basket['cases']))}**.",
+             f"Наблюдений в журнале: **{len(journal)}**.", '']
+    for index, m in enumerate(manifests, 1):
+        branch = branches.setdefault((m.get('source'), m['store_id']), len(branches)+1)
+        channel = channels.setdefault(m['channel'], len(channels)+1)
+        name = channel_names.get(m['channel'], 'иной канал')
+        total = m['reported_total']
+        lines += [f'## Снимок {index} · филиал {branch} · канал {channel} ({name})', '',
+                  f"- Чтение: {moscow(m['start'])} → {moscow(m['end'])} МСК.",
+                  f"- SKU: {ratio(m['unique_skus'], total)}, страниц: {count(m['pages'])}, повторов: {count(m['duplicate_rows'])}.",
+                  f"- С сопоставимой ценой: {ratio(m['verified_priced_skus'], total) if 'verified_priced_skus' in m else 'не измерено'}.",
+                  f"- С наблюдением наличия: {ratio(m['availability_observed_skus'], total)}. "
+                  f"С наблюдением КБЖУ: {ratio(m['nutrition_observed_skus'], total)}.",
+                  f"- SKU без категории: {count(m['missing_category_count'])}. "
+                  f"Дерево категорий получено: {indicator(m['category_tree_observed'])}.",
+                  f"- Есть ревизия источника: {indicator(bool(m['source_revision']))}. "
+                  f"Отмечено ограничение источника: {indicator(m['source_limited'])}.",
+                  f"- Полнота опубликованного каталога подтверждена: {indicator(m['published_catalog_complete'])}. "
+                  f"Полнота полки подтверждена: {indicator(m['shelf_assortment_complete'])}.", '']
+        for gap in m['gaps']:
+            reason = gap_names.get(gap['reason'], 'иная причина')
+            lines.append(f"- Пропуск на смещении {count(gap['offset'])}: {ratio(gap['received'], gap['expected'])} ({reason}).")
+        for category_index, category in enumerate(m.get('categories', []), 1):
+            lines.append(f"- Категория {category_index}: {ratio(category['observed_unique_skus'], category['expected'])}.")
+        for field, label in (('price', 'Цена'), ('stock', 'Наличие')):
+            freshness = (m.get('freshness') or {}).get(field)
+            if freshness is not None:
+                lines.append(f"- {label}, свежих наблюдений: {ratio(freshness['fresh'], m['unique_skus'])}.")
+        lines.append('')
+    lines += [f"## Исходный аудит филиалов, {moscow(baseline['measured_at'])} МСК", '']
+    for index, (_, data) in enumerate(sorted(baseline['zones'].items()), 1):
+        total = data['mandatory_branches']
+        lines.append(f"- Зона {index}: с датированной ценой {ratio(data['branches_with_dated_price'], total)}, "
+                     f"с ценой за последние 24 ч {ratio(data['branches_with_price_last_24h'], total)}.")
+    return '\n'.join(lines).rstrip() + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('evidence_dir', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--shareable', action='store_true', help='omit raw identifiers, text, file links and input digests')
     args = parser.parse_args()
     names = ('primary-final-manifest.json', 'secondary-final-manifest.json', 'final-sku-traces.json',
              'basket-two-branch-crosscheck.json', 'baseline-v1.json')
     raw = [(args.evidence_dir / name).read_bytes() for name in names]
     primary, secondary, journal, basket, baseline = map(json.loads, raw)
+    if args.shareable:
+        args.output.write_text(render_shared([primary, secondary], journal, basket, baseline), encoding='utf-8')
+        return
     report = render([primary, secondary], journal, basket, baseline)
     inputs = '\n'.join(f'- [{name}]({name}) · `{hashlib.sha256(data).hexdigest()}`' for name, data in zip(names, raw))
     args.output.write_bytes((report + '\n## Входные файлы и SHA-256\n\n' + inputs + '\n').encode('utf-8'))
