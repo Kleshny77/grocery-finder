@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from email.utils import formatdate
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 import httpx
 import pytest
@@ -304,3 +305,192 @@ def test_kb_scopes_and_filters_do_not_merge_branch_progress(tmp_path):
     assert len(queue.rows())==3
     passes = [row for row in CatalogProgress(tmp_path).rows() if row['store']['id']==STORE.id]
     assert len(passes)==3 and all(row['unique_products_read']==1 for row in passes)
+
+
+class KBCategoryAPI:
+    """The city listing has no branch prices; only where_buy can disclose them."""
+    def __init__(self, *, failure=None):
+        self.failure = failure
+        self.initial = True
+        self.pages, self.lookups, self.categories = [], [], 0
+        self.products = [dict(PRODUCT, product_id=sku, name=f'Шоколад Марка {sku}',
+                              type='product', price=1, hidden_price=True) for sku in range(101, 126)]
+
+    async def get(self, _reader, _client, route, **params):
+        if route.startswith('/v1/shops/find'):
+            return {'shops': [dict(SHOP, city_id=664)]}
+        if route == '/v1/products/categories/':
+            assert params == {'city_id': 664}
+            self.categories += 1
+            return {'categories': [{'category_id': 100101, 'parent_id': 0, 'name': 'Шоколад, конфеты'}],
+                    'parentId': 0}
+        if route == '/v1/products/':
+            offset = params['offset']
+            assert params == {'city_id': 664, 'category_id': 100101, 'limit': 24, 'offset': offset}
+            assert offset in (0, 24)
+            self.pages.append(offset)
+            if self.failure == 'rate_limited' and offset == 24:
+                _reader.session = {'retry_after': time.time()+900}
+                raise CatalogError('fixture cooldown','rate_limited',retry_after=_reader.session['retry_after'])
+            rows = [dict(product) for product in self.products[offset:offset+24]]
+            if self.failure == 'head' and len(self.pages) == 3:
+                rows[0], rows[1] = rows[1], rows[0]
+            if self.failure == 'duplicate' and offset == 24:
+                rows[0] = dict(self.products[0])
+            return {'count': 26 if self.failure == 'count' and offset == 24 else 25, 'products': rows}
+        assert '/products/search/' not in route, 'A category must never fall back to a keyword search'
+        assert route.startswith('/v1/products/') and route.endswith('/where_buy/664')
+        assert params == {'shop_ids[0]': '21126'}
+        sku = int(route.split('/')[-3])
+        self.lookups.append(sku)
+        if self.initial and sku == 102:
+            raise BudgetExceeded('fixture stops after the first exact branch price')
+        product = self.products[sku-101]
+        return dict(product, shops=[dict(SHOP, price='59.99' if self.initial else str(sku))])
+
+    def install(self, monkeypatch):
+        fixture = self
+        @asynccontextmanager
+        async def open_guest(_reader):
+            yield object()
+        async def get(reader, client, route, **params):
+            return await fixture.get(reader, client, route, **params)
+        monkeypatch.setattr(KBMobile, 'client', open_guest)
+        monkeypatch.setattr(KBMobile, 'get', get)
+
+    @staticmethod
+    def web(request):
+        assert request.url.path == '/api/cities/878/shops/'
+        return httpx.Response(200, json=[dict(id=STORE.id, shopNum='21126', address=STORE.address,
+            lat=STORE.latitude, lng=STORE.longitude)])
+
+
+def kb_category_request(query):
+    return SearchRequest(query=query, sources=['krasnoe_beloe'],
+        location={'latitude': STORE.latitude, 'longitude': STORE.longitude, 'radius_m': 100})
+
+
+def kb_saved_passes(runtime):
+    with sqlite3.connect(runtime/'catalog-progress.sqlite3') as db:
+        return [json.loads(data) for data, in db.execute('SELECT data FROM passes')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query', ['категория Шоколад, конфеты', 'категория 100101'])
+async def test_kb_city_category_reopens_branch_prices_without_repeating_city_discovery(tmp_path, monkeypatch, query):
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    fixture = KBCategoryAPI()
+    fixture.install(monkeypatch)
+    req = kb_category_request(query)
+    initial = Engine(tmp_path)
+    await initial.transport.http.aclose()
+    initial.transport.http = httpx.AsyncClient(transport=httpx.MockTransport(fixture.web))
+    try:
+        response = await initial.search(req)
+        saved, = initial.catalog_queue.rows()
+        state = saved['state']
+        category = state['kb_city_category']
+        assert fixture.pages == [0, 24, 0] and fixture.categories == 1 and fixture.lookups == [101, 102]
+        assert state['scope'] == 'city_category_then_mobile_store_prices' and state['next_offset'] == 1
+        assert category['category_id'] == 100101 and category['city_id'] == 664 and category['total'] == 25
+        assert category['title'] == 'Шоколад, конфеты' and category['complete'] and category['head_verified']
+        assert category['ids'] == list(map(str, range(101, 126)))
+        first_offer, = response['groups']['nearby_catalog']
+        assert first_offer['catalog_product_id'] == '101' and first_offer['price_rub'] == 59.99
+        assert first_offer['store']['id'] == STORE.id and first_offer['store_context_verified']
+        city, = [row for row in kb_saved_passes(tmp_path) if row['store']['id'] == 'kb-city:664']
+        assert city['scope'] == 'published_city_category' and city['complete'] and city['total'] == 25
+        assert len(city['ids']) == 25 and not city.get('sku_prices')
+        branch, = [row for row in kb_saved_passes(tmp_path) if row['store']['id'] == STORE.id]
+        proof = branch['sku_prices']['101']
+        assert proof['observed_at'] == first_offer['observed_at'] and proof['price_rub'] == 59.99
+        assert branch['total'] is None and not branch['complete']
+    finally:
+        await initial.transport.close()
+
+    fixture.initial = False
+    engine = Engine(tmp_path)
+    await engine.transport.http.aclose()
+    engine.transport.http = httpx.AsyncClient(transport=httpx.MockTransport(fixture.web))
+    app, jobs = FastAPI(), SearchJobs(engine.search)
+    install(app, engine, jobs)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as api:
+            for _ in range(2):
+                result = (await api.post('/api/catalog-queue/continue', json={
+                    'queue_id': saved['id'], 'max_pages': 3})).raise_for_status().json()
+                while result.get('status') == 'running':
+                    result = (await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+            published = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+        current = engine.catalog_queue.get(saved['id'])
+        assert current['status'] == 'complete' and current['state']['next_offset'] is None
+        assert current['seen_ids'] == list(map(str, range(101, 126)))
+        assert fixture.pages == [0, 24, 0] and fixture.categories == 1
+        assert fixture.lookups == [101, 102, *range(102, 126)]
+        city_after, = [row for row in kb_saved_passes(tmp_path) if row['store']['id'] == 'kb-city:664']
+        assert city_after == city  # Frozen city evidence is not refreshed by later branch lookups.
+        branch, = [row for row in kb_saved_passes(tmp_path) if row['store']['id'] == STORE.id]
+        assert branch['sku_prices']['101'] == proof and len(branch['sku_prices']) == 25
+        assert all(value['price_rub'] != 1 for value in branch['sku_prices'].values())
+        assert branch['scope'] == 'city_category_then_mobile_store_prices'
+        assert branch['total'] is None and not branch['complete'] and branch['end_reached']
+        assert all(not row['full_assortment_verified'] for row in published)
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['head', 'count', 'duplicate', 'unsupported'])
+async def test_kb_city_category_refuses_unstable_or_unsupported_listing(tmp_path, monkeypatch, failure):
+    fixture = KBCategoryAPI(failure=failure)
+    fixture.install(monkeypatch)
+    query = 'категория 999999' if failure == 'unsupported' else 'категория 100101'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fixture.web)) as http:
+        result = await KBMobile(SimpleNamespace(runtime=tmp_path, http=http)).search(kb_category_request(query))
+    assert result.error_code and not result.offers and not result.catalog_price_evidence
+    assert not fixture.lookups
+    assert fixture.pages == ([] if failure == 'unsupported' else [0, 24, 0] if failure == 'head' else [0, 24])
+    signal = result.browser_evidence.get('city_category') or {}
+    assert not signal.get('complete') and not signal.get('head_verified')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', ['head', 'rate_limited'])
+async def test_kb_incomplete_city_scan_keeps_evidence_and_respects_lookup_gate(tmp_path, monkeypatch, stop):
+    from grocery.catalog_queue import scheduled_at
+    from grocery.engine import Engine
+
+    fixture = KBCategoryAPI(failure=stop)
+    fixture.install(monkeypatch)
+    req = kb_category_request('категория 100101')
+    engine = Engine(tmp_path)
+    await engine.transport.http.aclose()
+    engine.transport.http = httpx.AsyncClient(transport=httpx.MockTransport(fixture.web))
+    try:
+        await engine.search(req)
+        saved, = engine.catalog_queue.rows()
+        city, = kb_saved_passes(tmp_path)
+        assert not fixture.lookups and saved['status']=='paused'
+        assert city['scope']=='published_city_category' and city['total']==25 and not city['complete']
+        assert len(city['ids'])==(24 if stop=='rate_limited' else 25)
+        if stop == 'rate_limited':
+            assert scheduled_at(saved,{}) == saved['retry_after'] >= saved['state']['kb_retry_after']
+            assert saved['retry_after'] > time.time()
+        else:
+            assert scheduled_at(saved,{}) is None
+            fixture.failure = None
+            await engine.search(req.model_copy(update={'refresh':True}))
+            found = engine.catalog_queue.get(saved['id'])
+            assert found['state']['kb_city_category']['complete'] and found['state']['next_offset']==1
+            city, = [row for row in kb_saved_passes(tmp_path) if row['scope']=='published_city_category']
+            assert city['complete'] and city['published_category']['head_verified']
+            assert fixture.lookups == [101,102]
+    finally:
+        await engine.transport.close()

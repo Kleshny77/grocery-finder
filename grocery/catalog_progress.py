@@ -178,10 +178,12 @@ class CatalogProgress:
                'last_complete_at':old.get('last_complete_at') if not (context_changed or menu_changed)
                and old.get('accounting_version')==2 else None} if reset else old
             if published_category is not None:
-                # Legacy prefixes can complete the category pass without certifying a menu-wide read.
-                verified = bool(menu and (starts_at_zero and pages_read > 0
-                                          or not reset and previous_category.get('menu_verified_from_start')))
-                r['published_category'] = {**published_category, 'menu_verified_from_start':verified}
+                r['published_category'] = dict(published_category)
+                if source == 'fixprice':
+                    # Legacy prefixes can finish reading a category without certifying a menu-wide pass.
+                    verified = bool(menu and (starts_at_zero and pages_read > 0
+                                              or not reset and previous_category.get('menu_verified_from_start')))
+                    r['published_category']['menu_verified_from_start'] = verified
             if not reset and offset != r.get('next_offset'):r['starts_at_zero']=False
             if total is not None and r.get('total') not in (None,total):r['total_changed']=True
             r['total']=total if total is not None else r.get('total')
@@ -417,6 +419,8 @@ class CatalogProgress:
                 r['pages']=None
             elif r.get('duplicate_or_invalid_ids') or r.get('total_changed'):
                 r['remaining_description']='Список изменился или содержит повторы'
+            elif r['scope']=='published_city_category' and not r['complete']:
+                r['remaining_description']='Городская выдача категории ещё не подтверждена целиком'
             elif r.get('next_offset') is not None:
                 r['remaining_description']='Остались страницы или карточки'
             elif r['complete']:
@@ -428,7 +432,8 @@ class CatalogProgress:
                 r['remaining_description']='Дошли до конца. Полнота прохода неизвестна'
             else:
                 r['remaining_description']='Полнота прохода неизвестна'
-            rows_label = 'артикулов индекса проверено' if r['scope']=='network_index_then_store_article_prices' else 'товаров прочитано'
+            rows_label = {'network_index_then_store_article_prices':'артикулов индекса проверено',
+                          'published_city_category':'артикулов в городском каталоге прочитано'}.get(r['scope'],'товаров прочитано')
             r['label']=f"{r['unique_products_read']} {rows_label}"+(f" / {r['total']} по источнику" if r.get('total') is not None else '; общий размер неизвестен')+(' · поиск: '+r['query'] if r['query'] else '')+(' · наблюдения устарели' if not r['fresh'] else '')
             if r['window_limited']:
                 r['remaining_description'] += f' · Едадил ограничил эту выдачу {PUBLISHED_WINDOW_LIMIT} строками'
