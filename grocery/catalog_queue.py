@@ -37,10 +37,9 @@ def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
 
 
-def dixy_window_price_evidence(state, result):
+def dixy_price_evidence(state, result, verified):
     store = state['store']
     channel = 'direct' if cursor_channel(state)=='dixy_http_store' else 'dixy_web_store'
-    verified = set(processed_ids(state)) - set(state.get('unresolved_product_ids', []))
     fields = {'id','catalog_product_id','name','amount','amount_unit','url','sales_channel','observed_at',
               'price_rub','regular_price_rub','price_basis','price_valid_until','price_context_method',
               'requires_loyalty','price_audience','quantity_promotion'}
@@ -223,7 +222,11 @@ class CatalogQueue:
         if batches:
             progress = CatalogProgress(self.path.parent)
             for batch in batches:
-                progress.record(**batch['depth'], batch_id=batch['id'])
+                depth = batch['depth']
+                if depth.pop('price_evidence_only',False):
+                    progress.record_price_evidence(**depth,batch_id=batch['id'])
+                else:
+                    progress.record(**depth,batch_id=batch['id'])
                 self.acknowledge_batch(batch['id'], 'depth')
 
     def project_observations(self, limit=32):
@@ -327,7 +330,8 @@ class CatalogQueue:
                         and 'unresolved_product_ids' in state):
                     result = observation[1] if observation else catalog_result
                     if result is not None and not result.cache_hit and result.source=='dixy':
-                        depth['sku_prices'] = dixy_window_price_evidence(state,result)
+                        verified = set(processed) - set(state['unresolved_product_ids'])
+                        depth['sku_prices'] = dixy_price_evidence(state,result,verified)
                 self._commit_batch(db, batch_id, stamp, depth=depth, offers=offers, observation=observation)
             # Keep all unfinished work, including completed indexes whose exact prices need another check.
             db.execute("""
@@ -406,7 +410,8 @@ class CatalogQueue:
             for sku in attempted:
                 reasons.pop(sku,None)
             reasons.update({sku:page_reasons[sku] for sku in failed if sku in page_reasons})
-            for sku in attempted - failed:
+            confirmed_articles = attempted - failed
+            for sku in confirmed_articles:
                 del days[sku]
             for sku in failed:
                 days[sku]=observation_day(stamp)
@@ -414,7 +419,7 @@ class CatalogQueue:
             following=retry['next_offset']
             previous_retry = row.get('price_retry') or {}
             dry_sweeps = previous_retry.get('dry_sweeps', 0)
-            confirmed = len(attempted - failed)
+            confirmed = len(confirmed_articles)
             earlier_confirmations = previous_retry.get('confirmed_in_sweep', previous_retry.get('confirmed', 0)
                                                        if previous_retry.get('new_index_position') else 0)
             confirmed_in_sweep = earlier_confirmations + confirmed
@@ -440,8 +445,25 @@ class CatalogQueue:
             row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons,price_retry=summary)
             # Keep the original cursor, pass day and page counters untouched.
             db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
+            depth = None
+            if observation and confirmed_articles:
+                result = observation[1]
+                state = row['state']
+                channel = cursor_channel(state)
+                if channel in DIXY_STORE_CHANNELS and result.source=='dixy' and not result.cache_hit:
+                    sku_prices = dixy_price_evidence(state,result,confirmed_articles)
+                    if sku_prices:
+                        depth = dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,
+                                     query=state['query'],pass_observed_at=state.get('read_at',row['last_attempt']),
+                                     sku_prices=sku_prices)
             if offers or observation:
-                self._commit_batch(db, f'retry:{key}:{stamp}', stamp, offers=offers, observation=observation)
+                self._commit_batch(db, f'retry:{key}:{stamp}', stamp, depth=depth, offers=offers, observation=observation)
+        if depth:
+            try:
+                self.project_depth()
+            except (sqlite3.Error,OSError):
+                # The confirmed retry remains in the same journal as its price batch.
+                pass
         return summary
 
     def next(self,wanted=(),state=None):
