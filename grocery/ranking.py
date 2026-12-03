@@ -54,6 +54,9 @@ def relevance(offer: Offer, request: SearchRequest) -> bool:
         return False
     if any(clean(x).lower() in title for x in request.exclude if clean(x)):
         return False
+    catalog = offer.metrics.get('catalog_read') or {}
+    if offer.store_context_verified and catalog.get('scope') == 'published_category' and catalog.get('match_query') == q:
+        return True
     if identifier := identifier_query(q):
         kind, value = identifier
         native_sku = offer.catalog_product_id or offer.id

@@ -20,7 +20,7 @@ BRANCH_METHODS = {
 # The recorded direct offer is already required to have verified store context.
 # Only adapters known to return a catalogue for the branch qualify here.
 DIRECT_BRANCH_SOURCES = {'pyaterochka', 'perekrestok', 'dixy', 'bristol', 'krasnoe_beloe', 'amwine', 'winelab', 'globus'}
-PICKUP_CHANNELS = {'lenta_online_pickup', 'dobryninsky_online_pickup'}
+PICKUP_CHANNELS = {'lenta_online_pickup', 'dobryninsky_online_pickup', 'palych_pickup_preorder'}
 
 
 def price_scope(source, channel=None, method=None, declared_scope=None):
