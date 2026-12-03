@@ -32,6 +32,10 @@ def connect(monkeypatch,mode=None):
             start=int(req.url.params['offset'])
             total = 31 if mode=='changed_total' and start==10 else 30
             items=candidates(start)[:min(int(req.url.params['size']), max(0,total-start))]
+            if mode=='off_query':
+                for item in items:
+                    if item['id'] in {'108','118'}:
+                        item['name'] = 'Кефир 200 мл'
             if mode=='changed_boundary' and start==7:
                 items[0]={'id':'200','name':'Творог марка 200 200г'}
             return httpx.Response(200,json={'products':items,'totalHits':total})
@@ -53,6 +57,8 @@ def connect(monkeypatch,mode=None):
             return httpx.Response(200,json={'query':str(i),'hasCategories':True,'template':'suggestions'})
         product = row(i if mode!='wrong_article' else 999,
                       'Другой адрес' if mode=='wrong_store' else ADDRESS)
+        if mode=='off_query' and i in {108,118}:
+            product.update(title='Кефир 200 мл', priceSimple='55.49')
         if mode=='hidden_price' and i==102:
             product['hidePrice'] = True
         if mode=='conflicting_article' and i==102:
@@ -121,6 +127,36 @@ async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tm
         assert recorded['id'] in {o.id for o in snap.results[0].offers[10:]}
         assert recorded['observed_at'] >= stamp
     finally:await e.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_addressed_prices_outside_query_are_kept_in_history_but_not_in_results_or_events(tmp_path, monkeypatch):
+    connect(monkeypatch, 'off_query')
+    engine = Engine(tmp_path)
+
+    async def no_promotions(request):
+        return SourceResult(source='dixy',status='partial')
+
+    engine.providers['dixy'] = MultiCatalog('dixy',Dixy(engine.transport),None,SimpleNamespace(search=no_promotions))
+    req = SearchRequest(query='творог',per_source_limit=10)
+    try:
+        first = await engine.run_source('dixy',req)
+        assert [o.id for o in first.catalog_price_evidence] == ['10108']
+        assert 'catalog_price_evidence' not in first.model_dump()
+        assert '10108' not in {o.id for o in first.offers}
+        with engine.price_history.connect() as db:
+            assert db.execute('SELECT COUNT(*) FROM prices WHERE price=55.49').fetchone()[0] == 1
+
+        sid = engine._save_snapshot(req,[first])
+        result = await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
+        assert result['continuation']['pages_read'] == 1
+        assert {'10108','10118'}.isdisjoint(o.id for o in engine._get_snapshot(sid).results[0].offers)
+        with engine.price_history.connect() as db:
+            assert db.execute('SELECT COUNT(DISTINCT identity) FROM prices WHERE price=55.49').fetchone()[0] == 2
+        event_offers = [offer for batch in engine.catalog_queue.batches() for offer in batch['offers']]
+        assert event_offers and {'10108','10118'}.isdisjoint(offer['id'] for offer in event_offers)
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

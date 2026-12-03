@@ -175,6 +175,9 @@ class CatalogQueue:
             safe_result = result.model_dump(include={'source','status','read_method','observed_at',
                 'truncated','error_code','stores','offers'}, mode='json')
             safe_result['browser_evidence'] = {'branches': result.browser_evidence.get('branches', [])}
+            if result.catalog_price_evidence:
+                safe_result['catalog_price_evidence'] = [offer.model_dump(mode='json')
+                                                          for offer in result.catalog_price_evidence]
             db.execute('INSERT INTO catalog_observations VALUES(?,?)',
                        (batch_id, json.dumps([request.model_dump(mode='json'), safe_result], ensure_ascii=False)))
         db.execute('DELETE FROM catalog_batches WHERE depth_done AND events_done AND created<? '

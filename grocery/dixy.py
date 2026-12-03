@@ -231,7 +231,7 @@ class Dixy:
         if price_retry:
             candidates = [row for row in candidates if str(row['id']) in self.price_retry_ids]
             if not candidates:
-                return [], 0, 0, price_retry_evidence(discovery, [], [], {}, None)
+                return [], 0, 0, price_retry_evidence(discovery, [], [], {}, None), []
         async with self._client() as client:
             (await client.get("/")).raise_for_status()
             coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
@@ -283,11 +283,11 @@ class Dixy:
                     attempted.append(str(candidate['id']))
             state = None
             if discovery is not None:
-                offers, wrong, weighted, unresolved, categories = self.article_page_offers(
+                offers, wrong, weighted, unresolved, categories, price_evidence = self.article_page_offers(
                     store, req, products, attempted, delivery=delivery, note=note, exact_retry=price_retry)
                 if price_retry:
                     return ([offer for offer in offers if offer.store_context_verified], wrong, weighted,
-                            price_retry_evidence(discovery, attempted, unresolved, failures, failed))
+                            price_retry_evidence(discovery, attempted, unresolved, failures, failed), [])
                 end = discovery['offset'] + len(attempted)
                 more = bool(candidates) and (len(attempted) < len(candidates) or end < discovery['total'])
                 state = {'source': self.id, 'store': store.model_dump(), 'query': req.query,
@@ -299,18 +299,20 @@ class Dixy:
                     'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
-                return offers, wrong, weighted, state
-            return (*self.parse_offers(store, req, products, delivery=delivery, note=note), state)
+                return offers, wrong, weighted, state, price_evidence
+            return (*self.parse_offers(store, req, products, delivery=delivery, note=note), state, [])
 
     @staticmethod
     def article_page_offers(store, req, products, attempted, *, delivery=False, note=LIMIT_NOTE, exact_retry=False):
         offers, wrong, weighted = Dixy.parse_offers(store, req, products, delivery=delivery,
                                                    note=note, apply_query=False)
-        confirmed = {o.metrics['catalog_read']['network_index_article']
-                     for o in offers if o.store_context_verified and 'network_index_article' in o.metrics.get('catalog_read', {})}
+        confirmed = {o.metrics['catalog_read']['network_index_article']:o for o in offers
+                     if o.store_context_verified and 'network_index_article' in o.metrics.get('catalog_read', {})}
         unresolved = [sku for sku in attempted if sku not in confirmed]
         visible = [o for o in offers if exact_retry or relevance(o, req)][:req.per_source_limit]
-        return visible, wrong, weighted, unresolved, addressed_categories(store, products)
+        visible_objects = {id(o) for o in visible}
+        price_evidence = [] if delivery else [o for o in confirmed.values() if id(o) not in visible_objects]
+        return visible, wrong, weighted, unresolved, addressed_categories(store, products), price_evidence
 
     @staticmethod
     def parse_offers(store, req, products, *, delivery=False, note=FALLBACK_NOTE, apply_query=True):
@@ -475,24 +477,27 @@ class Dixy:
         semaphore = asyncio.Semaphore(3)
         async def read(store):
             async with semaphore:
-                found, wrong, skipped, state = await self._offers(store, req, delivery=delivery, discovery=discovery)
+                found, wrong, skipped, state, price_evidence = await self._offers(
+                    store, req, delivery=delivery, discovery=discovery)
                 if not delivery and store.id not in pickup_ids:
                     for offer in found:
                         if offer.store_context_verified:
                             offer.evidence_urls.append(STORE_MAP)
                             offer.metrics.setdefault('catalog_read', {})['directory'] = 'official_store_map'
                             offer.warnings.append('Филиал из официальной карты. Оформление самовывоза не подтверждено.')
-                return found, wrong, skipped, state
+                return found, wrong, skipped, state, price_evidence
         results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
         offers, failures, partial_reads, mismatches, weighted = [], 0, 0, 0, 0
         pagination, price_retry = [], None
+        catalog_price_evidence = []
         for result in results:
             if isinstance(result, BaseException):
                 failures += 1
                 if self.price_retry_ids is not None:
                     price_retry = price_retry_evidence(discovery, [], [], {}, article_read_error(result))
                 continue
-            found, wrong, skipped, state = result
+            found, wrong, skipped, state, price_evidence = result
+            catalog_price_evidence.extend(price_evidence)
             if state:
                 if self.price_retry_ids is None:
                     pagination.append(state)
@@ -521,7 +526,8 @@ class Dixy:
         if weighted:
             message += f" Весовые товары с непроверенной базой цены пропущены: {weighted}."
         return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",
-                            offers=offers, stores=stores + ambiguous, truncated=True, message=message,
+                            offers=offers, catalog_price_evidence=catalog_price_evidence,
+                            stores=stores + ambiguous, truncated=True, message=message,
                             browser_evidence={"pagination": pagination, 'branches':context_checks, 'store_map_status':map_status,
                                               'price_retry':price_retry,
                                               'failure_scope':'branch' if price_retry and price_retry['stop_reason'] else None,

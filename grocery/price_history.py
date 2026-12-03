@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from contextlib import contextmanager
+from itertools import chain
 
 from .discounts import apply_quantity_promotion
 from .models import Offer
@@ -45,7 +46,7 @@ class PriceHistory:
         if result.cache_hit or result.source in EXCLUDED_SOURCES or result.status not in {'ok', 'partial'}:
             return
         rows = []
-        for raw in result.offers:
+        for raw in chain(result.offers, result.catalog_price_evidence):
             if (raw.cache_hit or raw.price_is_reference_only or raw.source != result.source
                 or raw.sales_channel in EXCLUDED_SALES_CHANNELS):
                 continue

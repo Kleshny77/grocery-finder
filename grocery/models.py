@@ -190,6 +190,8 @@ class SourceResult(BaseModel):
     error_code: str | None = None
     status: Literal["ok", "partial", "error", "needs_login", "network_blocked", "disabled", "unsupported_region"]
     offers: list[Offer] = Field(default_factory=list)
+    # Addressed prices read from an exact card but outside the visible query results.
+    catalog_price_evidence: list[Offer] = Field(default_factory=list, exclude=True)
     stores: list[Store] = Field(default_factory=list)
     price_conflicts: list[dict] = Field(default_factory=list)
     message: str = ""
