@@ -18,6 +18,17 @@ def pass_key(source, store_id, channel, query, context=None):
     return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
 
+def card_observed_time(value):
+    if not isinstance(value,str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z','+00:00'))
+        stamp = parsed.timestamp() if parsed.tzinfo is not None else None
+        return stamp if stamp is not None and math.isfinite(stamp) else None
+    except (ValueError,TypeError,OverflowError,OSError):
+        return None
+
+
 class CatalogProgress:
     def __init__(self,runtime):
         self.path=runtime/'catalog-progress.sqlite3'
@@ -48,7 +59,8 @@ class CatalogProgress:
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
-               page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None):
+               page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
+               sku_card_observations=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -87,6 +99,17 @@ class CatalogProgress:
             if sku_prices is not None:
                 saved_prices = r.setdefault('sku_prices', {})
                 saved_prices.update({sku:sku_prices[sku] for sku in ids & sku_prices.keys()})
+            if sku_card_observations is not None:
+                saved_cards = r.setdefault('sku_card_observations', {})
+                prior_cards = old.get('sku_card_observations', {})
+                for sku in ids & sku_card_observations.keys():
+                    card = sku_card_observations[sku]
+                    observed = card_observed_time(card.get('observed_at'))
+                    earlier = prior_cards.get(sku)
+                    previous = card_observed_time((earlier or {}).get('observed_at'))
+                    if (observed is not None and 0 <= stamp-observed <= 300
+                            and (previous is None or observed > previous or observed == previous and card == earlier)):
+                        saved_cards[sku] = card
             if sku_price_gaps is not None:
                 saved_gaps = r.setdefault('sku_price_gaps', {})
                 for sku in ids:
@@ -177,6 +200,15 @@ class CatalogProgress:
                 r['sku_price_observations'] = {
                     'with_saved_price_evidence':len(saved_prices),
                     'without_saved_price_evidence':r['unique_products_read']-len(saved_prices),
+                }
+            if (saved_cards := r.pop('sku_card_observations',None)) is not None:
+                counts = Counter(card['published_availability'] for card in saved_cards.values())
+                r['card_observations'] = {
+                    'checked_for_availability':len(saved_cards),
+                    'seller_in_stock':counts['in_stock'], 'seller_out_of_stock':counts['out_of_stock'],
+                    'seller_limited':counts['limited'], 'seller_unknown':counts['unknown'],
+                    'nutrition_not_read':sum(card.get('nutrition_status')=='not_read' for card in saved_cards.values()),
+                    'physical_stock_verified':False,
                 }
             if (saved_gaps := r.pop('sku_price_gaps',None)) is not None:
                 r['unresolved_price_reasons'] = dict(sorted(Counter(saved_gaps.values()).items()))

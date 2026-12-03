@@ -10,6 +10,7 @@ from fastapi import FastAPI
 
 from grocery.budget import Budget, BudgetClient, current_budget
 from grocery.catalog_progress import CatalogProgress
+from grocery.catalog_queue import cursor_position
 from grocery.engine import Engine
 from grocery.jobs import SearchJobs
 from grocery.models import SearchRequest
@@ -32,6 +33,9 @@ class AmwineCategoryAPI:
         self.first_page = ['001', '002']
         self.listings = []
         self.cards = []
+        self.card_prices = dict(PRICES)
+        self.card_availability = {sku: 'https://schema.org/InStock' for sku in PRICES}
+        self.card_failure = None
 
     def client(self, **options):
         selected = False
@@ -72,21 +76,61 @@ class AmwineCategoryAPI:
             assert path.startswith('/catalog/shokolad-')
             article = path.removeprefix('/catalog/shokolad-').rstrip('/')
             self.cards.append(article)
-            card = json.dumps({'@type': 'Product', 'sku': article, 'name': f'Шоколад {article} 100 г',
-                               'offers': {'price': PRICES[article], 'priceCurrency': 'RUB',
-                                          'availability': 'https://schema.org/InStock'}})
-            return httpx.Response(200, text=context + f'<script type="application/ld+json">{card}</script>')
+            terms = {'price': self.card_prices[article], 'priceCurrency': 'RUB'}
+            if article in self.card_availability:
+                terms['availability'] = self.card_availability[article]
+            if article == '003' and self.card_failure == 'store':
+                other = json.dumps({'currentShop': {**self.shop, 'ID': '902'}})
+                card_context = f'<script id="app-address-picker-data">{other}</script>'
+            else:
+                card_context = context
+            sku = '004' if article == '003' and self.card_failure == 'sku' else article
+            card = json.dumps({'@type': 'Product', 'sku': sku, 'name': f'Шоколад {article} 100 г', 'offers': terms})
+            return httpx.Response(200, text=card_context + f'<script type="application/ld+json">{card}</script>')
 
         return BudgetClient(transport=httpx.MockTransport(handle), **options)
 
 
-def saved_membership(runtime):
-    # CatalogProgress.rows exposes counts. Inspect the stored member IDs to catch a mixed pass with the same count.
+def saved_passes(runtime):
+    # CatalogProgress.rows exposes counts. Inspect the stored identities as well.
     path = CatalogProgress(runtime).path
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        rows = [json.loads(data) for data, in db.execute('SELECT data FROM passes')]
-    listing = [row for row in rows if row['source'] == 'amwine' and row['scope'] == LISTING_SCOPE]
-    return set(listing[0]['ids']) if listing else set()
+        rows = (json.loads(data) for data, in db.execute('SELECT data FROM passes'))
+        return {row['scope']: row for row in rows if row['source'] == 'amwine'}
+
+
+def saved_membership(runtime):
+    return set(saved_passes(runtime).get(LISTING_SCOPE, {}).get('ids', []))
+
+
+def category_request():
+    return SearchRequest(
+        query='категория шоколада', sources=['amwine'], per_source_limit=10,
+        location={'source': 'test', 'address': 'Москва, Тестовая улица, 9',
+                  'latitude': 55.8, 'longitude': 37.75, 'radius_m': 200},
+    )
+
+
+async def continue_category(engine, saved):
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app, engine, jobs)
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            async def submit():
+                body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
+                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
+                state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
+                while state.get('status') == 'running':
+                    job_id = state['job_id']
+                    state = (await client.get(f'/api/catalog-queue/jobs/{job_id}')).raise_for_status().json()
+                return state
+
+            return await asyncio.wait_for(submit(), timeout=10)
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
 
 
 @pytest.mark.asyncio
@@ -94,16 +138,11 @@ def saved_membership(runtime):
 async def test_amwine_category_resumes_membership_before_reading_address_prices(tmp_path, monkeypatch, boundary):
     api = AmwineCategoryAPI()
     monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
-    request = SearchRequest(
-        query='категория шоколада', sources=['amwine'], per_source_limit=10,
-        location={'source': 'test', 'address': 'Москва, Тестовая улица, 9',
-                  'latitude': 55.8, 'longitude': 37.75, 'radius_m': 200},
-    )
     initial = Engine(tmp_path)
     budget = Budget(4)
     token = current_budget.set(budget)
     try:
-        response = await initial.search(request)
+        response = await initial.search(category_request())
         first, = initial._get_snapshot(response['search_id']).results
         assert first.error_code == 'request_budget' and budget.used == 4
         assert first.offers == [] and stored_prices(initial) == []
@@ -125,21 +164,8 @@ async def test_amwine_category_resumes_membership_before_reading_address_prices(
     elif boundary == 'replaced':
         api.first_page[-1] = '004'
     reopened = Engine(tmp_path)
-    app = FastAPI()
-    jobs = SearchJobs(reopened.search)
-    install(app, reopened, jobs)
     try:
-        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
-            async def submit():
-                body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
-                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
-                state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
-                while state.get('status') == 'running':
-                    job_id = state['job_id']
-                    state = (await client.get(f'/api/catalog-queue/jobs/{job_id}')).raise_for_status().json()
-                return state
-
-            result = await asyncio.wait_for(submit(), timeout=10)
+        result = await continue_category(reopened, saved)
 
         depths = {row['scope']: row for row in CatalogProgress(tmp_path).rows() if row['source'] == 'amwine'}
         assert all(row['full_assortment_verified'] is False for row in depths.values())
@@ -170,7 +196,88 @@ async def test_amwine_category_resumes_membership_before_reading_address_prices(
                 (key(offer), offer.observed_at, offer.price_rub) for offer in offers.values()
             )
     finally:
-        await app.state.cursor_jobs.close()
-        await app.state.shopping_refresh_jobs.close()
-        await jobs.close()
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('card_failure', [None, 'sku', 'store'], ids=['verified', 'wrong-sku', 'wrong-store'])
+async def test_amwine_queue_persists_published_availability_separately_from_prices(tmp_path, monkeypatch, card_failure):
+    api = AmwineCategoryAPI()
+    api.card_prices['002'] = 0
+    api.card_availability['002'] = 'https://schema.org/OutOfStock'
+    del api.card_availability['003']
+    if card_failure:
+        api.card_failure = card_failure
+        api.card_availability['003'] = 'https://schema.org/OutOfStock'
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    initial = Engine(tmp_path)
+    token = current_budget.set(Budget(6))
+    try:
+        response = await initial.search(category_request())
+        first, = initial._get_snapshot(response['search_id']).results
+        offer, = first.offers
+        assert first.error_code == 'request_budget'
+        assert offer.price_rub == 99 and offer.availability == 'unknown'
+        assert offer.stock is None and offer.nutrition.basis == 'unknown'
+        first_card, = first.browser_evidence['card_observations']
+        assert first_card['retailer_article'] == '001'
+        assert first_card['published_availability'] == 'in_stock'
+        assert api.listings == [1, 2] and api.cards == ['001']
+        saved, = [row for row in initial.catalog_queue.rows() if row['source'] == 'amwine']
+        assert cursor_position(saved['state'], following=True) == 1
+        original_prices = [(key(offer), offer.observed_at, 99)]
+        assert stored_prices(initial) == original_prices
+    finally:
+        current_budget.reset(token)
+        await initial.transport.close()
+
+    reopened = Engine(tmp_path)
+    try:
+        result = await continue_category(reopened, saved)
+        assert api.listings == [1, 2] and api.cards == ['001', '002', '003']
+        source, = reopened._get_snapshot(result['search_id']).results
+        updated = reopened.catalog_queue.get(saved['id'])
+        passes = saved_passes(tmp_path)
+        assert not passes[LISTING_SCOPE].get('sku_card_observations')
+        prices = passes[PRICE_SCOPE]
+        observations = prices['sku_card_observations']
+        expected = {'001': 'in_stock', '002': 'out_of_stock'}
+        if card_failure:
+            assert source.offers == []
+            assert stored_prices(reopened) == original_prices
+            assert cursor_position(updated['state'], following=True) == 2
+            assert updated['last_error'] == ('product_context_unverified' if card_failure == 'sku'
+                                             else 'store_context_unverified')
+        else:
+            expected['003'] = 'unknown'
+            last_offer, = source.offers
+            assert last_offer.metrics['catalog_read']['retailer_article'] == '003'
+            assert last_offer.price_rub == 119 and last_offer.availability == 'unknown'
+            assert last_offer.stock is None and last_offer.nutrition.basis == 'unknown'
+            assert stored_prices(reopened) == sorted(
+                [*original_prices, (key(last_offer), last_offer.observed_at, 119)],
+            )
+            assert updated['status'] == 'complete'
+        assert set(prices['sku_prices']) == set(expected) - {'002'}
+        assert set(observations) == set(expected)
+        assert observations['001']['observed_at'] == first_card['observed_at']
+        for article, availability in expected.items():
+            observation = observations[article]
+            assert observation['retailer_article'] == article
+            assert str(observation['native_product_id']) == str(5100 + int(article))
+            assert observation['store_id'] == '9901' and observation['am_internal_id'] == '901'
+            assert observation['url'] == f'https://amwine.ru/catalog/shokolad-{article}/'
+            assert observation['published_availability'] == availability
+            assert observation['nutrition_basis'] == 'unknown' and observation['nutrition_status'] == 'not_read'
+            assert observation['physical_stock_verified'] is False
+
+        depth, = [row for row in CatalogProgress(tmp_path).rows()
+                  if row['source'] == 'amwine' and row['scope'] == PRICE_SCOPE]
+        assert depth['full_assortment_verified'] is False
+        assert depth['card_observations'] == {
+            'checked_for_availability': len(expected), 'seller_in_stock': 1,
+            'seller_out_of_stock': 1, 'seller_limited': 0, 'seller_unknown': int(card_failure is None),
+            'nutrition_not_read': len(expected), 'physical_stock_verified': False,
+        }
+    finally:
         await reopened.transport.close()
