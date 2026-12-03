@@ -1,4 +1,4 @@
-"""One native GET /catalog observation, separate from prices and coverage counts.
+"""Bounded native taxonomy and product observations for one selected branch.
 
 The saved official client's getCatalog uses this exact read route. A selected
 session alone does not establish that the returned navigation belongs to that
@@ -7,19 +7,24 @@ branch. Only an explicit matching response SAP binds this observation to it.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import math
 import re
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .models import SearchRequest, SourceResult, now
 from .normalize import clean
-from .perekrestok import API, Perekrestok, selected_store, verify_selection
+from .perekrestok import API, Perekrestok, parse_product, product_categories, product_sku, selected_store, verify_selection
 from .preferences import sales_scope_allowed, source_policy
+from .ranking import normalized_address
 
 
 CONTAINERS = {"items", "catalogs", "sections", "categories", "children", "category"}
 PUBLIC_FIELDS = {"id", "name", "title", "parentId", "isAdultContent", "hasAvailableProducts",
                  "productCount", "totalCount"}
+CATEGORY_PAGE_SIZE = 48
+PAGE_COUNTER_FIELDS = {"current", "firstPage", "lastPage", "perPage", "total", "totalCount", "totalItems", "itemsCount",
+                       "nextPageExists", "prevPageExists", "step"}
 
 
 def response_shape(data):
@@ -79,7 +84,6 @@ def response_binding(data, store, sap):
         if shop.get("id") is not None and str(shop["id"]) != store.id:
             raise ValueError("catalog_tree_store_changed")
         if shop.get("address"):
-            from .ranking import normalized_address
             if normalized_address(shop["address"]) != normalized_address(store.address):
                 raise ValueError("catalog_tree_store_changed")
         if shop.get("sapId") is not None:
@@ -93,11 +97,13 @@ def response_binding(data, store, sap):
     return reported is not None
 
 
-async def read_catalog_tree(reader, store_id):
+def source_enabled():
+    return source_policy("perekrestok")["search_allowed"] and sales_scope_allowed("perekrestok", "direct")
+
+
+async def select_catalog_store(reader, store_id):
     if not re.fullmatch(r"[1-9][0-9]{0,11}", str(store_id)):
         raise ValueError("invalid_store_id")
-    if not source_policy("perekrestok")["search_allowed"] or not sales_scope_allowed("perekrestok", "direct"):
-        return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
     points = (await reader.rpc("shop/points")).get("items")
     if not isinstance(points, list):
         raise ValueError("catalog_directory_unverified")
@@ -108,6 +114,13 @@ async def read_catalog_tree(reader, store_id):
     store = selected_store(selection, matches[0], SearchRequest(query="каталог"))
     sap = verify_selection(selection, store)
     verify_selection(await reader.rpc("user/current"), store, sap)
+    return store, sap
+
+
+async def read_catalog_tree(reader, store_id):
+    if not source_enabled():
+        return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
+    store, sap = await select_catalog_store(reader, store_id)
     data = await reader.rpc("catalog")
     observed_at = now()
     verify_selection(await reader.rpc("user/current"), store, sap)
@@ -129,14 +142,165 @@ async def read_catalog_tree(reader, store_id):
     return result
 
 
-async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6):
+async def category_page(reader, store, sap, category_id, page):
+    data = await reader.rpc("catalog/product/feed", "POST", {
+        "filter": {"category": category_id}, "page": page, "perPage": CATEGORY_PAGE_SIZE,
+        "withBestProductReviews": False,
+    })
+    if not response_binding(data, store, sap):
+        raise ValueError("category_feed_sap_unverified")
+    if data.get("categoryId") is not None and str(data["categoryId"]) != str(category_id):
+        raise ValueError("category_feed_id_changed")
+    pager, items = data.get("paginator"), data.get("items")
+    if (not isinstance(pager, dict) or type(pager.get("current")) is not int or pager["current"] != page
+            or type(pager.get("nextPageExists")) is not bool or not isinstance(items, list)
+            or len(items) > CATEGORY_PAGE_SIZE or not all(isinstance(item, dict) for item in items)
+            or not items and pager["nextPageExists"]):
+        raise ValueError("category_feed_page_unverified")
+    return data, pager, items
+
+
+def saved_category_boundary(previous, store_id, category_id):
+    if not isinstance(previous, dict):
+        raise ValueError("category_resume_report_unverified")
+    pages = previous.get("pages")
+    store = previous.get("selected_store")
+    if (previous.get("source") != "perekrestok" or previous.get("scope") != "selected_store_category_feed"
+            or previous.get("status") != "observed" or previous.get("selected_store_verified") is not True
+            or not isinstance(store, dict) or store.get("id") != str(store_id)
+            or not isinstance(store.get("address"), str) or not store["address"].strip()
+            or previous.get("request_filter") != {"category": category_id}
+            or not isinstance(pages, list) or not pages or not isinstance(last := pages[-1], dict)):
+        raise ValueError("category_resume_report_unverified")
+    pager, skus = last.get("paginator"), last.get("sku_rows")
+    if (not isinstance(pager, dict) or pager.get("nextPageExists") is not True
+            or type(page := last.get("page")) is not int or page < 1 or pager.get("current") != page
+            or not isinstance(skus, list) or not 1 <= len(skus) <= CATEGORY_PAGE_SIZE
+            or not all(isinstance(sku, str) and sku for sku in skus) or len(skus) != len(set(skus))
+            or last.get("overlap_with_previous_pages") != 0):
+        raise ValueError("category_resume_boundary_unverified")
+    return page, skus
+
+
+async def read_category_products(reader, store_id, category_id, *, max_pages, previous=None):
+    if not source_enabled():
+        return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
+    if not re.fullmatch(r"[1-9][0-9]{0,11}", str(category_id)):
+        raise ValueError("invalid_category_id")
+    if not 1 <= max_pages <= 2:
+        raise ValueError("invalid_category_window")
+    category_id = int(category_id)
+    boundary = None if previous is None else saved_category_boundary(previous, store_id, category_id)
+    store, sap = await select_catalog_store(reader, store_id)
+    page_start = 1
+    boundary_skus = set()
+    if boundary:
+        if (previous.get("selected_sap_id") != sap or
+                normalized_address(previous["selected_store"].get("address")) != normalized_address(store.address)):
+            raise ValueError("category_resume_branch_changed")
+        previous_page, expected_skus = boundary
+        _, pager, anchor_rows = await category_page(reader, store, sap, category_id, previous_page)
+        if [product_sku(item) for item in anchor_rows] != expected_skus or not pager["nextPageExists"]:
+            verify_selection(await reader.rpc("user/current"), store, sap)
+            return {"source": "perekrestok", "status": "partial", "scope": "selected_store_category_feed",
+                    "error_code": "category_page_changed", "checked_boundary_page": previous_page,
+                    "full_assortment_verified": False}
+        page_start = previous_page + 1
+        boundary_skus = set(expected_skus)
+    pages = []
+    seen = set()
+    rejections = Counter()
+    for page in range(page_start, page_start + max_pages):
+        data, pager, items = await category_page(reader, store, sap, category_id, page)
+        observed_at = now()
+        sku_rows = [product_sku(item) for item in items]
+        skus = {sku for sku in sku_rows if sku is not None}
+        offers = [offer for item in items if (offer := parse_product(item, store, observed_at, rejections=rejections))]
+        fields = {"catalog_product_id", "name", "url", "price_rub", "price_basis", "regular_price_rub",
+                  "amount", "amount_unit", "observed_at", "availability", "stock_observed_at", "stock_evidence"}
+        pages.append({
+            "page": page, "observed_at": observed_at, "rows_returned": len(items), "sku_rows": sku_rows,
+            "duplicate_sku_rows": len(items) - sku_rows.count(None) - len(skus),
+            "overlap_with_previous_pages": len((seen | boundary_skus) & skus), "sku_categories": product_categories(items),
+            "paginator": {key: pager[key] for key in PAGE_COUNTER_FIELDS & pager.keys()
+                          if type(pager[key]) in {int, bool}},
+            "paginator_shape": response_shape(pager), "response_shape": response_shape(data),
+            "example_product_shape": response_shape(items[0]) if items else None,
+            "offers": [offer.model_dump(include=fields, exclude_none=True) for offer in offers],
+        })
+        seen.update(skus)
+        if pages[-1]["overlap_with_previous_pages"] or pages[-1]["duplicate_sku_rows"] or not pager["nextPageExists"]:
+            break
+    verify_selection(await reader.rpc("user/current"), store, sap)
+    return {"source": "perekrestok", "sales_channel": "direct", "status": "observed",
+            "read_method": "native_browser", "source_url": API + "catalog/product/feed",
+            "selected_store": store.model_dump(), "selected_sap_id": sap, "selected_store_verified": True,
+            "request_filter": {"category": category_id}, "scope": "selected_store_category_feed",
+            "checked_boundary_page": page_start - 1 if boundary else None,
+            "pages": pages, "unique_skus_returned": len(seen), "price_rejection_counts": dict(rejections),
+            "end_of_feed_reported": not pages[-1]["paginator"]["nextPageExists"],
+            "category_product_counts_verified": False, "full_assortment_verified": False}
+
+
+async def read_category_summary(reader, store_id, category_id):
+    """Keep the publisher's group counts separate from the product paginator."""
+    if not source_enabled():
+        return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
+    if not re.fullmatch(r"[1-9][0-9]{0,11}", str(category_id)):
+        raise ValueError("invalid_category_id")
+    store, sap = await select_catalog_store(reader, store_id)
+    route = f"catalog/category/feed/{category_id}"
+    data = await reader.rpc(route)
+    observed_at = now()
+    verify_selection(await reader.rpc("user/current"), store, sap)
+    branch_bound = response_binding(data, store, sap)
+    parent, items = data.get("category"), data.get("items")
+    if not isinstance(parent, dict) or str(parent.get("id")) != str(category_id) or not isinstance(items, list):
+        return {"source": "perekrestok", "status": "partial", "scope": "category_widget_response_unverified",
+                "error_code": "category_widget_schema_unverified", "response_shape": response_shape(data),
+                "full_assortment_verified": False}
+    catalogs = parent.get("catalogs")
+    groups = []
+    for item in items:
+        category = item.get("category") if isinstance(item, dict) else None
+        if not isinstance(category, dict) or type(category.get("id")) not in (str,int):
+            continue
+        count, products = item.get("count"), item.get("products")
+        skus = [product_sku(product) for product in products if isinstance(product, dict)] if isinstance(products, list) else []
+        groups.append({
+            "category_id": str(category["id"]), "title": clean(str(category.get("title") or ""))[:200],
+            "publisher_count": count if type(count) is int and count >= 0 else None,
+            "preview_sku_rows": skus,
+        })
+    return {"source": "perekrestok", "sales_channel": "direct", "status": "observed",
+            "source_url": API + route, "observed_at": observed_at, "request_filter": {"category": int(category_id)},
+            "selected_store": store.model_dump(), "selected_sap_id": sap, "selected_store_verified": True,
+            "scope": "selected_store_category_widgets" if branch_bound else "general_category_widgets",
+            "category_branch_verified": branch_bound, "category_product_counts_verified": False,
+            "category_title": clean(str(parent.get("title") or ""))[:200],
+            "catalog_ids": [str(value) for value in catalogs if str(value).isdecimal()] if isinstance(catalogs, list) else [],
+            "groups": groups, "unknown_groups": len(items) - len(groups), "full_assortment_verified": False}
+
+
+async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6, category_id=None, previous=None,
+                          category_summary=False):
     """Reuse the configured source policy, worker lock and normal failure backoff."""
-    if not source_policy("perekrestok")["search_allowed"] or not sales_scope_allowed("perekrestok", "direct"):
+    if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
     if not 10 <= budget_seconds <= 60 or not 1 <= max_requests <= 6:
         raise ValueError("catalog_inspection_budget_invalid")
     if not re.fullmatch(r"[1-9][0-9]{0,11}", str(store_id)):
         raise ValueError("invalid_store_id")
+    if category_id is not None and not re.fullmatch(r"[1-9][0-9]{0,11}", str(category_id)):
+        raise ValueError("invalid_category_id")
+    if previous is not None and category_id is None:
+        raise ValueError("category_resume_requires_category_id")
+    if category_summary and (category_id is None or previous is not None):
+        raise ValueError("invalid_category_summary_request")
+    category_cost = 4 if previous is None else 5
+    if category_id is not None and max_requests <= category_cost:
+        return {"source": "perekrestok", "status": "partial", "error_code": "request_budget",
+                "request_budget": {"used": 0, "limit": max_requests}}
     if not transport.runtime.is_dir():
         return {"source": "perekrestok", "status": "disabled", "error_code": "worker_unconfigured"}
     budget = Budget(max_requests)
@@ -144,6 +308,11 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     reader = Perekrestok(transport)
     async def read():
         try:
+            if category_id is not None:
+                if category_summary:
+                    return await read_category_summary(reader, store_id, category_id)
+                return await read_category_products(reader, store_id, category_id,
+                    max_pages=max_requests - category_cost, previous=previous)
             return await read_catalog_tree(reader, store_id)
         except ValueError as error:
             return {"source": "perekrestok", "status": "partial", "error_code": "context_unverified",
@@ -159,6 +328,12 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             status = failure.get("http_status")
             if type(status) is int and 100 <= status <= 599:
                 result["http_status"] = status
+            if category_summary:
+                result.update(scope="category_widget_read", source_url=API + f"catalog/category/feed/{category_id}",
+                              request_filter={"category": int(category_id)}, full_assortment_verified=False)
+                if status == 404:
+                    result.update(status="partial", error_code="category_widget_not_found",
+                                  message="Счётчик категории по этому адресу не возвращён.")
     except BudgetExceeded:
         result = {"source": "perekrestok", "status": "partial", "error_code": "request_budget"}
     except asyncio.TimeoutError:
