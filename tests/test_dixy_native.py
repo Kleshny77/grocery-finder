@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 import pytest
+from grocery.budget import Budget, consume, current_budget
 from grocery.dixy import Dixy
 from grocery.dixy_native import DixyNative, article_failure, product_rows
 from grocery.models import SearchRequest, SourceResult, now
@@ -113,7 +114,7 @@ async def test_native_ambiguous_store_stops_before_reading_prices(monkeypatch):
 def test_dixy_retry_diagnostics_keep_missing_article_hidden_price_and_wrong_store_separate():
     candidate = {'id':RAW['xml_id'],'name':RAW['title']}
     store = SimpleNamespace(address=ADDRESS)
-    assert article_failure([],[],candidate,store) == 'article_not_in_store_response'
+    assert article_failure([],[],candidate,store) == 'empty_article_response'
     assert article_failure([RAW],[],candidate,store) == 'variant_mismatch'
     assert article_failure([RAW],[{**RAW,'hidePrice':True}],candidate,store) == 'price_hidden'
     assert article_failure([RAW],[{**RAW,'store':{'storeAddress':'Другой филиал'}}],candidate,store) == 'store_context_unverified'
@@ -153,6 +154,125 @@ async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog
     assert result.browser_evidence['price_retry'] == {
         'attempted_ids':articles,'unresolved_ids':[],'next_offset':22,'stop_reason':None,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('retry','failure_action','status','code','limit'), [
+    (True, 'select', 503, 'catalog_read_failed', 6),
+    (True, 'search', 401, 'needs_login', 6),
+    (True, 'search', 403, 'http_forbidden', 6),
+    (True, 'search', 429, 'rate_limited', 6),
+    (True, 'search', 0, 'catalog_read_failed', 6),
+    (True, 'search', None, 'request_budget', 3),
+    (False, 'search', 503, 'catalog_read_failed', 6),
+])
+async def test_native_failure_preserves_stage_http_and_cursor(monkeypatch, retry, failure_action, status, code, limit):
+    reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
+    req = SearchRequest(query='молоко')
+    store = dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
+                 properties={'balloonContentBody':ADDRESS})
+    reader.continuation_state = {'store': Dixy._store(store, req).model_dump(), 'next_offset': 20, 'limit': 10}
+    article = str(RAW['xml_id'])
+    if retry:
+        reader.price_retry_ids = {article, 'next-article'}
+    commands = []
+
+    async def index(self, request, offset, limit):
+        consume()
+        return {'products': [{'id': article, 'name': RAW['title']}, {'id': 'next-article', 'name': 'Молоко 900 мл'}],
+                'offset':offset,'limit':limit,'total':40,'observed_at':now()}
+
+    async def drain():
+        pass
+
+    async def receive(_timeout):
+        command = commands[-1]
+        if command['action'] == failure_action and (retry or command['query'] != article):
+            return {'status': status, 'data': {'private': 'private response body'}}
+        payload = {'stores': {'items': [store]}, 'select': {'selection_sent': True},
+                   'search': {'products': [deepcopy(RAW)]}}[command['action']]
+        return {'status': 200, 'data': payload}
+
+    reader.process = SimpleNamespace(stdin=SimpleNamespace(write=lambda data: commands.append(json.loads(data)), drain=drain))
+    monkeypatch.setattr(Dixy, '_index', index)
+    monkeypatch.setattr(reader, 'receive', receive)
+    budget = Budget(limit)
+    token = current_budget.set(budget)
+    try:
+        result = await reader.read_catalog(req)
+    finally:
+        current_budget.reset(token)
+
+    stage = 'store_selection' if failure_action == 'select' else 'article'
+    expected = {'stage': stage, 'code': code}
+    if status:
+        expected['http_status'] = status
+    evidence = result.browser_evidence
+    assert evidence['read_failure'] == expected
+    assert 'private response body' not in result.model_dump_json()
+    assert budget.used == len(commands) + 1
+    if retry:
+        assert [c['action'] for c in commands] == ['stores', 'select'] + (['search'] if failure_action == 'search' and status is not None else [])
+        assert evidence['price_retry']['attempted_ids'] == []
+        assert evidence['price_retry']['next_offset'] == 20
+        assert evidence['price_retry']['read_failure'] == expected
+    else:
+        assert [c['action'] for c in commands] == ['stores', 'select', 'search', 'search']
+        cursor, = evidence['pagination']
+        assert cursor['product_ids'] == [article] and cursor['next_offset'] == 21
+        assert cursor['read_failure'] == expected
+
+
+@pytest.mark.asyncio
+async def test_native_index_denial_stops_before_selecting_store(monkeypatch):
+    reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
+
+    async def read(command):
+        assert command == {'action':'stores'}
+        return {'items': [dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
+                               properties={'balloonContentBody':ADDRESS})]}
+
+    async def denied_index(*args):
+        request = httpx.Request('GET', 'https://example.test/?private_parameter=hidden')
+        httpx.Response(429, request=request).raise_for_status()
+
+    monkeypatch.setattr(reader, 'read', read)
+    monkeypatch.setattr(Dixy, '_index', denied_index)
+    result = await reader.read_catalog(SearchRequest(query='молоко'))
+    assert result.error_code == 'rate_limited'
+    assert result.browser_evidence == {'failure_scope': 'source',
+        'read_failure': {'stage': 'index', 'code': 'rate_limited', 'http_status': 429}}
+    assert 'private_parameter' not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [403, 0])
+async def test_worker_startup_diagnostic_has_only_actual_http_status(tmp_path, monkeypatch, status):
+    reader = DixyNative(SimpleNamespace(runtime=tmp_path))
+    executable = tmp_path / 'fixture-executable'
+    executable.touch()
+    (tmp_path / 'background-dixy.json').write_text(json.dumps({
+        'enabled': True, 'python': str(executable), 'browser': str(executable),
+    }))
+
+    async def create_process(*args, **kwargs):
+        return SimpleNamespace(returncode=0)
+
+    async def receive(_timeout):
+        return {'ready': False, 'http_status': status, 'error': 'private response body'}
+
+    async def fail_if_called():
+        pytest.fail('A startup rejection must stop before any catalog requests')
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', create_process)
+    monkeypatch.setattr(reader, 'receive', receive)
+    result = await reader._run_worker(fail_if_called, 1)
+    expected = {'stage': 'startup', 'code': 'http_forbidden' if status else 'access_check'}
+    if status:
+        expected['http_status'] = status
+    assert result.browser_evidence['read_failure'] == expected
+    assert result.browser_evidence.get('http_status') == (status or None)
+    assert 'private response body' not in result.model_dump_json()
 
 
 @pytest.mark.asyncio

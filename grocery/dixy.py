@@ -112,12 +112,18 @@ def card_category(row):
     return None
 
 
+def card_store_address(row):
+    store = row.get('store')
+    address = store.get('storeAddress') if isinstance(store, dict) else None
+    return address if isinstance(address, str) else None
+
+
 def addressed_categories(store, products):
     """Count category links from exact store cards, even when the price is unreadable."""
     categories = {}
     for row in products:
         article = row.get('_network_article')
-        if not article or not same_address((row.get('store') or {}).get('storeAddress'), store.address):
+        if not article or not same_address(card_store_address(row), store.address):
             continue
         category = card_category(row)
         categories[article] = [category] if category else []
@@ -130,11 +136,19 @@ def article_failure(rows, exact, candidate, store):
         linked = [row for row in rows if linked_article(row) == article]
         if any(row.get('xml_id') is not None and article_code(row['xml_id']) != article for row in linked):
             return 'article_identity_conflict'
-        return 'variant_mismatch' if linked else 'article_not_in_store_response'
+        if linked:
+            return 'variant_mismatch'
+        if not rows:
+            return 'empty_article_response'
+        if any((other := linked_article(row)) and
+               (row.get('xml_id') is None or article_code(row['xml_id']) == other) and
+               same_address(card_store_address(row), store.address) for row in rows):
+            return 'other_articles_for_selected_store'
+        return 'suggestions_store_context_unverified'
     if len(exact) != 1:
         return 'ambiguous_card'
     row, = exact
-    if not same_address((row.get('store') or {}).get('storeAddress'), store.address):
+    if not same_address(card_store_address(row), store.address):
         return 'store_context_unverified'
     if row.get('hidePrice') is True:
         return 'price_hidden'
@@ -351,7 +365,7 @@ class Dixy:
                 # has not been verified. Do not invent a price per kg.
                 weighted += 1
                 continue
-            selected_address = (raw.get("store") or {}).get("storeAddress")
+            selected_address = card_store_address(raw)
             verified = same_address(selected_address, store.address)
             can_buy = raw.get("canBuy")
             evidence = {}

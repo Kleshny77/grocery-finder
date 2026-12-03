@@ -81,7 +81,7 @@ async def main():
                     result = await request('/ajax/json.php?' + urlencode({
                         'block': 'quickSearch', 'searchQuery': command['query'][:160]}))
                 else:
-                    result = {'status': 400, 'data': None}
+                    result = {'status': 0, 'data': None, 'error': 'command_rejected'}
                 send(result)
         finally:
             await context.close()

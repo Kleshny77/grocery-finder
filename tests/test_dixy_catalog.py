@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs
 import httpx
 import pytest
-from grocery.dixy import Dixy,index_page,matches_article
+from grocery.dixy import Dixy,index_page,matches_article,article_failure
 from grocery.dixy_native import DixyNative
 from grocery.models import SearchRequest,SourceResult,Store
 from grocery.engine import Engine
@@ -115,12 +115,42 @@ async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,
         assert p['next_offset'] == 1 and p['sku_categories'] == {'100':['39']}
         assert 'Филиалы с частично прочитанной выдачей: 1' in r.message
     expected = {
-        'wrong_article':'article_not_in_store_response', 'wrong_store':'store_context_unverified',
-        'missing':'article_not_in_store_response', 'hidden_price':'price_hidden', 'conflicting_prices':'ambiguous_card',
+        'wrong_article':'other_articles_for_selected_store', 'wrong_store':'store_context_unverified',
+        'missing':'empty_article_response', 'hidden_price':'price_hidden', 'conflicting_prices':'ambiguous_card',
         'conflicting_article':'article_identity_conflict', 'weighted_budget':'weighted_price_unverified',
     }
     assert set(p['unresolved_reasons']) == set(p['unresolved_product_ids'])
     assert set(p['unresolved_reasons'].values()) == ({expected[mode]} if mode in expected else set())
+
+
+@pytest.mark.parametrize(('products','reason'),[
+    ([], 'empty_article_response'),
+    ([row(999)], 'other_articles_for_selected_store'),
+    ([row(999,'Другой адрес')], 'suggestions_store_context_unverified'),
+    ([dict(row(999),store=['unexpected'])], 'suggestions_store_context_unverified'),
+    ([dict(row(999),store={'storeAddress':{'unexpected':'address'}})], 'suggestions_store_context_unverified'),
+    ([dict(row(999),url='https://other.example/product/curd-999/')], 'suggestions_store_context_unverified'),
+    ([dict(row(999),xml_id='different')], 'suggestions_store_context_unverified'),
+    ([dict(row(100),title='Творог другая фасовка 400г')], 'variant_mismatch'),
+    ([dict(row(100),xml_id='999')], 'article_identity_conflict'),
+])
+def test_new_article_responses_distinguish_missing_context_from_other_store_products(products,reason):
+    store=Store(id='1',name='Дикси',address=ADDRESS)
+    candidate={'id':'100','name':'Творог марка 100 200г'}
+    assert article_failure(products,[],candidate,store)==reason
+
+
+@pytest.mark.parametrize('raw_store',[None,'unexpected',['unexpected'],{'storeAddress':['unexpected']}])
+def test_nonstandard_store_field_cannot_verify_a_price_or_category(raw_store):
+    store=Store(id='1',name='Дикси',address=ADDRESS)
+    candidate={'id':'100','name':'Творог марка 100 200г'}
+    product=dict(row(100),store=raw_store,section_id='12',_network_article='100',
+                 _observed_at='2026-12-03T13:00:00Z',_evidence='https://dixy.ru/ajax/json.php')
+    assert article_failure([product],[product],candidate,store)=='store_context_unverified'
+    offers,wrong,_,unresolved,categories,evidence=Dixy.article_page_offers(
+        store,SearchRequest(query='творог'),[product],['100'])
+    assert wrong==1 and not any(offer.store_context_verified for offer in offers)
+    assert unresolved==['100'] and categories=={} and evidence==[]
 
 
 @pytest.mark.asyncio
@@ -430,11 +460,11 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
         searched = [call.url.params['searchQuery'] for call in calls if call.url.path=='/ajax/json.php']
         assert searched == ['100','102']
         assert (result['checked'],result['confirmed'],result['remaining']) == (2,1,2)
-        assert result['reasons'] == {'article_not_in_store_response':1}
+        assert result['reasons'] == {'empty_article_response':1}
         assert result['new_index_position'] == 10
         saved = engine.catalog_queue.get(row['id'])
         assert saved['state']['next_offset'] is None and saved['unresolved_ids'] == ['102','110']
-        assert saved['unresolved_reasons'] == {'102':'article_not_in_store_response','110':'price_hidden'}
+        assert saved['unresolved_reasons'] == {'102':'empty_article_response','110':'price_hidden'}
         assert saved['pages_read'] == row['pages_read'] and saved['last_attempt'] == row['last_attempt']
         from fastapi import FastAPI
         from grocery.jobs import SearchJobs
@@ -447,7 +477,7 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
             async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
                 response = await client.get('/api/catalog-progress')
             pending, = response.json()['pending_reads']
-            assert pending['unresolved_price_reasons'] == {'article_not_in_store_response':1,'price_hidden':1}
+            assert pending['unresolved_price_reasons'] == {'empty_article_response':1,'price_hidden':1}
             progress, = response.json()['passes']
             assert progress['sku_price_observations'] == {
                 'with_saved_price_evidence':1,'without_saved_price_evidence':2,

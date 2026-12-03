@@ -2,10 +2,11 @@
 import asyncio
 from urllib.parse import urlencode
 import httpx
-from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
+from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError,
+                                CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded
 from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, price_retry_evidence,
-                   same_address, split_store_contexts)
+                   read_failure_details, same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
 from .transport import NetworkBlocked
@@ -21,8 +22,24 @@ def product_rows(data, query):
             and isinstance(data.get('hasCategories'), bool) and isinstance(data.get('template'), str)):
         return []
     if not isinstance(rows, list):
-        raise NetworkBlocked('Неверный формат карточек Дикси')
+        raise CatalogFormatError('Неверный формат карточек Дикси')
     return [r for r in rows if isinstance(r, dict)]
+
+
+def native_read_failure(error, stage):
+    if isinstance(error, httpx.HTTPError):
+        details = read_failure_details(error, stage)
+        if details.get('http_status') == 401:
+            details['code'] = 'needs_login'
+        return details
+    code = (error.code if isinstance(error, CatalogAccessBlocked) else
+            'schema_changed' if isinstance(error, (CatalogFormatError, ValueError)) else
+            'request_budget' if isinstance(error, BudgetExceeded) else
+            'time_limit' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
+    details = {'stage': stage, 'code': code}
+    if isinstance(error, CatalogHTTPError) and error.http_status is not None:
+        details['http_status'] = error.http_status
+    return details
 
 
 class DixyNative(BackgroundCatalogWorker):
@@ -34,11 +51,28 @@ class DixyNative(BackgroundCatalogWorker):
         self.continuation_state = None
         self.price_retry_ids = None
 
+    def startup_failure_evidence(self, evidence, code, status=None):
+        details = {'stage': 'startup', 'code': code}
+        if (status := response_http_status(status)) is None:
+            evidence.pop('http_status', None)
+        else:
+            details['http_status'] = evidence['http_status'] = status
+        return {**evidence, 'read_failure': details}
+
     async def read_catalog(self, req):
-        directory = await self.read({'action': 'stores'})
-        rows = directory.get('items')
-        if not isinstance(rows, list):
-            raise NetworkBlocked('Нет официального списка магазинов')
+        worker_errors = (NetworkBlocked, BudgetExceeded, asyncio.TimeoutError, BrokenPipeError,
+                         ConnectionResetError, ValueError)
+        try:
+            directory = await self.read({'action': 'stores'})
+            rows = directory.get('items')
+            if not isinstance(rows, list):
+                raise CatalogFormatError('Нет официального списка магазинов')
+        except worker_errors as error:
+            details = native_read_failure(error, 'startup')
+            return SourceResult(source=self.id, status='network_blocked', read_method='access_check',
+                                error_code=details['code'], truncated=True,
+                                browser_evidence={'failure_scope': 'source', 'read_failure': details},
+                                message='Не удалось прочитать список магазинов Дикси.')
         all_stores = sorted((s for r in rows if isinstance(r, dict) if (s := Dixy._store(r, req))),
                             key=lambda s: s.distance_m)
         nearby_count = sum(s.distance_m <= req.location.radius_m for s in all_stores)
@@ -67,6 +101,7 @@ class DixyNative(BackgroundCatalogWorker):
                                                    sales_channel='dixy_web_store') for s in ambiguous]},
                 message='Адрес карточки не различает записи филиалов в официальном локаторе.')
         discovery = None
+        read_failure = None
         try:
             index = Dixy(self.t)
             offset = continuation['next_offset'] if continuation else 0
@@ -76,11 +111,17 @@ class DixyNative(BackgroundCatalogWorker):
                 return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
                     browser_evidence={'pagination_restart_store_id':stores[0].id})
             discovery = await index._index(req, offset, limit)
-        except (httpx.HTTPError, ValueError):
-            pass
-        if continuation and discovery is None:
-            return SourceResult(source=self.id, status='partial', truncated=True,error_code='index_unverified',
-                                message='Индекс Дикси не прочитан; продолжение не подтверждено.')
+        except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
+            read_failure = native_read_failure(error, 'index')
+        if read_failure:
+            code = read_failure['code']
+            denied = code in {'needs_login', 'http_forbidden', 'rate_limited'}
+            if continuation or denied or code == 'request_budget':
+                return SourceResult(source=self.id, status='partial', truncated=True,
+                                    error_code=code if denied or code == 'request_budget' else 'index_unverified',
+                                    browser_evidence={'failure_scope': 'source' if denied else 'branch',
+                                                      'read_failure': read_failure},
+                                    message='Индекс Дикси не прочитан; продолжение не подтверждено.')
         branches = [dict(store_id=s.id, address=s.address, state='not_read') for s in stores]
         offers, pagination = [], []
         catalog_price_evidence = []
@@ -90,14 +131,17 @@ class DixyNative(BackgroundCatalogWorker):
         for store, branch in zip(stores[:40], branches):
             if asyncio.get_running_loop().time() >= deadline:
                 stop = 'time_limit'
+                read_failure = {'stage': 'store_selection', 'code': stop}
                 break
             products, attempted = [], []
             failures = {}
+            stage = 'store_selection'
             try:
                 await self.read({'action': 'select', 'store_id': store.id})
                 candidates = discovery['products'] if continuation else [None]
                 if self.price_retry_ids is not None:
                     candidates = [row for row in candidates if str(row['id']) in self.price_retry_ids]
+                stage = 'article'
                 for candidate in candidates:
                     query = str(candidate['id']) if candidate else req.query
                     data = await self.read({'action': 'search', 'query': query})
@@ -114,11 +158,9 @@ class DixyNative(BackgroundCatalogWorker):
                     products.extend(dict(r, _observed_at=stamp, _evidence=evidence,
                                          _network_article=query if candidate else None) for r in found)
                     await asyncio.sleep(.15)
-            except (NetworkBlocked, BudgetExceeded, asyncio.TimeoutError) as error:
-                stop = (error.code if isinstance(error, CatalogAccessBlocked) else
-                        'schema_changed' if isinstance(error, CatalogFormatError) else
-                        'request_budget' if isinstance(error, BudgetExceeded) else
-                        'time_limit' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
+            except worker_errors as error:
+                read_failure = native_read_failure(error, stage)
+                stop = read_failure['code']
                 branch['state'] = 'unavailable'
             if continuation:
                 found, wrong, weighted, unresolved, categories, price_evidence = Dixy.article_page_offers(
@@ -142,6 +184,8 @@ class DixyNative(BackgroundCatalogWorker):
                 # This is a separate index walk. Skip already priced articles
                 # without moving the saved catalog continuation.
                 price_retry = price_retry_evidence(discovery, attempted, unresolved, failures, stop)
+                if stop:
+                    price_retry['read_failure'] = read_failure
             elif discovery and (not stop or attempted):
                 end = discovery['offset'] + len(attempted) if continuation else 0
                 pagination.append(dict(source=self.id, store=store.model_dump(), query=req.query,
@@ -152,6 +196,8 @@ class DixyNative(BackgroundCatalogWorker):
                     unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
                     pages_read=int(bool(continuation))))
+                if stop:
+                    pagination[-1]['read_failure'] = read_failure
             if stop:
                 break
         for s in ambiguous:
@@ -165,7 +211,7 @@ class DixyNative(BackgroundCatalogWorker):
                               'official_nearby_store_records': nearby_count,
                               'native_scope_store_ids': sorted(target_ids) if target_ids is not None else None,
                               'pagination': pagination, 'stop_reason': stop, 'failure_scope': 'branch' if stop else None,
-                              'price_retry': price_retry,
+                              'price_retry': price_retry, **({'read_failure': read_failure} if read_failure else {}),
                               'catalog_scope': 'suggestions_with_article_continuation'},
             message=SCOPE + f' Прочитано подключённых филиалов: {sum(b["state"] in {"offers", "no_matches"} for b in branches)} из {len(stores)}. '
                     f'В официальном локаторе записей в радиусе: {nearby_count}; остальные каталоги и дубли ещё не проверены этим способом.')

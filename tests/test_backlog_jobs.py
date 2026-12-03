@@ -164,12 +164,13 @@ async def test_result_survives_new_manager_and_running_calls_join(tmp_path,monke
 
 
 @pytest.mark.asyncio
-async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely(tmp_path, monkeypatch):
+@pytest.mark.parametrize('price_proof', ['verified', 'wrong_store', 'stale', 'cached', 'missing_article'])
+async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely(tmp_path, monkeypatch, price_proof):
     import httpx
     from fastapi import FastAPI
     from grocery.continuation import DixyNative, retry_prices
     from grocery.engine import Engine
-    from grocery.models import SourceResult
+    from grocery.models import SourceResult, now
     from grocery.progress import current_progress
     from grocery.shopping_api import install
     from tests.test_shopping_workflow import item
@@ -190,7 +191,12 @@ async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely
         assert self.price_retry_ids=={'resolved','still-missing','later'}
         assert self.continuation_state['next_offset']==0
         calls.append(True)
-        return SourceResult(source='dixy',status='partial',offers=[offer],browser_evidence={
+        fresh = offer.model_copy(update={
+            'observed_at': '2026-01-01T10:00:00+00:00' if price_proof=='stale' else now(),
+            'metrics': {} if price_proof=='missing_article' else {'catalog_read':{'network_index_article':'resolved'}},
+            'store': offer.store.model_copy(update={'id':'wrong'}) if price_proof=='wrong_store' else offer.store,
+        })
+        return SourceResult(source='dixy',status='partial',offers=[fresh],cache_hit=price_proof=='cached',browser_evidence={
             'price_retry':{'attempted_ids':['resolved','still-missing'],'unresolved_ids':['still-missing'],
                            'next_offset':10,'stop_reason':None},
         })
@@ -204,11 +210,18 @@ async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely
             start=(await client.post('/api/catalog-queue/continue',json={'queue_id':row['id'],'retry_prices':True})).json()
             result=(await client.get('/api/catalog-queue/jobs/'+start['job_id'])).json()
             assert result['status']=='price_retry_finished'
-            assert (result['checked'],result['confirmed'],result['remaining'])==(2,1,2)
+            verified = price_proof=='verified'
+            assert (result['checked'],result['confirmed'],result['remaining'])==(2,int(verified),3-int(verified))
+            assert bool(result.get('search_id')) is verified
+            if not verified:
+                assert result['reasons']=={'price_evidence_missing':1}
         saved=engine.catalog_queue.get(row['id'])
         assert saved['status']=='complete' and saved['state']['next_offset'] is None
         assert saved['pages_read']==row['pages_read'] and saved['last_attempt']==row['last_attempt']
-        assert saved['unresolved_ids']==['later','still-missing']
+        assert saved['unresolved_ids']==(['later','still-missing'] if verified else ['later','resolved','still-missing'])
+        if not verified:
+            assert saved['unresolved_reasons']['resolved']=='price_evidence_missing'
+            assert all(batch['offers']==[] for batch in engine.catalog_queue.batches())
         token=current_progress.set({'price_retry_origin':[row['last_attempt'],None]})
         try:
             repeated=await retry_prices(engine,row['id'],45)
@@ -223,6 +236,7 @@ async def test_price_retry_job_keeps_completed_catalog_cursor_and_resumes_safely
 
 def test_dixy_price_retries_slow_down_only_after_an_unproductive_sweep(tmp_path):
     from grocery.catalog_queue import CatalogQueue, price_retry_backoff
+    from grocery.models import Offer, SourceResult, Store
 
     queue = CatalogQueue(tmp_path)
     state = {'source':'dixy','store':{'id':'one','address':'Дом 1'},'query':'творог',
@@ -231,10 +245,16 @@ def test_dixy_price_retries_slow_down_only_after_an_unproductive_sweep(tmp_path)
     row = queue.record(SearchRequest(query='творог'),state)
 
     def finish(attempted, unresolved, next_offset, *, reason=None):
+        returned = [
+            Offer(id=sku, source='dixy', sales_channel='dixy_web_store', name='Творог 180 г', price_rub=49.99,
+                  fulfillment='pickup', store=Store(id='one', name='Дикси', address='Дом 1'), store_context_verified=True,
+                  metrics={'catalog_read': {'network_index_article': sku}})
+            for sku in attempted if sku not in unresolved
+        ]
         return queue.finish_price_retry(queue.get(row['id']),{
             'attempted_ids':attempted,'unresolved_ids':unresolved,
             'next_offset':next_offset,'stop_reason':reason,
-        })
+        },observation=(SearchRequest(query='творог'), SourceResult(source='dixy',status='partial',offers=returned)))
 
     first = finish(['a'],[],10)
     assert first['confirmed_in_sweep'] == 1 and not price_retry_backoff(first)
@@ -246,6 +266,8 @@ def test_dixy_price_retries_slow_down_only_after_an_unproductive_sweep(tmp_path)
     second_dry = finish(['c'],['c'],None)
     assert first_dry['dry_sweeps'] == 1 and price_retry_backoff(first_dry)-first_dry['checked_at'] == 3600
     assert second_dry['dry_sweeps'] == 2 and price_retry_backoff(second_dry)-second_dry['checked_at'] == 7200
+    blocked = finish([],[],0,reason='needs_login')
+    assert price_retry_backoff(blocked)-blocked['checked_at'] == 900
     stored = queue.get(row['id'])
     assert stored['state']['next_offset'] is None and stored['unresolved_ids'] == ['b','c']
 

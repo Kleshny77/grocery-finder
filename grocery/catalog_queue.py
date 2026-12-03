@@ -1,9 +1,12 @@
 """Persistent cursors, not cached claims of complete assortments."""
+from collections import Counter
 import hashlib
 import json
+import math
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
@@ -37,21 +40,49 @@ def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
 
 
-def dixy_price_evidence(state, result, verified):
+def dixy_price_article(state, offer):
     store = state['store']
     channel = 'direct' if cursor_channel(state)=='dixy_http_store' else 'dixy_web_store'
+    read = offer.metrics.get('catalog_read')
+    article = read.get('network_index_article') if isinstance(read, dict) else None
+    if (not isinstance(article, str) or not article or offer.source!='dixy' or offer.sales_channel!=channel
+            or offer.fulfillment!='pickup' or not offer.store_context_verified or not offer.store
+            or offer.store.id!=store['id'] or normalized_address(offer.store.address)!=normalized_address(store['address'])
+            or offer.price_is_reference_only or offer.cache_hit or not math.isfinite(offer.price_rub)
+            or offer.price_rub<=0):
+        return None
+    return article
+
+
+def dixy_retry_result(state, result, candidates, since):
+    """Keep only an exact, addressed price read during the current retry."""
+    if result.source != 'dixy' or result.status not in {'ok','partial'} or result.cache_hit or result.read_method == 'access_check':
+        return result.model_copy(update={'offers': [], 'catalog_price_evidence': []})
+    until = time.time()
+
+    def verified(offer):
+        if dixy_price_article(state, offer) not in candidates:
+            return False
+        try:
+            observed = datetime.fromisoformat(offer.observed_at)
+            return observed.tzinfo is not None and since <= observed.timestamp() <= until
+        except (OverflowError, OSError, TypeError, ValueError):
+            return False
+
+    return result.model_copy(update={
+        'offers': [offer for offer in result.offers if verified(offer)],
+        'catalog_price_evidence': [offer for offer in result.catalog_price_evidence if verified(offer)],
+    })
+
+
+def dixy_price_evidence(state, result, verified):
     fields = {'id','catalog_product_id','name','amount','amount_unit','url','sales_channel','observed_at',
               'price_rub','regular_price_rub','price_basis','price_valid_until','price_context_method',
               'requires_loyalty','price_audience','quantity_promotion'}
     evidence = {}
     for offer in (*result.offers, *result.catalog_price_evidence):
-        article = offer.metrics.get('catalog_read', {}).get('network_index_article')
-        if (article not in verified or offer.source!='dixy' or offer.sales_channel!=channel
-                or offer.fulfillment!='pickup' or not offer.store_context_verified or not offer.store
-                or offer.store.id!=store['id'] or normalized_address(offer.store.address)!=normalized_address(store['address'])
-                or offer.price_is_reference_only or offer.cache_hit or offer.price_rub<=0):
-            continue
-        evidence[article] = offer.model_dump(include=fields, mode='json', exclude_none=True)
+        if (article := dixy_price_article(state, offer)) is not None and article in verified:
+            evidence[article] = offer.model_dump(include=fields, mode='json', exclude_none=True)
     return evidence
 
 
@@ -94,7 +125,7 @@ def completed_dixy_price_cursor(row):
             and cursor_channel(row['state']) in DIXY_STORE_CHANNELS)
 
 
-DIXY_PRICE_ACCESS_STOPS = {'access_check','captcha','http_forbidden','rate_limited'}
+DIXY_PRICE_ACCESS_STOPS = {'access_check','captcha','http_forbidden','needs_login','rate_limited'}
 
 
 def price_retry_backoff(retry):
@@ -412,7 +443,7 @@ class CatalogQueue:
         if not row:raise ValueError('Продолжение не найдено')
         return self._read_row(row[0],observation_day(time.time()))
 
-    def finish_price_retry(self, previous, retry, *, offers=(), observation=None):
+    def finish_price_retry(self, previous, retry, *, observation=None):
         key=previous['id']
         stamp=time.time()
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -424,13 +455,17 @@ class CatalogQueue:
                 return {'status':'price_retry_state_changed'}
             days=unresolved_days(row)
             attempted=set(retry['attempted_ids']) & days.keys()
-            failed=set(retry['unresolved_ids']) & attempted
+            reported_failed = set(retry['unresolved_ids']) & attempted
+            reported_confirmed = attempted - reported_failed
+            depth = price_only_depth(row, observation[1], reported_confirmed) if observation else None
+            confirmed_articles = set(depth['sku_prices']) if depth else set()
+            failed = attempted - confirmed_articles
             reasons=unresolved_reasons(row, days)
             page_reasons=retry.get('unresolved_reasons') or {}
             for sku in attempted:
                 reasons.pop(sku,None)
-            reasons.update({sku:page_reasons[sku] for sku in failed if sku in page_reasons})
-            confirmed_articles = attempted - failed
+            reasons.update({sku:page_reasons[sku] for sku in reported_failed if sku in page_reasons})
+            reasons.update(dict.fromkeys(reported_confirmed - confirmed_articles, 'price_evidence_missing'))
             for sku in confirmed_articles:
                 del days[sku]
             for sku in failed:
@@ -448,8 +483,8 @@ class CatalogQueue:
                      'checked':len(attempted),'confirmed':confirmed,'remaining':len(days),
                      'new_index_position':following,'checked_at':stamp,'stop_reason':reason,
                      'retry_after':0}
-            if retry.get('reasons'):
-                summary['reasons'] = retry['reasons']
+            if counts := Counter(reasons[sku] for sku in failed if sku in reasons):
+                summary['reasons'] = dict(counts)
             if retry.get('read_failure'):
                 summary['read_failure'] = retry['read_failure']
             if finished_sweep:
@@ -465,8 +500,10 @@ class CatalogQueue:
             row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons,price_retry=summary)
             # Keep the original cursor, pass day and page counters untouched.
             db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
-            depth = price_only_depth(row,observation[1],confirmed_articles) if observation else None
-            if offers or observation:
+            if observation:
+                # The event ledger gets only offers whose numeric proof went into this batch.
+                offers = [offer for offer in observation[1].offers
+                          if dixy_price_article(row['state'], offer) in confirmed_articles]
                 self._commit_batch(db, f'retry:{key}:{stamp}', stamp, depth=depth, offers=offers, observation=observation)
         if depth:
             try:
