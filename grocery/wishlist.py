@@ -462,7 +462,8 @@ def install(app,engine):
         from .catalog_progress import CatalogProgress
         from .field_feedback import FieldFeedback
         runtime=engine.transport.runtime
-        result=store_map(state.view(), coverage_inventory(engine.sources()),
+        result=store_map(state.view(), coverage_inventory(engine.sources(), observations=engine.coverage_journal.data,
+                                                          runtime=runtime),
             depths=CatalogProgress(runtime).rows(),field_states=FieldFeedback(runtime).states())
         return JSONResponse(result, headers={'Cache-Control':'no-store'})
 

@@ -1,0 +1,40 @@
+"""Classify price evidence by what its retailer or publisher actually supplied."""
+
+PRICE_LABELS = {
+    'promotions': 'Опубликованные акции',
+    'branch_catalog': 'Адресный каталог магазина',
+    'online_pickup': 'Каталог онлайн-самовывоза',
+    'limited_program': 'Цены отдельной программы сети',
+    'store_scanner': 'Проверка отдельного товара сканером',
+    'unknown': 'Исторический пример без подтверждённого типа источника',
+}
+
+PROMOTION_CHANNELS = {'edadeal', 'fasol_promotions'}
+PROMOTION_METHODS = {'official_district_membership_promotions', 'retailer_branch_promotion_feed'}
+PROMOTION_SCOPES = {'published_promotions', 'published_offers', 'published_district_promotions'}
+BRANCH_CHANNELS = {'magnit_in_store', 'dixy_web_store'}
+BRANCH_METHODS = {
+    'dixy_http_address_card', 'native_store_directory_and_product_address', 'native_store_listing',
+    'globus_guest_store_readback', 'store_card_and_native_store_headers', 'winelab_pos_code_and_address_readback',
+}
+# The recorded direct offer is already required to have verified store context.
+# Only adapters known to return a catalogue for the branch qualify here.
+DIRECT_BRANCH_SOURCES = {'pyaterochka', 'perekrestok', 'dixy', 'bristol', 'krasnoe_beloe', 'amwine', 'winelab', 'globus'}
+PICKUP_CHANNELS = {'lenta_online_pickup', 'dobryninsky_online_pickup'}
+
+
+def price_scope(source, channel=None, method=None, declared_scope=None):
+    if channel in PROMOTION_CHANNELS or method in PROMOTION_METHODS or declared_scope in PROMOTION_SCOPES:
+        return 'promotions'
+    if (method == 'retailer_uniform_price_policy_and_product_store_stock'
+            or channel == 'vkusvill_base_basket' or declared_scope == 'uniform_price_policy_subset'):
+        return 'limited_program'
+    if channel == 'auchan_store_scanner' or method == 'native_offline_scanner_ean_merchant':
+        return 'store_scanner'
+    if (channel in PICKUP_CHANNELS or source == 'magnolia' and channel == 'direct'
+            or method in {'lenta_exact_item_store_readback', 'native_pickup_zone_address_coordinates_readback'}):
+        return 'online_pickup'
+    if (channel in BRANCH_CHANNELS or method in BRANCH_METHODS
+            or channel == 'direct' and source in DIRECT_BRANCH_SOURCES):
+        return 'branch_catalog'
+    return 'unknown'

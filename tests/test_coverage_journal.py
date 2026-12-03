@@ -105,7 +105,8 @@ def test_failed_retry_does_not_erase_read_without_discount(tmp_path):
             'state': 'unavailable', 'scan': {'pages_read': 0}}]}))
     branch = load_journal(journal.path)['branches']['magnit:37']
     assert branch['last_attempt']['state'] == 'unavailable'
-    assert branch['last_catalog_read']['observed_at'] == STAMP
+    assert branch['last_promotion_read']['observed_at'] == STAMP
+    assert 'last_catalog_read' not in branch
     assert branch['last_promotion_scan']['pages_read'] == 2
     assert 'last_price_example' not in branch
 
@@ -140,3 +141,202 @@ def test_branch_move_clears_old_price_without_losing_provenance(tmp_path):
     latest = old.offers[0].model_copy(update={'store':store,'observed_at':'2026-11-16T10:00:00+00:00'})
     assert historical.summarize(latest)['observed_days']==0
     assert historical.summarize(old.offers[0])['status']=='store_context_changed'
+
+
+@pytest.mark.parametrize('channel,scope', [('edadeal', None), ('direct', 'published_promotions')])
+def test_empty_promotions_keep_catalog_time_and_record_the_native_branch_clock(tmp_path, channel, scope):
+    journal = CoverageJournal(tmp_path)
+    req = SearchRequest(query='молоко')
+    journal.record(req, sample())
+    branch_stamp = '2026-11-15T11:00:00Z'
+    evidence = {'catalog_channel': channel, 'branches': [
+        {'store_id': '37', 'state': 'no_matches', 'observed_at': branch_stamp}]}
+    if scope:
+        evidence['scope'] = scope
+    result = SourceResult(source='pyaterochka', status='partial', stores=sample().stores,
+                          observed_at='2026-11-15T12:00:00Z', browser_evidence=evidence)
+    journal.record(req, result)
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_catalog_read']['observed_at'] == STAMP
+    assert branch['last_catalog_read']['price_scope'] == 'branch_catalog'
+    assert branch['last_promotion_read']['observed_at'] == branch_stamp
+    assert branch['last_promotion_read']['sales_channel'] == channel
+    assert branch['last_promotion_read']['read_method'] == 'api'
+    assert branch['last_promotion_read']['price_scope'] == 'promotions'
+    if scope:
+        assert branch['last_promotion_read']['scope'] == scope
+    assert branch['last_price_example']['observed_at'] == STAMP
+
+
+def test_recognized_empty_promotion_feed_does_not_need_a_priced_offer(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    result = SourceResult(source='perekrestok', status='partial', stores=sample().stores,
+        observed_at=STAMP, browser_evidence={'catalog_channel': 'edadeal', 'scope': 'published_promotions'})
+    journal.record(SearchRequest(query='творог'), result)
+    branch = journal.data['branches']['perekrestok:37']
+    assert branch['last_promotion_read']['observed_at'] == STAMP
+    assert branch['last_promotion_read']['state'] == 'no_matches'
+    assert 'last_catalog_read' not in branch and 'last_price_example' not in branch
+
+
+@pytest.mark.parametrize('direct_status,method', [('partial', 'native_browser'), ('network_blocked', 'access_check')])
+def test_mixed_channels_use_their_own_branch_scope_and_dates_even_when_aggregate_is_access_only(tmp_path, direct_status, method):
+    journal = CoverageJournal(tmp_path)
+    req = SearchRequest(query='творог')
+    catalog_stamp, promotion_stamp = '2026-11-15T11:00:00Z', '2026-11-15T11:01:00Z'
+    result = SourceResult(source='perekrestok', status='partial', read_method='access_check',
+        stores=sample().stores, observed_at='2026-11-15T12:00:00Z', browser_evidence={
+            'branches': [{'store_id': '37', 'state': 'no_matches', 'sales_channel': 'edadeal'}],
+            'channel_results': [
+                {'sales_channels': ['direct'], 'status': direct_status, 'read_method': method,
+                 'observed_at': catalog_stamp, 'branches': [{'store_id': '37',
+                    'state': 'no_matches' if direct_status == 'partial' else 'unavailable'}]},
+                {'sales_channels': [], 'status': 'partial', 'read_method': 'api', 'observed_at': promotion_stamp,
+                 'branches': [{'store_id': '37', 'sales_channel': 'edadeal', 'state': 'no_matches'}]},
+            ]})
+    journal.record(req, result)
+    branch = journal.data['branches']['perekrestok:37']
+    assert branch['last_promotion_read']['observed_at'] == promotion_stamp
+    assert branch['last_promotion_read']['sales_channel'] == 'edadeal'
+    if direct_status == 'partial':
+        assert branch['last_catalog_read']['observed_at'] == catalog_stamp
+        assert branch['last_catalog_read']['sales_channel'] == 'direct'
+    else:
+        assert 'last_catalog_read' not in branch
+
+
+def test_legacy_promotion_catalog_read_is_reinterpreted_without_writing_or_retiming(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    old_attempt = {'state': 'no_matches', 'observed_at': STAMP, 'query': 'молоко', 'sales_channel': 'edadeal'}
+    disk = {'version': 2, 'networks': {}, 'branches': {'pyaterochka:37': {
+        'source': 'pyaterochka', 'last_catalog_read': old_attempt, 'last_attempt': old_attempt.copy()}}}
+    journal.path.write_text(json.dumps(disk))
+    before = journal.path.read_bytes()
+    interpreted = journal.data['branches']['pyaterochka:37']
+    assert 'last_catalog_read' not in interpreted
+    assert interpreted['last_promotion_read']['observed_at'] == STAMP
+    assert interpreted['last_promotion_read']['sales_channel'] == 'edadeal'
+    assert interpreted['last_promotion_read']['price_scope'] == 'promotions'
+    assert journal.path.read_bytes() == before
+    assert journal.data['branches']['pyaterochka:37'] == interpreted
+
+
+def test_legacy_interpretation_does_not_borrow_channel_from_a_later_promotion(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    original = {'state': 'no_matches', 'observed_at': STAMP, 'query': 'молоко'}
+    later = {'state': 'offers', 'observed_at': '2026-11-15T11:00:00Z', 'sales_channel': 'edadeal'}
+    journal.path.write_text(json.dumps({'version': 2, 'networks': {}, 'branches': {
+        'pyaterochka:37': {'source': 'pyaterochka', 'last_catalog_read': original, 'last_attempt': later}}}))
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_catalog_read']['observed_at'] == STAMP
+    assert branch['last_catalog_read']['price_scope'] == 'unknown'
+    assert 'sales_channel' not in branch['last_catalog_read']
+    assert 'last_promotion_read' not in branch
+
+
+def test_unknown_transport_only_read_does_not_become_a_catalog_read(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    result = SourceResult(source='perekrestok', status='partial', stores=sample().stores,
+        observed_at=STAMP, browser_evidence={'branches': [{'store_id': '37', 'state': 'no_matches'}]})
+    journal.record(SearchRequest(query='творог'), result)
+    branch = journal.data['branches']['perekrestok:37']
+    assert branch['last_attempt']['price_scope'] == 'unknown'
+    assert 'last_catalog_read' not in branch and 'last_promotion_read' not in branch
+
+
+def test_price_example_keeps_expiry_audience_and_scope_when_later_reads_fail(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    req = SearchRequest(query='молоко')
+    result = sample()
+    expiry = '2099-12-31T23:59:59Z'
+    result.offers[0].price_valid_until = expiry
+    journal.record(req, result)
+    failed = SourceResult(source=result.source, status='network_blocked', stores=result.stores,
+        observed_at='2026-11-15T11:00:00Z', browser_evidence={'branches': [
+            {'store_id': '37', 'state': 'unavailable', 'sales_channel': 'direct'}]})
+    journal.record(req, failed)
+    branch = journal.data['branches']['pyaterochka:37']
+    price = branch['last_price_example']
+    assert price['observed_at'] == STAMP and price['price_valid_until'] == expiry
+    assert price['price_audience'] == result.offers[0].price_audience and price['price_scope'] == 'branch_catalog'
+    assert branch['last_prices_by_channel']['direct']['price_valid_until'] == expiry
+    assert branch['last_catalog_read']['observed_at'] == STAMP
+
+
+def test_direct_catalog_and_direct_promotions_preserve_separate_price_scopes(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    req = SearchRequest(query='молоко')
+    ordinary = sample()
+    journal.record(req, ordinary)
+    promotion = sample()
+    promotion.observed_at = promotion.offers[0].observed_at = '2026-11-15T11:00:00Z'
+    promotion.offers[0].price_rub = 65
+    promotion.browser_evidence = {'catalog_channel': 'direct', 'scope': 'published_promotions'}
+    journal.record(req, promotion)
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_prices_by_channel']['direct']['price_rub'] == 65
+    assert branch['last_prices_by_scope']['branch_catalog']['price_rub'] == 80
+    assert branch['last_prices_by_scope']['branch_catalog']['observed_at'] == STAMP
+    assert branch['last_prices_by_scope']['promotions']['price_rub'] == 65
+    assert branch['last_prices_by_scope']['promotions']['observed_at'] == promotion.observed_at
+    assert branch['last_catalog_read']['observed_at'] == STAMP
+    assert branch['last_promotion_read']['observed_at'] == promotion.observed_at
+    journal.record(req, ordinary)
+    replay = journal.data['branches']['pyaterochka:37']
+    assert replay['last_prices_by_scope'] == branch['last_prices_by_scope']
+    assert replay['last_promotion_read'] == branch['last_promotion_read']
+
+
+def test_mixed_aggregate_promotion_scope_is_not_assigned_to_a_native_direct_offer(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    ordinary = sample()
+    ordinary.browser_evidence = {'scope': 'published_promotions',
+        'branches': [{'store_id': '37', 'state': 'offers', 'sales_channel': 'direct'}],
+        'channel_results': [{'sales_channels': ['direct'], 'status': 'ok', 'read_method': 'native_browser',
+                             'observed_at': STAMP, 'branches': []}]}
+    journal.record(SearchRequest(query='молоко'), ordinary)
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_price_example']['price_scope'] == 'branch_catalog'
+    assert branch['last_prices_by_scope']['branch_catalog']['price_rub'] == 80
+    assert 'promotions' not in branch['last_prices_by_scope'] and 'last_promotion_read' not in branch
+
+
+def test_one_batch_can_keep_two_scopes_even_when_store_and_channel_match(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    result = sample()
+    promotion = result.offers[0].model_copy(deep=True)
+    promotion.id += ':promo'
+    promotion.price_rub = 65
+    promotion.metrics['catalog_read'] = {'scope': 'published_promotions'}
+    result.offers.append(promotion)
+    result.browser_evidence = {'channel_results': [
+        {'sales_channels': ['direct'], 'status': 'ok', 'read_method': 'api', 'observed_at': STAMP, 'branches': []}]}
+    journal.record(SearchRequest(query='молоко'), result)
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_prices_by_scope']['branch_catalog']['price_rub'] == 80
+    assert branch['last_prices_by_scope']['promotions']['price_rub'] == 65
+    assert branch['last_catalog_read']['observed_at'] == branch['last_promotion_read']['observed_at'] == STAMP
+
+
+def test_district_promotions_are_recognized_from_the_declared_source_scope(tmp_path):
+    result = sample()
+    result.source = 'fasol'
+    result.offers = []
+    result.browser_evidence = {'scope': 'published_district_promotions'}
+    journal = CoverageJournal(tmp_path)
+    journal.record(SearchRequest(query='молоко'), result)
+    branch = journal.data['branches']['fasol:37']
+    assert branch['last_promotion_read']['scope'] == 'published_district_promotions'
+    assert 'last_catalog_read' not in branch
+
+
+def test_read_promotion_with_hidden_prices_is_still_a_promotion_read(tmp_path):
+    result = sample()
+    result.offers = []
+    result.browser_evidence = {'catalog_channel': 'edadeal', 'scope': 'published_promotions',
+        'branches': [{'store_id': '37', 'state': 'prices_hidden'}]}
+    journal = CoverageJournal(tmp_path)
+    journal.record(SearchRequest(query='молоко'), result)
+    branch = journal.data['branches']['pyaterochka:37']
+    assert branch['last_promotion_read']['state'] == 'prices_hidden'
+    assert 'last_catalog_read' not in branch and 'last_price_example' not in branch
