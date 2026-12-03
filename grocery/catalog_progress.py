@@ -104,9 +104,26 @@ class CatalogProgress:
             db.execute('INSERT OR REPLACE INTO passes VALUES(?,?)',(k,json.dumps(r,ensure_ascii=False)))
         return r
 
+    def missing_price_evidence(self, source, store, channel, query, pass_observed_at):
+        key = pass_key(source,store['id'],channel,query)
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+        if not found:
+            return set()
+        row = json.loads(found[0])
+        if row.get('complete') and self._same_price_pass(row,store,pass_observed_at):
+            return set(row['ids']) - row.get('sku_prices',{}).keys()
+        return set()
+
+    @staticmethod
+    def _same_price_pass(row, store, pass_observed_at):
+        from .ranking import normalized_address
+
+        return (row.get('last_attempt_at')==pass_observed_at
+                and normalized_address(row['store'].get('address'))==normalized_address(store.get('address')))
+
     def record_price_evidence(self, source, store, channel, query, pass_observed_at, sku_prices, *, batch_id):
         from .offer_state import evidence_age
-        from .ranking import normalized_address
 
         key = pass_key(source,store['id'],channel,query)
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -115,8 +132,7 @@ class CatalogProgress:
             if not found:
                 return
             row = json.loads(found[0])
-            if (row.get('last_attempt_at')!=pass_observed_at
-                    or normalized_address(row['store'].get('address'))!=normalized_address(store.get('address'))):
+            if not self._same_price_pass(row,store,pass_observed_at):
                 return
             applied = db.execute('INSERT OR IGNORE INTO page_receipts VALUES(?,?)',(batch_id,time.time()))
             if not applied.rowcount:

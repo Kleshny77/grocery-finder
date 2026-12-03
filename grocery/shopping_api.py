@@ -2,7 +2,7 @@
 import asyncio
 from typing import Literal
 from fastapi import APIRouter,HTTPException
-from pydantic import BaseModel,ConfigDict,Field,StrictBool
+from pydantic import BaseModel,ConfigDict,Field,StrictBool,model_serializer
 from .shopping import SaveList,TasteRequest,Need,BasketRequest,Reference,Selection,SelectionConflict,resolve,quantity_comparison,optimize
 from .selected_refresh import refresh
 from .alternatives import AlternativeRequest,find
@@ -61,11 +61,20 @@ class UndoList(BaseModel):
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     retry_prices:bool=False
+    repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
     budget_seconds:int=Field(default=45,ge=10,le=90)
     max_requests:int=150
     idle_only:bool=False
     expected_last_attempt:float|None=None
+
+    @model_serializer(mode='wrap')
+    def serialize_request(self, handler):
+        payload = handler(self)
+        if not self.repair_price_evidence:
+            # Keep the fingerprint of saved cursor attempts from before this mode.
+            payload.pop('repair_price_evidence',None)
+        return payload
 
 
 def install(app,engine,jobs):
@@ -252,10 +261,13 @@ def install(app,engine,jobs):
                 return {'status':'cursor_expired'}
             if expected['last_attempt'] != request.expected_last_attempt:
                 return {'status':'cursor_already_advanced'}
-        if request.retry_prices:
+        if request.retry_prices and request.repair_price_evidence:
+            return {'status':'price_check_modes_conflict'}
+        if request.retry_prices or request.repair_price_evidence:
             if request.queue_id is None:
                 return {'status':'price_retry_requires_cursor'}
-            return await retry_prices(engine,request.queue_id,request.budget_seconds)
+            return await retry_prices(engine,request.queue_id,request.budget_seconds,
+                                      repair_evidence=request.repair_price_evidence)
         from .wishlist import Wishlist
         from .catalog_queue import cursor_in_sales_scope, cursor_position
         from .background_maintenance import read_status
