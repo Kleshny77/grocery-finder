@@ -13,6 +13,7 @@ from grocery.deep_catalog import CatalogSnapshots
 from grocery.magnit_scan import CHANNEL, SORT, scan_snapshot
 from grocery.models import Store
 from grocery.promotion_scan import PromotionScanRequest, install
+from ops.check_catalog_release import compare_release
 
 STORE = Store(id='500', name='Магнит', address='Москва, Тестовая, 2', latitude=55.75, longitude=37.62)
 CLOCK = datetime(2026, 12, 3, 10, tzinfo=timezone.utc)
@@ -178,6 +179,70 @@ def test_only_explicit_removal_drops_catalog_membership(tmp_path):
         assert item['state'] == state and item['state_observed_at'] == stamp(1)
         assert item['last_seen_at'] == stamp() and item['last_price']['observed_at'] == stamp()
         assert item['membership'] == ('removed' if i == 5 else 'present')
+
+
+@pytest.mark.parametrize(('case', 'expected'), [
+    ('same_coverage', set()),
+    ('replaced_control', {'control_price_unproven'}),
+    ('wrong_branch_price', {'control_price_unproven', 'depth_decreased'}),
+    ('lower_depth', {'depth_decreased'}),
+    ('lower_share', {'depth_share_decreased'}),
+    ('unknown_denominator', {'published_catalog_unproven', 'snapshot_not_accepted', 'depth_decreased',
+                             'control_price_unproven'}),
+])
+def test_release_check_compares_control_sku_and_does_not_mutate_archive(tmp_path, case, expected):
+    snapshots, generations = prepare(tmp_path)
+    baseline = full(snapshots, [row('1'), row('2'), row('3')])
+    assert generations.finish_snapshot(baseline)['status'] == 'accepted'
+    if case == 'unknown_denominator':
+        candidate = snapshots.start('magnit', STORE.model_dump(), CHANNEL, SORT, 40)
+    else:
+        rows = [row('1'), row('2'), row('3')]
+        if case == 'replaced_control':
+            rows[0] = row('4')
+        elif case == 'wrong_branch_price':
+            rows[0] = row('1', store=STORE.model_copy(update={'id':'501'}))
+        elif case == 'lower_depth':
+            rows.pop()
+        elif case == 'lower_share':
+            rows.append(row('4', price=None))
+        candidate = full(snapshots, rows, revision='v2', minute=1)
+        assert generations.finish_snapshot(candidate)['status'] == 'accepted'
+
+    original = snapshots.path.read_bytes()
+    reader = CatalogSnapshots(snapshots.path, read_only=True)
+    result = compare_release(reader, baseline, reader, candidate, ['1'])
+    assert snapshots.path.read_bytes() == original
+    assert {issue['reason'] for issue in result['issues']} == expected
+    assert result['status'] == ('blocked' if expected else 'passed')
+    if case == 'replaced_control':
+        assert result['baseline']['unique_skus'] == result['candidate']['unique_skus'] == 3
+        assert result['issues'][0]['state'] == 'not_observed_in_snapshot'
+    if case == 'wrong_branch_price':
+        assert result['issues'][-1]['state'] == 'price_context_unverified'
+    if case == 'unknown_denominator':
+        assert result['candidate']['reported_total'] is None
+
+
+def test_release_check_notices_category_depth_drop_with_same_total(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+
+    def publish(minute, second_category):
+        store = STORE.model_dump()
+        revision = f'v{minute}'
+        ident = snapshots.start('magnit', store, CHANNEL, SORT, 40, revision=revision)
+        assert snapshots.record(ident, store=store, channel=CHANNEL, offset=0, total=2, next_offset=None,
+                                rows=[row('1') | {'category_ids':['dairy']},
+                                      row('2') | {'category_ids':[second_category]}],
+                                observed_at=stamp(minute), source_revision=revision, category_counts={'dairy':1,'meat':1})
+        assert generations.finish_snapshot(ident)['status'] == 'accepted'
+        return ident
+
+    baseline = publish(0, 'meat')
+    candidate = publish(1, 'dairy')
+    result = compare_release(snapshots, baseline, snapshots, candidate, ['1'])
+    assert result['status'] == 'blocked'
+    assert result['issues'] == [{'reason':'category_depth_decreased', 'category':'meat', 'before':1, 'after':0}]
 
 
 @pytest.mark.asyncio

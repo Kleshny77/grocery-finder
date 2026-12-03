@@ -168,8 +168,16 @@ def test_acceptance_repeats_bytes_and_rejects_an_invalid_complete_manifest():
     report = render([manifest], journal, basket, baseline).encode()
     assert report == render([manifest], journal, basket, baseline).encode()
     assert b'not_observed_in_snapshot' in report and b'0 / 2' in report
+    assert 'не измерено' in report.decode()
     with pytest.raises(ValueError, match='inconsistent completeness'):
         render([manifest | {'published_catalog_complete':True}], journal, basket, baseline)
+    promotion = manifest | {'reported_total':1, 'reported_totals':[1], 'source_revision':'v1', 'gaps':[],
+                            'level':'promotion_feed', 'published_catalog_complete':True}
+    with pytest.raises(ValueError, match='inconsistent completeness'):
+        render([promotion], journal, basket, baseline)
+    with pytest.raises(ValueError, match='shelf reconciliation'):
+        claim = manifest | {'shelf_assortment_complete':True, 'shelf_reference':'independent_reference_needs_reconciliation'}
+        render([claim], journal, basket, baseline)
 
 
 def test_shareable_acceptance_keeps_unknown_counts_and_omits_raw_metadata():
