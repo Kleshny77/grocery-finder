@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from grocery.background_ozon import BackgroundOzon, fresh_page, selected_address
+from grocery.catalog_queue import CatalogQueue
 from grocery.models import Location, SearchRequest
-from grocery.ozon_fresh import parse_tiles
+from grocery.ozon_fresh import parse_product, parse_tiles
 from grocery.ranking import access_group
 
 
@@ -37,6 +38,22 @@ def test_native_textds_tile_and_actual_address_cell():
     assert not selected_address(catalog('Москва'), LOCATION.address)
     assert not selected_address(catalog('Москва'), 'Москва')
     assert not selected_address(catalog('Тестовая ул.'), 'Тестовая ул.')
+
+
+def test_a_matching_old_address_cannot_hide_a_second_building_in_the_address_widget():
+    data = catalog(FIRST_ADDRESS)
+    state = json.loads(data['widgetStates']['addressBookBarWeb-1'])
+    state['customCell']['cells'].append({'type':'text','text':{'text':OTHER_ADDRESS}})
+    data['widgetStates']['addressBookBarWeb-1'] = json.dumps(state)
+    assert selected_address(data, LOCATION.address) is None
+
+
+def test_conflicting_card_price_breakdowns_are_not_payable_evidence():
+    data = catalog(FIRST_ADDRESS, '688374530')
+    data['widgetStates']['webPrice-2'] = data['widgetStates']['webPrice-1']
+    assert parse_product(data, '688374530')['price'] == 79
+    data['widgetStates']['webPrice-2'] = json.dumps({'price':'89 ₽','isAvailable':True})
+    assert parse_product(data, '688374530') is None
 
 
 @pytest.mark.parametrize('origin,valid', [('', True), ('https://www.ozon.ru', True),
@@ -134,3 +151,80 @@ async def test_resumed_full_page_checks_previous_page_before_reading_prices():
     assert result.error_code == 'page_changed'
     assert result.browser_evidence['pagination_restart_address']
     assert len(paths) == 1 and '&page=' not in paths[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('link', [
+    None,
+    '/category/supermarket-25000/?miniapp=supermarket&text=кола&page=3',
+    '/category/supermarket-25000/?miniapp=supermarket&text=чай&page=2',
+    '/category/other-9000/?miniapp=supermarket&text=кола&page=2',
+    'https://other.invalid/category/supermarket-25000/?miniapp=supermarket&text=кола&page=2',
+])
+async def test_unverified_paginator_never_closes_query_cursor(tmp_path, link):
+    provider = BackgroundOzon(SimpleNamespace())
+    req = SearchRequest(query='кола', location=LOCATION)
+    listing = catalog()
+    if link is not None:
+        listing['widgetStates']['infiniteVirtualPaginator-1'] = json.dumps({'nextPage':link})
+    calls = []
+
+    async def page(path):
+        calls.append(path)
+        return catalog(FIRST_ADDRESS, '688374530') if path.startswith('/product/') else listing
+
+    provider.page = page
+    result = await provider.read_catalog(req)
+    cursor, = result.browser_evidence['pagination']
+    assert result.error_code == 'pagination_unverified' and len(result.offers) == 1
+    assert cursor['processed_product_ids'] == ['688374530']
+    assert cursor['next_page'] == 1 and cursor['next_detail_offset'] == 1
+    row = CatalogQueue(tmp_path).record(req, cursor)
+    assert row['status'] == 'paused' and not row['full_assortment_verified']
+    assert row['last_error'] == 'pagination_unverified'
+    assert len(calls) == 2
+
+    # If Fresh later explicitly reports the end, recheck the listing without rereading its known SKU.
+    provider.continuation_state = cursor
+    listing['widgetStates']['infiniteVirtualPaginator-1'] = json.dumps({'nextPage':''})
+    confirmed = await provider.read_catalog(req)
+    tail, = confirmed.browser_evidence['pagination']
+    assert tail['next_page'] is None and tail['query_pagination_boundary'] == 'end_reported'
+    assert tail['processed_product_ids'] == [] and len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_address_change_during_detail_batch_preserves_only_the_accepted_prefix():
+    provider = BackgroundOzon(SimpleNamespace())
+    listing = catalog()
+    tile = json.loads(listing['widgetStates']['tileGridDesktop-1'])['items'][0]
+    ids = ['688374530','688374531','688374532']
+    listing['widgetStates']['tileGridDesktop-1'] = json.dumps({'items':[tile | {'sku':sku} for sku in ids]})
+    listing['widgetStates']['infiniteVirtualPaginator-1'] = json.dumps({'nextPage':''})
+    calls = []
+    addresses = {ids[1]:OTHER_ADDRESS}
+
+    async def page(path):
+        calls.append(path)
+        if not path.startswith('/product/'):
+            return listing
+        sku = path.split('/')[2]
+        return catalog(addresses.get(sku, FIRST_ADDRESS), sku)
+
+    provider.page = page
+    req = SearchRequest(query='кола', location=LOCATION)
+    first = await provider.read_catalog(req)
+    cursor, = first.browser_evidence['pagination']
+    assert first.error_code == 'address_context'
+    assert [offer.id for offer in first.offers] == ids[:1]
+    assert cursor['processed_product_ids'] == ids[:1] and cursor['next_detail_offset'] == 1
+    assert cursor['unresolved_product_ids'] == []
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[:2]
+
+    addresses.clear()
+    provider.continuation_state = cursor
+    calls.clear()
+    continued = await provider.read_catalog(req)
+    assert [offer.id for offer in continued.offers] == ids[1:]
+    assert continued.browser_evidence['pagination'][0]['next_page'] is None
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[1:]
