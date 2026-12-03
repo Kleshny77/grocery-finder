@@ -271,6 +271,7 @@ class ScopedX5Catalog(X5Read):
             available = value.get("is_available")
             availability = "unavailable" if (stock is not None and stock <= 0) or available is False else "confirmed" if available is True else "unknown"
             result = Offer(id=product_id, source=self.id, name=clean(value.get("name") or value.get("title")), price_rub=price,
+                           catalog_product_id=product_id if self.id == 'pyaterochka' else None,
                            url=pyaterochka_product_url(product_id) if self.id == 'pyaterochka' else None,
                            live_catalog_url=live_pyaterochka_url(product_id, store.id) if self.id == 'pyaterochka' else None,
                            regular_price_rub=single_item_sale(prices)[1] if single_item_sale(prices) else None,

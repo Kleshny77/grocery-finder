@@ -76,6 +76,33 @@ def parse_product(row,store,stamp):
         attach_photo(offer,md['plu'],clean(row['title']),[scaled,image.get('publicUrl')],stamp)
     return offer
 
+
+def search_result_counts(rows):
+    """Count what this branch returned within the requested search windows."""
+    categories = {}
+    identified_rows = 0
+    for row in rows:
+        master_data = row.get('masterData')
+        plu = master_data.get('plu') if isinstance(master_data, dict) else None
+        if type(plu) not in (str, int) or not plu:
+            continue
+        identified_rows += 1
+        observed = categories.setdefault(str(plu), set())
+        category = row.get('primaryCategory')
+        category_id = category.get('id') if isinstance(category, dict) else None
+        if type(category_id) in (str, int) and category_id and str(category_id) != '0':
+            observed.add(str(category_id))
+    return {
+        'scope': 'search_results',
+        'rows_returned': len(rows),
+        'unique_skus_returned': len(categories),
+        'duplicate_sku_rows': identified_rows - len(categories),
+        'rows_without_sku': len(rows) - identified_rows,
+        'observed_category_ids': sorted({category for ids in categories.values() for category in ids}),
+        'skus_without_category': sum(not ids for ids in categories.values()),
+    }
+
+
 class Perekrestok(BackgroundX5):
     id,name='perekrestok','Перекрёсток'
     async def rpc(self,route,method='GET',body=None):
@@ -223,7 +250,7 @@ class Perekrestok(BackgroundX5):
         runtime = getattr(getattr(self, 't', None), 'runtime', None)
         journal = load_journal(runtime / 'coverage-observations.json') if runtime else {}
         nearby = prioritize_branches(nearby, req, journal)
-        states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,
+        states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,'feed_rows':[],
                  'branch':{'store_id':str(point['id']),'state':'not_checked','reason':'Каталог ещё не прочитан',
                     'rows_read':0,'excluded_unit_count':0,'truncated':True}} for point in nearby]
         requests=1;current=None
@@ -252,22 +279,25 @@ class Perekrestok(BackgroundX5):
                     data=await self.rpc('catalog/product/feed','POST',{'filter':{'textQuery':req.query},
                         'page':page,'perPage':24,'withBestProductReviews':False})
                     pager=data.get('paginator') or {}
-                    if str(data.get('sapId'))!=state['sap'] or pager.get('current')!=page or not isinstance(data.get('items'),list):
+                    items=data.get('items')
+                    if (str(data.get('sapId'))!=state['sap'] or pager.get('current')!=page
+                            or not isinstance(items,list) or not all(isinstance(item,dict) for item in items)):
                         raise ValueError('Search ignored selected branch or pagination')
-                    stamp=now();branch['rows_read']+=len(data['items'])
+                    stamp=now();branch['rows_read']+=len(items)
+                    state['feed_rows'].extend(items)
                     processed=[];taken=0
-                    for product in data['items']:
+                    for product in items:
                         taken+=1;processed.append(str((product.get('masterData') or {}).get('plu')))
                         offer=parse_product(product,state['store'],stamp)
                         if offer and relevance(offer,req):state['found'][offer.id]=offer
                         if offer is None:branch['excluded_unit_count']+=1
                         if len(state['found'])>=req.per_source_limit:break
                     more=bool(pager.get('nextPageExists'))
-                    rest=taken<len(data['items'])
+                    rest=taken<len(items)
                     prior=state.get('cursor',{})
                     state['cursor']={'source':self.id,'query':req.query,'store':state['store'].model_dump(),'sap_id':state['sap'],
                         'page':page,'next_page':page if rest else page+1 if more else None,'next_detail_offset':taken if rest else 0,
-                        'product_ids':[str((p.get('masterData') or {}).get('plu')) for p in data['items']],
+                        'product_ids':[str((p.get('masterData') or {}).get('plu')) for p in items],
                         'processed_product_ids':processed,
                         'initial_processed_ids':prior.get('initial_processed_ids',[])+processed,
                         'pages_read':prior.get('pages_read',0)+1}
@@ -280,6 +310,9 @@ class Perekrestok(BackgroundX5):
                     if not branch['rows_read']:branch['state']='unavailable'
             if not progressed or self.access_blocked:break
         branches=[s['branch'] for s in states]
+        for state in states:
+            if state.get('cursor'):
+                state['branch']['initial_search_counts'] = search_result_counts(state['feed_rows'])
         checked=sum(b['state'] in {'offers','no_matches'} for b in branches)
         offers=[o for s in states for o in list(s['found'].values())[:req.per_source_limit]]
         stores=[s['store'] for s in states if s['store'] is not None]
