@@ -120,11 +120,11 @@ class DixyNative(BackgroundCatalogWorker):
                         'time_limit' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
                 branch['state'] = 'unavailable'
             if continuation:
-                found, wrong, weighted, unresolved = Dixy.article_page_offers(
+                found, wrong, weighted, unresolved, categories = Dixy.article_page_offers(
                     store, req, products, attempted, note=SCOPE, exact_retry=self.price_retry_ids is not None)
             else:
                 found, wrong, weighted = Dixy.parse_offers(store, req, products, note=SCOPE)
-                unresolved = []
+                unresolved, categories = [], {}
             found = [o for o in found if o.store_context_verified]
             for offer in found:
                 offer.sales_channel = 'dixy_web_store'
@@ -146,7 +146,7 @@ class DixyNative(BackgroundCatalogWorker):
                     fulfillment='pickup', sales_channel='dixy_web_store', offset=discovery['offset'], limit=discovery['limit'],
                     next_offset=end if end < discovery['total'] else None,
                     total_index_hits=discovery['total'], product_ids=attempted,
-                    unresolved_product_ids=unresolved,
+                    unresolved_product_ids=unresolved, sku_categories=categories,
                     unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
                     pages_read=int(bool(continuation))))

@@ -55,6 +55,20 @@ async def test_native_directory_and_response_address_are_independent(monkeypatch
     state = result.browser_evidence['pagination'][0]
     assert state['product_ids'] == state['unresolved_product_ids'] == [RAW['xml_id']]
     assert not result.offers
+    assert state['sku_categories'] == {}
+
+    async def hidden(command):
+        data = await read(command)
+        if command['action'] == 'search':
+            data['products'][0].update(hidePrice=True, section_id='39')
+        return data
+
+    monkeypatch.setattr(reader, 'read', hidden)
+    result = await reader.read_catalog(request)
+    state, = result.browser_evidence['pagination']
+    assert state['sku_categories'] == {RAW['xml_id']: ['39']}
+    assert state['unresolved_reasons'] == {RAW['xml_id']: 'price_hidden'}
+    assert not result.offers
 
 
 def test_malformed_empty_catalog_is_not_no_matches():
