@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 from .discounts import product_key
 from .offer_state import fresh_observation
+from .purchase_mode import purchase_channel
 
 ALIASES = {'эвервесс': 'evervess', 'эвервес': 'evervess', 'риттер спорт': 'ritter sport',
            'coca-cola': 'coca cola', 'теос':'teos', 'эпика':'epica', 'нескафе':'nescafe',
@@ -64,9 +65,20 @@ def fresh(offer, seconds=600):
 def price_row(o):
     return {key: getattr(o, key) for key in ('id', 'source', 'name', 'sales_channel', 'price_rub',
         'amount', 'amount_unit', 'price_basis', 'unit_price', 'unit_price_unit', 'observed_at', 'cache_hit',
-        'requires_loyalty', 'applied_min_quantity', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'stock_observed_at', 'stock_evidence', 'price_valid_until', 'url')} | {
+        'requires_loyalty', 'applied_min_quantity', 'price_condition', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'stock_observed_at', 'stock_evidence', 'price_valid_until', 'url')} | {
         'store': o.store.model_dump() if o.store else None,
         'catalog_verified_address': o.catalog_verified_address}
+
+
+def _market_scope(offer):
+    scope = offer.metrics.get('access_group')
+    if offer.sales_channel == 'palych_pickup_preorder':
+        return scope, 'pickup_preorder'
+    mode = purchase_channel(offer.model_dump(include={
+        'source', 'sales_channel', 'fulfillment', 'store_context_verified', 'store'}))
+    # Keep ordinary pickup separate from shelf prices. Unclassified legacy
+    # observations retain their existing access scope, including address scopes.
+    return scope, 'online_pickup' if mode == 'online_pickup' else None
 
 
 def attach_market(offers):
@@ -75,11 +87,11 @@ def attach_market(offers):
         key = identity(offer)
         if key and fresh(offer):
             # Do not mix a shelf comparison with delivered/catalog prices.
-            scope = offer.metrics.get('access_group')
+            scope = _market_scope(offer)
             groups[(key, scope)].append(offer)
     for offer in offers:
         key = identity(offer)
-        peers = groups.get((key, offer.metrics.get('access_group')), []) if fresh(offer) else []
+        peers = groups.get((key, _market_scope(offer)), []) if fresh(offer) else []
         alternatives = [p for p in peers if p.source != offer.source]
         lowest = min(alternatives, key=lambda p: p.price_rub, default=None)
         offer.metrics['market'] = {
@@ -95,7 +107,7 @@ def attach_market(offers):
             'cheapest_alternative': price_row(lowest) if lowest else None,
             'note': 'Среди найденных точных совпадений; не среднерыночная цена.'}
     comparisons = []
-    for (key, scope), items in groups.items():
+    for (key, (scope, _)), items in groups.items():
         if len({o.source for o in items}) < 2:
             continue
         unique = {}
