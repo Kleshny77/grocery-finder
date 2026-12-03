@@ -24,8 +24,9 @@ def native_shops(text,req):
     rows=json.JSONDecoder().raw_decode(text[marker.end()-2:])[0]
     result=[]
     for row in rows:
+        if not isinstance(row,dict) or not row.get('ID'):continue
         coords=row.get('POINT') or []
-        if len(coords)!=2 or row.get('ACTIVE')!='Y':continue
+        if not isinstance(coords,list) or len(coords)!=2 or row.get('ACTIVE')!='Y':continue
         lat,lon=number(coords[0]),number(coords[1])
         if lat is None or lon is None or not row.get('ADDRESS'):continue
         metres=distance(req.location.latitude,req.location.longitude,lat,lon)
@@ -38,7 +39,9 @@ def validate_context(text,store,region=None):
     states=re.findall(r'<script[^>]*id="mgnl-state"[^>]*>(.*?)</script>',text,re.S)
     if len(states)!=1:raise ValueError('No unique selected catalog state')
     state=json.loads(states[0])
-    if state.get('hasStore') is not True or str((state.get('store') or {}).get('id'))!=store.id or state.get('pickup') is not True:
+    selected = state.get('store') if isinstance(state,dict) else None
+    if (not isinstance(selected,dict) or str(selected.get('id'))!=store.id
+            or state.get('hasStore') is not True or state.get('pickup') is not True):
         raise ValueError('Wrong selected branch or mode')
     if region and state.get('regionId') not in (0, '0', None, '', region, int(region)):
         raise ValueError('Returned region differs from the selector')
@@ -159,7 +162,7 @@ class Cards(HTMLParser):
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
         if tag=='article' and a.get('data-m-product'):self.current={**a,'name':''}
-        if self.current is not None and tag=='a' and 'm-card__title' in a.get('class','').split():
+        if self.current is not None and tag=='a' and 'm-card__title' in (a.get('class') or '').split():
             self.title=True;self.current['url']=a.get('href','')
         if (tag=='link' and a.get('rel')=='next') or (tag=='a' and a.get('aria-label')=='Следующая страница'):
             self.next_links.append(a.get('href'))
@@ -399,6 +402,8 @@ class Magnolia:
             return self.failure('request_budget')
         except httpx.HTTPStatusError as error:
             return self.failure(ACCESS_STOPS.get(error.response.status_code, 'directory_unavailable'))
+        except (httpx.HTTPError,ValueError,TypeError):
+            return self.failure('directory_unavailable')
         if not stores:
             return SourceResult(source=self.id,status='unsupported_region',
                 message='Официальный список самовывоза Магнолии не содержит точек в заданном радиусе.')
