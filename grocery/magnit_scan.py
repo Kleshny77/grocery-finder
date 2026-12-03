@@ -73,6 +73,25 @@ async def check_snapshot_boundary(reader, store, store_type, previous, offset, s
     return {'offset':previous['offset'], 'next_offset':offset, 'rows':len(rows), 'observed_at':now()}
 
 
+async def confirm_prefix_transition(reader, store, store_type, previous, rows, total, sort):
+    """Compare a short page and its neighbor with a single overlapping request."""
+    probe = previous['empty_prefix_probe']
+    missing = probe['positions']
+    start = probe['suffix_offset']
+    wanted = [row['sku'] for row in previous['rows']] + [str(row['id']) for row in rows[:missing]]
+    evidence = {'source_offset':previous['offset'], 'offset':start, 'limit':PAGE_SIZE,
+                'missing_prefix_positions':missing, 'observed_at':now(), 'status':'unconfirmed'}
+    data = await native_page(reader, store, store_type, start, sort=sort)
+    evidence['observed_at'] = now()
+    actual, following, observed_total = validated_page(data, store.id, start, set())
+    evidence.update(rows=len(actual), reported_total=observed_total)
+    if (observed_total == total and following == start + PAGE_SIZE
+            and data['pagination'].get('limit') == PAGE_SIZE
+            and len(wanted) == PAGE_SIZE and [str(row['id']) for row in actual] == wanted):
+        evidence['status'] = 'confirmed'
+    return evidence
+
+
 def snapshot_row(raw, store, store_type, observed_at=None):
     sku = str(raw['id'])
     result = parse_branch(raw,sku,store,store_type,observed_at=observed_at) if not raw.get('isForAdults') else {'status':'excluded_adult','offer':None}
@@ -238,6 +257,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
                 error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
     probed = False
+    checked_prefix_transition = False
+    prior_page = previous
     for _ in range(request.max_pages):
         if error:
             break
@@ -254,6 +275,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             reported_total = total
             stamp = now()
             probe = None
+            transition = None
             if (not probed and following == offset + PAGE_SIZE and 0 < len(rows) < PAGE_SIZE
                     and (not budget or budget.remaining() >= 2) and deadline - time.monotonic() >= 2):
                 probed = True
@@ -264,9 +286,27 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                         probe['source_next_offset'] = data['pagination'].get('nextOffset')
                 except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
                     error = type(exc).__name__
+            if (not error and not checked_prefix_transition and prior_page and prior_page.get('empty_prefix_probe')
+                    and prior_page['next_offset'] == offset and len(rows) >= prior_page['empty_prefix_probe']['positions']
+                    and offset + prior_page['empty_prefix_probe']['positions'] < total
+                    and (not budget or budget.remaining()) and deadline - time.monotonic() >= 1):
+                checked_prefix_transition = True
+                try:
+                    transition = await asyncio.wait_for(
+                        confirm_prefix_transition(reader,store,store_type,prior_page,rows,total,sort),
+                        deadline-time.monotonic())
+                except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
+                    error = str(exc) if isinstance(exc,ValueError) else type(exc).__name__
+                else:
+                    if transition['reported_total'] != total:
+                        error = 'catalog_total_changed'
+                    elif transition['status'] != 'confirmed':
+                        error = 'snapshot_boundary_changed'
+            snapshot_rows = [snapshot_row(row,store,store_type,stamp) for row in rows]
             snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
-                             next_offset=following,rows=[snapshot_row(row,store,store_type,stamp) for row in rows],
-                             observed_at=stamp,empty_prefix_probe=probe,resume_boundary=resume_boundary)
+                             next_offset=following,rows=snapshot_rows,observed_at=stamp,
+                             empty_prefix_probe=probe,resume_boundary=resume_boundary,prefix_transition=transition)
+            prior_page = {'offset':offset,'next_offset':following,'rows':snapshot_rows,'empty_prefix_probe':probe}
             resume_boundary = None
             seen.update(str(row['id']) for row in rows)
             if error or following is None:

@@ -189,6 +189,49 @@ async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case',['confirmed','reordered','budget'])
+async def test_magnit_checks_the_transition_across_the_probed_prefix(tmp_path,case):
+    from grocery.budget import Budget, consume, current_budget
+
+    calls = []
+
+    class Source:
+        async def post(self,path,body):
+            consume()
+            page = body['pagination']
+            offset, limit = page['offset'], page['limit']
+            calls.append((offset,limit))
+            ids = [str(position-8) for position in range(offset,offset+limit) if position>=9]
+            if (offset,limit)==(9,40) and case=='reordered':
+                ids[0], ids[1] = ids[1], ids[0]
+            return {'pagination':{'offset':offset,'limit':limit,'totalCount':115 if ids else 0,'hasMore':bool(ids),
+                                   'nextOffset':offset+limit+(limit-len(ids)) if ids else None},
+                    'items':[{'id':sku,'name':f'Творог {sku} 200 г','price':12000,'quantity':3,
+                              'storeCode':'500','catalogType':'1'} for sku in ids]}
+
+    depth = CatalogProgress(tmp_path)
+    req = PromotionScanRequest(source='magnit',store_ids=['500'],record_snapshot=True,max_pages=2)
+    token = current_budget.set(Budget(4 if case=='budget' else 5))
+    try:
+        result = await scan_snapshot(Source(),depth,req,[(STORE,'1')],time.monotonic()+5)
+    finally:
+        current_budget.reset(token)
+    snapshot = result['snapshot']
+    assert snapshot['unique_skus'] == 71 and not snapshot['published_catalog_complete']
+    assert snapshot['gaps'][0]['empty_prefix_probe']['positions'] == 9
+    expected_calls = [(0,40),(0,9),(9,31),(40,40)]
+    if case=='budget':
+        assert calls == expected_calls and not snapshot['prefix_transition_checks']
+        return
+    assert calls == expected_calls + [(9,40)]
+    transition, = snapshot['prefix_transition_checks']
+    assert (transition['offset'],transition['rows'],transition['reported_total']) == (9,40,115)
+    assert transition['status'] == ('confirmed' if case=='confirmed' else 'unconfirmed')
+    if case=='reordered':
+        assert result['stop_reason'] == 'snapshot_boundary_changed'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case',['localized','different_branch','budget'])
 async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
     from grocery.budget import Budget, consume, current_budget
