@@ -193,6 +193,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             manifest = response.json()
             assert manifest['detail_observations'] == {
                 'attempted_skus':3,'verified_cards':1,'category_observed_skus':1,
+                'category_missing_after_enrichment_skus':2,'overlapping_category_memberships':1,
                 'nutrition_observed_skus':1,'full_kbju_skus':0,
             }
             assert manifest['detail_categories'] == [
@@ -216,7 +217,9 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             assert rejected_variant['detail_observation']['state'] == 'variant_unverified'
             retrying = True
             recovered = await submit({**request,'snapshot_retry_details':True})
-            assert recovered['snapshot']['detail_observations']['full_kbju_skus'] == 2
+            observations = recovered['snapshot']['detail_observations']
+            assert observations['full_kbju_skus'] == 2
+            assert observations['category_missing_after_enrichment_skus'] == 1
             updated = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
             assert updated['category_ids'] == ['10','20']
             assert updated['nutrition']['carbs'] == 20.2

@@ -163,7 +163,7 @@ def render_shared(manifests, journal, basket, baseline):
                   f"- С сопоставимой ценой: {ratio(m['verified_priced_skus'], total) if 'verified_priced_skus' in m else 'не измерено'}.",
                   f"- С наблюдением наличия: {ratio(m['availability_observed_skus'], total)}. "
                   f"С наблюдением КБЖУ: {ratio(m['nutrition_observed_skus'], total)}.",
-                  f"- SKU без категории: {count(m['missing_category_count'])}. "
+                  f"- SKU без категории в ленте: {count(m['missing_category_count'])}. "
                   f"Дерево категорий получено: {indicator(m['category_tree_observed'])}.",
                   f"- Есть ревизия источника: {indicator(bool(m['source_revision']))}. "
                   f"Отмечено ограничение источника: {indicator(m['source_limited'])}.",
@@ -174,6 +174,14 @@ def render_shared(manifests, journal, basket, baseline):
             lines.append(f"- Пропуск на смещении {count(gap['offset'])}: {ratio(gap['received'], gap['expected'])} ({reason}).")
         for category_index, category in enumerate(m.get('categories', []), 1):
             lines.append(f"- Категория {category_index}: {ratio(category['observed_unique_skus'], category['expected'])}.")
+        details = m.get('detail_observations') or {}
+        if details.get('attempted_skus'):
+            lines += [
+                f"- Карточки с категориями: {ratio(details['category_observed_skus'], details['attempted_skus'])}.",
+                f"- Карточки с полным КБЖУ: {ratio(details['full_kbju_skus'], details['attempted_skus'])}.",
+            ]
+            if (missing := details.get('category_missing_after_enrichment_skus')) is not None:
+                lines.append(f"- SKU без категории после чтения карточек: {count(missing)}.")
         for field, label in (('price', 'Цена'), ('stock', 'Наличие')):
             freshness = (m.get('freshness') or {}).get(field)
             if freshness is not None:
