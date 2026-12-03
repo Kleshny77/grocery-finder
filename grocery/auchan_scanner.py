@@ -22,7 +22,8 @@ def parse_scanner_product(payload, detail, store, req, stamp):
     row = payload.get('data') or {}
     ean = str(detail.get('mainEan') or '')
     # The web detail's stock and price are deliberately never imported.
-    if (not re.fullmatch(r'\d{8,14}', ean) or str(row.get('ean')) != ean
+    if (str((detail.get('stock') or {}).get('storeId')) != store.id
+            or not re.fullmatch(r'\d{8,14}', ean) or str(row.get('ean')) != ean
             or not detail.get('gimaId') or str(row.get('gima_id')) != str(detail['gimaId'])
             or row.get('showcase_type') != 'offline' or row.get('product_type_id') != 1
             or detail.get('isAdult') or not detail.get('code')
@@ -62,74 +63,97 @@ class AuchanScanner:
         raw = response.json()
         if not isinstance(raw, list):
             raise ValueError('Формат списка физических магазинов Ашана изменился.')
-        stores = sorted((s for r in raw if isinstance(r, dict)
-                         if (s := parse_store(r, req)) and s.distance_m <= req.location.radius_m),
-                        key=lambda s:s.distance_m)
-        if not stores:
+        directory = {s.id: (s, clean(r.get('store_format')) or None) for r in raw if isinstance(r, dict)
+                     if (s := parse_store(r, req)) and s.distance_m <= req.location.radius_m}
+        targets = sorted(directory.values(), key=lambda entry: entry[0].distance_m)[:6]
+        if not targets:
             return None
-        # Deduplicate native directory rows, without merging different branches.
-        stores = list({s.id:s for s in stores}.values())[:6]
-        response = await self.t.http.post(API+'/search',
-            params={'merchantId':stores[0].id}, json={'query':req.query})
-        response.raise_for_status()
-        groups = response.json().get('items')
-        if not isinstance(groups, list):
-            raise ValueError('Формат поиска кандидатов Ашана изменился.')
-        rows = [r for g in groups if isinstance(g,dict) for r in g.get('products',[])
-                if isinstance(r,dict) and r.get('code')]
-        rows = list({r['code']:r for r in rows}.values())[:min(req.per_source_limit,12)]
-        sem = asyncio.Semaphore(2)
-        errors = {s.id:0 for s in stores}
-        read = {s.id:0 for s in stores}
-        not_found = {s.id:0 for s in stores}
-        offers = []
 
-        async def candidate(row):
+        sem = asyncio.Semaphore(2)
+        offers = []
+        cap = min(req.per_source_limit, 12)
+
+        async def read_candidates(store, store_format):
+            branch = dict(store_id=store.id, address=store.address, store_format=store_format,
+                          sales_channel='auchan_store_scanner', scanner_responses=0, unknown_eans=0, errors=0)
+            async with sem:
+                try:
+                    r = await self.t.http.post(API+'/search',
+                        params={'merchantId':store.id}, json={'query':req.query})
+                    r.raise_for_status()
+                    data = r.json()
+                    groups = data.get('items')
+                    if not isinstance(groups, list):
+                        raise ValueError('Формат поиска кандидатов Ашана изменился.')
+                except BudgetExceeded:
+                    branch['stop_reason'] = 'request_budget'
+                    return branch, []
+                except Exception:
+                    branch['errors'] += 1
+                    return branch, []
+            rows = [p for group in groups if isinstance(group, dict) for p in (group.get('products') or [])
+                    if isinstance(p, dict) and p.get('code') and p.get('gimaId')]
+            unique = {}
+            categories = {}
+            for row in rows:
+                sku = str(row['gimaId'])
+                unique.setdefault(sku, row)
+                codes = row.get('categoryCodes')
+                if not isinstance(codes, list):
+                    continue
+                for code in codes:
+                    if isinstance(code, str) and code:
+                        categories.setdefault(code, set()).add(sku)
+            branch['search_window'] = {
+                'source_reported_count': data.get('products_counter'),
+                'unique_candidate_skus': len(unique),
+                'category_candidate_counts': {code: len(ids) for code, ids in sorted(categories.items())},
+            }
+            return branch, list(unique.values())[:cap]
+
+        async def candidate(store, branch, row):
             async with sem:
                 try:
                     r = await self.t.http.get(API+'/catalog/product-detail',
-                        params={'code':row['code'],'merchantId':stores[0].id})
+                        params={'code':row['code'],'merchantId':store.id})
                     r.raise_for_status()
                     detail = r.json()
                     ean = str(detail.get('mainEan') or '')
-                    if not re.fullmatch(r'\d{8,14}',ean):
+                    if (str(detail.get('gimaId')) != str(row['gimaId'])
+                            or str((detail.get('stock') or {}).get('storeId')) != store.id
+                            or not re.fullmatch(r'\d{8,14}', ean)):
+                        branch['errors'] += 1
                         return
-                    if str(detail.get('gimaId')) != str(row.get('gimaId')):
+                    r = await self.t.http.post(SCANNER, json={
+                        'ean':int(ean),'merchant_id':int(store.id),'is_employee':False})
+                    if r.status_code == 404:
+                        branch['unknown_eans'] += 1
                         return
+                    r.raise_for_status()
+                    branch['scanner_responses'] += 1
+                    offer = parse_scanner_product(r.json(), detail, store, req, now())
+                    if offer:
+                        offers.append(offer)
                 except BudgetExceeded:
-                    raise
+                    branch['stop_reason'] = 'request_budget'
                 except Exception:
-                    for store in stores: errors[store.id] += 1
-                    return
-                for store in stores:
-                    try:
-                        r = await self.t.http.post(SCANNER,json={
-                            'ean':int(ean),'merchant_id':int(store.id),'is_employee':False})
-                        if r.status_code == 404:
-                            # An unknown EAN is not a statement about shelf stock.
-                            not_found[store.id] += 1
-                            continue
-                        r.raise_for_status()
-                        payload = r.json()
-                        read[store.id] += 1
-                        offer = parse_scanner_product(payload,detail,store,req,now())
-                        if offer: offers.append(offer)
-                    except BudgetExceeded:
-                        raise
-                    except Exception:
-                        errors[store.id] += 1
+                    branch['errors'] += 1
 
-        await asyncio.gather(*(candidate(row) for row in rows))
-        branches = []
-        for store in stores:
-            count = sum(o.store.id == store.id for o in offers)
-            branches.append(dict(store_id=store.id,address=store.address,
-                state='offers' if count else 'unavailable' if errors[store.id] else 'no_matches',
-                offers=count,scanner_responses=read[store.id],unknown_eans=not_found[store.id],
-                errors=errors[store.id],sales_channel='auchan_store_scanner',observed_at=now()))
-        return SourceResult(source='auchan',status='partial',offers=offers,stores=stores,
-            truncated=True,read_method='api',browser_evidence={'transport':'http_native_scanner','branches':branches},
+        pages = await asyncio.gather(*(read_candidates(*target) for target in targets))
+        # A small request budget should still reach the first candidates of each branch.
+        await asyncio.gather(*(candidate(store, branch, rows[i])
+                               for i in range(cap) for (store, _), (branch, rows) in zip(targets, pages)
+                               if i < len(rows)))
+        branches = [branch for branch, _ in pages]
+        for branch in branches:
+            count = sum(o.store.id == branch['store_id'] for o in offers)
+            branch.update(state='offers' if count else 'unavailable' if branch['errors']
+                          else 'not_checked' if branch.get('stop_reason') else 'no_matches',
+                          offers=count, observed_at=now())
+        return SourceResult(source='auchan',status='partial',offers=offers,stores=[store for store, _ in targets],
+            truncated=True,read_method='api',browser_evidence={'transport':'http_native_scanner','scope':'search_results',
+                                                               'branches':branches},
             message='Цены нативного сканера Ашана для конкретных физических филиалов. '
-                    'Первые 12 кандидатов поиска; EAN и GIMA сверены в каждом ответе. '
+                    'До 12 кандидатов из поиска каждого филиала; EAN и GIMA сверены в каждом ответе. '
                     'Остаток, полнота ассортимента и условия карточек со скидкой пока неизвестны; '
                     'непроверенные скидочные карточки пропускаются.')

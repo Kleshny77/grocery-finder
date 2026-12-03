@@ -9,10 +9,15 @@ from grocery.ranking import rank
 from test_auchan import product
 
 
+REQUEST = SearchRequest(query='творог', catalog_only=False, location={
+    'address':'Москва, Тестовая улица, 1Ак3', 'latitude':55.812345, 'longitude':37.761111,
+})
+
+
 def geocoder(house='1Ак3'):
     return {'data':{'success':True,'need_house':False,'suggests':[{'is_full':True,'region_id':1,
-      'address':{'address_string':'Москва, Амурская улица, '+house,'house':house,
-                 'geo_lat':'55.808306','geo_lon':'37.760054'}}]}}
+      'address':{'address_string':'Москва, Тестовая улица, '+house,'house':house,
+                 'geo_lat':'55.812345','geo_lon':'37.761111'}}]}}
 
 
 def router(mid=27):
@@ -21,7 +26,7 @@ def router(mid=27):
 
 
 def test_auchan_native_house_and_service_router_are_required_together():
-    req=SearchRequest(query='творог')
+    req=REQUEST
     geo=parse_geocoder(geocoder(),req)
     assert geo and geo['address'].endswith('1Ак3')
     assert parse_geocoder(geocoder('1Ак2'),req) is None
@@ -51,7 +56,7 @@ class Client:
             assert isinstance(kwargs['json']['geo_lat'],str)
             data=geocoder()
         elif '/delivery-methods-for-address/' in url:
-            assert kwargs['json']['geo_lat']=='55.808306'
+            assert kwargs['json']['geo_lat']=='55.812345'
             self.routes+=1;data=router(574 if self.changed and self.routes>1 else 27)
         else:
             assert kwargs['params']['merchantId']=='27'
@@ -65,7 +70,7 @@ class Transport:
 
 @pytest.mark.asyncio
 async def test_auchan_uses_delivery_merchant27_instead_of_nearest574_and_no_fake_fee():
-    req=SearchRequest(query='творог')
+    req=REQUEST
     result=await Auchan(Transport()).search(req)
     o=result.offers[0]
     assert o.store.id=='27' and o.fulfillment=='delivery' and o.delivery_address_verified
@@ -77,7 +82,7 @@ async def test_auchan_uses_delivery_merchant27_instead_of_nearest574_and_no_fake
 
 @pytest.mark.asyncio
 async def test_auchan_wrong_merchant_detail_or_changed_router_cannot_win():
-    req=SearchRequest(query='творог')
+    req=REQUEST
     wrong=await Auchan(Transport(wrong_product=True)).search(req)
     assert not wrong.offers
     changed=await Auchan(Transport(changed=True)).search(req)

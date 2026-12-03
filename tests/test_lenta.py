@@ -10,10 +10,11 @@ from grocery.selected_refresh import LentaSelected, refresh
 from grocery.transport import NetworkBlocked
 
 
-REQ = SearchRequest(query='творог', mode='price')
 DIRECTORY = dict(id='0516', address='9-я Парковая, 68к5', cityName='Москва', lat=55.808247,
                  long=37.799324, type='supermarket')
 HUB = dict(id=1515, aliasId=516, address='Москва, 9-я Парковая, 68к5', shopType='SM', distance=0)
+REQ = SearchRequest(query='творог', mode='price',
+                    location={'latitude':DIRECTORY['lat'], 'longitude':DIRECTORY['long'], 'radius_m':1000})
 
 
 def test_maps_all_distinct_local_points_and_rejects_another_nearest_hub():
@@ -57,6 +58,24 @@ def test_empty_query_is_not_confused_with_unavailable_catalog():
     assert empty.browser_evidence['branches'][0]['state'] == 'empty_catalog'
     assert no_match.browser_evidence['branches'][0]['state'] == 'no_matches'
     assert not empty.offers and not no_match.offers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('hub_type,store_format', [('SM','supermarket'), ('HM',None)])
+async def test_search_window_counts_unique_local_skus_and_hides_mixed_total(hub_type, store_format):
+    class Transport:
+        async def cached_json(self, url, **kwargs):
+            return {'hubs': [dict(HUB, shopType=hub_type)]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+        async def json(self, url, params):
+            row = dict(id=123, storeId=1515, categoryId=10, name='Творог 200 г', prices={'price':10000})
+            return {'items': [row, row, dict(row, id=124, storeId=999, categoryId=20)], 'total': 3}
+
+    result = await Lenta(Transport()).search(REQ)
+    branch, = result.browser_evidence['branches']
+    assert branch['store_format'] == store_format
+    assert branch['search_window'] == {'source_reported_count': None, 'unique_candidate_skus': 1,
+                                       'category_candidate_counts': {'10': 1}}
 
 
 def test_native_fallback_replaces_empty_message_and_preserves_partial_scope(monkeypatch, tmp_path):
