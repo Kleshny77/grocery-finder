@@ -3,6 +3,7 @@ from copy import deepcopy
 import httpx
 import pytest
 
+from grocery.budget import Budget, BudgetClient, current_budget
 from grocery.models import SearchRequest
 from grocery.ranking import rank
 from grocery.winelab import WinelabNative, ordinary_price
@@ -74,7 +75,7 @@ class NativeSessions:
                     p["volumePrices"] = []
                 return httpx.Response(200, json={"results": [p], "pagination": {"numberOfPages": 1}})
             raise AssertionError(path)
-        return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        return BudgetClient(transport=httpx.MockTransport(handle))
 
 
 @pytest.mark.asyncio
@@ -91,6 +92,22 @@ async def test_all_nearby_stores_use_independent_native_selection_and_ordinary_p
     assert all(o.price_rub == 80 and o.unit_price == 53.33 and not o.requires_loyalty for o in result.offers)
     assert "local-secret-token" not in result.model_dump_json()
     assert rank(result.offers, SearchRequest(query="вода"))["winners"]["price"]["liter"].price_rub == 80
+
+
+@pytest.mark.asyncio
+async def test_tight_budget_finishes_branches_with_post_search_readback():
+    native = NativeSessions(count=3)
+    budget = Budget(14)
+    token = current_budget.set(budget)
+    try:
+        result = await WinelabNative(native.client).search(SearchRequest(query="вода", per_source_limit=10))
+    finally:
+        current_budget.reset(token)
+    assert result.status == "partial" and result.error_code == "request_budget"
+    assert [o.store.id for o in result.offers] == ["P0", "P1"]
+    assert [b["state"] for b in result.browser_evidence["branches"]] == ["offers", "offers", "not_checked"]
+    assert [state["readbacks"] for state in native.sessions[1:]] == [2, 2]
+    assert budget.used == 13
 
 
 @pytest.mark.asyncio
