@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 import pytest
 from grocery.models import SearchRequest, Store
 from grocery.perekrestok import Perekrestok, parse_product, verify_selection, selected_store
@@ -31,6 +32,59 @@ def test_price_uses_ordinary_kopecks_and_label_volume():
     row['priceTag']['discountMinimumAmount']=2
     assert parse_product(row,STORE,'now') is None
 
+
+
+BANANAS = {
+    'title': 'Бананы, 1 кг',
+    'masterData': {'plu': '3757', 'slug': 'banany', 'unit': 2, 'unitName': 'кг',
+                   'quantum': 500, 'quantumStep': 500, 'weight': None, 'volume': None},
+    'priceTag': {'price': 15999, 'pricePerQuantum': None, 'grossPrice': None, 'grossPricePerQuantum': None,
+                 'discountMinimumAmount': 0, 'discountCondition': None, 'unitPriceWithConditionalDiscount': 7999},
+}
+
+
+def test_weighted_price_uses_kg_rate_even_when_ordering_step_is_smaller():
+    from grocery.discounts import checkout_prices
+    from grocery.normalize import finalize_offer
+
+    offer = parse_product(BANANAS, STORE, '2026-12-03T12:47:31Z')
+    assert (offer.price_basis, offer.price_rub, offer.unit_price, offer.unit_price_unit) == ('kg', 159.99, 159.99, 'kg')
+    assert offer.amount is None and finalize_offer(offer).amount is None
+    assert checkout_prices(offer.model_dump(), 2)['total_rub'] is None
+    assert offer.regular_price_rub is None and offer.nutrition.basis == 'unknown'
+    assert offer.stock is None and offer.availability == 'unknown'
+
+
+@pytest.mark.asyncio
+async def test_bad_price_row_does_not_hide_weighted_offer_or_look_like_missing_sku():
+    unknown_step = dict(BANANAS, priceTag=dict(BANANAS['priceTag'], pricePerQuantum=7999))
+    unknown_terms = dict(ROW, priceTag=dict(ROW['priceTag'], discountMinimumAmount='не указано'))
+
+    async def rpc(route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
+        if route.startswith('delivery/'):
+            return SELECTION
+        return {'sapId': '2017', 'paginator': {'current': body['page']},
+                'items': [unknown_step, unknown_terms, BANANAS]}
+
+    reader = Perekrestok(SimpleNamespace())
+    reader.rpc = rpc
+    reader.access_blocked = False
+    request = SearchRequest(query='бананы')
+    initial = await reader.read_catalog(request)
+    offer, = initial.offers
+    assert offer.catalog_product_id == '3757'
+    branch, = initial.browser_evidence['branches']
+    assert branch['price_rejection_counts'] == {'weighted_rate_unverified': 1, 'quantity_terms_unconfirmed': 1}
+
+    continuation = PerekrestokContinuation(SimpleNamespace())
+    continuation.rpc = rpc
+    continuation.continuation_state = {'store': STORE.model_dump(), 'next_page': 1, 'sap_id': '2017'}
+    page = await continuation.read_catalog(request)
+    cursor, = page.browser_evidence['pagination']
+    assert page.truncated and cursor['page_price_rejection_counts'] == branch['price_rejection_counts']
+    assert [(item.catalog_product_id, item.price_basis) for item in page.offers] == [('3757', 'kg')]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case',[None,'foreign_sap','foreign_sku','same_sku_unavailable'])
@@ -137,7 +191,7 @@ async def test_catalog_progress_preserves_observed_categories_across_perekrestok
         return {'sapId':'2017','paginator':{'current':page,'nextPageExists':page==1},'items':pages[page]}
 
     async def resume(self, req):
-        return await self.read_catalog(req)
+        return await PerekrestokContinuation.read_catalog(self, req)
 
     engine = Engine(tmp_path)
     app = FastAPI()
@@ -158,6 +212,7 @@ async def test_catalog_progress_preserves_observed_categories_across_perekrestok
 
         result = await more(engine,sid,ContinueRequest(source='perekrestok',store_id='410'))
         assert result['continuation']['pages_read'] == 1
+        assert result['continuation']['cursor']['page_price_rejection_counts'] == {'ordinary_price_missing': 1}
         async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
             response = await client.get('/api/catalog-progress')
         assert response.status_code == 200
