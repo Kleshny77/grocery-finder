@@ -107,6 +107,76 @@ async def test_search_depth_counts_unique_skus_across_overlapping_pages():
         'observed_category_ids': ['42'],
         'skus_without_category': 1,
     }
+    assert result.browser_evidence['pagination'][0]['sku_categories'] == {ROW['masterData']['plu']:['42'],'unpriced':[]}
+
+
+@pytest.mark.asyncio
+async def test_catalog_progress_preserves_observed_categories_across_perekrestok_pages(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.continuation import ContinueRequest, more
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    def product(sku, category=None, *, has_price=True):
+        return {**ROW, 'masterData':{**ROW['masterData'],'plu':sku},
+                'primaryCategory':{'id':category} if category is not None else {},
+                'priceTag':ROW['priceTag'] if has_price else {}}
+
+    pages = {1:[product('1',41),product('1',42),product('2')],
+             2:[product('3',41),product('4',42,has_price=False)]}
+
+    async def rpc(self, route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items':[{'id':410,'location':{'coordinates':[STORE.longitude, STORE.latitude]}}]}
+        if route == 'delivery/mode/pickup/410':
+            return SELECTION
+        page = body['page']
+        return {'sapId':'2017','paginator':{'current':page,'nextPageExists':page==1},'items':pages[page]}
+
+    async def resume(self, req):
+        return await self.read_catalog(req)
+
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    req = SearchRequest(query='кола',location={'latitude':STORE.latitude,'longitude':STORE.longitude})
+    monkeypatch.setattr('grocery.perekrestok.MAX_CATALOG_REQUESTS',3)
+    monkeypatch.setattr(Perekrestok,'rpc',rpc)
+    monkeypatch.setattr(PerekrestokContinuation,'search',resume)
+    try:
+        reader = Perekrestok(engine.transport)
+        reader.access_blocked = False
+        first = await reader.read_catalog(req)
+        sid = engine._save_snapshot(req,[first])
+        initial, = CatalogProgress(tmp_path).rows()
+        assert initial['unique_products_read'] == 2
+        assert initial['sku_category_observations']['skus_in_multiple_categories'] == 1
+
+        result = await more(engine,sid,ContinueRequest(source='perekrestok',store_id='410'))
+        assert result['continuation']['pages_read'] == 1
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.get('/api/catalog-progress')
+        assert response.status_code == 200
+        final, = response.json()['passes']
+        assert final['unique_products_read'] == 4 and final['scope'] == 'search_results'
+        assert final['categories'] == [
+            {'category_id':'41','observed_unique_skus':2,'expected_skus':None},
+            {'category_id':'42','observed_unique_skus':2,'expected_skus':None},
+        ]
+        assert final['sku_category_observations'] == {
+            'skus_with_category':3,'skus_without_category_in_feed':1,'skus_without_category_record':0,
+            'skus_in_multiple_categories':1,'category_tree_verified':False,
+        }
+        assert not final['full_assortment_verified']
+        assert not any(o.catalog_product_id == '4' for o in engine._get_snapshot(sid).results[0].offers)
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

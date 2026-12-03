@@ -77,21 +77,31 @@ def parse_product(row,store,stamp):
     return offer
 
 
-def search_result_counts(rows):
-    """Count what this branch returned within the requested search windows."""
+def product_sku(row):
+    master_data = row.get('masterData')
+    plu = master_data.get('plu') if isinstance(master_data, dict) else None
+    return str(plu) if type(plu) in (str,int) and plu else None
+
+
+def product_categories(rows):
+    """Keep distinct SKU/category links from this retail feed."""
     categories = {}
-    identified_rows = 0
     for row in rows:
-        master_data = row.get('masterData')
-        plu = master_data.get('plu') if isinstance(master_data, dict) else None
-        if type(plu) not in (str, int) or not plu:
+        sku = product_sku(row)
+        if sku is None:
             continue
-        identified_rows += 1
-        observed = categories.setdefault(str(plu), set())
+        observed = categories.setdefault(sku, set())
         category = row.get('primaryCategory')
         category_id = category.get('id') if isinstance(category, dict) else None
         if type(category_id) in (str, int) and category_id and str(category_id) != '0':
             observed.add(str(category_id))
+    return {sku: sorted(ids) for sku, ids in categories.items()}
+
+
+def search_result_counts(rows):
+    """Count what this branch returned within the requested search windows."""
+    categories = product_categories(rows)
+    identified_rows = sum(product_sku(row) is not None for row in rows)
     return {
         'scope': 'search_results',
         'rows_returned': len(rows),
@@ -250,7 +260,7 @@ class Perekrestok(BackgroundX5):
         runtime = getattr(getattr(self, 't', None), 'runtime', None)
         journal = load_journal(runtime / 'coverage-observations.json') if runtime else {}
         nearby = prioritize_branches(nearby, req, journal)
-        states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,'feed_rows':[],
+        states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,'feed_rows':[],'processed_rows':[],
                  'branch':{'store_id':str(point['id']),'state':'not_checked','reason':'Каталог ещё не прочитан',
                     'rows_read':0,'excluded_unit_count':0,'truncated':True}} for point in nearby]
         requests=1;current=None
@@ -294,6 +304,7 @@ class Perekrestok(BackgroundX5):
                         if len(state['found'])>=req.per_source_limit:break
                     more=bool(pager.get('nextPageExists'))
                     rest=taken<len(items)
+                    state['processed_rows'].extend(items[:taken])
                     prior=state.get('cursor',{})
                     state['cursor']={'source':self.id,'query':req.query,'store':state['store'].model_dump(),'sap_id':state['sap'],
                         'page':page,'next_page':page if rest else page+1 if more else None,'next_detail_offset':taken if rest else 0,
@@ -313,6 +324,7 @@ class Perekrestok(BackgroundX5):
         for state in states:
             if state.get('cursor'):
                 state['branch']['initial_search_counts'] = search_result_counts(state['feed_rows'])
+                state['cursor']['sku_categories'] = product_categories(state['processed_rows'])
         checked=sum(b['state'] in {'offers','no_matches'} for b in branches)
         offers=[o for s in states for o in list(s['found'].values())[:req.per_source_limit]]
         stores=[s['store'] for s in states if s['store'] is not None]
