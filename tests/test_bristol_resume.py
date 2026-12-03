@@ -5,6 +5,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from grocery.background_worker import CatalogHTTPError
 from grocery.bristol import Bristol
 from grocery.catalog_progress import CatalogProgress
 from grocery.engine import Engine
@@ -157,8 +158,9 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory', 'menu_changed'],
-                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory', 'menu-restart'])
+@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory', 'menu_changed', 'page_502', 'postverify_502'],
+                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory', 'menu-restart',
+                              'page-http-502', 'postverify-http-502'])
 async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp_path, monkeypatch, bad_tail):
     scope = 'published_product_category'
     category = {'id': 135, 'name': 'Молочные продукты, сыр, яйца', 'slug': 'molochnye-produkty-syr-qjca-135'}
@@ -179,11 +181,14 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
     head = [str(sku) for sku in range(2001, 2025)]
     tail = ['2025', '2026']
     hidden = '2002'
+    raw_error = 'private-fixture-sentinel'
 
     async def api(self, path, **params):
         if path == '/api/v3/shops/by_square':
             return {'shops': [shop]}
         if path == '/api/v2/shops/990001':
+            if resumed and bad_tail == 'postverify_502' and 2 in calls:
+                raise CatalogHTTPError(502, raw_error)
             return {'shop': shop}
         if path == '/api/v2/regular/catalog/categories':
             assert params == {'consumer': 'website', 'shop_number': shop['number']}
@@ -199,6 +204,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         }
         assert page in (1, 2)
         calls.append(page)
+        if resumed and bad_tail == 'page_502' and page == 2:
+            raise CatalogHTTPError(502, raw_error)
         rows = []
         for sku in head if page == 1 else tail:
             prices = {'regular_price': 213 if resumed and page == 1 else 75}
@@ -242,6 +249,9 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert state['bristol_category_head'] == head and state['bristol_category_head_verified'] is False
         assert state['bristol_food_menu']['retailer_menu_rows'] == 1
         original_menu = state['bristol_food_menu']['fingerprint']
+        with initial.price_history.connect() as db:
+            original_prices = db.execute('SELECT identity, observed, price FROM prices ORDER BY identity').fetchall()
+        assert len(original_prices) == 23 and all(row[1:] == (original_stamp, 75) for row in original_prices)
     finally:
         await initial.transport.close()
 
@@ -276,10 +286,22 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert prices['with_saved_price_evidence'] == (23 if bad_tail else 25)
 
         if bad_tail:
-            assert calls == [1, 2]
-            assert result['status'] == 'category_context_unverified' and result['pages_read'] == 0
+            assert calls == ([1, 2, 1] if bad_tail == 'postverify_502' else [1, 2])
+            assert result['pages_read'] == 0
             assert updated['state']['next_offset'] == 24 and updated['seen_ids'] == head
             assert depth['unique_products_read'] == 24 and depth['end_reached'] is False
+            if bad_tail in {'page_502', 'postverify_502'}:
+                cause = {'code': 'catalog_read_failed', 'http_status': 502}
+                if bad_tail == 'page_502':
+                    cause.update(stage='page', page=2)
+                else:
+                    cause['stage'] = 'store_verify_after'
+                assert result['status'] == updated['last_error'] == 'catalog_read_failed'
+                assert result['read_failure'] == updated['state']['read_failure'] == cause
+                assert raw_error not in str(result) and raw_error not in str(updated['state'])
+            else:
+                assert result['status'] == 'category_context_unverified'
+                assert 'http_status' not in result.get('read_failure', {})
         else:
             assert calls == [1, 2, 1]
             assert result['continuation']['pages_read'] == 1
@@ -296,6 +318,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
                 assert offer.stock is None and offer.availability == 'unknown'
 
         with reopened.price_history.connect() as db:
+            if bad_tail:
+                assert db.execute('SELECT identity, observed, price FROM prices ORDER BY identity').fetchall() == original_prices
             assert db.execute('SELECT observed, price FROM prices WHERE identity = ?', (offer_key,)).fetchall() == [
                 (original_stamp, 75),
             ]

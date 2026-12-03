@@ -1,11 +1,13 @@
 """Branch-scoped Bristol catalogs; hidden/range prices never become offers."""
+import asyncio
 import hashlib
 import json
 import math
 import re
 import time
 
-from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
+from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError,
+                                CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded, current_budget
 from .models import Offer, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number
@@ -25,9 +27,27 @@ TOY_SUBCATEGORY_ID = '368'
 
 
 class BristolReadError(NetworkBlocked):
-    def __init__(self, code):
+    def __init__(self, code, *, details=None):
         super().__init__(code)
         self.code = code
+        self.details = details
+
+
+def read_failure_details(error, stage, page=None):
+    if isinstance(error, BristolReadError) and isinstance(error.details, dict):
+        return dict(error.details)
+    code = ('request_budget' if isinstance(error, BudgetExceeded) else
+            error.code if isinstance(error, (BristolReadError, CatalogAccessBlocked)) else
+            'schema_changed' if isinstance(error, CatalogFormatError) else
+            'timeout' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
+    details = {'stage':stage, 'code':code}
+    if type(page) is int and page > 0:
+        details['page'] = page
+    if isinstance(error, CatalogHTTPError):
+        status = response_http_status(error.http_status)
+        if status is not None:
+            details['http_status'] = status
+    return details
 
 
 def category_selector(query):
@@ -119,6 +139,14 @@ class Bristol(BackgroundCatalogWorker):
         self.continuation_state = None
         self.verify_boundary = False
         self.continuation_branch = None
+
+    def startup_failure_evidence(self, evidence, code, status=None):
+        failure = {'stage':'startup','code':code}
+        if phase := evidence.get('failure_stage'):
+            failure['phase'] = phase
+        if status := response_http_status(status):
+            failure['http_status'] = status
+        return {**evidence,'read_failure':failure}
 
     async def api(self, path, **params):
         return await self.read({'path':path, 'params':params})
@@ -289,12 +317,9 @@ class Bristol(BackgroundCatalogWorker):
         previous = state.get('boundary_ids',[]) if state else []
         seen, ordered, visible, priced, gaps = set(previous), [], [], [], {}
         ending, pages, stop = False, 0, None
+        read_failure, stage, attempted_page = None, 'cursor_context', None
         head = state.get('bristol_category_head') if state and offset else None
         head_verified = False
-        if category and offset and (not isinstance(head, list) or not head
-                or not all(isinstance(sku, str) and sku.isascii() and sku.isdecimal() for sku in head)
-                or len(head) > PAGE_SIZE or len(set(head)) != len(head)):
-            raise BristolReadError('category_context_unverified')
         if category and state:
             seen.update(state.get('seen_ids', []))
         first_page = offset//PAGE_SIZE + 1
@@ -307,13 +332,19 @@ class Bristol(BackgroundCatalogWorker):
             return await self.search_page(req, store, raw, page)
 
         try:
+            if category and offset and (not isinstance(head, list) or not head
+                    or not all(isinstance(sku, str) and sku.isascii() and sku.isdecimal() for sku in head)
+                    or len(head) > PAGE_SIZE or len(set(head)) != len(head)):
+                raise BristolReadError('category_context_unverified')
             if offset%PAGE_SIZE:
                 raise BristolReadError('pagination_gap')
             if offset and self.verify_boundary:
+                stage, attempted_page = 'boundary', first_page-1
                 _, ids, reported = await read_page(first_page-1)
                 if ids!=previous or reported!=total:
                     raise BristolReadError('page_changed')
             for page in range(first_page,first_page+page_limit):
+                stage, attempted_page = 'page', page
                 budget = current_budget.get()
                 if category and budget and budget.remaining() < 2:
                     raise BudgetExceeded('Нужен лимит на страницу и итоговую сверку филиала')
@@ -331,12 +362,14 @@ class Bristol(BackgroundCatalogWorker):
                     if head is None:
                         head = list(ids)
                     if candidate_ending:
+                        stage, attempted_page = 'head', 1
                         if budget and budget.remaining() < 2:
                             raise BudgetExceeded('Нужен лимит на начало категории и итоговую сверку филиала')
                         _, repeated_head, head_total = await read_page(1)
                         if repeated_head != head or head_total != total:
                             raise BristolReadError('page_changed')
                         head_verified = True
+                stage, attempted_page = 'page', page
                 for sku, product in zip(ids,rows):
                     offer = product_offer(product,store,raw['id'],'products' if category else 'products/search')
                     if offer:
@@ -368,11 +401,14 @@ class Bristol(BackgroundCatalogWorker):
                 ending = candidate_ending
                 if ending or len(visible)>=req.per_source_limit:
                     break
-        except BudgetExceeded:
+        except BudgetExceeded as error:
             stop = 'request_budget'
-        except NetworkBlocked as error:
-            stop = getattr(error,'code',None) or ('schema_changed' if isinstance(error,CatalogFormatError)
-                                                  else 'catalog_read_failed')
+            read_failure = read_failure_details(error,stage,attempted_page)
+            ending = False
+        except (NetworkBlocked, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError) as error:
+            read_failure = read_failure_details(error,stage,attempted_page)
+            stop = read_failure['code']
+            ending = False
         checkpoint = None
         if pages:
             checkpoint = dict(source=self.id,sales_channel='direct',scope=CATEGORY_SCOPE if category else 'search_results',query=req.query,
@@ -383,6 +419,8 @@ class Bristol(BackgroundCatalogWorker):
             if category:
                 checkpoint.update(category, bristol_category_head=head, bristol_category_head_verified=head_verified,
                                   read_at=time.time())
+            if read_failure:
+                checkpoint['read_failure'] = read_failure
         branch = dict(store_id=store.id,address=store.address,
             state='offers' if visible else 'no_matches' if pages else 'unavailable', matched=len(visible),
             search_pages=pages,search_rows=len(ordered),search_total=total,
@@ -393,6 +431,8 @@ class Bristol(BackgroundCatalogWorker):
         if category:
             branch.update(scope=CATEGORY_SCOPE, **category, bristol_category_head_verified=head_verified,
                           category_natural_end=ending)
+        if read_failure:
+            branch['read_failure'] = read_failure
         return checkpoint, branch, visible, priced, stop
 
     async def read_catalog(self, req):
@@ -401,26 +441,45 @@ class Bristol(BackgroundCatalogWorker):
             selector = category_selector(req.query)
         except BristolReadError as error:
             return SourceResult(source=self.id,status='error',error_code=error.code,read_method='access_check',
+                                browser_evidence={'read_failure':read_failure_details(error,'cursor_context')},
                                 message='Укажите точное название или ID проверенной продовольственной категории «Бристоля».')
         if state is not None and ((selector is not None) != (state.get('scope') == CATEGORY_SCOPE)):
             return SourceResult(source=self.id,status='error',error_code='category_context_unverified',
+                                browser_evidence={'read_failure':{'stage':'cursor_context','code':'category_context_unverified'}},
                                 read_method='access_check',message='Сохранённая область каталога не совпала с запросом.')
         saved_branch_cached = self.continuation_branch is not None
-        if state is not None:
-            try:
+        try:
+            if state is not None:
                 candidates = [await self.verified_saved_branch(req,state)]
-            except BristolReadError as error:
-                return SourceResult(source=self.id,status='error',error_code=error.code,
-                    read_method='access_check',message='«Бристоль» не подтвердил сохранённый филиал.')
-        else:
-            candidates = await self.nearby(req)
+            else:
+                candidates = await self.nearby(req)
+        except (BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError) as error:
+            failure = read_failure_details(error,'saved_branch_context' if state is not None else 'store_directory')
+            return SourceResult(source=self.id,
+                status='partial' if isinstance(error,BudgetExceeded) else 'error' if isinstance(error,BristolReadError) else 'network_blocked',
+                error_code=failure['code'],read_method='access_check',
+                browser_evidence={'read_failure':failure,
+                                  'failure_scope':'branch' if isinstance(error,BristolReadError) else 'source'},
+                message='«Бристоль» не подтвердил адресный контекст каталога.')
         stores, branches, pagination, offers, priced = [], [], [], [], []
-        stopped = None
+        stopped, failures = None, []
+
+        def append_failure(store, category, failure):
+            failures.append(failure)
+            branch = dict(store_id=store.id,address=store.address,
+                          state='not_checked' if failure['code']=='request_budget' else 'unavailable',
+                          stop_reason=failure['code'],read_failure=failure)
+            if category:
+                branch.update(scope=CATEGORY_SCOPE,**category)
+            branches.append(branch)
+
         for store,raw in candidates:
+            category, stage = None, 'store_verify_before'
             if not stopped:
                 try:
                     if state is None or selector is not None and saved_branch_cached:
                         await self.verify_shop(store,raw)
+                    stage = 'category_menu'
                     category, menu = (await self.selected_category(selector,store,state)
                                       if selector is not None else (None,None))
                     previous_menu = (state or {}).get('bristol_food_menu') or {}
@@ -432,27 +491,38 @@ class Bristol(BackgroundCatalogWorker):
                         # Pages from two different menus cannot certify the same category pass.
                         checkpoint, visible, evidence, reason = None, [], [], 'page_changed'
                         branch = dict(store_id=store.id,address=store.address,state='unavailable',
-                                      stop_reason=reason,scope=CATEGORY_SCOPE)
+                                      stop_reason=reason,scope=CATEGORY_SCOPE,**category,
+                                      read_failure={'stage':'category_menu','code':reason})
                     else:
+                        stage = 'page'
                         checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state,category)
                     if category is not None:
                         if reason in {'rate_limited','http_forbidden','needs_login'}:
-                            raise CatalogAccessBlocked({'rate_limited':429,'http_forbidden':403,'needs_login':401}[reason])
+                            raise BristolReadError(reason,details=branch.get('read_failure'))
+                        stage = 'store_verify_after'
                         await self.verify_shop(store,raw)
                         if checkpoint:
                             checkpoint['bristol_food_menu'] = menu
                         if checkpoint or reason == 'page_changed':
                             stores.append(store)
-                except BudgetExceeded:
+                except BudgetExceeded as error:
                     stopped = 'request_budget'
+                    append_failure(store,category,read_failure_details(error,stage))
+                    continue
                 except CatalogAccessBlocked as error:
                     stopped = error.code
-                except NetworkBlocked as error:
-                    branches.append(dict(store_id=store.id,address=store.address,state='unavailable',
-                        stop_reason=getattr(error,'code','catalog_read_failed')))
+                    append_failure(store,category,read_failure_details(error,stage))
+                    continue
+                except (NetworkBlocked, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError) as error:
+                    failure = read_failure_details(error,stage)
+                    if failure['code'] in {'rate_limited','http_forbidden','needs_login'}:
+                        stopped = failure['code']
+                    append_failure(store,category,failure)
                     continue
                 else:
                     branches.append(branch)
+                    if branch.get('read_failure'):
+                        failures.append(branch['read_failure'])
                     offers.extend(visible)
                     priced.extend(evidence)
                     if checkpoint:
@@ -465,11 +535,14 @@ class Bristol(BackgroundCatalogWorker):
             hidden_price_count=sum(branch.get('hidden_prices',0) for branch in branches))
         if selector is not None:
             evidence['scope'] = CATEGORY_SCOPE
+        if failures:
+            evidence['read_failure'] = failures[-1]
         if state is not None and stopped=='page_changed':
             evidence['pagination_restart_store_id'] = state['store']['id']
         if stopped in {'rate_limited','http_forbidden','needs_login'}:
             evidence['failure_scope'] = 'source'
-        return SourceResult(source=self.id,status='partial' if stores else 'error',error_code=stopped,
+        return SourceResult(source=self.id,status='partial' if stores else 'error',
+            error_code=stopped or (failures[-1]['code'] if failures and not pagination else None),
             offers=offers,catalog_price_evidence=priced,stores=stores,read_method='native_browser',truncated=True,
             browser_evidence=evidence,message=('Адресная продовольственная категория «Бристоля». '
                 if selector is not None else 'Адресная выдача «Бристоля» по поисковому слову. ')+

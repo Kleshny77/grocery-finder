@@ -57,11 +57,18 @@ async def main():
         startup_stage('layout')
         await page.locator('input[placeholder="Поиск по товарам"]:visible').first.wait_for(timeout=15000)
         startup_stage('client')
-        capabilities = await page.evaluate('''mw:() => {const app=window.$nuxt || document.querySelector('#__nuxt')?.__vue__;
-          return {axios:!!app?.$axios,config:!!app?.$axiosConfigLocator,
-          repositories:!!app?.$repositories,keys:app?Object.keys(app).filter(k=>k.startsWith('$')).slice(-24):[],
-          roots:[...document.querySelectorAll('[id]')].map(x=>x.id).slice(0,10)}}''')
-        if not capabilities['axios'] or not capabilities['config']:
+        ready = await page.evaluate('''mw:async () => {
+          const deadline = Date.now() + 5000;
+          do {
+            const app = window.$nuxt || document.querySelector('#__nuxt')?.__vue__;
+            if (app?.$axios && app?.$axiosConfigLocator?.demoApi?.baseURL === 'https://api.mobile.bristol.ru') {
+              return true;
+            }
+            await new Promise(resolve => setTimeout(resolve, 200));
+          } while (Date.now() < deadline);
+          return false;
+        }''')
+        if not ready:
             send({'ready':False,'error':'catalog_layout_unverified','failure_stage':STARTUP_STAGE})
             return
         send({'ready': True})
