@@ -10,6 +10,7 @@ EDA_EXCLUSION_REASON = "Канал Яндекс Еды исключён поль
 
 DEFERRED_CONNECTION_SOURCES={
     'ermolino':'Ермолино','avoska':'Авоська','coolclever':'КуулКлевер','milti':'Милти','okolo':'Около',
+    'dobryninsky':'Добрынинский',
 }
 
 CATALOG_SCOPES={
@@ -33,9 +34,22 @@ CATALOG_SCOPES={
     'local_shops':'Отдельные точки на карте. Нужна проверка оператора, формата и источника цен каждой точки.',
 }
 
-def source_policy(source):
-    return {'search_allowed':source not in EXCLUDED_SOURCES,'connection_required':source not in EXCLUDED_SOURCES and source not in DEFERRED_CONNECTION_SOURCES,
-            'connection_deferred':source in DEFERRED_CONNECTION_SOURCES,'scheduled_discovery':source not in EXCLUDED_SOURCES and source not in DEFERRED_CONNECTION_SOURCES,
+def sales_scope_allowed(source, channel):
+    return source not in EXCLUDED_SOURCES and channel not in EXCLUDED_SALES_CHANNELS
+
+
+def source_policy(source, info=None):
+    info = info or {}
+    excluded = source in EXCLUDED_SOURCES
+    closed = info.get('service_closed') is True or info.get('access_mode') == 'closed'
+    redirected = bool(info.get('alias_of')) or info.get('access_mode') == 'redirect'
+    deferred = source in DEFERRED_CONNECTION_SOURCES
+    active = not (excluded or deferred or closed or redirected)
+    searchable = not (excluded or closed or info.get('excluded_by_user'))
+    scope = ('excluded' if excluded else 'closed' if closed else 'redirected' if redirected
+             else 'deferred' if deferred else 'required')
+    return {'search_allowed':searchable, 'connection_required':active, 'coverage_scope':scope,
+            'connection_deferred':deferred,'scheduled_discovery':active and searchable,
             'catalog_scope':CATALOG_SCOPES.get(source,'Объём прочитанного каталога указан в конкретном ответе; полнота не доказана.')}
 
 

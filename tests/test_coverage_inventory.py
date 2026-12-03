@@ -247,3 +247,39 @@ def test_closed_goal_exclusion_preserves_inventory_conflicts_and_newer_prices(tm
     assert progress['closed_branches_excluded'] == progress['deferred_branches'] == 1
     assert result['next_steps'][0]['without_price_example_points'] == 1
     assert {r['id'] for r in result['stores'] if r.get('goal_excluded_closed')} == {'closed','deferred'}
+
+
+def test_excluded_channel_and_deferred_network_are_separate_from_mandatory_coverage(tmp_path, monkeypatch):
+    direct='2026-11-16T01:00:00Z'
+    delivery='2026-11-17T01:00:00Z'
+    allowed={**example(direct), 'sales_channel':'direct', 'price_rub':100}
+    old={**example(delivery), 'sales_channel':'yandex_eda', 'price_rub':55}
+    base=dict(address='Тестовая улица, 4',latitude=55.8,longitude=37.76,distance_m=0,
+              evidence='historical_sample',observed_at=delivery,last_price_example=old)
+    rows=[dict(base,source='pyaterochka',id='A'),dict(base,source='pyaterochka',id='B'),
+          dict(base,source='pyaterochka',id='C',last_prices_by_channel={'direct':allowed,'yandex_eda':old}),
+          dict(base,source='dobryninsky',id='D',last_price_example=allowed,observed_at=direct),
+          dict(base,source='yarche_online',id='E',last_price_example=None),
+          dict(base,source='okey',id='F',last_price_example=None)]
+    data=dict(stores=rows,latitude=55.8,longitude=37.76,radius_m=1000, note='',generated_at=delivery)
+    path=tmp_path/'coverage-home-3km.json'
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(coverage,'Path',lambda _:tmp_path/'coverage.py')
+    journal={'branches':{'a':{'source':'pyaterochka','store_id':'A','store':base,
+        'last_price_example':old,'last_prices_by_channel':{'direct':allowed, 'yandex_eda':old},
+        'last_catalog_read':{'sales_channel':'yandex_eda','state':'offers','observed_at':delivery}}}}
+    result=coverage.coverage_inventory(observations=journal)
+    a,b,c,d,e,f=[next(row for row in result['stores'] if row['id']==key) for key in 'ABCDEF']
+    for row in (a,c):
+        assert row['has_dated_price_example'] and row['last_price_example']['price_rub']==100
+        assert row['excluded_sales_channels']==['yandex_eda']
+    assert 'last_catalog_read' not in a
+    assert 'last_price_example' not in b and not b['has_dated_price_example'] and b['price_gap']
+    assert 'yandex_eda' not in c['last_prices_by_channel']
+    assert d['has_dated_price_example'] and d['policy']['connection_deferred'] and d['policy']['search_allowed']
+    assert e['policy']['coverage_scope']=='closed' and f['policy']['coverage_scope']=='redirected'
+    assert result['audit_progress']['unique_known_branches']==6
+    assert result['mandatory_progress']['known_branches']==3
+    assert result['mandatory_progress']['with_dated_price_examples']==2
+    assert result['scope_exclusions']['branches_with_excluded_channel_evidence']==3
+    assert json.loads(path.read_text())==data and journal['branches']['a']['last_price_example']==old

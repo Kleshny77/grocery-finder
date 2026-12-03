@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 
-from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
+from .preferences import sales_scope_allowed
 
 
 PRICE_AGE_LIMIT_SECONDS = 86400
@@ -46,7 +46,7 @@ def update_incident(db, key, kind, context, observed_at, reason, details=None):
 def observe(db, *, source, store_id, channel, scope, series, observed_at, count=None, unknown=None, sample_count=None, error=None, previous_count=None):
     """Call within the transaction that stored a terminal result or structural failure."""
     observed = stamp(observed_at)
-    if not observed or source in EXCLUDED_SOURCES or channel in EXCLUDED_SALES_CHANNELS:
+    if not observed or not sales_scope_allowed(source, channel):
         return
     observed_at = observed.isoformat()
     key = json.dumps([source,store_id,channel,scope,series],separators=(',',':'))
@@ -87,7 +87,7 @@ def stale_prices(journal, clock):
     for row in journal.get('branches', {}).values():
         source = row.get('source')
         store_id = row.get('store_id')
-        if not source or not store_id or source in EXCLUDED_SOURCES:
+        if not source or not store_id:
             continue
         prices = dict(row.get('last_prices_by_channel') or {})
         legacy = row.get('last_price_example') or {}
@@ -95,7 +95,8 @@ def stale_prices(journal, clock):
             prices.setdefault(legacy['sales_channel'], legacy)
         for channel, evidence in prices.items():
             previous = stamp(evidence.get('observed_at'))
-            if not previous or channel in EXCLUDED_SALES_CHANNELS or evidence.get('price_is_reference_only'):
+            if (not previous or not sales_scope_allowed(source, channel)
+                    or evidence.get('sales_channel', channel) != channel or evidence.get('price_is_reference_only')):
                 continue
             expires = previous + timedelta(seconds=PRICE_AGE_LIMIT_SECONDS)
             if clock <= expires:
@@ -115,6 +116,8 @@ def report(path, journal, *, clock=None, include_resolved=False):
         with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='coverage_signal_incidents'").fetchone():
                 rows = (json.loads(row[0]) for row in db.execute('SELECT data FROM coverage_signal_incidents'))
-                incidents.extend(row for row in rows if include_resolved or row['resolved_at'] is None)
+                incidents.extend(row for row in rows
+                                 if sales_scope_allowed(row.get('source'), row.get('channel'))
+                                 and (include_resolved or row['resolved_at'] is None))
     incidents.sort(key=lambda row:(row['opened_at'],row['source'],row['store_id'],row['id']),reverse=True)
     return {'as_of':clock.isoformat(),'price_max_age_seconds':PRICE_AGE_LIMIT_SECONDS,'signals':incidents}

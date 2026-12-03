@@ -93,6 +93,50 @@ async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_excluded_channel_history_is_separate_in_queue_routes(tmp_path):
+    import json
+    import sqlite3
+    import httpx
+    from fastapi import FastAPI
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.engine import Engine
+    from grocery.shopping_api import install
+    from tests.test_shopping_workflow import item
+
+    engine=Engine(tmp_path)
+    jobs=SearchJobs(engine.search)
+    app=FastAPI()
+    install(app,engine,jobs)
+    queue=engine.catalog_queue
+    store=item().store.model_dump()
+    req=SearchRequest(query='кола')
+    state={'source':'pyaterochka','store':store,'query':'кола','sales_channel':'direct',
+           'offset':0,'next_offset':10,'limit':10,'product_ids':['a']}
+    active=queue.record(req,state)
+    legacy={**active,'id':'legacy-eda','state':{**active['state'],'sales_channel':'yandex_eda'}}
+    with sqlite3.connect(queue.path) as db:
+        db.execute('INSERT INTO cursors VALUES(?,?,?)',(legacy['id'],json.dumps(legacy),active['last_attempt']))
+    CatalogProgress(tmp_path).record('pyaterochka',store,'yandex_eda','кола',['legacy'],total=1,complete=True)
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            response=(await client.get('/api/catalog-progress')).raise_for_status().json()
+            assert response['excluded_history']=={'passes':1,'cursors':1}
+            assert [r['queue_id'] for r in response['pending_reads']]==[active['id']]
+            assert all(p['channel']!='yandex_eda' for p in response['passes'])
+            current=(await client.get('/api/catalog-queue')).raise_for_status().json()
+            assert current['excluded_cursor_count']==1 and [r['id'] for r in current['cursors']]==[active['id']]
+            result=(await client.post('/api/catalog-queue/continue',json={'queue_id':legacy['id']})).raise_for_status().json()
+            if result.get('status')=='running':
+                result=await app.state.cursor_jobs.poll(result['job_id'],wait_seconds=2)
+            assert result['status']=='excluded_channel'
+        assert queue.get(legacy['id'])['state']['sales_channel']=='yandex_eda'
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_result_survives_new_manager_and_running_calls_join(tmp_path,monkeypatch):
     calls=[]
     async def work(req):calls.append(1);await asyncio.sleep(.01);return {'status':'complete','items':[1]}

@@ -40,6 +40,28 @@ def test_unscoped_excluded_and_stock_only_do_not_create_price_evidence(tmp_path)
     assert not journal.data['branches']
 
 
+def test_latest_prices_stay_available_per_allowed_channel(tmp_path):
+    journal=CoverageJournal(tmp_path)
+    req=SearchRequest(query='молоко')
+    result=sample()
+    journal.record(req,result)
+    promotion=result.model_copy(deep=True)
+    promotion.observed_at='2026-11-15T11:00:00Z'
+    offer=promotion.offers[0]
+    offer.sales_channel='edadeal'
+    offer.observed_at=promotion.observed_at
+    offer.price_rub=70
+    journal.record(req,promotion)
+    latest=journal.data['branches']['pyaterochka:37']
+    assert latest['last_price_example']['sales_channel']=='edadeal'
+    assert latest['last_prices_by_channel']['direct']['price_rub']==80
+    assert latest['last_prices_by_channel']['edadeal']['price_rub']==70
+    before=journal.path.read_bytes()
+    promotion.browser_evidence['catalog_channel']='yandex_eda'
+    journal.record(req,promotion)
+    assert journal.path.read_bytes()==before
+
+
 @pytest.mark.parametrize('state',['empty_catalog','context_mismatch','prices_unpublished'])
 def test_empty_or_wrong_catalog_records_attempt_without_erasing_price(tmp_path,state):
     journal=CoverageJournal(tmp_path);req=SearchRequest(query='молоко');result=sample()
