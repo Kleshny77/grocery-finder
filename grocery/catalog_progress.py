@@ -60,7 +60,7 @@ class CatalogProgress:
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
-               sku_card_observations=None):
+               sku_card_observations=None,published_category=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -80,11 +80,21 @@ class CatalogProgress:
             if old.get('last_attempt_at',0)>stamp:
                 return old
             context_changed=old and normalized_address(store.get('address'))!=normalized_address(old['store'].get('address'))
+            previous_category = old.get('published_category') or {}
+            previous_menu = previous_category.get('menu') or {}
+            menu = (published_category or {}).get('menu') or {}
+            menu_changed = bool(previous_menu and previous_menu['fingerprint'] != menu.get('fingerprint'))
             reset=(not old or old['day']!=day or starts_at_zero or context_changed
-                   or old.get('scope')!=scope or old.get('accounting_version')!=2)
+                   or menu_changed or old.get('scope')!=scope or old.get('accounting_version')!=2)
             r={'key':k,'source':source,'store':store,'channel':channel,'query':query,'day':day,'started_at':stamp,
                'ids':[],'pages':0,'starts_at_zero':starts_at_zero,'total':total,'scope':scope,'accounting_version':2,
-               'last_complete_at':old.get('last_complete_at') if not context_changed and old.get('accounting_version')==2 else None} if reset else old
+               'last_complete_at':old.get('last_complete_at') if not (context_changed or menu_changed)
+               and old.get('accounting_version')==2 else None} if reset else old
+            if published_category is not None:
+                # Legacy prefixes can complete the category pass without certifying a menu-wide read.
+                verified = bool(menu and (starts_at_zero and pages_read > 0
+                                          or not reset and previous_category.get('menu_verified_from_start')))
+                r['published_category'] = {**published_category, 'menu_verified_from_start':verified}
             if not reset and offset != r.get('next_offset'):r['starts_at_zero']=False
             if total is not None and r.get('total') not in (None,total):r['total_changed']=True
             r['total']=total if total is not None else r.get('total')
@@ -179,12 +189,64 @@ class CatalogProgress:
                     prices[sku] = sku_prices[sku]
             db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
 
+    def fixprice_menu_progress(self, store_id, pfm=None, *, now=None):
+        """Count completed leaves of the latest verified pickup menu for this branch."""
+        from .ranking import normalized_address
+
+        stamp = time.time() if now is None else now
+        today = observation_day(stamp)
+        with closing(sqlite3.connect(self.path)) as db:
+            records = db.execute("""SELECT data FROM passes
+                WHERE json_extract(data, '$.source')='fixprice'
+                  AND json_extract(data, '$.channel')='direct'
+                  AND json_extract(data, '$.scope')='published_product_category'
+                  AND json_extract(data, '$.store.id')=?
+                  AND (? IS NULL OR json_extract(data, '$.published_category.pfm')=?)""", (store_id,pfm,pfm)).fetchall()
+        observed = []
+        for data, in records:
+            row = json.loads(data)
+            menu = row['published_category'].get('menu') or {}
+            seen = card_observed_time(menu.get('observed_at'))
+            if seen is not None and seen <= stamp and observation_day(seen)==today and row['day']==today:
+                observed.append((seen,row,menu))
+        if not observed:
+            return None
+        latest = max(seen for seen,_,_ in observed)
+        active = [(row,menu) for seen,row,menu in observed if seen==latest]
+        identities = {(menu['fingerprint'],row['published_category']['pfm'],normalized_address(row['store'].get('address')))
+                      for row,menu in active}
+        if len(identities)!=1:
+            return None
+        fingerprint, active_pfm, address = identities.pop()
+        if not address:
+            return None
+        menu = active[0][1]
+        leaves = {(leaf['id'],leaf['path']) for leaf in menu['categories']}
+        complete = set()
+        for _, row, compared_menu in observed:
+            category = row['published_category']
+            leaf = category['category_id'],category['path']
+            if (compared_menu['fingerprint']==fingerprint
+                    and category['pfm']==active_pfm
+                    and normalized_address(row['store'].get('address'))==address and leaf in leaves
+                    and row['complete'] and category.get('menu_verified_from_start')
+                    and 0 <= stamp-row['last_observed_at'] <= 86400):
+                complete.add(leaf)
+        return {'observed_at':menu['observed_at'], 'fingerprint':fingerprint, 'declared_leaf_count':len(leaves),
+                'completed_leaf_count':len(complete), 'completed_leaf_ids':sorted(ident for ident,_ in complete),
+                'remaining_leaves':[leaf for leaf in menu['categories'] if (leaf['id'],leaf['path']) not in complete],
+                'full_assortment_verified':False}
+
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         with closing(sqlite3.connect(self.path)) as db:rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
         now=time.time()
         for r in rows:
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
+            if category := r.get('published_category'):
+                category.pop('pfm',None)
+                if menu := category.get('menu'):
+                    menu.pop('categories',None)
             if (memberships := r.pop('sku_categories',None)) is not None:
                 counts = Counter(category for categories in memberships.values() for category in categories)
                 r['categories'] = [{'category_id':category, 'observed_unique_skus':size, 'expected_skus':None}

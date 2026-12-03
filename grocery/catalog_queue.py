@@ -18,6 +18,8 @@ DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
 CURSOR_FAILURE_COOLDOWN = 15 * 60
 DIXY_STORE_CHANNELS = frozenset({'dixy_http_store', 'dixy_web_store'})
 FIXPRICE_CATEGORY_SCOPE = 'published_product_category'
+FIXPRICE_LEGACY_DAIRY = (2005, 'produkty-i-napitki/molochnye-produkty')
+FIXPRICE_FOOD_LEAF_PATH = re.compile(r'produkty-i-napitki(?:/[a-z0-9][a-z0-9-]*)+')
 
 def cursor_channel(state):
     return state.get('sales_channel') or (
@@ -138,6 +140,43 @@ def fixprice_cursor_scope(state):
     return context
 
 
+def fixprice_published_category(state):
+    """Validate the menu from the chosen branch session and fingerprint its ID/path pairs."""
+    category_id, path = state['fp_category_id'], state['fp_category']
+    category = {'category_id':category_id, 'path':path, 'pfm':state['fp_pfm']}
+    menu = state.get('fp_menu')
+    if menu is None:
+        if state['pages_read'] and (category_id,path) != FIXPRICE_LEGACY_DAIRY:
+            raise ValueError('fixprice_menu_missing')
+        return category
+    if not isinstance(menu,dict):
+        raise ValueError('fixprice_menu_unverified')
+    observed_at = menu.get('observed_at')
+    observed = card_observed_time(observed_at)
+    stamp = state.get('read_at')
+    leaves = menu.get('categories')
+    if (observed is None or type(stamp) not in {int,float} or not 0 <= stamp-observed <= 300
+            or not isinstance(leaves,list)):
+        raise ValueError('fixprice_menu_unverified')
+    categories, paths = {}, set()
+    for leaf in leaves:
+        ident, route, title = (leaf.get(key) for key in ('id','path','title')) if isinstance(leaf,dict) else (None,None,None)
+        if (type(ident) is not int or ident <= 0 or ident in categories or not isinstance(route,str)
+                or not FIXPRICE_FOOD_LEAF_PATH.fullmatch(route) or route in paths
+                or not isinstance(title,str) or not title.strip() or re.search(r'[\x00-\x1f\x7f]',title)):
+            raise ValueError('fixprice_menu_leaf_unverified')
+        categories[ident] = {'id':ident, 'path':route, 'title':title}
+        paths.add(route)
+    selected = categories.get(category_id)
+    if not selected or selected['path'] != path:
+        raise ValueError('fixprice_menu_selection_unverified')
+    entries = [categories[ident] for ident in sorted(categories)]
+    fingerprint = hashlib.sha256(json.dumps([(leaf['id'],leaf['path']) for leaf in entries]).encode()).hexdigest()
+    category.update(title=selected['title'], menu={'observed_at':observed_at,
+                    'declared_leaf_count':len(entries), 'fingerprint':fingerprint, 'categories':entries})
+    return category
+
+
 def fixprice_progress(state, previous=None):
     """Verify native row keys and immutable store, PFM, page size and category."""
     scope = state.get('scope')
@@ -148,10 +187,10 @@ def fixprice_progress(state, previous=None):
             or type(state.get('fp_page_size')) is not int or not 1 <= state['fp_page_size'] <= 40):
         raise ValueError('fixprice_context_unverified')
     if scope == FIXPRICE_CATEGORY_SCOPE:
-        if (not isinstance(category,str) or not re.fullmatch(r'[a-z0-9-]+(?:/[a-z0-9-]+)+',category)
+        if (not isinstance(category,str) or not FIXPRICE_FOOD_LEAF_PATH.fullmatch(category)
                 or type(category_id) is not int or category_id <= 0):
             raise ValueError('fixprice_category_unverified')
-    elif category is not None or category_id is not None:
+    elif category is not None or category_id is not None or state.get('fp_menu') is not None:
         raise ValueError('fixprice_category_unverified')
     offset, following = state.get('offset'), state.get('next_offset')
     ids, seen, boundary = state.get('product_ids'), state.get('fp_seen'), state.get('fp_boundary')
@@ -166,8 +205,14 @@ def fixprice_progress(state, previous=None):
             or seen and not boundary
             or total is not None and (type(total) is not int or total < len(seen))):
         raise ValueError('fixprice_window_unverified')
-    if scope == FIXPRICE_CATEGORY_SCOPE and any(not re.fullmatch(r'[0-9]+(?::[0-9]+)?',sku) for sku in seen):
-        raise ValueError('fixprice_category_keys_unverified')
+    if scope == FIXPRICE_CATEGORY_SCOPE:
+        if any(not re.fullmatch(r'[0-9]+(?::[0-9]+)?',sku) for sku in seen):
+            raise ValueError('fixprice_category_keys_unverified')
+        menu = fixprice_published_category(state).get('menu')
+        if offset and previous and previous.get('fp_menu') is not None:
+            previous_menu = fixprice_published_category(previous)['menu']
+            if not menu or menu['fingerprint'] != previous_menu['fingerprint']:
+                raise ValueError('fixprice_menu_changed')
     if following is None:
         if total is None or total != len(seen) or next_page is not None:
             raise ValueError('fixprice_tail_unverified')
@@ -630,8 +675,11 @@ class CatalogQueue:
         following=cursor_position(state,following=True)
         processed=processed_ids(state)
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
+        published_category = None
         if state['source']=='fixprice':
             fixprice_progress(state)
+            if state['scope']==FIXPRICE_CATEGORY_SCOPE:
+                published_category = fixprice_published_category(state)
         error=error or state.get('stop_reason')
         branch_prices = None
         branch_cards = None
@@ -682,6 +730,9 @@ class CatalogQueue:
         identity = [key, observed_at, position, following, processed]
         if listing_batch is not None:
             identity.append(listing_batch)
+        menu = (published_category or {}).get('menu')
+        if menu:
+            identity.append(menu['fingerprint'])
         batch_id=hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
@@ -699,9 +750,13 @@ class CatalogQueue:
             same_address=normalized_address(old_store.get('address'))==normalized_address(store.get('address'))
             unresolved=unresolved_days(old) if same_address else {}
             reasons=unresolved_reasons(old, unresolved)
-            # Repeating a first-page search never resets an unconsumed continuation.
+            # Keep the existing continuation when the first page is repeated with the same menu.
             if old and not advance:
-                if old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400:return
+                new_menu_pass = bool(menu and position==0 and pages_read
+                                     and menu['fingerprint'] !=
+                                     (fixprice_published_category(old['state']).get('menu') or {}).get('fingerprint'))
+                if not new_menu_pass and (old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400):
+                    return
                 old={}
             if state['source']=='fixprice' and pages_read and not restart_index:
                 fixprice_progress(state,old.get('state'))
@@ -786,7 +841,8 @@ class CatalogQueue:
                     depth['pass_context'] = json.dumps(fixprice_cursor_scope(state))
                     if scope == FIXPRICE_CATEGORY_SCOPE:
                         depth.update(sku_categories={sku:[str(state['fp_category_id'])] for sku in processed},
-                                     sku_card_observations=branch_cards)
+                                     sku_card_observations=branch_cards,
+                                     published_category=published_category)
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -834,6 +890,7 @@ class CatalogQueue:
                     state.pop('am_listing_batch',None)
             elif state['source'] == 'fixprice':
                 state.update(fp_boundary=[],fp_seen=[],fp_next_page=1)
+                state.pop('fp_menu',None)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 

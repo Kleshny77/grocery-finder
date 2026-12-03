@@ -94,7 +94,7 @@ def install(app,engine,jobs):
             'rating_only':['pyaterochka'],
             'review_texts_when_published':['pyaterochka'],
             'catalog_scopes':{'dixy':'Страницы поискового индекса сети, затем свежие цены точных артикулов выбранного магазина. Неподтверждённые артикулы видны отдельно; полнота ассортимента филиала не гарантируется.',
-                'fixprice':'Очередь продолжает поисковую выдачу выбранного филиала после повторной сверки границы. Запрос «категория молочных продуктов» читает официальный раздел самовывоза. Категория, цены, КБЖУ и наличие по данным продавца учитываются отдельно.',
+                'fixprice':'Запрос «категория Кондитерские изделия» выбирает раздел по названию из проверенного меню филиала. Путь раздела также подходит. /api/catalog-progress?fixprice_store_id=… показывает дочитанные разделы текущего меню. Цены, КБЖУ и наличие по данным продавца учитываются отдельно.',
                 'amwine':'Запрос «категория шоколада» читает официальный раздел выбранных филиалов. Очередь дочитывает список и отдельно сохраняет числовую цену и статус наличия, опубликованный в карточке. Физический остаток неизвестен.'},
             'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
                 'dixy_store_assortment':'Прямой listing-json.php отвечает 403. Постраничный поиск работает через индекс сети и адресные цены; часть индексных артикулов не разрешается в карточку магазина.',
@@ -320,7 +320,7 @@ def install(app,engine,jobs):
         return HTMLResponse(Path(__file__).with_name('catalog_progress.html').read_text(),headers={'Cache-Control':'no-store'})
 
     @router.get('/catalog-progress')
-    async def catalog_progress():
+    async def catalog_progress(fixprice_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -367,15 +367,19 @@ def install(app,engine,jobs):
                 'last_read_failure':saved.get('read_failure'),
                 'last_price_at':price.get('observed_at'),'next_attempt_after':next_attempt or None})
         last_tick = background.get('last_tick_at')
-        saved_passes=CatalogProgress(runtime).rows()
+        progress=CatalogProgress(runtime)
+        saved_passes=progress.rows()
         passes=[p for p in saved_passes if sales_scope_allowed(p['source'], p['channel'])]
-        return {'passes':passes,'pending_reads':pending,
+        result={'passes':passes,'pending_reads':pending,
                 'excluded_history':{'passes':len(saved_passes)-len(passes),'cursors':len(saved_rows)-len(rows)},
                 'sources':queue_by_source(rows),'target_age_hours':24,
                 'queue_counters':count_queue(rows,background,time.time()),
                 'background_maintenance':background,
                 'maintenance_overdue': bool(last_tick and time.time()-last_tick>3*INTERVAL_SECONDS),
                 'note':'Процент показывает глубину прочитанной выдачи. Неподтверждённые цены сохраняются в очереди после смены дня.'}
+        if fixprice_store_id is not None:
+            result['fixprice_menu']=progress.fixprice_menu_progress(fixprice_store_id) if sales_scope_allowed('fixprice','direct') else None
+        return result
 
     @router.get('/catalog-queue')
     async def queue_status(summary_only:bool=False):

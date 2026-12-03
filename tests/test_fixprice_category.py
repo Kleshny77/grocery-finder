@@ -1,39 +1,45 @@
-"""Published dairy category over the existing exact-store HTTP fixture."""
+"""Published food categories over the existing exact-store HTTP fixture."""
 import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from grocery.budget import BudgetClient
 from grocery.catalog_progress import CatalogProgress
 from grocery.catalog_queue import cursor_position
 from grocery.engine import Engine
 from grocery.fixprice import FixPriceNative
+from grocery.jobs import SearchJobs
 from grocery.models import SearchRequest
 from grocery.price_history import key
+from grocery.shopping_api import install
 from tests.test_amwine_resume import stored_prices
 from tests.test_fixprice_resume import FixPriceAPI, continue_saved_search
 
 
 CATEGORY = 'produkty-i-napitki/molochnye-produkty'
+SWEETS = 'produkty-i-napitki/konditerskie-izdeliya'
 SCOPE = 'published_product_category'
 
 
 class FixPriceCategoryAPI(FixPriceAPI):
-    def __init__(self):
+    def __init__(self, category=CATEGORY, category_id=2005, title='Молочные продукты'):
         super().__init__()
+        self.category, self.category_id, self.title = category, category_id, title
         self.menu_reads = 0
         self.keyword_calls = []
+        self.menu_transform = lambda rows: rows
+        self.empty = False
 
-    @staticmethod
-    def product(ident, price, **options):
+    def product(self, ident, price, **options):
         options.setdefault('name', f'Йогурт Марка {ident} 200 г')
         if ident == 3:
             options.setdefault('variant', 33)
         row = FixPriceAPI.product(ident, price, **options)
-        row.update(category={'id': 2005, 'parentCategory': {'id': 2004}},
-                   url=f'{CATEGORY}/p-{ident}-test')
+        row.update(category={'id': self.category_id, 'parentCategory': {'id': 2004}},
+                   url=f'{self.category}/p-{ident}-test')
         if ident == 2:
             # The leaf endpoint also publishes nominal food-root records.
             row.update(category={'id': 2004, 'parentCategory': None}, url='produkty-i-napitki/p-2-test')
@@ -52,7 +58,7 @@ class FixPriceCategoryAPI(FixPriceAPI):
             if path == '/product/search':
                 self.keyword_calls.append(path)
                 raise AssertionError('A category must never fall back to keyword search')
-            if path not in ('/category/menu', '/product/in/' + CATEGORY):
+            if path not in ('/category/menu', '/product/in/' + self.category):
                 return bootstrap(request)
             assert request.headers['x-pfm'] == self.store['pfm']
             assert request.headers['x-delivery-type'] == 'store:' + self.store['pfm']
@@ -60,19 +66,24 @@ class FixPriceCategoryAPI(FixPriceAPI):
             if path == '/category/menu':
                 assert request.method == 'GET'
                 self.menu_reads += 1
-                return httpx.Response(200, json=[{
+                menu = [{
                     'id': 2004, 'alias': 'produkty-i-napitki', 'title': 'Продукты и напитки', 'items': [{
-                        'id': 2006 if self.failure == 'menu-category' else 2005,
-                        'alias': 'molochnye-produkty', 'title': 'Молочные продукты', 'url': CATEGORY,
+                        'id': self.category_id + 1 if self.failure == 'menu-category' else self.category_id,
+                        'alias': self.category.rsplit('/', 1)[-1], 'title': self.title, 'url': self.category,
+                        'adult': False,
                     }],
-                }])
+                }]
+                return httpx.Response(200, json=self.menu_transform(menu))
             assert request.method == 'POST'
             assert request.url.params['sort'] == 'min' and request.url.params['limit'] == '10'
             body = json.loads(request.content)
-            assert body['category'] == CATEGORY and 'searchText' not in body
+            assert body == {'category': self.category, 'brand': [], 'badge': [], 'price': [],
+                            'isDividedPrice': False, 'isSpecialPrice': False}
             page = int(request.url.params['page'])
             self.pages.append(page)
             assert page in (1, 2)
+            if self.empty:
+                return httpx.Response(200,headers={'x-count':'0'},json=[])
             if page == 1:
                 rows = [self.product(1, 299 if self.resumed else 29, variant=11),
                         self.product(1, 399 if self.resumed else 39, variant=12),
@@ -86,8 +97,8 @@ class FixPriceCategoryAPI(FixPriceAPI):
         return BudgetClient(transport=httpx.MockTransport(handle))
 
 
-def category_request():
-    return SearchRequest(query='категория молочных продуктов', sources=['fixprice'], per_source_limit=10,
+def category_request(query='категория молочных продуктов'):
+    return SearchRequest(query=query, sources=['fixprice'], per_source_limit=10,
         location={'source': 'test', 'address': 'Москва, Тестовая улица, 1',
                   'latitude': 55.8, 'longitude': 37.75, 'radius_m': 200})
 
@@ -182,5 +193,180 @@ async def test_fixprice_category_rejects_foreign_leaf_on_first_page(tmp_path, mo
         assert result.error_code == 'category_context_unverified' and not result.offers
         assert not result.catalog_price_evidence and not stored_prices(engine)
         assert all(cursor_position(row['state'], following=True) in (0, None) for row in engine.catalog_queue.rows())
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query', ['категория кондитерских изделий',
+                                 'категория konditerskie-izdeliya',
+                                 'категория Кондитерские изделия'])
+async def test_fixprice_category_resolves_official_food_title_and_slug(tmp_path, monkeypatch, query):
+    api = FixPriceCategoryAPI(SWEETS, 2020, 'Кондитерские изделия')
+    use_fixture(monkeypatch, api)
+    initial = Engine(tmp_path)
+    try:
+        response = await initial.search(category_request(query))
+        source, = initial._get_snapshot(response['search_id']).results
+        saved, = initial.catalog_queue.rows()
+        assert api.pages == [1] and api.menu_reads == 1 and not api.keyword_calls
+        checkpoint, = source.browser_evidence['pagination']
+        assert checkpoint['scope'] == SCOPE
+        assert saved['state']['query'] == query and saved['state']['scope'] == SCOPE
+        assert saved['state']['fp_category'] == SWEETS and saved['state']['fp_category_id'] == 2020
+        assert saved['state']['fp_next_page'] == 2 and cursor_position(saved['state'], following=True) == 10
+        assert len(source.offers) == 9
+        for offer in source.catalog_price_evidence:
+            assert offer.metrics['catalog_read']['category_path'] == SWEETS
+            assert offer.metrics['catalog_read']['category_id'] == 2020
+    finally:
+        await initial.transport.close()
+    if query != 'категория Кондитерские изделия':
+        return
+    api.resumed = True
+    api.pages.clear()
+    reopened = Engine(tmp_path)
+    try:
+        result = await continue_saved_search(reopened, saved)
+        current = reopened.catalog_queue.get(saved['id'])
+        assert result['continuation']['pages_read'] == 1 and api.pages == [1, 2]
+        assert current['status'] == 'complete' and len(current['seen_ids']) == 13
+        depth, = CatalogProgress(tmp_path).rows()
+        assert depth['scope'] == SCOPE and not depth['full_assortment_verified']
+        assert depth['categories'] == [{'category_id': '2020', 'observed_unique_skus': 13, 'expected_skus': None}]
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', ['id', 'url', 'siblings'])
+async def test_fixprice_dynamic_category_revalidates_menu_identity_after_reopen(tmp_path, monkeypatch, changed):
+    api = FixPriceCategoryAPI(SWEETS, 2020, 'Кондитерские изделия')
+    use_fixture(monkeypatch, api)
+    initial = Engine(tmp_path)
+    try:
+        await initial.search(category_request('категория konditerskie-izdeliya'))
+        saved, = initial.catalog_queue.rows()
+        prices = stored_prices(initial)
+    finally:
+        await initial.transport.close()
+    def alter_menu(menu):
+        if changed=='siblings':
+            menu[0]['items'].append({'id':2021,'title':'Выпечка','url':'produkty-i-napitki/khleb'})
+        else:
+            menu[0]['items'][0][changed] = 2021 if changed == 'id' else 'produkty-i-napitki/drugie-sladosti'
+        return menu
+    api.menu_transform = alter_menu
+    api.resumed = True
+    api.pages.clear()
+    reopened = Engine(tmp_path)
+    try:
+        result = await continue_saved_search(reopened, saved)
+        current = reopened.catalog_queue.get(saved['id'])
+        assert result['pages_read'] == 0 and not api.pages and not api.keyword_calls
+        if changed=='siblings':
+            assert result['status']=='index_restarted' and not current['seen_ids']
+            assert cursor_position(current['state'],following=True)==0
+        else:
+            assert current['last_error'] and current['seen_ids'] == saved['seen_ids']
+            assert cursor_position(current['state'], following=True) == 10
+        assert current['state']['fp_category'] == SWEETS and current['state']['fp_category_id'] == 2020
+        assert stored_prices(reopened) == prices
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['unsupported', 'ambiguous', 'foreign', 'adult', 'conflicting-id'])
+async def test_fixprice_category_never_falls_back_to_keyword_for_unverified_menu(tmp_path, monkeypatch, case):
+    api = FixPriceCategoryAPI(SWEETS, 2020, 'Кондитерские изделия')
+    query = 'категория отсутствующего раздела' if case == 'unsupported' else 'категория Кондитерские изделия'
+    def alter_menu(menu):
+        if case == 'ambiguous':
+            menu[0]['items'].append({'id': 2021, 'title': 'Кондитерские изделия',
+                                    'alias': 'drugie-sladosti', 'url': 'produkty-i-napitki/drugie-sladosti',
+                                    'adult': False})
+        elif case == 'foreign':
+            menu[0]['items'][0]['url'] = 'bytovaya-himiya/konditerskie-izdeliya'
+        elif case == 'adult':
+            menu[0]['items'][0]['adult'] = True
+        elif case == 'conflicting-id':
+            menu[0]['items'].append({'id': 2020, 'title': 'Другие сладости',
+                                    'alias': 'drugie-sladosti', 'url': 'produkty-i-napitki/drugie-sladosti',
+                                    'adult': False})
+        return menu
+    api.menu_transform = alter_menu
+    use_fixture(monkeypatch, api)
+    engine = Engine(tmp_path)
+    try:
+        response = await engine.search(category_request(query))
+        source, = engine._get_snapshot(response['search_id']).results
+        assert api.menu_reads == 1 and not api.pages and not api.keyword_calls
+        assert source.status == 'error' and source.error_code
+        assert not source.offers and not source.catalog_price_evidence and not stored_prices(engine)
+        assert all(not row['seen_ids'] and cursor_position(row['state'], following=True) in (0, None)
+                   for row in engine.catalog_queue.rows())
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_fixprice_menu_counts_an_empty_category_once_across_query_aliases(tmp_path, monkeypatch):
+    api = FixPriceCategoryAPI(SWEETS, 2020, 'Кондитерские изделия')
+    api.empty = True
+
+    def add_sibling(menu):
+        menu[0]['items'].append({'id':2014,'title':'Бакалея','url':'produkty-i-napitki/bakaleya'})
+        return menu
+
+    api.menu_transform = add_sibling
+    use_fixture(monkeypatch,api)
+    engine = Engine(tmp_path)
+    jobs = SearchJobs(engine.search)
+    app = FastAPI()
+    install(app,engine,jobs)
+    try:
+        for query in ('категория Кондитерские изделия','категория '+SWEETS):
+            await engine.search(category_request(query))
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            response = (await client.get('/api/catalog-progress',params={'fixprice_store_id':'736'})).raise_for_status().json()
+        assert api.pages==[1,1] and not api.keyword_calls
+        assert len(response['passes'])==2
+        assert all(row['complete'] and row['unique_products_read']==0 and row['published_category']['category_id']==2020
+                   for row in response['passes'])
+        menu = response['fixprice_menu']
+        assert menu['declared_leaf_count']==2 and menu['completed_leaf_count']==1
+        assert menu['completed_leaf_ids']==[2020] and not menu['full_assortment_verified']
+        assert [leaf['id'] for leaf in menu['remaining_leaves']]==[2014]
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_fixprice_legacy_category_can_resume_without_crediting_unverified_menu_prefix(tmp_path, monkeypatch):
+    api = FixPriceCategoryAPI()
+    use_fixture(monkeypatch,api)
+    request = category_request()
+    source = await FixPriceNative().search(request)
+    old_state, = source.browser_evidence['pagination']
+    old_state.pop('fp_menu')
+    old_state.pop('fp_category_parent_id')
+    engine = Engine(tmp_path)
+    try:
+        engine._save_snapshot(request,[source])
+        saved, = engine.catalog_queue.rows()
+        api.resumed = True
+        api.pages.clear()
+        result = await continue_saved_search(engine,saved)
+        complete = engine.catalog_queue.get(saved['id'])
+        row, = CatalogProgress(tmp_path).rows()
+        menu = CatalogProgress(tmp_path).fixprice_menu_progress('736')
+        assert api.pages==[1,2] and result['continuation']['pages_read']==1
+        assert complete['status']=='complete' and row['unique_products_read']==13
+        assert not row['published_category']['menu_verified_from_start']
+        assert menu['declared_leaf_count']==1 and menu['completed_leaf_count']==0
     finally:
         await engine.transport.close()
