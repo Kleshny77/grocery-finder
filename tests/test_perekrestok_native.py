@@ -113,6 +113,77 @@ async def test_saved_recheck_requires_same_branch_and_sku(case):
         assert current.availability==('unavailable' if case=='same_sku_unavailable' else 'confirmed')
 
 @pytest.mark.asyncio
+async def test_refresh_api_separates_stock_from_missing_price_and_requires_exact_variant(tmp_path, monkeypatch):
+    from datetime import datetime
+    import httpx
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.models import SourceResult
+    from grocery.shopping_api import install
+
+    old = parse_product(ROW, STORE, '2026-11-15T00:00:00Z')
+    row = {**ROW, 'priceTag': None, 'balanceState': 'none'}
+    response_rows = [row]
+
+    async def rpc(self, route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
+        if route.startswith('delivery/'):
+            return SELECTION
+        return {'sapId': '2017', 'paginator': {'current': 1}, 'items': response_rows}
+
+    async def without_worker(self, operation):
+        return await operation()
+
+    monkeypatch.setattr(Perekrestok, 'rpc', rpc)
+    monkeypatch.setattr(Perekrestok, 'with_worker', without_worker)
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app, engine, jobs)
+    request = SearchRequest(query='кола', sources=['perekrestok'])
+    sid = engine._save_snapshot(request, [SourceResult(source='perekrestok', status='partial', offers=[old])])
+    ref = {'source': 'perekrestok', 'offer_id': old.id, 'store_id': STORE.id, 'sales_channel': 'direct'}
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            capabilities = await client.get('/api/shopping-capabilities')
+            assert capabilities.json()['selected_refresh']['perekrestok'] == 'exact_sku_selected_store_search'
+
+            async def check():
+                response = await client.post(f'/api/search/{sid}/refresh-selected', json={'items': [ref]})
+                assert response.status_code == 200
+                data = response.json()
+                assert data['search_id'] is None
+                return data['items'][0]
+
+            missing = await check()
+            assert missing['status'] == 'unavailable' and missing['observation']['state'] == 'unavailable'
+            assert not missing['observation']['price_fresh'] and missing['price_change_rub'] is None
+            current = missing['current']
+            assert current['price_is_reference_only'] and current['observed_at'] == old.observed_at
+            assert current['stock_evidence'] == 'perekrestok_retail_feed_balance_state' and current['stock'] is None
+            assert datetime.fromisoformat(current['stock_observed_at']) > datetime.fromisoformat(old.observed_at)
+            assert not missing['observation']['physical_stock_guaranteed']
+
+            for rows, expected in (
+                ([{**row, 'balanceState': 'many'}], 'unconfirmed'),
+                ([{**row, 'balanceState': None}], 'unconfirmed'),
+                ([{**row, 'title': 'Добрый Cola без сахара, 2л'}], 'identity_changed'),
+                ([row, row], 'unconfirmed'),
+                ([], 'sku_not_in_results'),
+            ):
+                response_rows[:] = rows
+                result = await check()
+                assert result['status'] == expected and result['current'] is None
+                assert result['observation']['availability_observation']['state'] == 'unknown'
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_wrong_shop_in_feed_discards_prices():
     class Reader(Perekrestok):
         def __init__(self):self.access_blocked=False

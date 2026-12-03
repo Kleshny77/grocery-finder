@@ -79,7 +79,7 @@ def install(app,engine,jobs):
     async def capabilities():
         return {'saved_lists':True,'quantity_comparison':True,'basket_max_stores':3,'basket_max_candidates':12,
             'personal_preferences':True,'alternatives':'Только уже найденные товары с явными обязательными признаками',
-            'selected_refresh':{'krasnoe_beloe':'native_mobile','pyaterochka':'direct','magnit':'magnit_in_store','ozon_fresh':'selected_address','dixy':'exact_article_selected_store','lenta':'exact_sku_pickup','magnolia':'exact_product_selected_pickup'},
+            'selected_refresh':{'krasnoe_beloe':'native_mobile','pyaterochka':'direct','perekrestok':'exact_sku_selected_store_search','magnit':'magnit_in_store','ozon_fresh':'selected_address','dixy':'exact_article_selected_store','lenta':'exact_sku_pickup','magnolia':'exact_product_selected_pickup'},
             'selected_refresh_max_items':50,'selected_refresh_async':True,'notification_delivery':'durable_outbox_with_user_receipt',
             'pagination':list(SUPPORTED_SOURCES),'review_texts':['krasnoe_beloe','ozon_fresh','magnit','perekrestok'],
             'rating_only':['pyaterochka'],
