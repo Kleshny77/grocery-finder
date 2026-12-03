@@ -821,3 +821,177 @@ def test_perekrestok_distinguishes_single_price_from_verified_quantity_terms(cha
     assert checkout_prices(offer.model_dump(),2)["total_rub"] == 90.46
     for quantity, price in ((1,51.99),(2,45.23)):
         assert apply_quantity_promotion(offer,SearchRequest(query="творог",quantity=quantity)).price_rub == price
+
+
+# E06: synthetic detail with an explicit basis and an unconfirmed fiber value.
+DETAIL_TITLE = "Творог 5% Молочный знак, 180г"
+DETAIL_FIXTURE = {
+    "id": 12345, "plu": "4216657", "title": DETAIL_TITLE,
+    "masterData": {"plu": "4216657", "unit": 1, "unitName": "шт", "quantum": 1000,
+                   "weight": 180, "volume": None},
+    "labelCharacteristics": [{"title": "На 100 г", "items": [
+        {"title": "Белки", "value": 16, "unit": "г"},
+        {"title": "Клетчатка", "value": 0, "unit": "г", "customerName": "private-fixture-sentinel"}]}],
+    "mainCharacteristics": [], "features": [{"title": "Пищевая ценность на 100 г",
+        "items": [{"title": "Белки", "displayValues": ["16 г"]}]}],
+    "buyer": {"name": "private-fixture-sentinel"}, "token": "private-fixture-sentinel",
+    "priceTag": {"price": 1}, "balanceState": "enough",
+}
+
+
+class ProductDetailReader(CatalogTreeReader):
+    def __init__(self, data=None):
+        super().__init__()
+        self.detail = deepcopy(DETAIL_FIXTURE if data is None else data)
+
+    async def rpc(self, route, method="GET", body=None):
+        if route == "catalog/product/plu4216657":
+            assert method == "GET" and body is None
+            consume()
+            self.calls.append((route, method, body))
+            return self.detail
+        if route == "user/current":
+            consume()
+            self.calls.append((route, method, body))
+            after = any(call[0] == "catalog/product/plu4216657" for call in self.calls)
+            return deepcopy(self.after if after else self.before)
+        return await super().rpc(route, method, body)
+
+
+def test_e06_displayed_label_controls_basis_and_zeros():
+    from grocery.perekrestok import product_nutrition
+
+    data = deepcopy(DETAIL_FIXTURE)
+    data["masterData"]["slug"] = "tvorog"
+    data["features"] = [{"title": "Пищевая ценность на 100мл", "items": [
+        {"title": "Ккал", "displayValues": ["95.0"], "values": ["95000"]},
+        {"title": "Белки", "displayValues": ["8,6 г"]},
+        {"title": "Жиры", "displayValues": ["5.0 г"]},
+        {"title": "Углеводы", "displayValues": ["0 г"]},
+        {"title": "Клетчатка", "displayValues": ["1.0 мг"]},
+    ]}]
+    nutrition = product_nutrition(data)
+    assert (nutrition.basis, nutrition.kcal, nutrition.protein, nutrition.fat, nutrition.carbs) == (
+        "100ml", 95, 8.6, 5, 0,
+    )
+    assert nutrition.fiber is None
+    offer = parse_product(data,STORE,"2026-12-03T15:00:00Z")
+    assert (offer.amount,offer.amount_unit,offer.nutrition.basis)==(180,"g","100ml")
+    assert offer.metrics["nutrition_observation"]["observed_at"] == "2026-12-03T15:00:00Z"
+    series = data["features"][0]
+    series["items"].append({"title":"Белки","displayValues":["16 г"]})
+    assert product_nutrition(data).basis == "unknown"
+    series["items"].pop()
+    series["title"] = "Пищевая ценность"
+    assert product_nutrition(data).basis == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_e06_exact_plu_and_variant_are_distinct_from_response_branch_and_nutrition():
+    reader = ProductDetailReader()
+    result = await catalog.read_product_detail(reader, "410", "4216657", DETAIL_TITLE)
+    assert result["status"] == "observed" and result["sku"] == "4216657"
+    assert result["product_identity_verified"] and result["variant_verified"]
+    assert result["selected_store_verified"] and not result["detail_branch_verified"]
+    assert result["selected_sap_id"] == "2017" and result["scope"] == "general_product_detail"
+    assert result["nutrition_verified"] and result["nutrition_basis"] == "100g"
+    assert result["nutrition"]["protein"] == 16 and "fiber" not in result["nutrition"]
+    assert not result["nutrition_complete"]
+    assert result["package"] == {"amount": 180, "unit": "g", "basis": "exact_title"}
+    assert result["source_units"] == {"unit": 1, "unitName": "шт", "quantum": 1000, "weight": 180}
+    assert result["label_fields"]["labelCharacteristics"][0]["items"][1]["value"] == 0
+    assert result["label_fields"]["features"][0]["items"][0]["displayValues"] == ["16 г"]
+    assert "private-fixture-sentinel" not in json.dumps(result) and "priceTag" not in result
+    assert [call[:2] for call in reader.calls] == [
+        ("shop/points", "GET"), ("delivery/mode/pickup/410", "PUT"), ("user/current", "GET"),
+        ("catalog/product/plu4216657", "GET"), ("user/current", "GET")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes,error", [
+    ({"id": 4216657, "masterData": {"plu": "4274201"}}, "product_identity_unverified"),
+    ({"plu": "4274201"}, "product_identity_unverified"),
+    ({"title": "Творог 5% Молочный знак, 170г"}, "product_variant_unverified"),
+    ({"title": "Творог 5% Молочный знак, 180мл"}, "product_variant_unverified"),
+])
+async def test_e06_other_sku_or_package_cannot_publish_label_values(changes, error):
+    reader = ProductDetailReader(DETAIL_FIXTURE | changes)
+    result = await catalog.read_product_detail(reader, "410", "4216657", DETAIL_TITLE)
+    assert result["error_code"] == error and result["status"] == "partial"
+    assert not result["variant_verified"] and "label_fields" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before", "after", "response"])
+async def test_e06_wrong_branch_sap_cannot_publish_detail(when):
+    reader = ProductDetailReader()
+    if when == "response":
+        reader.detail["sapId"] = "OTHER"
+    else:
+        getattr(reader, when)["shop"]["sapId"] = "OTHER"
+    with pytest.raises(ValueError):
+        await catalog.read_product_detail(reader, "410", "4216657", DETAIL_TITLE)
+    assert sum(call[0] == "catalog/product/plu4216657" for call in reader.calls) == (when != "before")
+
+
+@pytest.mark.asyncio
+async def test_e06_empty_label_is_unknown_and_explicit_matching_sap_only_binds_context():
+    reader = ProductDetailReader(DETAIL_FIXTURE | {"sapId": "2017", "labelCharacteristics": [],
+                                                 "mainCharacteristics": [], "features": []})
+    result = await catalog.read_product_detail(reader, "410", "4216657", DETAIL_TITLE)
+    assert result["scope"] == "selected_store_product_detail" and result["detail_branch_verified"]
+    assert result["label_state"] == "empty" and not result["nutrition_verified"]
+    assert "protein_g" not in result and "kcal" not in result
+
+
+@pytest.mark.asyncio
+async def test_e06_local_entry_uses_same_worker_budget_and_does_not_retry_block(tmp_path, monkeypatch):
+    instances = []
+    class Worker(ProductDetailReader):
+        blocked = False
+        def __init__(self, transport):
+            super().__init__()
+            self.closed = False
+            instances.append(self)
+        async def with_worker(self, operation, **kwargs):
+            if self.blocked:
+                return SourceResult(source="perekrestok", status="network_blocked", error_code="access_check",
+                    browser_evidence={"failure_scope": "branch", "http_status": 403})
+            return await operation()
+        async def close(self):
+            self.closed = True
+    monkeypatch.setattr(catalog, "Perekrestok", Worker)
+    result = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410", max_requests=5,
+                                           product_id="4216657", expected_name=DETAIL_TITLE)
+    assert result["status"] == "observed" and result["request_budget"] == {"used": 5, "limit": 5}
+    assert instances[-1].closed and current_budget.get() is None
+    Worker.blocked = True
+    result = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410",
+                                           product_id="4216657", expected_name=DETAIL_TITLE)
+    assert result["status"] == "network_blocked" and result["http_status"] == 403
+    assert result["failure_scope"] == "branch" and result["request_budget"]["used"] == 0
+    assert len(instances) == 2 and instances[-1].calls == [] and instances[-1].closed
+
+
+def test_e06_detail_permission_only_accepts_exact_bodyless_official_plu_route():
+    assert allowed_route("catalog/product/plu4216657")
+    for route, method, body in [("catalog/product/4216657", "GET", None),
+                               ("catalog/product/plu4216657", "GET", {}),
+                               ("catalog/product/plu4216657", "POST", {}),
+                               ("catalog/product/plu4216657/reviews", "GET", None),
+                               ("catalog/product/plu4216657?store=410", "GET", None),
+                               ("catalog/product/plu0", "GET", None)]:
+        assert not allowed_route(route, method, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [
+    {"product_id": "4216657"},
+    {"product_id": "4216657", "expected_name": "Творог"},
+    {"product_id": "plu4216657", "expected_name": DETAIL_TITLE},
+    {"product_id": "4216657", "expected_name": DETAIL_TITLE, "category_id": "117"},
+    {"expected_name": DETAIL_TITLE},
+])
+async def test_e06_invalid_diagnostic_request_does_not_start_worker(parameters):
+    with pytest.raises(ValueError):
+        await catalog.inspect_catalog(SimpleNamespace(), "410", **parameters)

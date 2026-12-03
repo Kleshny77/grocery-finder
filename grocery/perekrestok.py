@@ -5,11 +5,12 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from .background_x5 import BackgroundX5
-from .models import Offer, QuantityPromotion, SourceResult, Store, now
-from .normalize import clean, distance, finalize_offer, number
+from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, now
+from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
 from .product_media import attach_photo
@@ -125,6 +126,52 @@ def retail_availability(row):
     return {'many':'confirmed','few':'confirmed','none':'unavailable'}.get(str(row.get('balanceState')),'unknown')
 
 
+def product_nutrition(data):
+    features = data.get('features')
+    if not isinstance(features,list):
+        return Nutrition()
+    fields = {'ккал':'kcal','белки':'protein','жиры':'fat','углеводы':'carbs','клетчатка':'fiber'}
+    basis = 'unknown'
+    nutrients = {}
+    evidence = []
+    for group in features:
+        if not isinstance(group,dict) or not isinstance(group.get('items'),list):
+            continue
+        title = clean(group.get('title')) if isinstance(group.get('title'),str) else ''
+        if not re.fullmatch(r'пищевая ценность\s+(?:на|в)\s+100\s*(?:г|гр|граммах|мл)',title.casefold()):
+            continue
+        group_basis = nutrition_from_text(title).basis
+        values = {}
+        labels = []
+        for item in group['items']:
+            if not isinstance(item,dict) or not isinstance(item.get('title'),str):
+                continue
+            label = clean(item['title'])
+            field = fields.get(label.casefold())
+            shown = item.get('displayValues')
+            if not field or not isinstance(shown,list) or len(shown)!=1 or not isinstance(shown[0],str):
+                continue
+            unit = r'(?:\s*ккал)?' if field=='kcal' else r'\s*г'
+            value = re.fullmatch(r'([0-9]{1,6}(?:[.,][0-9]{1,6})?)'+unit,clean(shown[0]).casefold())
+            if value is None:
+                continue
+            amount = float(value[1].replace(',','.'))
+            if field in values and amount!=values[field]:
+                return Nutrition()
+            values[field] = amount
+            labels.append(f'{label} {clean(shown[0])}')
+        if not values:
+            continue
+        if basis not in ('unknown',group_basis) or any(key in nutrients and nutrients[key]!=value for key,value in values.items()):
+            return Nutrition()
+        basis = group_basis
+        nutrients.update(values)
+        evidence.append(' · '.join([title,*labels]))
+    if basis=='unknown':
+        return Nutrition()
+    return Nutrition(basis=basis,evidence=('Перекрёсток · '+' · '.join(evidence))[:2000],**nutrients)
+
+
 def parse_product(row,store,stamp,*,rejections=None,prior=None):
     raw_master = row.get('masterData')
     md = raw_master if isinstance(raw_master, dict) else {}
@@ -145,15 +192,22 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
         basis, kopecks, gross, promotion = quote
         price, regular = kopecks / 100, gross / 100 if gross and gross > kopecks else None
         price_stamp = stamp
+    nutrition = product_nutrition(row)
+    warning = 'Розничный каталог выбранного магазина; точный остаток и КБЖУ не сообщены этой выдачей.'
+    if nutrition.basis!='unknown':
+        warning = 'Розничный каталог выбранного магазина; точный остаток этой выдачей не сообщён.'
     offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
         source='perekrestok',name=clean(row['title']),price_rub=price,price_basis=basis,
         regular_price_rub=regular,price_is_reference_only=quote is None,quantity_promotion=promotion,
+        nutrition=nutrition,
         url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
         store=store,store_context_verified=True,fulfillment='pickup',observed_at=price_stamp,
         availability=availability,stock_observed_at=stamp if availability!='unknown' else None,
         stock_evidence='perekrestok_retail_feed_balance_state' if availability!='unknown' else None,
         evidence_urls=[API+'shop/'+store.id,API+'catalog/product/feed'],
-        warnings=['Розничный каталог выбранного магазина; точный остаток и КБЖУ не сообщены этой выдачей.']))
+        warnings=[warning]))
+    if nutrition.basis!='unknown':
+        offer.metrics['nutrition_observation']={'scope':'perekrestok_product_label','observed_at':stamp}
     image=row.get('image') or {}
     if isinstance(image,dict):
         template=image.get('cropUrlTemplate')

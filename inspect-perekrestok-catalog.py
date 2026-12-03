@@ -2,6 +2,8 @@
 
 Uses --runtime or this checkout's private .runtime and the anonymous worker.
 With --category, reads the product feed for one official category.
+With --product and --expected-name, diagnoses one exact PLU detail without
+normalizing unknown nutrition fields or reading prices.
 """
 import argparse
 import asyncio
@@ -17,15 +19,17 @@ async def run(args):
     try:
         return await inspect_catalog(transport, args.store, budget_seconds=args.budget_seconds,
             max_requests=args.max_requests, category_id=args.category, previous=args.previous,
-            category_summary=args.summary)
+            category_summary=args.summary, product_id=args.product, expected_name=args.expected_name)
     finally:
         await transport.close()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Дерево или товарная выдача одной категории выбранного Перекрёстка.")
+    parser = argparse.ArgumentParser(description="Дерево, категория или точная карточка выбранного Перекрёстка.")
     parser.add_argument("--store", required=True, help="Один ID филиала из нативного локатора, например 998.")
     parser.add_argument("--category", help="Числовой ID категории из официальной навигации.")
+    parser.add_argument("--product", help="Один числовой PLU для диагностики точной карточки.")
+    parser.add_argument("--expected-name", help="Точное название с упаковкой из адресной товарной выдачи.")
     category_mode = parser.add_mutually_exclusive_group()
     category_mode.add_argument("--resume", type=Path, help="Предыдущий отчёт JSON по тому же магазину и категории.")
     category_mode.add_argument("--summary", action="store_true", help="Отдельный ответ с витриной и счётчиками категории.")
@@ -35,6 +39,11 @@ if __name__ == "__main__":
     parser.add_argument("--max-requests", type=int, default=6, choices=range(1, 7), metavar="1..6")
     args = parser.parse_args()
     args.previous = None
+    if args.product is not None:
+        if args.category is not None or args.resume is not None or args.summary or args.expected_name is None:
+            parser.error("--product требует --expected-name и отдельный запуск без категории.")
+    elif args.expected_name is not None:
+        parser.error("--expected-name требует --product")
     if args.summary and args.category is None:
         parser.error("--summary требует --category")
     if args.resume is not None:
