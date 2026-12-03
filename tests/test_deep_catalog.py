@@ -4,7 +4,7 @@ import time
 import pytest
 
 from grocery.catalog_progress import CatalogProgress
-from grocery.deep_catalog import CatalogSnapshots, published_evidence
+from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, published_evidence
 from grocery.magnit_scan import SORT, magnit_detail_observation, scan_snapshot
 from grocery.models import Store
 from grocery.promotion_scan import PromotionScanRequest
@@ -25,6 +25,25 @@ def test_shelf_never_follows_automation_or_promotions(scope):
 def record(snapshots, ident, i, total, rows, **kwargs):
     return snapshots.record(ident,store=STORE.model_dump(),channel='magnit_in_store',
         offset=i,total=total,next_offset=None,rows=rows,observed_at=STAMP,**kwargs)
+
+
+def test_scoped_zero_requires_category_echo_and_replay(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    echo = {'id':64047, 'title':'Яйца'}
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,40,
+                            scope=CATEGORY_SCOPE,category={**echo,'path':[echo]})
+    replay = {'category_id':echo['id'],'total':0,'ordered_sku_ids':[],'observed_at':STAMP}
+    with pytest.raises(ValueError,match='category_context_mismatch'):
+        record(snapshots,ident,0,0,[])
+    with pytest.raises(ValueError,match='snapshot_category_head_mismatch'):
+        record(snapshots,ident,0,0,[],category_echo=echo,
+               category_head_replay={**replay,'ordered_sku_ids':['1']})
+    assert snapshots.pages(ident) == []
+    assert record(snapshots,ident,0,0,[],category_echo=echo,category_head_replay=replay)
+    manifest = snapshots.manifest(ident)
+    assert manifest['category_listing']['declared_count_matched']
+    assert not manifest['published_catalog_complete']
+    assert not manifest['shelf_assortment_complete']
 
 
 def test_manifest_protects_short_tail_duplicates_drifting_totals_and_exact_revision(tmp_path):

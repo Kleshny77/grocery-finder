@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 
-from .deep_catalog import branch_matches, encoded, price_matches_snapshot
+from .deep_catalog import CATEGORY_SCOPE, branch_matches, encoded, price_matches_snapshot
 from .coverage_signals import observe as observe_signal, tables as signal_tables
 from .models import now
 
@@ -18,12 +18,16 @@ STRUCTURAL_FAILURES = {
     'snapshot_revision_changed', 'snapshot_repeated_sku', 'snapshot_invalid_window',
     'snapshot_boundary_changed', 'snapshot_boundary_missing',
     'snapshot_nonadjacent_cursor', 'incomplete_tail', 'catalog_schema_invalid', 'unversioned_continuation_expired',
+    'category_context_mismatch', 'snapshot_category_head_mismatch',
 }
 DELTA_KINDS = {'upsert', 'removed', 'seasonal', 'unavailable', 'read_error', 'unknown'}
 
 
 def scope_key(context):
-    return encoded([context['source'], context['store']['id'], context['channel']])
+    key = [context['source'],context['store']['id'],context['channel']]
+    if context.get('scope')==CATEGORY_SCOPE:
+        key += [CATEGORY_SCOPE,context['category']['id']]
+    return encoded(key)
 
 
 def checked_stamp(value):
@@ -133,9 +137,11 @@ class CatalogGenerations:
             if comparable or (status == 'quarantined' and reason != 'snapshot_older_than_generation'):
                 sample = manifest['unique_skus'] - manifest['price_states'].get('excluded_adult', 0)
                 error = reason if status == 'quarantined' else None
+                series = 'snapshot_versioned' if context['source_revision'] else 'snapshot_unversioned:' + encoded(context['sort'])
+                if context['scope']==CATEGORY_SCOPE:
+                    series += ':'+str(context['category']['id'])
                 observe_signal(db, source=context['source'], store_id=context['store']['id'],
-                    channel=context['channel'], scope=context['scope'],
-                    series='snapshot_versioned' if context['source_revision'] else 'snapshot_unversioned:' + encoded(context['sort']),
+                    channel=context['channel'], scope=context['scope'], series=series,
                     observed_at=result['decided_at'] if error else manifest['end'],
                     count=manifest['unique_skus'] if comparable or error == 'sku_count_dropped' else None,
                     sample_count=sample if comparable else None,

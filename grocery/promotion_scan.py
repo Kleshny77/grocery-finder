@@ -34,6 +34,7 @@ class PromotionScanRequest(SearchRequest):
     page_offset: int = Field(default=0, ge=0)
     record_snapshot: bool = False
     snapshot_sort: Literal['price', 'popularity'] = 'price'
+    snapshot_category_id: int | None = Field(default=None, gt=0, strict=True)
     snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
     snapshot_retry_details: bool = False
@@ -45,6 +46,8 @@ class PromotionScanRequest(SearchRequest):
     def single_page_context(self):
         if self.record_snapshot and (self.source != 'magnit' or len(self.store_ids) != 1 or self.store_offset):
             raise ValueError('Снимок поддерживается для одного точного магазина Магнита')
+        if self.snapshot_category_id is not None and not self.record_snapshot:
+            raise ValueError('Категория доступна только при записи снимка Магнита')
         if self.snapshot_sort != 'price' and not self.record_snapshot:
             raise ValueError('Сортировка популярности доступна только для снимка')
         if ((self.snapshot_id and not self.record_snapshot)

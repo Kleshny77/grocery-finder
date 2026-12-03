@@ -16,7 +16,7 @@ from .normalize import clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
-from .deep_catalog import CatalogSnapshots, branch_matches
+from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .offer_state import evidence_age
 from .transport import NetworkBlocked
@@ -28,23 +28,73 @@ CHANNEL = 'magnit_in_store'
 UNVERSIONED_RESUME_SECONDS = 900
 
 
-async def native_page(reader, store, store_type, offset, *, sort=SORT, limit=PAGE_SIZE):
-    return await reader.post('/webgate/v2/goods/search', {
-        'term':'','pagination':{'limit':limit,'offset':offset},'sort':sort,
-        'includeAdultGoods':False,'storeCode':store.id,'storeType':store_type,'catalogType':'1'})
+async def current_category(reader, store, store_type, category_id):
+    if type(category_id) is not int or category_id <= 0:
+        raise ValueError('category_context_mismatch')
+    data = await reader.t.json('https://magnit.ru/webgate/v3/categories/store/' + store.id,
+                               params={'storetype':store_type,'catalogtype':'1'})
+    roots = data.get('items') if isinstance(data, dict) else None
+    if not isinstance(roots, list):
+        raise ValueError('category_context_mismatch')
+    pending = [(node, []) for node in roots]
+    seen, selected = set(), None
+    while pending:
+        node, path = pending.pop()
+        if not isinstance(node, dict) or str(node.get('catalogType')) != '1':
+            raise ValueError('category_context_mismatch')
+        ident, name = node.get('id'), node.get('name')
+        title = clean(name) if isinstance(name, str) else ''
+        if isinstance(ident, str) and ident.isascii() and ident.isdecimal():
+            ident = int(ident)
+        children = node.get('children')
+        children = [] if children is None else children
+        if type(ident) is not int or ident <= 0 or ident in seen or not title or not isinstance(children, list):
+            raise ValueError('category_context_mismatch')
+        seen.add(ident)
+        path = [*path, {'id':ident,'title':title}]
+        if ident == category_id:
+            selected = {'id':ident,'title':title,'path':path}
+        pending.extend((child, path) for child in children)
+    if selected is None:
+        raise ValueError('category_context_mismatch')
+    return selected
 
 
-async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sort):
+def category_echo(data, category):
+    echo = data.get('category') if isinstance(data, dict) else None
+    if (not isinstance(echo, dict) or type(echo.get('id')) is not int or echo['id'] != category['id']
+            or not isinstance(echo.get('title'), str) or clean(echo['title']) != category['title']
+            or echo.get('wasPredicted') is True
+            or 'wasPredicted' in echo and type(echo['wasPredicted']) is not bool):
+        raise ValueError('category_context_mismatch')
+    return {'id':echo['id'],'title':clean(echo['title'])}
+
+
+async def native_page(reader, store, store_type, offset, *, sort=SORT, limit=PAGE_SIZE, category=None):
+    body = {
+        'pagination':{'limit':limit,'offset':offset},'sort':sort,
+        'includeAdultGoods':False,'storeCode':store.id,'storeType':store_type,'catalogType':'1'}
+    if category is None:
+        body['term'] = ''
+    else:
+        body['categories'] = [category['id']]
+    data = await reader.post('/webgate/v2/goods/search', body)
+    if category is not None:
+        category_echo(data, category)
+    return data
+
+
+async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category=None):
     """Locate a missing prefix without treating its zero total as a catalog total."""
     missing = PAGE_SIZE - len(rows)
-    prefix = await native_page(reader, store, store_type, offset, sort=sort, limit=missing)
+    prefix = await native_page(reader, store, store_type, offset, sort=sort, limit=missing, category=category)
     p = prefix.get('pagination') if isinstance(prefix, dict) else None
     if (not isinstance(p, dict) or p.get('offset') != offset or p.get('limit') != missing
             or prefix.get('items') != [] or type(p.get('totalCount')) is not int
             or p['totalCount'] != 0 or p.get('hasMore') is not False):
         return None
 
-    suffix = await native_page(reader, store, store_type, offset + missing, sort=sort, limit=len(rows))
+    suffix = await native_page(reader, store, store_type, offset + missing, sort=sort, limit=len(rows), category=category)
     p = suffix.get('pagination') if isinstance(suffix, dict) else None
     if (not isinstance(p, dict) or p.get('limit') != len(rows)
             or p.get('totalCount') != total or p.get('nextOffset') != offset + PAGE_SIZE):
@@ -59,10 +109,10 @@ async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sor
             'suffix_offset':offset + missing, 'suffix_rows':len(rows)}
 
 
-async def check_snapshot_boundary(reader, store, store_type, previous, offset, sort):
+async def check_snapshot_boundary(reader, store, store_type, previous, offset, sort, category=None):
     if previous is None:
         raise ValueError('snapshot_boundary_missing')
-    data = await native_page(reader, store, store_type, previous['offset'], sort=sort)
+    data = await native_page(reader, store, store_type, previous['offset'], sort=sort, category=category)
     rows, following, total = validated_page(data, store.id, previous['offset'], set())
     if data['pagination'].get('limit') != PAGE_SIZE:
         raise ValueError('page_context_mismatch')
@@ -73,7 +123,7 @@ async def check_snapshot_boundary(reader, store, store_type, previous, offset, s
     return {'offset':previous['offset'], 'next_offset':offset, 'rows':len(rows), 'observed_at':now()}
 
 
-async def confirm_prefix_transition(reader, store, store_type, previous, rows, total, sort):
+async def confirm_prefix_transition(reader, store, store_type, previous, rows, total, sort, category=None):
     """Compare a short page and its neighbor with a single overlapping request."""
     probe = previous['empty_prefix_probe']
     missing = probe['positions']
@@ -81,7 +131,7 @@ async def confirm_prefix_transition(reader, store, store_type, previous, rows, t
     wanted = [row['sku'] for row in previous['rows']] + [str(row['id']) for row in rows[:missing]]
     evidence = {'source_offset':previous['offset'], 'offset':start, 'limit':PAGE_SIZE,
                 'missing_prefix_positions':missing, 'observed_at':now(), 'status':'unconfirmed'}
-    data = await native_page(reader, store, store_type, start, sort=sort)
+    data = await native_page(reader, store, store_type, start, sort=sort, category=category)
     evidence['observed_at'] = now()
     actual, following, observed_total = validated_page(data, store.id, start, set())
     evidence.update(rows=len(actual), reported_total=observed_total)
@@ -90,6 +140,15 @@ async def confirm_prefix_transition(reader, store, store_type, previous, rows, t
             and len(wanted) == PAGE_SIZE and [str(row['id']) for row in actual] == wanted):
         evidence['status'] = 'confirmed'
     return evidence
+
+
+async def check_category_head(reader, store, store_type, category, expected_ids, total, sort):
+    data = await native_page(reader, store, store_type, 0, sort=sort, category=category)
+    rows, _, reported_total = validated_page(data, store.id, 0, set())
+    ids = [str(row['id']) for row in rows]
+    if data['pagination'].get('limit') != PAGE_SIZE or reported_total != total or ids != expected_ids:
+        raise ValueError('snapshot_boundary_changed')
+    return {'category_id':category['id'],'total':total,'ordered_sku_ids':ids,'observed_at':now()}
 
 
 def snapshot_row(raw, store, store_type, observed_at=None):
@@ -201,6 +260,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     ident = request.snapshot_id
     offset = request.page_offset
     sort = SNAPSHOT_SORTS[request.snapshot_sort]
+    category_id = getattr(request, 'snapshot_category_id', None)
+    category, context = None, None
     seen = set()
     verify_boundary = False
     previous = None
@@ -209,6 +270,28 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             context = snapshots.context(ident)
             if not branch_matches(context['store'],selected) or context['channel']!=CHANNEL or context['sort']!=sort:
                 raise ValueError('snapshot_context_changed')
+            expected_scope = CATEGORY_SCOPE if category_id is not None else 'published_catalog'
+            saved_category = context.get('category')
+            if (context.get('scope') != expected_scope or category_id is None and saved_category is not None
+                    or category_id is not None and (not isinstance(saved_category, dict)
+                                                   or saved_category.get('id') != category_id)):
+                raise ValueError('snapshot_context_changed')
+        except ValueError as error:
+            return {'status':'error','stop_reason':str(error),'source':'magnit'}
+    if category_id is not None:
+        try:
+            budget = current_budget.get()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or budget and not budget.remaining():
+                return {'status':'complete','stop_reason':'budget','source':'magnit'}
+            category = await asyncio.wait_for(current_category(reader,store,store_type,category_id),remaining)
+            if context is not None and context['category'] != category:
+                raise ValueError('snapshot_context_changed')
+        except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as error:
+            reason = str(error) if isinstance(error,ValueError) else type(error).__name__
+            return {'status':'error','stop_reason':reason,'source':'magnit'}
+    if ident:
+        try:
             if request.snapshot_detail_limit:
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)
@@ -241,7 +324,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         except ValueError as error:
             return {'status':'error','stop_reason':str(error),'source':'magnit'}
     else:
-        ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE)
+        options = {'category':category,'scope':CATEGORY_SCOPE} if category is not None else {}
+        ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE,**options)
         reported_total = None
     error = None
     resume_boundary = None
@@ -253,7 +337,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         else:
             try:
                 resume_boundary = await asyncio.wait_for(
-                    check_snapshot_boundary(reader, store, store_type, previous, offset, sort), remaining)
+                    check_snapshot_boundary(reader, store, store_type, previous, offset, sort, category), remaining)
             except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
                 error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
     probed = False
@@ -267,7 +351,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             error = 'budget'
             break
         try:
-            data = await asyncio.wait_for(native_page(reader,store,store_type,offset,sort=sort),
+            data = await asyncio.wait_for(native_page(reader,store,store_type,offset,sort=sort,category=category),
                                           max(.1,deadline-time.monotonic()))
             rows, following, total = validated_page(data,store.id,offset,seen)
             if reported_total is not None and total != reported_total:
@@ -280,7 +364,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                     and (not budget or budget.remaining() >= 2) and deadline - time.monotonic() >= 2):
                 probed = True
                 try:
-                    probe = await asyncio.wait_for(probe_empty_prefix(reader, store, store_type, offset, rows, total, sort),
+                    probe = await asyncio.wait_for(probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category),
                                                    deadline-time.monotonic())
                     if probe:
                         probe['source_next_offset'] = data['pagination'].get('nextOffset')
@@ -293,7 +377,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                 checked_prefix_transition = True
                 try:
                     transition = await asyncio.wait_for(
-                        confirm_prefix_transition(reader,store,store_type,prior_page,rows,total,sort),
+                        confirm_prefix_transition(reader,store,store_type,prior_page,rows,total,sort,category),
                         deadline-time.monotonic())
                 except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
                     error = str(exc) if isinstance(exc,ValueError) else type(exc).__name__
@@ -302,10 +386,25 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                         error = 'catalog_total_changed'
                     elif transition['status'] != 'confirmed':
                         error = 'snapshot_boundary_changed'
+            category_options = {}
+            if category is not None:
+                category_options['category_echo'] = category_echo(data,category)
+                complete_tail = not error and following is None and len(seen)+len(rows) == total
+                if complete_tail and all(len(page['rows']) == min(PAGE_SIZE,total-page['offset'])
+                                         for page in snapshots.pages(ident)):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or budget and not budget.remaining():
+                        error = 'budget'
+                        break
+                    saved_head = snapshots.page(ident,0)
+                    head_ids = [row['sku'] for row in saved_head['rows']] if saved_head else [str(row['id']) for row in rows]
+                    category_options['category_head_replay'] = await asyncio.wait_for(
+                        check_category_head(reader,store,store_type,category,head_ids,total,sort),remaining)
             snapshot_rows = [snapshot_row(row,store,store_type,stamp) for row in rows]
             snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
                              next_offset=following,rows=snapshot_rows,observed_at=stamp,
-                             empty_prefix_probe=probe,resume_boundary=resume_boundary,prefix_transition=transition)
+                             empty_prefix_probe=probe,resume_boundary=resume_boundary,prefix_transition=transition,
+                             **category_options)
             prior_page = {'offset':offset,'next_offset':following,'rows':snapshot_rows,'empty_prefix_probe':probe}
             resume_boundary = None
             seen.update(str(row['id']) for row in rows)
@@ -318,7 +417,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     manifest = snapshots.manifest(ident)
     if manifest['reached_tail'] or error in STRUCTURAL_FAILURES:
         generations.finish_snapshot(ident, error)
-    return {'status':'complete','source':'magnit','scope':'published_catalog_evidence',
+    return {'status':'complete','source':'magnit',
+            'scope':'published_product_category_evidence' if category is not None else 'published_catalog_evidence',
             'snapshot':manifest | generations.status(ident),'stop_reason':error}
 
 
