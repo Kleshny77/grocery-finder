@@ -302,7 +302,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
