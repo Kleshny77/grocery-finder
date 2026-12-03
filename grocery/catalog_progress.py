@@ -221,6 +221,16 @@ class CatalogProgress:
                     'nutrition_not_read':sum(card.get('nutrition_status')=='not_read' for card in saved_cards.values()),
                     'physical_stock_verified':False,
                 }
+                if r['source']=='fixprice' and r['scope']=='published_product_category':
+                    r['card_observations'].update(
+                        with_catalog_quantity=sum(card.get('catalog_quantity') is not None for card in saved_cards.values()),
+                        zero_catalog_quantity=sum(card.get('catalog_quantity')==0 for card in saved_cards.values()),
+                        declared_multi_variant_rows=sum((card.get('declared_variant_count') or 0)>1
+                                                        for card in saved_cards.values()),
+                        other_card_categories=sum(card.get('native_category_id') is not None
+                                                  and card['native_category_id']!=card['category_id']
+                                                  for card in saved_cards.values()),
+                    )
             if (saved_gaps := r.pop('sku_price_gaps',None)) is not None:
                 r['unresolved_price_reasons'] = dict(sorted(Counter(saved_gaps.values()).items()))
             r['fresh']=bool(r.get('last_observed_at')) and 0<=r['age_seconds']<=86400 and now-r['started_at']<=86400

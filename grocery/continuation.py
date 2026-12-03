@@ -23,7 +23,7 @@ from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
                             cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
-                            fixprice_progress, exact_branch_price_offers)
+                            fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
@@ -51,7 +51,7 @@ def same_cursor(a,b):
         if state['source']=='amwine' and state.get('am_category'):
             value += (state['am_category'],)
         if state['source']=='fixprice':
-            value += (state.get('fp_pfm'),state.get('fp_page_size'))
+            value += fixprice_cursor_scope(state)
         return value
     return identity(a)==identity(b)
 
