@@ -58,6 +58,15 @@ def unresolved_days(row):
     return dict.fromkeys(row.get('unresolved_ids', []), row.get('read_day'))
 
 
+def unresolved_reasons(row, days):
+    saved = row.get('unresolved_reasons')
+    if saved is not None:
+        return {sku: reason for sku, reason in saved.items() if sku in days}
+    # Migrate only causes we can still link to the cursor's last page.
+    return {sku: reason for sku, reason in (row.get('state') or {}).get('unresolved_reasons', {}).items()
+            if sku in days and days[sku] == row['read_day']}
+
+
 def can_retry_prices(row):
     return (row['source']=='dixy' and row['status']=='complete'
             and cursor_channel(row['state']) in DIXY_STORE_CHANNELS and bool(row['unresolved_ids']))
@@ -241,6 +250,7 @@ class CatalogQueue:
             store=state.get('store') or {}
             same_address=normalized_address(old_store.get('address'))==normalized_address(store.get('address'))
             unresolved=unresolved_days(old) if same_address else {}
+            reasons=unresolved_reasons(old, unresolved)
             # Repeating a first-page search never resets an unconsumed continuation.
             if old and not advance:
                 if old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400:return
@@ -255,15 +265,22 @@ class CatalogQueue:
                     for sku in attempted - failed:
                         if sku in unresolved and (unresolved[sku] or day) <= day:
                             del unresolved[sku]
+                            reasons.pop(sku,None)
+                    page_reasons = state.get('unresolved_reasons') or {}
                     for sku in failed:
-                        unresolved[sku]=max(unresolved.get(sku) or day, day)
+                        if (unresolved.get(sku) or day) <= day:
+                            unresolved[sku] = day
+                            if sku in page_reasons:
+                                reasons[sku] = page_reasons[sku]
+                            else:
+                                reasons.pop(sku,None)
             total=state.get('total_index_hits')
             remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
             if following is None and not error and isinstance(total,int):
                 remaining=0
             row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
                  'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
-                 'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'remaining_rows':remaining,
+                 'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'unresolved_reasons':reasons,'remaining_rows':remaining,
                  'pages_read':(old.get('pages_read',0) if same_day else 0)+pages_read,
                  'status':'paused' if error else 'pending' if following is not None else 'complete',
                  'last_error':error,'retry_after':stamp+CURSOR_FAILURE_COOLDOWN if error else 0,'last_attempt':stamp,
@@ -325,6 +342,7 @@ class CatalogQueue:
             row.update(seen_ids=[],unique_products_read=0,pages_read=0)
         days=unresolved_days(row)
         row['unresolved_ids']=sorted(days)
+        row['unresolved_reasons']=unresolved_reasons(row, days)
         row['unresolved_products_from_prior_days']=sum(day != today for day in days.values())
         if (row.get('last_error')=='catalog_total_changed' and row['source']=='dixy'
                 and cursor_channel(row['state']) in DIXY_STORE_CHANNELS):
@@ -355,6 +373,11 @@ class CatalogQueue:
             days=unresolved_days(row)
             attempted=set(retry['attempted_ids']) & days.keys()
             failed=set(retry['unresolved_ids']) & attempted
+            reasons=unresolved_reasons(row, days)
+            page_reasons=retry.get('unresolved_reasons') or {}
+            for sku in attempted:
+                reasons.pop(sku,None)
+            reasons.update({sku:page_reasons[sku] for sku in failed if sku in page_reasons})
             for sku in attempted - failed:
                 del days[sku]
             for sku in failed:
@@ -384,7 +407,7 @@ class CatalogQueue:
             elif reason:
                 summary['retry_after']=price_retry_backoff({**summary,'retry_after':stamp+900})
             summary.update(dry_sweeps=dry_sweeps,confirmed_in_sweep=confirmed_in_sweep)
-            row.update(unresolved_days=days,unresolved_ids=sorted(days),price_retry=summary)
+            row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons,price_retry=summary)
             # Keep the original cursor, pass day and page counters untouched.
             db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
             if offers or observation:

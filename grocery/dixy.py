@@ -54,11 +54,28 @@ def article_code(index_id):
     return 'tst' + article[2:] if article.startswith('цт') else article
 
 
+def linked_article(row):
+    link = row.get('url')
+    if not isinstance(link, str):
+        return None
+    try:
+        target = urlsplit(urljoin(BASE, link))
+    except ValueError:
+        return None
+    if target.scheme != 'https' or target.netloc != 'dixy.ru':
+        return None
+    match = re.fullmatch(r'/product/[^/]+-([a-z0-9]{1,24})/?', target.path.lower())
+    return match[1] if match else None
+
+
 def matches_article(row, candidate):
-    # The search can return suggestions for a failed exact article. Both the
-    # published article suffix and package title must agree, never only rank 1.
-    return (canonical_text(clean(row.get('title'))) == canonical_text(clean(candidate['name']))
-            and str(row.get('url', '')).rstrip('/').endswith('-' + article_code(candidate['id'])))
+    # The search can return suggestions for a failed exact article. Bind the
+    # published link and the name, and require agreement with an explicit XML ID.
+    article = article_code(candidate['id'])
+    xml_id = row.get('xml_id')
+    return (linked_article(row) == article
+            and (xml_id is None or article_code(xml_id) == article)
+            and canonical_text(clean(row.get('title'))) == canonical_text(clean(candidate['name'])))
 
 
 def same_address(first: str | None, second: str | None) -> bool:
@@ -89,9 +106,11 @@ def split_store_contexts(stores):
 
 def article_failure(rows, exact, candidate, store):
     if not exact:
-        suffix = '-' + article_code(candidate['id'])
-        return ('variant_mismatch' if any(str(row.get('url', '')).rstrip('/').endswith(suffix) for row in rows)
-                else 'article_not_in_store_response')
+        article = article_code(candidate['id'])
+        linked = [row for row in rows if linked_article(row) == article]
+        if any(row.get('xml_id') is not None and article_code(row['xml_id']) != article for row in linked):
+            return 'article_identity_conflict'
+        return 'variant_mismatch' if linked else 'article_not_in_store_response'
     if len(exact) != 1:
         return 'ambiguous_card'
     row, = exact
@@ -112,7 +131,8 @@ def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
     result = {'attempted_ids': attempted, 'unresolved_ids': unresolved,
               'next_offset': offset if failed else end if end < discovery['total'] else None, 'stop_reason': failed}
     if unresolved:
-        result['reasons'] = dict(Counter(reasons[sku] for sku in unresolved))
+        result['unresolved_reasons'] = {sku:reasons[sku] for sku in unresolved}
+        result['reasons'] = dict(Counter(result['unresolved_reasons'].values()))
     return result
 
 
@@ -238,7 +258,8 @@ class Dixy:
                         [row for row in rows if isinstance(row, dict)], matched, candidate, store)
                     if len(matched) != 1:
                         matched = []
-                products.extend(dict(r, _observed_at=observed, _evidence=evidence) for r in matched)
+                products.extend(dict(r, _observed_at=observed, _evidence=evidence,
+                                     _network_article=str(candidate['id']) if candidate else None) for r in matched)
                 if candidate:
                     attempted.append(str(candidate['id']))
             state = None
@@ -266,9 +287,9 @@ class Dixy:
     def article_page_offers(store, req, products, attempted, *, delivery=False, note=LIMIT_NOTE, exact_retry=False):
         offers, wrong, weighted = Dixy.parse_offers(store, req, products, delivery=delivery,
                                                    note=note, apply_query=False)
-        confirmed = {urlsplit(o.url).path.rstrip('/').rsplit('-', 1)[-1]
-                     for o in offers if o.store_context_verified}
-        unresolved = [sku for sku in attempted if article_code(sku) not in confirmed]
+        confirmed = {o.metrics['catalog_read']['network_index_article']
+                     for o in offers if o.store_context_verified and 'network_index_article' in o.metrics.get('catalog_read', {})}
+        unresolved = [sku for sku in attempted if sku not in confirmed]
         visible = [o for o in offers if exact_retry or relevance(o, req)][:req.per_source_limit]
         return visible, wrong, weighted, unresolved
 
@@ -293,6 +314,8 @@ class Dixy:
             verified = same_address(selected_address, store.address)
             can_buy = raw.get("canBuy")
             evidence = {}
+            if verified and raw.get('_network_article'):
+                evidence['network_index_article'] = raw['_network_article']
             if verified and type(can_buy) is bool:
                 evidence['website_buyable'] = can_buy
             category = raw.get('section_id')
