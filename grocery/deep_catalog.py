@@ -209,22 +209,36 @@ class CatalogSnapshots:
                 return
             previous = json.loads(found[1]) if found else {}
             payload = dict(evidence, last_attempt_state=evidence['state'])
-            if evidence.get('category_ids'):
+            conflicts = dict(previous.get('last_conflicts') or {})
+            categories = evidence.get('category_ids') or []
+            nutrition = evidence.get('nutrition')
+            if categories:
                 payload['category_observed_at'] = stamp
-            if evidence.get('nutrition'):
+            if nutrition:
                 payload['nutrition_observed_at'] = stamp
+            if evidence.get('nutrition_blocks_conflict'):
+                conflicts['nutrition_blocks'] = {'observed_at':stamp}
+            payload.pop('nutrition_blocks_conflict', None)
             if previous.get('state') == 'verified':
                 payload = previous | {'last_attempt_state':evidence['state']}
                 payload.pop('last_failure_reason', None)
                 if reason := evidence.get('last_failure_reason'):
                     payload['last_failure_reason'] = reason
-                if not previous.get('category_ids') and evidence.get('category_ids'):
-                    payload.update(category_ids=evidence['category_ids'],category_observed_at=stamp)
-                nutrition = evidence.get('nutrition')
+                earlier_categories = previous.get('category_ids') or []
+                if categories and not earlier_categories:
+                    payload.update(category_ids=categories,category_observed_at=stamp)
+                elif categories and set(categories) != set(earlier_categories):
+                    conflicts['categories'] = {'observed_at':stamp,'category_ids':categories}
                 earlier = previous.get('nutrition') or {}
-                if (nutrition is not None and nutrition != earlier
-                        and all(nutrition.get(field) == value for field,value in earlier.items())):
-                    payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
+                if nutrition and nutrition != earlier:
+                    changed = sorted(field for field in earlier.keys() & nutrition.keys()
+                                     if earlier[field] != nutrition[field])
+                    if changed:
+                        conflicts['nutrition'] = {'observed_at':stamp,'nutrition':nutrition,'changed_fields':changed}
+                    elif earlier.keys() <= nutrition.keys():
+                        payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
+            if conflicts:
+                payload['last_conflicts'] = conflicts
             db.execute('INSERT OR REPLACE INTO deep_snapshot_details VALUES (?,?,?,?)',
                        (ident,sku,stamp,encoded(payload)))
 

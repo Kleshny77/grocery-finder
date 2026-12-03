@@ -5,7 +5,7 @@ import pytest
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CatalogSnapshots, published_evidence
-from grocery.magnit_scan import SORT, scan_snapshot
+from grocery.magnit_scan import SORT, magnit_detail_observation, scan_snapshot
 from grocery.models import Store
 from grocery.promotion_scan import PromotionScanRequest
 
@@ -78,6 +78,33 @@ def test_sku_funnel_distinguishes_unseen_normalization_query_and_price_age(tmp_p
     assert snapshots.trace(ident,'2','рис',clock=stale)['state']=='price_stale'
     assert snapshots.trace(ident,'3','творог',clock=fresh)['state']=='query_filter'
     assert snapshots.trace(ident,'999','батат',clock=fresh)['state']=='not_observed_in_snapshot'
+
+
+def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+    record(snapshots,ident,0,1,[ROW])
+    category = ['produce']
+    initial = {'state':'verified','category_ids':category,'nutrition':{'basis':'100g','protein':1.6}}
+    snapshots.record_detail(ident,'1',initial,STAMP)
+    newer = '2026-12-03T00:01:00+00:00'
+    contradictory = {'basis':'100ml','protein':1.9,'fat':1.5}
+    snapshots.record_detail(ident,'1',{**initial,'nutrition':contradictory},newer)
+
+    card = {'id':'1','name':ROW['name'],'storeCode':STORE.id,
+            'pageUrl':f'https://magnit.ru/product/1?shopCode={STORE.id}&shopType=1&catalogType=1',
+            'details':[{'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах',
+                        'parameters':[{'name':'Белки','value':value}]} for value in ('1.6','1.9')]}
+    same_card_conflict = magnit_detail_observation(card,'1',ROW['name'],STORE,'1')
+    assert same_card_conflict['nutrition'] is None
+    latest = '2026-12-03T00:02:00+00:00'
+    snapshots.record_detail(ident,'1',same_card_conflict,latest)
+    trace = snapshots.trace(ident,'1')['detail_observation']
+    assert trace['nutrition'] == initial['nutrition'] and trace['nutrition_observed_at'] == STAMP
+    assert trace['last_conflicts'] == {
+        'nutrition':{'observed_at':newer, 'nutrition':contradictory,'changed_fields':['basis','protein']},
+        'nutrition_blocks':{'observed_at':latest},
+    }
 
 
 @pytest.mark.asyncio
