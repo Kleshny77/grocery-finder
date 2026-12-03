@@ -283,6 +283,7 @@ class MultiCatalog:
             if "yandex_eda" in channels:
                 message += " Доставка Яндекс Еды показана отдельно."
         native = direct_result if isinstance(direct_result, SourceResult) else None
+        catalog_price_evidence = native.catalog_price_evidence if native else []
         evidence = {
             "direct_status": direct_status, "channel_limited": channel_limited,
             "failure_scope": native.browser_evidence.get("failure_scope") if native else None,
@@ -304,8 +305,8 @@ class MultiCatalog:
                 message = native.message + " " + message
             return SourceResult(source=self.id, status="partial", read_method="access_check",
                 stores=list(stores.values()), message=message, browser_evidence=evidence,
-                error_code=native.error_code if native else None)
-        return SourceResult(source=self.id, status="partial",
+                catalog_price_evidence=catalog_price_evidence, error_code=native.error_code if native else None)
+        return SourceResult(source=self.id, status="partial", catalog_price_evidence=catalog_price_evidence,
             read_method='native_browser' if any(r.read_method == 'native_browser' for r in valid) else 'api',
             offers=list(offers.values()),
             stores=list(stores.values()), truncated=any(r.truncated for r in valid),
