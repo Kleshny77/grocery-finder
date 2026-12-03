@@ -39,7 +39,8 @@ jobs:
           tests/test_vkusvill_retail.py tests/test_vkusvill_provider_auth.py tests/test_vkusvill_auth.py
           tests/test_magnolia.py
           tests/test_yarche_native.py tests/test_yarche_retail.py tests/test_palych.py tests/test_market.py
-          tests/test_fixprice.py tests/test_fixprice_resume.py tests/test_kb_mobile.py tests/test_krasnoe_beloe.py
+          tests/test_fixprice.py tests/test_fixprice_resume.py tests/test_fixprice_category.py
+          tests/test_kb_mobile.py tests/test_krasnoe_beloe.py
           tests/test_bristol.py tests/test_bristol_resume.py tests/test_winelab.py tests/test_winelab_resume.py
           tests/test_amwine.py tests/test_amwine_resume.py tests/test_amwine_category.py
           tests/test_globus_delivery.py tests/test_spar_monetka_okey.py tests/test_spar_browser_gate.py

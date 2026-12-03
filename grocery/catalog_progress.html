@@ -110,7 +110,8 @@ function position(next){
 function cardAvailability(x){
  const stock=x.card_observations;
  if(!stock?.checked_for_availability)return '';
- return '<small>Наличие по данным продавца · карточек '+stock.checked_for_availability+' из '+x.unique_products_read
+ const label=x.source==='fixprice'?'Наличие в каталоге самовывоза':'Наличие по данным продавца';
+ return '<small>'+label+' · карточек '+stock.checked_for_availability+' из '+x.unique_products_read
   +' · '+stock.seller_in_stock+' в наличии · '+stock.seller_out_of_stock+' нет'
   +(stock.seller_limited?' · '+stock.seller_limited+' ограниченно':'')
   +(stock.seller_unknown?' · '+stock.seller_unknown+' без статуса':'')

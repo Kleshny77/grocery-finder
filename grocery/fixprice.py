@@ -22,6 +22,11 @@ BASE = "https://api.fix-price.com/buyer/v1"
 ACCESS_STOPS = {401:"needs_login", 403:"http_forbidden", 429:"rate_limited"}
 ACCESS_REASONS = frozenset(ACCESS_STOPS.values())
 CATALOG_STOPS = ACCESS_REASONS|{"request_budget"}
+DAIRY_QUERY = "категория молочных продуктов"
+DAIRY_CATEGORY = "produkty-i-napitki/molochnye-produkty"
+DAIRY_CATEGORY_ID = 2005
+FOOD_CATEGORY_ID = 2004
+CARD_PRICE_CATEGORY_ID = 2528
 
 
 class CatalogReadError(ValueError):
@@ -41,6 +46,43 @@ def product_key(row):
     if type(variant) not in (str,int) or not re.fullmatch(r"[0-9]+", str(variant)):
         raise CatalogReadError("invalid_search_page")
     return f"{product}:{variant}"
+
+
+def dairy_query(query):
+    return query.casefold().strip()==DAIRY_QUERY
+
+
+def product_in_dairy(row):
+    category = row.get("category") if isinstance(row,dict) else None
+    if not isinstance(category,dict) or not isinstance(row.get("url"),str):
+        return False
+    parent, url = category.get("parentCategory"), row["url"]
+    if category.get("id")==DAIRY_CATEGORY_ID:
+        return isinstance(parent,dict) and parent.get("id")==FOOD_CATEGORY_ID and url.startswith(DAIRY_CATEGORY+"/")
+    # The publisher can file a product card under Food and drinks or the card-price collection.
+    direct_categories = {FOOD_CATEGORY_ID:"produkty-i-napitki", CARD_PRICE_CATEGORY_ID:"spets-tsena-po-karte"}
+    group = direct_categories.get(category.get("id")) if type(category.get("id")) is int else None
+    product = re.escape(str(row.get("id","")))
+    return bool(group and parent is None and re.fullmatch(rf"{group}/p-{product}-[^/?#]+/?",url))
+
+
+def count_header(response):
+    count = response.headers.get("x-count", "").strip()
+    return int(count) if re.fullmatch(r"[0-9]{1,9}",count) else None
+
+
+def category_stock(row, key, checkpoint, observed):
+    published = row.get("inStock")
+    variants = row.get("variantCount")
+    known = (type(published) is int and published>=0 and ":" in key and row.get("active") is True
+             and row.get("forbidden") is not True)
+    return dict(retailer_article=key,category_id=DAIRY_CATEGORY_ID,store_id=checkpoint["store"]["id"],
+                fp_pfm=checkpoint["fp_pfm"],observed_at=observed,catalog_quantity=published if known else None,
+                # Zero on a listing row can coexist with selectable variants.
+                published_availability="in_stock" if known and published>0 else "unknown",
+                declared_variant_count=variants if type(variants) is int and variants>=0 else None,
+                native_category_id=row["category"]["id"],
+                nutrition_status="not_read",physical_stock_verified=False)
 
 
 def product_nutrition(data):
@@ -104,32 +146,48 @@ class FixPriceNative:
         return response
 
     def _checkpoint(self, req, store, pfm):
-        return dict(source=self.id,query=req.query,sales_channel="direct",scope="search_results",
+        state = dict(source=self.id,query=req.query,sales_channel="direct",scope="search_results",
                     store=store.model_dump(),fp_pfm=pfm,fp_page_size=min(40,req.per_source_limit),
                     fp_next_page=1,fp_boundary=[],fp_seen=[],offset=0,next_offset=0,
                     total_index_hits=None,pages_read=0,product_ids=[],unresolved_product_ids=[],
                     unresolved_reasons={},read_at=time.time())
+        if dairy_query(req.query):
+            state.update(scope="published_product_category",fp_category=DAIRY_CATEGORY,fp_category_id=DAIRY_CATEGORY_ID)
+        return state
 
-    async def _search_page(self, client, query, page, size):
-        response = await self._read(client, "POST", "/product/search",
-            params={"autocomplete":0,"page":page,"sort":"min","limit":size},
-            json={"searchText":query,"filter":{"brand":[],"price":[]}})
-        data = response.json()
-        if not isinstance(data,dict):
-            raise CatalogReadError("invalid_search_page")
-        if data.get("zeroQueries") is True:
-            raise CatalogReadError("no_keyword_results")
-        products = data.get("products")
+    async def _verify_dairy(self, client):
+        groups = (await self._read(client,"GET","/category/menu")).json()
+        root = [row for row in groups if isinstance(row,dict) and row.get("id")==FOOD_CATEGORY_ID] if isinstance(groups,list) else []
+        items = root[0].get("items") if len(root)==1 else None
+        matches = [row for row in items if isinstance(row,dict) and row.get("id")==DAIRY_CATEGORY_ID] if isinstance(items,list) else []
+        if len(matches)!=1 or matches[0].get("url")!=DAIRY_CATEGORY:
+            raise CatalogReadError("category_context_unverified")
+
+    async def _search_page(self, client, query, page, size, category=None):
+        params = dict(page=page,sort="min",limit=size)
+        if category:
+            response = await self._read(client,"POST","/product/in/"+category,params=params,
+                json=dict(category=category,brand=[],badge=[],price=[],isDividedPrice=False,isSpecialPrice=False))
+            products = response.json()
+            if not isinstance(products,list) or not all(product_in_dairy(row) for row in products):
+                raise CatalogReadError("category_context_unverified")
+        else:
+            response = await self._read(client,"POST","/product/search",params=dict(params,autocomplete=0),
+                json={"searchText":query,"filter":{"brand":[],"price":[]}})
+            data = response.json()
+            if not isinstance(data,dict):
+                raise CatalogReadError("invalid_search_page")
+            if data.get("zeroQueries") is True:
+                raise CatalogReadError("no_keyword_results")
+            products = data.get("products")
         if not isinstance(products,list) or len(products)>size:
             raise CatalogReadError("invalid_search_page")
         keys = [product_key(row) for row in products]
         if len(set(keys))!=len(keys):
             raise CatalogReadError("overlapping_page")
-        count = response.headers.get("x-count", "").strip()
-        total = int(count) if re.fullmatch(r"[0-9]{1,9}",count) else None
-        return products,keys,total
+        return products,keys,count_header(response)
 
-    def _offer(self, product, key, store, observed):
+    def _offer(self, product, key, store, observed, category=None):
         raw_price = product.get("price")
         if not (type(raw_price) in (int,float) or isinstance(raw_price,str)
                 and re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?",raw_price.strip())):
@@ -137,20 +195,26 @@ class FixPriceNative:
         price = number(raw_price)
         url = str(product.get("url") or "")
         if (not price or price<=0 or not math.isfinite(price) or product.get("forbidden") is True
-                or product.get("active") is False or not url.startswith("produkty-i-napitki/")):
+                or product.get("active") is False or not (category or url.startswith("produkty-i-napitki/"))):
             return None
         ident,_,variant = key.partition(":")
         note = ("Цена каталога выбранного магазина Fix Price. Физический остаток неизвестен."
                 if store else "Региональная цена Москвы. Магазин товара и доставка по адресу не подтверждены.")
+        read = dict(scope="branch_keyword_search" if store else "city_keyword_search",
+                    declared_variant_count=product.get("variantCount") if type(product.get("variantCount")) is int else None)
+        route = "/product/search"
+        if category:
+            route = "/product/in/"+category
+            read.update(scope="published_category",category_path=category,category_id=DAIRY_CATEGORY_ID,
+                        native_category_id=product["category"]["id"],match_query=DAIRY_QUERY)
         return finalize_offer(Offer(id=key,catalog_product_id=ident,source=self.id,
             package_revision=f"fixprice-variant:{variant}" if variant else None,
             name=clean(product.get("title")),price_rub=price,url="https://fix-price.com/catalog/"+url,
             observed_at=observed,store=store,store_context_verified=bool(store),
             price_context_method="store_card_and_native_store_headers" if store else None,
             fulfillment="pickup" if store else "catalog",
-            evidence_urls=[BASE+"/product/search",BASE+("/store/"+store.id if store else "/location/city/3")],
-            warnings=[note],metrics={"catalog_read":{"scope":"branch_keyword_search" if store else "city_keyword_search",
-                "declared_variant_count":product.get("variantCount") if type(product.get("variantCount")) is int else None}}))
+            evidence_urls=[BASE+route,BASE+("/store/"+store.id if store else "/location/city/3")],
+            warnings=[note],metrics={"catalog_read":read}))
 
     async def _label(self, client, offer, details):
         path = "/product/"+offer.catalog_product_id
@@ -188,6 +252,7 @@ class FixPriceNative:
     async def _catalog(self, client, req, store=None, *, pfm=None, state=None, max_pages=None):
         from .ranking import relevance
         checkpoint = (dict(state) if state else self._checkpoint(req,store,pfm)) if store else {}
+        category = checkpoint.get("fp_category")
         size = checkpoint.get("fp_page_size",min(40,req.per_source_limit))
         start = checkpoint.get("fp_next_page",1)
         offset = checkpoint.get("next_offset",0)
@@ -196,16 +261,16 @@ class FixPriceNative:
         seen = set(ordered)
         total = checkpoint.get("total_index_hits")
         bound = max_pages if max_pages is not None else math.ceil(req.per_source_limit/size)
-        offers,priced,gaps = [],[],{}
+        offers,priced,stock,gaps = [],[],[],{}
         pages,finished,stop = 0,False,None
         next_page,boundary = start,prior_boundary
         try:
             if start>1:
-                _,previous,reported_total = await self._search_page(client,req.query,start-1,size)
+                _,previous,reported_total = await self._search_page(client,req.query,start-1,size,category)
                 if previous!=prior_boundary or reported_total!=total:
                     raise CatalogReadError("page_changed")
             for page in range(start,start+bound):
-                products,keys,reported_total = await self._search_page(client,req.query,page,size)
+                products,keys,reported_total = await self._search_page(client,req.query,page,size,category)
                 after = len(ordered)+len(keys)
                 if ((start>1 or pages) and reported_total!=total or seen.intersection(keys)
                         or reported_total is not None and after>reported_total):
@@ -216,10 +281,12 @@ class FixPriceNative:
                     raise CatalogReadError("short_page" if reported_total is not None else "total_unreported")
                 observed = now()
                 for key,product in zip(keys,products):
-                    offer = self._offer(product,key,store,observed)
+                    if category:
+                        stock.append(category_stock(product,key,checkpoint,observed))
+                    offer = self._offer(product,key,store,observed,category)
                     if offer is None:
                         path = str(product.get("url") or "")
-                        if path.startswith("produkty-i-napitki/"):
+                        if category or path.startswith("produkty-i-napitki/"):
                             gaps[key] = "price_unusable" if product.get("forbidden") is True or product.get("active") is False else "numeric_price_missing"
                         else:
                             gaps[key] = "outside_food_scope" if "/" in path.strip("/") else "category_unverified"
@@ -279,6 +346,10 @@ class FixPriceNative:
                     stop_reason=None if failure in {"search_page_limit","request_budget","end","no_keyword_results"} else failure)
                 read["checkpoint"] = checkpoint
             read["priced"] = priced
+            if category:
+                read["category_stock_observations"] = stock
+                read["category_id"] = DAIRY_CATEGORY_ID
+                read["category_path"] = category
         return offers,read
 
     async def _shop_catalog(self, expected, pfm, req, *, state=None, max_pages=None):
@@ -295,6 +366,8 @@ class FixPriceNative:
             if not client.headers.get("X-Key"):
                 raise CatalogReadError("store_context_unverified")
             client.headers.update({"x-pfm":pfm,"x-delivery-type":"store:"+pfm})
+            if dairy_query(req.query):
+                await self._verify_dairy(client)
             return await self._catalog(client,req,expected,pfm=pfm,state=state,max_pages=max_pages)
 
     async def continue_catalog(self, req, state, max_pages):
@@ -312,6 +385,12 @@ class FixPriceNative:
                     or boundary!=seen[-size:]
                     or distance(req.location.latitude,req.location.longitude,store.latitude,store.longitude)>req.location.radius_m):
                 raise CatalogReadError("store_context_unverified")
+            if dairy_query(req.query):
+                if (state.get("scope")!="published_product_category" or state.get("fp_category")!=DAIRY_CATEGORY
+                        or state.get("fp_category_id")!=DAIRY_CATEGORY_ID):
+                    raise CatalogReadError("category_context_unverified")
+            elif state.get("scope")!="search_results" or state.get("fp_category") is not None:
+                raise CatalogReadError("category_context_unverified")
             offers,read = await self._shop_catalog(store,pfm,req,state=state,max_pages=max_pages)
         except BudgetExceeded:
             stop = "request_budget"
@@ -324,9 +403,11 @@ class FixPriceNative:
         else:
             checkpoint = read.pop("checkpoint",None)
             prices = read.pop("priced",[])
+            stock = read.pop("category_stock_observations",[])
             stop = read.get("detail_stop_reason") or read["stop_reason"]
             evidence = dict(branches=[dict(store_id=store.id,address=store.address,**read)],
                             pagination=[checkpoint] if checkpoint else [],
+                            category_stock_observations=stock,
                             failure_scope="source" if stop in ACCESS_REASONS else None)
             if stop=="page_changed":
                 evidence["pagination_restart_store_id"] = store.id
@@ -364,7 +445,7 @@ class FixPriceNative:
                 stores.sort(key=lambda s: s.distance_m)
                 nearby = [s for s in stores if s.distance_m <= req.location.radius_m]
                 if nearby:
-                    offers,priced,checked,failed,branches,pagination = [],[],[],[],[],[]
+                    offers,priced,checked,failed,branches,pagination,stock = [],[],[],[],[],[],[]
                     truncated = False
                     stop_reason = None
                     for store in nearby:
@@ -385,6 +466,7 @@ class FixPriceNative:
                             found, read = await self._shop_catalog(store,pfm,req)
                             offers.extend(found)
                             priced.extend(read.pop("priced",[]))
+                            stock.extend(read.pop("category_stock_observations",[]))
                             if checkpoint := read.pop("checkpoint",None):
                                 pagination.append(checkpoint)
                             if read["search_pages"]:
@@ -405,20 +487,31 @@ class FixPriceNative:
                             branch.update(state="unavailable", reason=stop_reason or "store_catalog_unverified")
                             if stop_reason:
                                 pagination.append(dict(self._checkpoint(req,store,pfm),stop_reason=stop_reason))
+                        except CatalogReadError as error:
+                            failed.append(store.id)
+                            branch.update(state="unavailable",reason=error.reason)
                         except (httpx.HTTPError, ValueError, TypeError):
                             failed.append(store.id)
                             branch.update(state="unavailable", reason="store_catalog_unverified")
                     note = f"Каталог выбранного магазина прочитан для {len(checked)} из {len(nearby)} точек в радиусе. Остатки на полке неизвестны."
                     if failed:
                         note += " Не удалось прочитать точки: " + ", ".join(failed) + "."
+                    error_code = stop_reason
+                    if not checked and not error_code and dairy_query(req.query):
+                        error_code = next((b.get("stop_reason") or b["reason"] for b in branches
+                                           if b.get("stop_reason") or b.get("reason")),None)
                     return SourceResult(source=self.id, status="partial" if checked or stop_reason else "error",
-                        error_code=stop_reason, read_method="api" if checked else "access_check", offers=offers,
+                        error_code=error_code, read_method="api" if checked else "access_check", offers=offers,
                         catalog_price_evidence=priced,
                         stores=nearby, truncated=truncated or bool(stop_reason or failed), message=note,
                         browser_evidence={"checked_store_ids": checked, "failed_store_ids": failed,
-                                          "branches": branches, "pagination": pagination, "stop_reason": stop_reason,
+                                          "branches": branches, "pagination": pagination, "stop_reason": error_code,
+                                          "category_stock_observations":stock,
                                           "failure_scope":"source" if stop_reason in ACCESS_REASONS else None,
                                           "context_method": "store_card_and_native_store_headers"})
+                if dairy_query(req.query):
+                    return SourceResult(source=self.id,status="partial",stores=stores[:5],read_method="access_check",
+                        error_code="store_context_unverified",message="В этой зоне нет подтверждённого филиала для раздела молочных продуктов.")
                 await self._read(client, "POST", "/auth/check")
                 if not client.headers.get("X-Key"):
                     raise ValueError("Анонимная сессия недоступна")
