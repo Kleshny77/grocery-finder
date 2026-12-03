@@ -1,4 +1,5 @@
 """Per-pass, per-channel depth. Historical rows never become fresh coverage."""
+from collections import Counter
 import hashlib,json,sqlite3,time,math
 from contextlib import closing
 from datetime import datetime, timezone
@@ -44,7 +45,7 @@ class CatalogProgress:
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
-               page_gaps=None):
+               page_gaps=None,sku_categories=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -76,6 +77,10 @@ class CatalogProgress:
             if prior & ids or len(raw_ids)!=len(ids):
                 r['duplicate_or_invalid_ids']=True
             r['ids']=sorted(prior|ids)
+            if sku_categories is not None:
+                memberships = r.setdefault('sku_categories', {})
+                for sku in ids & sku_categories.keys():
+                    memberships[sku] = sorted(set(memberships.get(sku, ())) | set(sku_categories[sku]))
             r['pages']+=pages_read
             if page_gaps:
                 gaps = {page['offset']: page for page in r.get('page_gaps', [])}
@@ -102,6 +107,17 @@ class CatalogProgress:
         now=time.time()
         for r in rows:
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
+            if (memberships := r.pop('sku_categories',None)) is not None:
+                counts = Counter(category for categories in memberships.values() for category in categories)
+                r['categories'] = [{'category_id':category, 'observed_unique_skus':size, 'expected_skus':None}
+                                   for category,size in sorted(counts.items())]
+                r['sku_category_observations'] = {
+                    'skus_with_category':sum(bool(categories) for categories in memberships.values()),
+                    'skus_without_category_in_feed':sum(not categories for categories in memberships.values()),
+                    'skus_without_category_record':r['unique_products_read']-len(memberships),
+                    'skus_in_multiple_categories':sum(len(categories)>1 for categories in memberships.values()),
+                    'category_tree_verified':False,
+                }
             r['fresh']=bool(r.get('last_observed_at')) and 0<=r['age_seconds']<=86400 and now-r['started_at']<=86400
             r['window_limited'] = r['channel']=='edadeal' and (r.get('total') or 0)>=PUBLISHED_WINDOW_LIMIT
             if r['window_limited'] or r.get('accounting_version')!=2:

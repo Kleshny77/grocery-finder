@@ -281,6 +281,8 @@ class CatalogQueue:
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
+                if pages_read and 'sku_categories' in state:
+                    depth['sku_categories'] = state['sku_categories']
                 self._commit_batch(db, batch_id, stamp, depth=depth, offers=offers, observation=observation)
             # Keep all unfinished work, including completed indexes whose exact prices need another check.
             db.execute("""
