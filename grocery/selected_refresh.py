@@ -539,6 +539,14 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
             'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
             'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+    positions=[i for i,row in enumerate(output) if row['current']
+               and row['current']['source']=='perekrestok' and row['current']['sales_channel']=='direct']
+    if positions:
+        from .perekrestok_labels import PerekrestokLabels
+        enriched=PerekrestokLabels(engine.transport.runtime).apply_offers(
+            [Offer.model_validate(output[i]['current']) for i in positions])
+        for i,current in zip(positions,enriched,strict=True):
+            output[i]['current']=current.model_dump()
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 

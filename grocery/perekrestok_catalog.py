@@ -14,10 +14,11 @@ import math
 import re
 
 from .budget import Budget, BudgetExceeded, current_budget
-from .models import Nutrition, SearchRequest, SourceResult, now
+from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
 from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_sku, retail_availability,
                           selected_store, verify_selection)
+from .perekrestok_labels import observed_nutrition
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .transport import NetworkBlocked
@@ -339,16 +340,14 @@ def label_checkpoint(attempt, queue, sku, name):
         raise ValueError("label_resume_unverified")
     result.update(sku=sku, title=title)
     if attempt.get("nutrition_verified") is True:
-        nutrition = Nutrition.model_validate(attempt.get("nutrition"), strict=True)
-        values = [getattr(nutrition, key) for key in ("kcal", "protein", "fat", "carbs", "fiber")]
-        if (nutrition.basis == "unknown" or nutrition.basis != attempt.get("nutrition_basis")
-                or attempt.get("nutrition_observed_at") != attempt["observed_at"]
-                or all(value is None for value in values)
-                or any(value is not None and not math.isfinite(value) for value in values)):
+        nutrition = observed_nutrition(attempt.get("nutrition"))
+        if (nutrition.basis != attempt.get("nutrition_basis")
+                or attempt.get("nutrition_observed_at") != attempt["observed_at"]):
             raise ValueError("label_resume_unverified")
         result.update(nutrition=nutrition.model_dump(exclude_none=True), nutrition_verified=True,
                       nutrition_basis=nutrition.basis, nutrition_observed_at=attempt["observed_at"],
-                      nutrition_complete=all(value is not None for value in values[:4]))
+                      nutrition_complete=all(getattr(nutrition, name) is not None
+                                             for name in ("kcal", "protein", "fat", "carbs")))
     return result
 
 

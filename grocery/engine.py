@@ -367,6 +367,26 @@ class Engine:
                             "catalog_only_offer_count": counts["catalog_only"]})
         return summary
 
+    def _apply_perekrestok_labels(self, result):
+        if (result.source != 'perekrestok' or result.status not in SUCCESS_STATUSES
+                or result.read_method == 'access_check'):
+            return result
+        positions = [index for index, offer in enumerate(result.offers)
+                     if offer.source == 'perekrestok' and offer.sales_channel == 'direct']
+        if positions:
+            from .perekrestok_labels import PerekrestokLabels
+            try:
+                # Read once for the batch; a damaged local label must not discard live prices.
+                offers = [result.offers[index].model_copy(deep=True) for index in positions]
+                enriched = PerekrestokLabels(self.transport.runtime).apply_offers(offers)
+                if len(enriched) != len(positions):
+                    raise ValueError('label_batch_size_changed')
+            except (OSError, ValueError, sqlite3.Error):
+                return result
+            for index, offer in zip(positions, enriched, strict=True):
+                result.offers[index] = offer
+        return result
+
     async def run_source(self, source, req):
         from .budget import current_budget,BudgetExceeded
         budget=current_budget.get()
@@ -381,7 +401,8 @@ class Engine:
         async with lock:
             hit = self.results.get(key)
             if not req.refresh and hit and time.monotonic() - hit[0] < 600:
-                result = self.annotate_freshness(hit[1].model_copy(deep=True), cached=True)
+                result = self._apply_perekrestok_labels(hit[1].model_copy(deep=True))
+                self.annotate_freshness(result, cached=True)
                 self.last_status[source] = self._check_summary(result, req)
                 return result
             try:
@@ -420,6 +441,7 @@ class Engine:
             self.annotate_freshness(result, cached=False)
             if result.status in SUCCESS_STATUSES:
                 self.results[key] = (time.monotonic(), result.model_copy(deep=True))
+            self._apply_perekrestok_labels(result)
             self.last_status[source] = self._check_summary(result, req)
             try:
                 self.coverage_journal.record(req,result)
