@@ -197,7 +197,13 @@ def test_shareable_acceptance_keeps_unknown_counts_and_omits_raw_metadata():
     baseline = {'measured_at':STAMP, 'zones':{'private-zone':{'mandatory_branches':2,
                                                             'branches_with_dated_price':1,
                                                             'branches_with_price_last_24h':0}}}
-    report = render_shared([manifest], journal, basket, baseline)
+    observed = {'attempted_skus':1, 'category_observed_skus':1, 'full_kbju_skus':0}
+    legacy_report = render_shared([manifest | {'detail_observations':observed}], journal, basket, baseline)
+    assert 'Карточки с категориями: 1 / 1' in legacy_report
+    details = observed | {'category_missing_after_enrichment_skus':0}
+    report = render_shared([manifest | {'detail_observations':details}], journal, basket, baseline)
+    assert 'Карточки с полным КБЖУ: 0 / 1' in report
+    assert 'SKU без категории после чтения карточек: 0' in report
     assert 'private-' not in report and '55.77' not in report
     assert 'филиал 1 · канал 1' in report and 'Категория 1: 1 / ?' in report
     assert 'С сопоставимой ценой: 1 / ?' in report and '0 / 40 (страница не запрошена)' in report

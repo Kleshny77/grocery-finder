@@ -259,14 +259,15 @@ class CatalogSnapshots:
             full_positions=full_positions,consistency=consistency,source_limited=limited)
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
         by_category = defaultdict(set)
-        uncategorized = set()
+        categorized = set()
         for row in all_rows:
-            categories = row.get('category_ids') or ()
-            if not categories:
-                uncategorized.add(row['sku'])
-            for category in categories:
+            for category in row.get('category_ids') or ():
                 by_category[category].add(row['sku'])
-        detail_categories = Counter(category for detail in details.values() for category in detail.get('category_ids') or ())
+                categorized.add(row['sku'])
+        uncategorized = ids - categorized
+        detail_memberships = {sku: set(detail['category_ids']) for sku, detail in details.items()
+                              if detail.get('category_ids')}
+        detail_categories = Counter(category for categories in detail_memberships.values() for category in categories)
         detail_nutrition = {sku for sku, detail in details.items() if detail.get('nutrition')}
         published_counts = [p['category_counts'] for p in pages if p['category_counts'] is not None]
         expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
@@ -296,7 +297,7 @@ class CatalogSnapshots:
             'missing_category_count':len(uncategorized),'category_tree_observed':expected_categories is not None,
             'categories':[{'category':c,'expected':(expected_categories or {}).get(c),'observed_unique_skus':len(by_category[c])}
                           for c in category_ids],
-            'overlapping_category_memberships':sum(map(len,by_category.values()))-(len(ids)-len(uncategorized)),
+            'overlapping_category_memberships':sum(map(len,by_category.values()))-len(categorized),
             'price_states':dict(counts), 'verified_priced_skus':verified_prices,
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
             'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
@@ -304,7 +305,9 @@ class CatalogSnapshots:
                                  for c,count in sorted(detail_categories.items())],
             'detail_observations':{'attempted_skus':len(details),
                 'verified_cards':sum(d['state']=='verified' for d in details.values()),
-                'category_observed_skus':sum(bool(d.get('category_ids')) for d in details.values()),
+                'category_observed_skus':len(detail_memberships),
+                'category_missing_after_enrichment_skus':len(uncategorized - detail_memberships.keys()),
+                'overlapping_category_memberships':detail_categories.total()-len(detail_memberships),
                 'nutrition_observed_skus':len(detail_nutrition),
                 'full_kbju_skus':sum(kbju_complete(details[sku]['nutrition']) for sku in detail_nutrition)},
             'freshness':freshness,
