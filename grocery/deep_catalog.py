@@ -88,6 +88,10 @@ def freshness_policy(clock, price, stock):
     return {'as_of': clock.isoformat(), 'price_max_age_seconds': price, 'stock_max_age_seconds': stock}
 
 
+def kbju_complete(nutrition):
+    return bool(nutrition) and all(field in nutrition for field in ('kcal','protein','fat','carbs'))
+
+
 class CatalogSnapshots:
     def __init__(self, path, *, read_only=False):
         self.path = path
@@ -100,6 +104,8 @@ class CatalogSnapshots:
                 snapshot_id TEXT PRIMARY KEY, data TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS deep_pages(snapshot_id TEXT NOT NULL, offset INTEGER NOT NULL,
                 recorded_at TEXT NOT NULL, content_hash TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,offset))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_snapshot_details(snapshot_id TEXT NOT NULL, sku TEXT NOT NULL,
+                observed_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,sku))''')
 
     def connect(self):
         if self.read_only:
@@ -176,6 +182,49 @@ class CatalogSnapshots:
             entries = db.execute('SELECT data,recorded_at FROM deep_pages WHERE snapshot_id=? ORDER BY offset',(ident,)).fetchall()
         return [dict(json.loads(raw), observed_at=stamp) for raw,stamp in entries]
 
+    def details(self, ident, sku=None):
+        with closing(self.connect()) as db:
+            if self.read_only and not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_snapshot_details'").fetchone():
+                return {}
+            details = db.execute("""SELECT sku,observed_at,data FROM deep_snapshot_details
+                WHERE snapshot_id=? AND (? IS NULL OR sku=?)""",(ident,sku,sku)).fetchall()
+        return {key: dict(json.loads(raw), observed_at=stamp) for key, stamp, raw in details}
+
+    def detail_candidates(self, ident, *, retry=False):
+        checked = self.details(ident)
+        observed = {row['sku']:row['name'] for page in self.pages(ident) for row in page['rows']
+                    if row['price_state'] != 'excluded_adult' and row.get('name')}
+        if not retry:
+            return {sku:name for sku,name in observed.items() if sku not in checked}
+        unresolved = (sku for sku, detail in checked.items() if sku in observed and detail['state'] != 'excluded_adult'
+                      and (not detail.get('category_ids') or not kbju_complete(detail.get('nutrition'))))
+        return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
+
+    def record_detail(self, ident, sku, evidence, stamp):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT observed_at,data FROM deep_snapshot_details WHERE snapshot_id=? AND sku=?',
+                               (ident,sku)).fetchone()
+            if found and found[0] >= stamp:
+                return
+            previous = json.loads(found[1]) if found else {}
+            payload = dict(evidence, last_attempt_state=evidence['state'])
+            if evidence.get('category_ids'):
+                payload['category_observed_at'] = stamp
+            if evidence.get('nutrition'):
+                payload['nutrition_observed_at'] = stamp
+            if previous.get('state') == 'verified':
+                payload = previous | {'last_attempt_state':evidence['state']}
+                if not previous.get('category_ids') and evidence.get('category_ids'):
+                    payload.update(category_ids=evidence['category_ids'],category_observed_at=stamp)
+                nutrition = evidence.get('nutrition')
+                earlier = previous.get('nutrition') or {}
+                if (nutrition is not None and nutrition != earlier
+                        and all(nutrition.get(field) == value for field,value in earlier.items())):
+                    payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
+            db.execute('INSERT OR REPLACE INTO deep_snapshot_details VALUES (?,?,?,?)',
+                       (ident,sku,stamp,encoded(payload)))
+
     def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
                  stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
         context = self.context(ident)
@@ -205,6 +254,7 @@ class CatalogSnapshots:
         limited = any(p['source_limited'] for p in pages)
         authority = published_evidence(scope=context['scope'],revision=context['source_revision'],
             full_positions=full_positions,consistency=consistency,source_limited=limited)
+        details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
         by_category = defaultdict(set)
         uncategorized = set()
         for row in all_rows:
@@ -213,6 +263,8 @@ class CatalogSnapshots:
                 uncategorized.add(row['sku'])
             for category in categories:
                 by_category[category].add(row['sku'])
+        detail_categories = Counter(category for detail in details.values() for category in detail.get('category_ids') or ())
+        detail_nutrition = {sku for sku, detail in details.items() if detail.get('nutrition')}
         published_counts = [p['category_counts'] for p in pages if p['category_counts'] is not None]
         expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
         category_ids = sorted(by_category.keys() | (expected_categories or {}).keys())
@@ -245,6 +297,13 @@ class CatalogSnapshots:
             'price_states':dict(counts), 'verified_priced_skus':verified_prices,
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
             'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
+            'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
+                                 for c,count in sorted(detail_categories.items())],
+            'detail_observations':{'attempted_skus':len(details),
+                'verified_cards':sum(d['state']=='verified' for d in details.values()),
+                'category_observed_skus':sum(bool(d.get('category_ids')) for d in details.values()),
+                'nutrition_observed_skus':len(detail_nutrition),
+                'full_kbju_skus':sum(kbju_complete(details[sku]['nutrition']) for sku in detail_nutrition)},
             'freshness':freshness,
             'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
             **authority}
@@ -278,6 +337,8 @@ class CatalogSnapshots:
         else:
             state = 'comparable_price'
         return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
+                'listing_category_ids':row.get('category_ids') or [],
+                'detail_observation':self.details(ident,sku).get(sku),
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
                 'freshness':policy | fields}
