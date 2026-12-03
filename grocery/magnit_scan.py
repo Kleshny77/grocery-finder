@@ -54,6 +54,18 @@ async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sor
             'suffix_offset':offset + missing, 'suffix_rows':len(rows)}
 
 
+async def check_snapshot_boundary(reader, store, store_type, previous, offset, sort):
+    if previous is None:
+        raise ValueError('snapshot_boundary_missing')
+    data = await native_page(reader, store, store_type, previous['offset'], sort=sort)
+    rows, following, total = validated_page(data, store.id, previous['offset'], set())
+    if total != previous['total']:
+        raise ValueError('catalog_total_changed')
+    if following != offset or [str(row['id']) for row in rows] != [row['sku'] for row in previous['rows']]:
+        raise ValueError('snapshot_boundary_changed')
+    return {'offset':previous['offset'], 'next_offset':offset, 'rows':len(rows), 'observed_at':now()}
+
+
 def snapshot_row(raw, store, store_type, observed_at=None):
     sku = str(raw['id'])
     result = parse_branch(raw,sku,store,store_type,observed_at=observed_at) if not raw.get('isForAdults') else {'status':'excluded_adult','offer':None}
@@ -84,6 +96,9 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     ident = request.snapshot_id
     offset = request.page_offset
     sort = SNAPSHOT_SORTS[request.snapshot_sort]
+    seen = set()
+    verify_boundary = False
+    previous = None
     if ident:
         try:
             context = snapshots.context(ident)
@@ -110,14 +125,33 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                 else:
                     return {'status':'complete','source':'magnit','snapshot':manifest | publication,
                             'stop_reason':'no_unread_window_at_cursor'}
+            pages = snapshots.pages(ident)
+            seen.update(row['sku'] for page in pages for row in page['rows'])
+            verify_boundary = offset > 0 and not context['source_revision']
+            if verify_boundary:
+                previous = next((page for page in pages if page['offset'] == offset - PAGE_SIZE), None)
         except ValueError as error:
             return {'status':'error','stop_reason':str(error),'source':'magnit'}
     else:
         ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE)
         reported_total = None
     error = None
+    resume_boundary = None
+    if verify_boundary:
+        budget = current_budget.get()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (budget and budget.remaining() < 2):
+            error = 'budget'
+        else:
+            try:
+                resume_boundary = await asyncio.wait_for(
+                    check_snapshot_boundary(reader, store, store_type, previous, offset, sort), remaining)
+            except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
+                error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
     probed = False
     for _ in range(request.max_pages):
+        if error:
+            break
         budget = current_budget.get()
         if time.monotonic() >= deadline or (budget and budget.exhausted):
             error = 'budget'
@@ -125,7 +159,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         try:
             data = await asyncio.wait_for(native_page(reader,store,store_type,offset,sort=sort),
                                           max(.1,deadline-time.monotonic()))
-            rows, following, total = validated_page(data,store.id,offset,set())
+            rows, following, total = validated_page(data,store.id,offset,seen)
             if reported_total is not None and total != reported_total:
                 raise ValueError('catalog_total_changed')
             reported_total = total
@@ -143,7 +177,9 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                     error = type(exc).__name__
             snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
                              next_offset=following,rows=[snapshot_row(row,store,store_type,stamp) for row in rows],
-                             observed_at=stamp,empty_prefix_probe=probe)
+                             observed_at=stamp,empty_prefix_probe=probe,resume_boundary=resume_boundary)
+            resume_boundary = None
+            seen.update(str(row['id']) for row in rows)
             if error or following is None:
                 break
             offset = following
