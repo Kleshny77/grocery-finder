@@ -13,8 +13,8 @@ import re
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .models import SearchRequest, SourceResult, now
-from .normalize import clean
-from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_sku, retail_availability,
+from .normalize import amount_from_name, clean
+from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_sku, retail_availability,
                           selected_store, verify_selection)
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
@@ -144,6 +144,101 @@ async def read_catalog_tree(reader, store_id):
     except ValueError:
         result.update(status="partial", error_code="catalog_tree_schema_unverified", scope="catalog_response_unverified",
                       tree_branch_verified=False, tree=None)
+    return result
+
+
+def public_label_fields(data):
+    """Diagnostic public label projection, without inferring a nutrient schema."""
+    keys = {"name", "title", "label", "key", "type", "value", "unit", "text", "tabName",
+            "items", "tabs", "payload", "characteristics", "values", "displayValues"}
+    remaining = 400
+    truncated = False
+
+    def project(value, depth=0):
+        nonlocal remaining, truncated
+        remaining -= 1
+        if remaining < 0 or depth > 8:
+            truncated = True
+            return None
+        if isinstance(value, dict):
+            return {key: project(child, depth + 1) for key, child in value.items() if key in keys}
+        if isinstance(value, list):
+            truncated |= len(value) > 20
+            return [project(child, depth + 1) for child in value[:20] if remaining > 0]
+        if isinstance(value, str):
+            truncated |= len(value) > 300
+            return clean(value)[:300]
+        if value is None or type(value) is bool or type(value) in (int, float) and math.isfinite(value):
+            return value
+        return None
+
+    fields = {key: project(data[key]) for key in ("labelCharacteristics", "mainCharacteristics") if key in data}
+    features = data.get("features")
+    if isinstance(features, list):
+        # Only nutrition-labelled public features, never the whole product payload.
+        pattern = r"пищев|энергет|ккал|белк|жир|углевод|клетчат|nutrition|protein|calori"
+        selected = [group for group in features if isinstance(group, dict) and any(
+            re.search(pattern, clean(group.get(key)), re.I) for key in ("title", "name", "key"))]
+        if selected:
+            fields["features"] = project(selected)
+    return fields, truncated
+
+
+async def read_product_detail(reader, store_id, product_id, expected_name):
+    """Read one official PLU detail; session context and response binding are separate."""
+    if not source_enabled():
+        return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
+    if not re.fullmatch(r"[1-9][0-9]{0,13}", str(product_id)):
+        raise ValueError("invalid_product_id")
+    if not isinstance(expected_name, str) or not 1 <= len(expected_name) <= 500:
+        raise ValueError("invalid_expected_product_name")
+    expected_name = clean(expected_name)
+    expected_amount = amount_from_name(expected_name)
+    if expected_amount[0] is None:
+        raise ValueError("expected_product_package_required")
+    store, sap = await select_catalog_store(reader, store_id)
+    # The official product-page consumer passes productId="plu" + the PLU,
+    # distinct from the response's internal numeric product id.
+    route = "catalog/product/plu" + str(product_id)
+    data = await reader.rpc(route)
+    observed_at = now()
+    verify_selection(await reader.rpc("user/current"), store, sap)
+    branch_bound = response_binding(data, store, sap)
+    result = {"source": "perekrestok", "sales_channel": "direct", "status": "partial",
+              "read_method": "native_browser", "transport": "headless_camoufox_api",
+              "source_url": API + route, "observed_at": observed_at, "context_checked_at": now(),
+              "response_shape": response_shape(data), "requested_sku": str(product_id),
+              "label_field_shapes": {key: {"container": response_shape(data[key]),
+                  "first_item": response_shape(data[key][0]) if data[key] else None}
+                  if isinstance(data.get(key), list) else response_shape(data[key])
+                  for key in ("labelCharacteristics", "mainCharacteristics", "features") if key in data},
+              "selected_store": store.model_dump(), "selected_sap_id": sap, "selected_store_verified": True,
+              "scope": "selected_store_product_detail" if branch_bound else "general_product_detail",
+              "detail_branch_verified": branch_bound, "product_identity_verified": False,
+              "variant_verified": False, "nutrition_verified": False, "nutrition_basis": "unknown",
+              "note": "Диагностика точной карточки. Подтверждение выбора магазина и привязка самой карточки учитываются отдельно."}
+    master = data.get("masterData") if isinstance(data, dict) else None
+    plu = product_sku(data) if isinstance(data, dict) else None
+    if plu != str(product_id) or data.get("plu") is not None and str(data["plu"]) != str(product_id):
+        return result | {"error_code": "product_identity_unverified"}
+    result["product_identity_verified"] = True
+    title = clean(data.get("title")) if isinstance(data.get("title"), str) else ""
+    if title.casefold() != expected_name.casefold() or amount_from_name(title) != expected_amount:
+        return result | {"error_code": "product_variant_unverified"}
+    label_fields, truncated = public_label_fields(data)
+    units = {key: master[key] for key in ("unit", "unitName", "quantum", "quantumStep", "weight", "volume")
+             if key in master and (type(master[key]) in (int, float) and math.isfinite(master[key])
+                                   or isinstance(master[key], str) and len(master[key]) <= 64)}
+    result.update(status="observed", variant_verified=True, sku=plu, title=title, source_units=units,
+                  package={"amount": expected_amount[0], "unit": expected_amount[1], "basis": "exact_title"},
+                  label_fields=label_fields, label_fields_truncated=truncated,
+                  label_state="observed_uninterpreted" if any(label_fields.values()) else
+                              "empty" if label_fields else "not_disclosed")
+    nutrition = product_nutrition(data)
+    if nutrition.basis != 'unknown':
+        result.update(nutrition=nutrition.model_dump(exclude_none=True),nutrition_verified=True,nutrition_basis=nutrition.basis,
+                      nutrition_observed_at=observed_at,label_state='observed',
+                      nutrition_complete=all(getattr(nutrition,key) is not None for key in ('kcal','protein','fat','carbs')))
     return result
 
 
@@ -358,7 +453,7 @@ async def read_category_summary(reader, store_id, category_id):
 
 
 async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6, category_id=None, previous=None,
-                          category_summary=False):
+                          category_summary=False, product_id=None, expected_name=None):
     """Reuse the configured source policy, worker lock and normal failure backoff."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -372,6 +467,15 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
         raise ValueError("category_resume_requires_category_id")
     if category_summary and (category_id is None or previous is not None):
         raise ValueError("invalid_category_summary_request")
+    if product_id is not None:
+        if category_id is not None or previous is not None or category_summary:
+            raise ValueError("product_detail_requires_separate_request")
+        if not re.fullmatch(r"[1-9][0-9]{0,13}", str(product_id)):
+            raise ValueError("invalid_product_id")
+        if not isinstance(expected_name, str) or not 1 <= len(expected_name) <= 500 or amount_from_name(expected_name)[0] is None:
+            raise ValueError("expected_product_package_required")
+    elif expected_name is not None:
+        raise ValueError("expected_name_requires_product_id")
     category_cost = 4 if previous is None else 5
     if category_id is not None and max_requests <= category_cost:
         return {"source": "perekrestok", "status": "partial", "error_code": "request_budget",
@@ -383,6 +487,8 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     reader = Perekrestok(transport)
     async def read():
         try:
+            if product_id is not None:
+                return await read_product_detail(reader, store_id, product_id, expected_name)
             if category_id is not None:
                 if category_summary:
                     return await read_category_summary(reader, store_id, category_id)
@@ -403,6 +509,9 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             status = failure.get("http_status")
             if type(status) is int and 100 <= status <= 599:
                 result["http_status"] = status
+            if product_id is not None:
+                result.update(scope="product_detail_read", source_url=API + f"catalog/product/plu{product_id}",
+                              requested_sku=str(product_id), nutrition_verified=False)
             if category_summary:
                 result.update(scope="category_widget_read", source_url=API + f"catalog/category/feed/{category_id}",
                               request_filter={"category": int(category_id)}, full_assortment_verified=False)
