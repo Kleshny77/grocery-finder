@@ -143,17 +143,26 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             data = await asyncio.wait_for(reader.t.json(endpoint,params=params),remaining)
             evidence = magnit_detail_observation(data,sku,name,store,store_type)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code not in {404,410}:
-                stop = 'HTTP ' + str(error.response.status_code)
-                break
-            evidence = {'state':'card_not_found'}
+            status = error.response.status_code
+            if status in {404,410}:
+                evidence = {'state':'card_not_found'}
+            else:
+                stop = f'HTTP {status}'
+                if status in {401,403,407,429,451,503} or 'Retry-After' in error.response.headers:
+                    break
+                evidence = {'state':'card_read_failed','last_failure_reason':stop}
         except ValueError:
             evidence = {'state':'card_schema_unverified'}
-        except (httpx.TransportError, NetworkBlocked, asyncio.TimeoutError, BudgetExceeded) as error:
+        except (NetworkBlocked, BudgetExceeded) as error:
             stop = type(error).__name__
             break
+        except (httpx.TransportError, asyncio.TimeoutError) as error:
+            stop = type(error).__name__
+            evidence = {'state':'card_read_failed','last_failure_reason':stop}
         snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),now())
         attempted += 1
+        if stop:
+            break
     return {'status':'complete','source':'magnit','scope':'published_catalog_detail_evidence',
             'snapshot':snapshots.manifest(ident) | generations.status(ident),
             'details_attempted':attempted,'stop_reason':stop}

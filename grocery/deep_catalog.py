@@ -215,6 +215,9 @@ class CatalogSnapshots:
                 payload['nutrition_observed_at'] = stamp
             if previous.get('state') == 'verified':
                 payload = previous | {'last_attempt_state':evidence['state']}
+                payload.pop('last_failure_reason', None)
+                if reason := evidence.get('last_failure_reason'):
+                    payload['last_failure_reason'] = reason
                 if not previous.get('category_ids') and evidence.get('category_ids'):
                     payload.update(category_ids=evidence['category_ids'],category_observed_at=stamp)
                 nutrition = evidence.get('nutrition')
