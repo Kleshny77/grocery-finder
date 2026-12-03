@@ -36,6 +36,7 @@ const stops={overlapping_pages:'На страницах повторяются �
 const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
+ category_context_unverified:'Раздел каталога не подтвердился',
  schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы',
  timeout:'Источник не ответил вовремя',connection:'Соединение с источником прервалось',
  temporary:'Источник не вернул страницу или карточку',article_read_failed:'Карточка не прочитана'});
@@ -152,7 +153,7 @@ async function load(){
    +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
   $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
-   +'<small>'+esc(scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
+   +'<small>'+esc(x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
    +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
    +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
