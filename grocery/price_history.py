@@ -16,7 +16,9 @@ from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
 
 def key(o):
     context = o.store.id if o.fulfillment == 'pickup' and o.store else o.catalog_verified_address
-    parts = (o.source, o.sales_channel, o.catalog_product_id or o.id, o.name, o.amount,
+    # Older Fix Price series could mix package variants under one product id.
+    product = f'offer:{o.id}' if o.source=='fixprice' else o.catalog_product_id or o.id
+    parts = (o.source, o.sales_channel, product, o.name, o.amount,
              o.amount_unit, o.price_basis, o.fulfillment, context, o.requires_loyalty, o.applied_min_quantity)
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 

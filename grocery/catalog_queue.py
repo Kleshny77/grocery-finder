@@ -118,6 +118,8 @@ def dixy_price_evidence(state, result, verified):
 
 
 def price_sku(offer):
+    if offer.source == 'fixprice':
+        return offer.id
     if offer.source == 'amwine':
         read = offer.metrics.get('catalog_read') or {}
         if not isinstance(read,dict):
@@ -125,6 +127,40 @@ def price_sku(offer):
         article = read.get('retailer_article') if read.get('scope') in {'branch_product_card','published_category'} else None
         return article if isinstance(article,str) and article else None
     return offer.catalog_product_id
+
+
+def fixprice_progress(state, previous=None):
+    """Verify native row keys and the immutable store/PFM/page-size context."""
+    if (state.get('source') != 'fixprice' or cursor_channel(state) != 'direct'
+            or state.get('scope') != 'search_results'
+            or not isinstance(state.get('fp_pfm'), str) or not state['fp_pfm'].strip()
+            or type(state.get('fp_page_size')) is not int or not 1 <= state['fp_page_size'] <= 40):
+        raise ValueError('fixprice_context_unverified')
+    offset, following = state.get('offset'), state.get('next_offset')
+    ids, seen, boundary = state.get('product_ids'), state.get('fp_seen'), state.get('fp_boundary')
+    total, pages = state.get('total_index_hits'), state.get('pages_read')
+    size, next_page = state['fp_page_size'], state.get('fp_next_page')
+    if (type(offset) is not int or offset < 0 or type(pages) is not int or pages < 0
+            or not all(isinstance(values, list) and all(isinstance(sku, str) and sku for sku in values)
+                       and len(set(values)) == len(values) for values in (ids, seen, boundary))
+            or len(ids) > pages * size or len(boundary) > size
+            or len(seen) != offset + len(ids) or seen[offset:] != ids
+            or boundary and seen[-len(boundary):] != boundary
+            or seen and not boundary
+            or total is not None and (type(total) is not int or total < len(seen))):
+        raise ValueError('fixprice_window_unverified')
+    if following is None:
+        if total is None or total != len(seen) or next_page is not None:
+            raise ValueError('fixprice_tail_unverified')
+    elif (type(following) is not int or following != len(seen)
+            or type(next_page) is not int or next_page < 1 or following != (next_page-1)*size
+            or len(boundary) != min(size,following)):
+        raise ValueError('fixprice_window_unverified')
+    if previous and (state['fp_pfm'] != previous.get('fp_pfm')
+            or state['fp_page_size'] != previous.get('fp_page_size')
+            or offset != previous.get('next_offset') or seen[:offset] != previous.get('fp_seen')):
+        raise ValueError('fixprice_boundary_unverified')
+    return state
 
 
 def exact_branch_price_offers(state, result, skus):
@@ -151,6 +187,17 @@ def exact_branch_price_offers(state, result, skus):
             if (len(matches) != 1 or str(matches[0].get('id')) != offer.catalog_product_id
                     or offer.id != store['id'] + ':' + offer.catalog_product_id):
                 continue
+        if source == 'fixprice':
+            parts = offer.id.split(':')
+            observed = card_observed_time(offer.observed_at)
+            stamp = state.get('read_at')
+            if (result.read_method != 'api' or offer.price_context_method != 'store_card_and_native_store_headers'
+                    or not offer.catalog_product_id or len(parts) not in (1, 2)
+                    or parts[0] != offer.catalog_product_id or not all(parts)
+                    or offer.package_revision != ('fixprice-variant:' + parts[-1] if len(parts)==2 else None)
+                    or observed is None or type(stamp) not in {int,float} or not math.isfinite(stamp)
+                    or not stamp - 300 <= observed <= stamp + 5):
+                continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
                 or distance(*coords) > 30):
@@ -163,7 +210,7 @@ def exact_branch_price_evidence(offers):
     fields = {'id','catalog_product_id','source','name','amount','amount_unit','url','sales_channel','observed_at',
               'price_rub','regular_price_rub','price_basis','unit_price','unit_price_unit','price_valid_until',
               'price_context_method','price_is_reference_only','requires_loyalty','price_audience','price_condition',
-              'quantity_promotion','store','store_context_verified','fulfillment','evidence_urls'}
+              'quantity_promotion','store','store_context_verified','fulfillment','evidence_urls','package_revision'}
     evidence = {}
     for offer in offers:
         sku = price_sku(offer)
@@ -171,6 +218,16 @@ def exact_branch_price_evidence(offers):
             continue
         if offer.observed_at >= (evidence.get(sku) or {}).get('observed_at',''):
             evidence[sku] = offer.model_dump(include=fields, mode='json', exclude_none=True)
+            if offer.source == 'fixprice':
+                evidence[sku]['nutrition'] = offer.nutrition.model_dump(mode='json')
+                read = offer.metrics.get('catalog_read')
+                if (isinstance(read,dict) and read.get('nutrition_scope') in {'product','variant'}
+                        and card_observed_time(read.get('nutrition_observed_at')) is not None
+                        and offer.nutrition.basis in {'100g','100ml'}
+                        and any(getattr(offer.nutrition,field) is not None
+                                for field in ('kcal','protein','fat','carbs','fiber'))):
+                    evidence[sku].update(nutrition_observed_at=read['nutrition_observed_at'],
+                                         nutrition_scope=read['nutrition_scope'])
             if offer.source == 'amwine':
                 evidence[sku]['retailer_article'] = sku
                 read = offer.metrics.get('catalog_read') or {}
@@ -399,6 +456,8 @@ class CatalogQueue:
             context+= (state.get('am_internal_id'),)
             if state.get('am_category'):
                 context+= (state['am_category'],)
+        if state['source']=='fixprice':
+            context+= (state.get('fp_pfm'),state.get('fp_page_size'))
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -492,7 +551,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine','fixprice'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
@@ -502,11 +561,13 @@ class CatalogQueue:
         following=cursor_position(state,following=True)
         processed=processed_ids(state)
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
+        if state['source']=='fixprice':
+            fixprice_progress(state)
         error=error or state.get('stop_reason')
         branch_prices = None
         branch_cards = None
         listing_batch = None
-        if state['source'] in {'bristol','winelab','amwine'}:
+        if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state = {**state, 'scope': ('category_then_branch_cards' if state.get('am_category') else
                       'suggestions_then_branch_cards') if state['source']=='amwine' else 'search_results'}
             result = observation[1] if observation else catalog_result
@@ -528,8 +589,10 @@ class CatalogQueue:
                 branch_cards = am_card_observations(state,result,articles,observed_at)
             gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
                     for sku in articles-branch_prices.keys()}
-            if state['source'] != 'amwine' or pages_read:
-                state.update(unresolved_product_ids=sorted(gaps),unresolved_reasons=gaps)
+            if state['source'] not in {'amwine','fixprice'} or pages_read:
+                unresolved = {sku for sku,reason in gaps.items()
+                              if state['source']!='fixprice' or reason!='outside_food_scope'}
+                state.update(unresolved_product_ids=sorted(unresolved),unresolved_reasons=gaps)
             if error in {'request_budget','time_limit'}:
                 error = None
             accepted_ids = {id(offer) for offer in accepted}
@@ -566,6 +629,8 @@ class CatalogQueue:
             if old and not advance:
                 if old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400:return
                 old={}
+            if state['source']=='fixprice' and pages_read and not restart_index:
+                fixprice_progress(state,old.get('state'))
             if listing_batch is not None:
                 listing_batch = am_listing_progress(state, None if restart_index else old.get('state'))
             if state['source']=='amwine' and state.get('am_category'):
@@ -636,13 +701,15 @@ class CatalogQueue:
                         pass_context=json.dumps(context+['category_then_branch_cards'])))
                 self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
                                    offers=offers,observation=observation)
-            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab','amwine'})):
+            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab','amwine','fixprice'})):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if state['source'] == 'amwine':
                     depth.update(total=None,pass_context=state.get('am_internal_id'),sku_card_observations=branch_cards)
+                if state['source'] == 'fixprice':
+                    depth['pass_context'] = json.dumps([state['fp_pfm'],state['fp_page_size']])
                 if pages_read and 'sku_categories' in state:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -677,7 +744,7 @@ class CatalogQueue:
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
                'unresolved_product_ids':[],'sku_categories':{},
                'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
-        if state['source'] in {'bristol','winelab','amwine'}:
+        if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):
                 state.pop(key,None)
@@ -688,6 +755,8 @@ class CatalogQueue:
                 if state.get('am_category'):
                     state.update(am_listing_rows=[],am_listing_total=None,am_listing_next_page=1,am_listing_boundary=[])
                     state.pop('am_listing_batch',None)
+            elif state['source'] == 'fixprice':
+                state.update(fp_boundary=[],fp_seen=[],fp_next_page=1)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 
