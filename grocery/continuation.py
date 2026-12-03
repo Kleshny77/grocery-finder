@@ -11,9 +11,10 @@ from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
 from .shopping import reference_key
-from .catalog_queue import (DIXY_STORE_CHANNELS, can_retry_prices, cursor_channel, cursor_in_sales_scope,
+from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
+                            completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
                             cursor_position, price_retry_backoff, processed_ids)
-from .catalog_progress import observation_day
+from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
 SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok')
@@ -46,7 +47,7 @@ def same_branch(actual, expected):
             and distance(actual.latitude, actual.longitude, expected.latitude, expected.longitude) <= 30)
 
 
-async def retry_prices(engine, queue_id, budget_seconds):
+async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=False):
     from .dixy import INDEX_PAGE_SIZE
     from .progress import current_progress,save_progress
     async with engine.search_lock:
@@ -58,23 +59,39 @@ async def retry_prices(engine, queue_id, budget_seconds):
         if not cursor_in_sales_scope(row):
             return {'status':'excluded_channel', 'message':'Канал сохранён в истории и исключён из чтения.'}
         progress=current_progress.get()
-        previous=(progress or {}).get('price_retry_origin')
-        last_retry=row.get('price_retry') or {}
+        mode = 'price_evidence_repair' if repair_evidence else 'price_retry'
+        origin_key = mode+'_origin'
+        previous=(progress or {}).get(origin_key)
+        last_retry=row.get(mode) or {}
         origin=[row['last_attempt'],last_retry.get('checked_at')]
         if previous is not None and previous!=origin:
             if previous[0]==origin[0] and last_retry:
                 return last_retry
             return {'status':'price_retry_state_changed'}
-        if not can_retry_prices(row):
+        state=row['state']
+        unresolved = set(row.get('unresolved_ids',()))
+        candidates = unresolved
+        if repair_evidence:
+            if not completed_dixy_price_cursor(row):
+                return {'status':'price_repair_not_available'}
+            queue.project_depth()
+            missing = CatalogProgress(engine.transport.runtime).missing_price_evidence(
+                row['source'],state['store'],cursor_channel(state),state['query'],state['read_at'])
+            candidates = missing - unresolved
+            if not candidates:
+                return {'status':'price_repair_not_available'}
+        elif not can_retry_prices(row):
             return {'status':'price_retry_not_available'}
-        if (retry_after:=price_retry_backoff(last_retry))>time.time():
+        other = row.get('price_retry' if repair_evidence else 'price_evidence_repair') or {}
+        shared_backoff = price_retry_backoff(other) if other.get('stop_reason') in DIXY_PRICE_ACCESS_STOPS else 0
+        own_backoff = last_retry.get('retry_after',0) if repair_evidence else price_retry_backoff(last_retry)
+        if (retry_after:=max(own_backoff,shared_backoff))>time.time():
             return {'status':'backoff','retry_after':retry_after}
         if progress is not None and previous is None:
-            progress['price_retry_origin']=origin
+            progress[origin_key]=origin
             if save:=save_progress.get():
                 save()
 
-        state=row['state']
         request=SearchRequest.model_validate(row['request']).model_copy(update={
             'sources':['dixy'],'query':state['query'],'match_queries':[],'refresh':True,
         })
@@ -82,7 +99,7 @@ async def retry_prices(engine, queue_id, budget_seconds):
         reader=(DixyNative(engine.transport,target_ids=[state['store']['id']])
                 if cursor_channel(state)=='dixy_web_store' else Dixy(engine.transport))
         reader.continuation_state={**state,'next_offset':offset,'limit':INDEX_PAGE_SIZE}
-        reader.price_retry_ids=set(row['unresolved_ids'])
+        reader.price_retry_ids=candidates
         result = None
         try:
             result=await asyncio.wait_for(reader.search(request),max(5,budget_seconds-5))
@@ -94,13 +111,16 @@ async def retry_prices(engine, queue_id, budget_seconds):
                 evidence={'stop_reason':result.error_code or 'context_or_index_unverified'}
                 if details := result.browser_evidence.get('read_failure'):
                     evidence['read_failure'] = details
-        summary = queue.finish_price_retry(row,{
-            'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence,
-        }, offers=result.offers if result else (),
-            observation=(request, result) if result and evidence.get('attempted_ids') else None)
+        observed = (request,result) if result and evidence.get('attempted_ids') else None
+        checkpoint = {'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence}
+        if repair_evidence:
+            summary = queue.finish_price_evidence_repair(row,checkpoint,candidates,observation=observed)
+        else:
+            summary = queue.finish_price_retry(row,checkpoint,offers=result.offers if result else (),
+                                               observation=observed)
         if result and (scope := result.browser_evidence.get('failure_scope')):
             summary['failure_scope'] = scope
-        if summary.get('confirmed') and result and result.offers:
+        if not repair_evidence and summary.get('confirmed') and result and result.offers:
             summary['search_id'] = engine._save_snapshot(request, [result])
         return summary
 

@@ -30,7 +30,7 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
         calls.append(req)
         if req.url.host=='sort.diginetica.net':
             start=int(req.url.params['offset'])
-            if mode=='index_rate_limit' and start==10:
+            if (mode=='index_rate_limit' and start==10) or (mode=='repair' and start==20):
                 return httpx.Response(429,text='test-private-upstream-message')
             total = 31 if mode=='changed_total' and start==10 else 30
             items=candidates(start)[:min(int(req.url.params['size']), max(0,total-start))]
@@ -64,8 +64,8 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
             raise BudgetExceeded()
         if mode=='missing' and i==102:
             return httpx.Response(200,json={'query':str(i),'hasCategories':True,'template':'suggestions'})
-        product = row(i if mode!='wrong_article' else 999,
-                      'Другой адрес' if mode=='wrong_store' else ADDRESS)
+        wrong_address = mode=='wrong_store' or (mode=='repair' and i==101)
+        product = row(i if mode!='wrong_article' else 999,'Другой адрес' if wrong_address else ADDRESS)
         if mode=='off_query' and i in {108,118}:
             product.update(title='Кефир 200 мл', priceSimple='55.49')
         if mode=='hidden_price' and i==102:
@@ -494,6 +494,85 @@ def test_price_retry_enriches_the_same_past_pass_and_ignores_a_replaced_pass(tmp
     progress.record_price_evidence(**scope,pass_observed_at=past,sku_prices=prices,batch_id='late-retry')
     current, = progress.rows()
     assert current['fresh'] and 'sku_price_observations' not in current
+
+
+@pytest.mark.asyncio
+async def test_http_dixy_repairs_only_missing_amounts_of_successful_index_articles(tmp_path, monkeypatch):
+    from sqlite3 import OperationalError
+
+    from fastapi import FastAPI
+    from grocery.catalog_queue import CatalogQueue
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    calls = connect(monkeypatch,'repair')
+    engine = Engine(tmp_path)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
+    prior_day = time.time()-86400
+    state = dict(source='dixy',store=store.model_dump(),sales_channel='dixy_http_store',
+                 query=req.query,offset=0,next_offset=None,limit=10,total_index_hits=5,
+                 scope='network_index_then_store_article_prices',read_at=prior_day,
+                 product_ids=['100','101','102','103','110'],unresolved_product_ids=['102'],
+                 unresolved_reasons={'102':'numeric_price_missing'})
+    cursor = engine.catalog_queue.record(req,state)
+    progress = CatalogProgress(tmp_path)
+    progress.record_price_evidence('dixy',state['store'],'dixy_http_store',req.query,prior_day,
+        {'103':{'price_rub':99.99,'observed_at':'2026-01-01T10:00:00+00:00'}},batch_id='archived-price')
+    before, = progress.rows()
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            async def repair():
+                result = (await client.post('/api/catalog-queue/continue',json={
+                    'queue_id':cursor['id'],'expected_last_attempt':cursor['last_attempt'],
+                    'repair_price_evidence':True,'max_requests':17,'budget_seconds':25,
+                })).raise_for_status().json()
+                while result.get('status')=='running':
+                    result = (await client.get('/api/catalog-queue/jobs/'+result['job_id'])).raise_for_status().json()
+                return result
+
+            def unavailable(*args, **kwargs):
+                raise OperationalError('test interruption before applying the repair')
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(CatalogProgress,'record_price_evidence',unavailable)
+                first = await repair()
+            assert (first['checked'],first['confirmed'],first['remaining'],first['new_index_position']) == (2,1,2,10)
+            restarted = CatalogQueue(tmp_path)
+            batch, = restarted.batches(pending='depth')
+            assert set(batch['depth']['sku_prices']) == {'100'} and batch['offers'] == []
+            started = restarted.get(cursor['id'])
+            assert started['unresolved_ids'] == ['102'] and started.get('price_retry') is None
+            assert started['state']['next_offset'] is None
+            assert started['last_attempt'] == cursor['last_attempt']
+            second = await repair()
+            assert (second['checked'],second['confirmed'],second['remaining'],second['new_index_position']) == (1,1,1,20)
+            searched = [call.url.params['searchQuery'] for call in calls if call.url.path=='/ajax/json.php']
+            assert searched == ['100','101','110']
+            after, = (await client.get('/api/catalog-progress')).raise_for_status().json()['passes']
+            assert after['sku_price_observations'] == {
+                'with_saved_price_evidence':3,'without_saved_price_evidence':2,
+            }
+            for field in ('unique_products_read','pages','total','scope','last_observed_at','last_attempt_at','complete','fresh'):
+                assert after[field] == before[field]
+            assert restarted.batches(pending='depth') == []
+            assert restarted.batches(pending='events') == []
+            limited = await repair()
+            assert limited['stop_reason'] == 'rate_limited'
+            after_denial = len(calls)
+            regular = (await client.post('/api/catalog-queue/continue',json={
+                'queue_id':cursor['id'],'retry_prices':True,'budget_seconds':25,
+            })).raise_for_status().json()
+            while regular.get('status')=='running':
+                regular = (await client.get('/api/catalog-queue/jobs/'+regular['job_id'])).raise_for_status().json()
+            assert regular['status'] == 'backoff' and len(calls) == after_denial
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
 
 
 def test_article_and_package_must_both_match_and_index_shape_is_bounded():

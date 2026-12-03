@@ -86,14 +86,34 @@ def unresolved_reasons(row, days):
 
 
 def can_retry_prices(row):
+    return completed_dixy_price_cursor(row) and bool(row['unresolved_ids'])
+
+
+def completed_dixy_price_cursor(row):
     return (row['source']=='dixy' and row['status']=='complete'
-            and cursor_channel(row['state']) in DIXY_STORE_CHANNELS and bool(row['unresolved_ids']))
+            and cursor_channel(row['state']) in DIXY_STORE_CHANNELS)
+
+
+DIXY_PRICE_ACCESS_STOPS = {'access_check','captcha','http_forbidden','rate_limited'}
 
 
 def price_retry_backoff(retry):
     # A missing or malformed index can be retried on demand. Apply a delay
     # when the source rejects access or a whole sweep has just finished.
-    return retry.get('retry_after',0) if retry.get('stop_reason') in {None,'access_check','captcha','http_forbidden','rate_limited'} else 0
+    reason = retry.get('stop_reason')
+    return retry.get('retry_after',0) if reason is None or reason in DIXY_PRICE_ACCESS_STOPS else 0
+
+
+def price_only_depth(row, result, confirmed):
+    state = row['state']
+    channel = cursor_channel(state)
+    if result is None or channel not in DIXY_STORE_CHANNELS or result.source!='dixy' or result.cache_hit:
+        return None
+    prices = dixy_price_evidence(state,result,confirmed)
+    if not prices:
+        return None
+    return dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,query=state['query'],
+                pass_observed_at=state.get('read_at',row['last_attempt']),sku_prices=prices)
 
 
 def scheduled_at(row, state, *, retry_prices=False):
@@ -445,17 +465,7 @@ class CatalogQueue:
             row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons,price_retry=summary)
             # Keep the original cursor, pass day and page counters untouched.
             db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
-            depth = None
-            if observation and confirmed_articles:
-                result = observation[1]
-                state = row['state']
-                channel = cursor_channel(state)
-                if channel in DIXY_STORE_CHANNELS and result.source=='dixy' and not result.cache_hit:
-                    sku_prices = dixy_price_evidence(state,result,confirmed_articles)
-                    if sku_prices:
-                        depth = dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,
-                                     query=state['query'],pass_observed_at=state.get('read_at',row['last_attempt']),
-                                     sku_prices=sku_prices)
+            depth = price_only_depth(row,observation[1],confirmed_articles) if observation else None
             if offers or observation:
                 self._commit_batch(db, f'retry:{key}:{stamp}', stamp, depth=depth, offers=offers, observation=observation)
         if depth:
@@ -463,6 +473,46 @@ class CatalogQueue:
                 self.project_depth()
             except (sqlite3.Error,OSError):
                 # The confirmed retry remains in the same journal as its price batch.
+                pass
+        return summary
+
+    def finish_price_evidence_repair(self, previous, retry, missing, *, observation=None):
+        key = previous['id']
+        stamp = time.time()
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            raw = db.execute('SELECT data FROM cursors WHERE id=?',(key,)).fetchone()
+            row = json.loads(raw[0]) if raw else None
+            if (not row or row['last_attempt']!=previous['last_attempt'] or
+                row.get('price_evidence_repair')!=previous.get('price_evidence_repair')):
+                return {'status':'price_retry_state_changed'}
+            attempted = set(retry['attempted_ids']) & missing
+            confirmed = attempted - set(retry['unresolved_ids'])
+            depth = price_only_depth(row,observation[1],confirmed) if observation else None
+            repaired = len(depth['sku_prices']) if depth else 0
+            reason = retry['stop_reason']
+            following = retry['next_offset']
+            remaining = len(missing)-repaired
+            # Keep source failures on cooldown. A local budget stop can resume
+            # the same window and will skip the prices already saved.
+            failed_read = reason not in (None,'request_budget','time_limit')
+            retry_after = stamp+CURSOR_FAILURE_COOLDOWN if remaining and (following is None or failed_read) else 0
+            summary = dict(status='price_repair_paused' if reason else 'price_repair_finished',
+                           checked=len(attempted),confirmed=repaired,remaining=remaining,new_index_position=following,
+                           checked_at=stamp,stop_reason=reason,retry_after=retry_after)
+            for field in ('reasons','read_failure'):
+                if field in retry:
+                    summary[field] = retry[field]
+            row['price_evidence_repair'] = summary
+            db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
+            if depth:
+                # Recovery adds numeric evidence and history without generating offer events.
+                self._commit_batch(db,f'price-repair:{key}:{stamp}',stamp,depth=depth,observation=observation)
+        if depth:
+            try:
+                self.project_depth()
+            except (sqlite3.Error,OSError):
+                # The repair checkpoint and outbox batch committed together.
                 pass
         return summary
 
