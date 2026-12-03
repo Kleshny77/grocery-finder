@@ -104,6 +104,25 @@ def split_store_contexts(stores):
     return unique, ambiguous
 
 
+def card_category(row):
+    category = row.get('section_id')
+    if type(category) in (str, int) and re.fullmatch(r'[0-9]{1,16}', str(category)) and int(category) > 0:
+        return str(category)
+    return None
+
+
+def addressed_categories(store, products):
+    """Count category links from exact store cards, even when the price is unreadable."""
+    categories = {}
+    for row in products:
+        article = row.get('_network_article')
+        if not article or not same_address((row.get('store') or {}).get('storeAddress'), store.address):
+            continue
+        category = card_category(row)
+        categories[article] = [category] if category else []
+    return categories
+
+
 def article_failure(rows, exact, candidate, store):
     if not exact:
         article = article_code(candidate['id'])
@@ -264,7 +283,7 @@ class Dixy:
                     attempted.append(str(candidate['id']))
             state = None
             if discovery is not None:
-                offers, wrong, weighted, unresolved = self.article_page_offers(
+                offers, wrong, weighted, unresolved, categories = self.article_page_offers(
                     store, req, products, attempted, delivery=delivery, note=note, exact_retry=price_retry)
                 if price_retry:
                     return ([offer for offer in offers if offer.store_context_verified], wrong, weighted,
@@ -276,7 +295,7 @@ class Dixy:
                     'sales_channel': 'dixy_delivery_index' if delivery else 'dixy_http_store',
                     'next_offset': end if more else None, 'offset': discovery['offset'], 'limit': discovery['limit'],
                     'total_index_hits': discovery['total'], 'product_ids': attempted,
-                    'unresolved_product_ids': unresolved,
+                    'unresolved_product_ids': unresolved, 'sku_categories': categories,
                     'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
@@ -291,7 +310,7 @@ class Dixy:
                      for o in offers if o.store_context_verified and 'network_index_article' in o.metrics.get('catalog_read', {})}
         unresolved = [sku for sku in attempted if sku not in confirmed]
         visible = [o for o in offers if exact_retry or relevance(o, req)][:req.per_source_limit]
-        return visible, wrong, weighted, unresolved
+        return visible, wrong, weighted, unresolved, addressed_categories(store, products)
 
     @staticmethod
     def parse_offers(store, req, products, *, delivery=False, note=FALLBACK_NOTE, apply_query=True):
@@ -318,9 +337,9 @@ class Dixy:
                 evidence['network_index_article'] = raw['_network_article']
             if verified and type(can_buy) is bool:
                 evidence['website_buyable'] = can_buy
-            category = raw.get('section_id')
-            if verified and type(category) in {int, str} and re.fullmatch(r'[0-9]{1,16}', str(category)):
-                evidence['category_id'] = str(category)
+            category = card_category(raw) if verified else None
+            if category:
+                evidence['category_id'] = category
                 evidence['category_scope'] = 'addressed_product_card'
                 if isinstance(raw.get('section'), str) and (label := clean(raw['section'])):
                     evidence['category_name'] = label
@@ -465,7 +484,7 @@ class Dixy:
                             offer.warnings.append('Филиал из официальной карты. Оформление самовывоза не подтверждено.')
                 return found, wrong, skipped, state
         results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
-        offers, failures, mismatches, weighted = [], 0, 0, 0
+        offers, failures, partial_reads, mismatches, weighted = [], 0, 0, 0, 0
         pagination, price_retry = [], None
         for result in results:
             if isinstance(result, BaseException):
@@ -479,7 +498,11 @@ class Dixy:
                     pagination.append(state)
                 else:
                     price_retry = state
-                if state.get("stop_reason"): failures += 1
+                if state.get("stop_reason"):
+                    if state.get("product_ids") or state.get("attempted_ids"):
+                        partial_reads += 1
+                    else:
+                        failures += 1
             offers.extend(found)
             mismatches += wrong
             weighted += skipped
@@ -492,7 +515,9 @@ class Dixy:
         if mismatches:
             message += f" Другой или неподтверждённый магазин у {mismatches} товаров."
         if failures:
-            message += f" Не удалось прочитать {failures} магазинов."
+            message += f" Филиалы без прочитанного ответа каталога: {failures}."
+        if partial_reads:
+            message += f" Филиалы с частично прочитанной выдачей: {partial_reads}."
         if weighted:
             message += f" Весовые товары с непроверенной базой цены пропущены: {weighted}."
         return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",

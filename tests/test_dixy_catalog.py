@@ -47,7 +47,8 @@ def connect(monkeypatch,mode=None):
             return httpx.Response(200,text=' ',headers={'Set-Cookie':'selected=1; Path=/'})
         assert req.headers['cookie']=='selected=1'
         i=int(req.url.params['searchQuery'])
-        if mode=='budget' and i==102:raise BudgetExceeded()
+        if (mode=='budget' and i==102) or (mode=='weighted_budget' and i==101):
+            raise BudgetExceeded()
         if mode=='missing' and i==102:
             return httpx.Response(200,json={'query':str(i),'hasCategories':True,'template':'suggestions'})
         product = row(i if mode!='wrong_article' else 999,
@@ -56,6 +57,14 @@ def connect(monkeypatch,mode=None):
             product['hidePrice'] = True
         if mode=='conflicting_article' and i==102:
             product['xml_id'] = '999'
+        if mode=='weighted_budget':
+            product.update(symbol='кг', realSymbol='кг', ratio=0.7, recQuantum='0.7', section_id='39')
+        if mode=='category_membership':
+            product['section_id'] = '39' if i == 102 else '0' if i == 103 else '12'
+            if i == 102:
+                product.update(symbol='кг', realSymbol='кг', ratio=0.7, recQuantum='0.7')
+            if i == 112:
+                product['store']['storeAddress'] = 'Другой адрес'
         products = [product, dict(product, priceSimple='199.99')] if mode=='conflicting_prices' and i==102 else [product]
         return httpx.Response(200,json={'products':products})
     monkeypatch.setattr(Dixy,'_client',lambda self:httpx.AsyncClient(base_url='https://dixy.ru',transport=httpx.MockTransport(handler)))
@@ -75,7 +84,7 @@ async def test_all_index_articles_are_read_with_real_prices_and_pagination(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices','conflicting_article'])
+@pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices','conflicting_article','weighted_budget'])
 async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,mode):
     connect(monkeypatch,mode);r=await Dixy(None).search(SearchRequest(query='творог',per_source_limit=10))
     p=r.browser_evidence['pagination'][0]
@@ -86,10 +95,14 @@ async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,
     if mode in {'missing','hidden_price','conflicting_prices','conflicting_article'}:
         assert len(r.offers)==9 and p['unresolved_product_ids']==['102'] and p['stop_reason'] is None
     if mode=='budget':assert len(r.offers)==2 and p['next_offset']==2 and p['stop_reason']=='request_budget'
+    if mode=='weighted_budget':
+        assert not r.offers and r.status == 'partial'
+        assert p['next_offset'] == 1 and p['sku_categories'] == {'100':['39']}
+        assert 'Филиалы с частично прочитанной выдачей: 1' in r.message
     expected = {
         'wrong_article':'article_not_in_store_response', 'wrong_store':'store_context_unverified',
         'missing':'article_not_in_store_response', 'hidden_price':'price_hidden', 'conflicting_prices':'ambiguous_card',
-        'conflicting_article':'article_identity_conflict',
+        'conflicting_article':'article_identity_conflict', 'weighted_budget':'weighted_price_unverified',
     }
     assert set(p['unresolved_reasons']) == set(p['unresolved_product_ids'])
     assert set(p['unresolved_reasons'].values()) == ({expected[mode]} if mode in expected else set())
@@ -108,6 +121,48 @@ async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tm
         assert recorded['id'] in {o.id for o in snap.results[0].offers[10:]}
         assert recorded['observed_at'] >= stamp
     finally:await e.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    connect(monkeypatch, 'category_membership')
+    engine = Engine(tmp_path)
+    request = SearchRequest(query='творог',per_source_limit=10)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    try:
+        first = await Dixy(engine.transport).search(request)
+        page, = first.browser_evidence['pagination']
+        assert page['sku_categories']['102'] == ['39']
+        assert page['unresolved_reasons']['102'] == 'weighted_price_unverified'
+        assert '102' not in {o.metrics['catalog_read']['network_index_article'] for o in first.offers}
+
+        sid = engine._save_snapshot(request,[first])
+        await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            response = await client.get('/api/catalog-progress')
+        assert response.status_code == 200
+        progress, = response.json()['passes']
+        assert progress['scope'] == 'network_index_then_store_article_prices'
+        assert progress['unique_products_read'] == 20
+        assert progress['categories'] == [
+            {'category_id':'12','observed_unique_skus':17,'expected_skus':None},
+            {'category_id':'39','observed_unique_skus':1,'expected_skus':None},
+        ]
+        assert progress['sku_category_observations'] == {
+            'skus_with_category':18,'skus_without_category_in_feed':1,
+            'skus_without_category_record':1,'skus_in_multiple_categories':0,'category_tree_verified':False,
+        }
+        assert not progress['full_assortment_verified']
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
