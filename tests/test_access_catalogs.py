@@ -29,18 +29,22 @@ async def test_ozon_background_reads_current_response(body, status):
 
 
 @pytest.mark.asyncio
-async def test_chizhik_within_default_radius_does_not_fetch_outside_promotions():
-    result = await ChizhikPromos(SimpleNamespace(http=None)).search(SearchRequest(query="печенье"))
+async def test_chizhik_does_not_fetch_outside_requested_radius(monkeypatch):
+    monkeypatch.setattr('grocery.chizhik.BRANCHES', (('fixture-1','Тестовая, 1',55.76,37.62),))
+    location = Location(latitude=55.7475, longitude=37.62, radius_m=1000)
+    result = await ChizhikPromos(SimpleNamespace(http=None)).search(SearchRequest(query="печенье", location=location))
     assert result.status == "unsupported_region" and not result.offers
     assert 1300 < result.stores[0].distance_m < 1500
 
 
 @pytest.mark.asyncio
-async def test_chizhik_never_counts_failed_branch_checks_as_empty_catalogs():
+async def test_chizhik_never_counts_failed_branch_checks_as_empty_catalogs(monkeypatch):
+    monkeypatch.setattr('grocery.chizhik.BRANCHES', (('fixture-1','Тестовая, 1',55.76,37.62),))
     def refuse(request):
         return httpx.Response(403)
     async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
         result = await ChizhikPromos(SimpleNamespace(http=client)).search(
-            SearchRequest(query="печенье", location=Location(radius_m=1500)))
+            SearchRequest(query="печенье", location=Location(latitude=55.76, longitude=37.62, radius_m=1500)))
     assert result.status == "error" and not result.offers
-    assert len(result.browser_evidence["branches"]) == 4
+    branch, = result.browser_evidence["branches"]
+    assert branch['state'] == 'unavailable'
