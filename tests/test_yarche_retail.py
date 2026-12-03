@@ -58,6 +58,11 @@ async def test_blocked_native_reads_seven_separate_branch_catalogs():
     from types import SimpleNamespace
     from grocery.models import SourceResult
     provider=YarcheRetail(SimpleNamespace(http=None,locks={}))
+    location = SearchRequest(query='макароны').location
+    provider.branches = [
+        {**branch, 'latitude':location.latitude, 'longitude':location.longitude}
+        for branch in provider.branches
+    ]
     async def blocked(req):return SourceResult(source='yarche',status='network_blocked',message='Captcha')
     provider.native=SimpleNamespace(search=blocked)
     seen=[]

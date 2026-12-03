@@ -5,7 +5,7 @@ import re
 import time
 
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient, BudgetExceeded
 
 from .models import Offer, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number
@@ -18,7 +18,11 @@ SHOP_ADDRESS='Город Москва, ул Амурская, д. 2А, к. 2, п
 
 
 def category(query):
-    q=query.casefold().replace('ё','е')
+    q=query.casefold().replace('ё','е').strip()
+    if q in {'печенье','вафли','шоколад','конфеты','мармелад','зефир'}:
+        return 'confectionery'
+    if q in {'торт','торты','пирожное','пирожные'}:
+        return 'desserts'
     for pattern,code in [
         (r'творог|творож|молоко|кефир|йогурт|сметан|ряженк|сливки|масло сливоч','milk'),
         (r'\bкола\b|\bcola\b|напиток|напитки|лимонад|\bвода\b|\bсок\b','napitki'),
@@ -44,7 +48,7 @@ def selected_store(raw, req, expected=None):
         distance_m=distance(req.location.latitude,req.location.longitude,lat,lon))
 
 
-def parse_product(row,store,observed,category_code):
+def parse_product(row,store,observed,category_code,offset=0):
     if str(row.get('shop_id'))!=store.id:raise ValueError('Wrong shop in price row')
     product=row.get('product') or {};promotion=row.get('discount_type') or {}
     if not row.get('id') or not product.get('name') or promotion.get('is_Nplus1'):return None
@@ -53,15 +57,20 @@ def parse_product(row,store,observed,category_code):
     regular=number(row.get('price'));promo=number(row.get('discount_price'))
     code=promotion.get('code')
     if code not in {None,'percent','shock'}:return None
-    price=promo if code in {'percent','shock'} and promo and promo>0 else regular
+    price=promo if code in {'percent','shock'} else regular
     if price is None or price<=0:return None
+    if code == 'percent' and regular and price > regular:
+        return None
     return finalize_offer(Offer(id=str(row['id']),source='yarche',sales_channel='direct',name=clean(product['name']),
         price_rub=price,regular_price_rub=regular if regular and regular>price else None,
         price_basis={'piece':'package','kg':'kg','liter':'liter'}[unit],store=store,store_context_verified=True,
         fulfillment='pickup',availability='unknown',stock=None,observed_at=observed,
+        price_context_method='retailer_branch_promotion_feed',
         url=BASE+'/moskva/',
-        evidence_urls=[BASE+'/get_shop/',BASE+f'/get_discounts/{category_code}/day/{store.id}/0/24/'],
-        warnings=['Текущая акция официального сайта выбранного филиала. Цена на полке может отличаться; КБЖУ и физический остаток неизвестны.']))
+        evidence_urls=[BASE+'/get_shop/',BASE+f'/get_discounts/{category_code}/day/{store.id}/{offset}/24/'],
+        metrics={'catalog_read':{'scope':'published_promotions','category':category_code,
+                                 'price_kind':'promotion' if code else 'no_discount_declared'}},
+        warnings=['Позиция из ленты акций выбранного филиала. Цена на полке может отличаться; КБЖУ и физический остаток неизвестны.']))
 
 
 class YarcheNative:
@@ -73,11 +82,12 @@ class YarcheNative:
         async with self.lock:
             runtime=self.t.runtime;session=runtime/'yarche-session.json';failed=runtime/'yarche-native-block.json'
             setup=runtime/'yarche-setup-result.json'
-            if not session.exists():return SourceResult(source='yarche',status='disabled',message='Прямой доступ Ярче ещё не настроен.')
             if failed.exists() and failed.stat().st_mtime>time.time()-900 and (not setup.exists() or setup.stat().st_mtime<failed.stat().st_mtime):
                 return SourceResult(source='yarche',status='network_blocked',read_method='access_check',message='Прямой сайт Ярче требует повторную капчу.')
             jar=httpx.Cookies()
-            for c in json.loads(session.read_text()):jar.set(c['name'],c['value'],domain=c['domain'],path=c['path'])
+            if session.exists():
+                for c in json.loads(session.read_text()):
+                    jar.set(c['name'],c['value'],domain=c['domain'],path=c['path'])
             async with BudgetClient(base_url=BASE,cookies=jar,timeout=15,follow_redirects=True,
                 headers={'Accept':'application/json','Referer':BASE+'/moskva/','User-Agent':'Mozilla/5.0'}) as client:
                 async def read(path):
@@ -116,7 +126,7 @@ class YarcheNative:
                     if not nearby:return SourceResult(source='yarche',status='unsupported_region',
                         message='В актуальном официальном списке Ярче нет магазинов в заданном радиусе.')
                     all_offers=[];branches=[];stores=[];truncated=False;started=time.monotonic()
-                    for candidate, raw in nearby:
+                    for candidate, _ in nearby:
                         if time.monotonic()-started>80:
                             branches.append({'store_id':candidate.id,'address':candidate.address,'distance_m':candidate.distance_m,'state':'not_checked','reason':'Ограничение времени одного поиска'})
                             truncated=True;continue
@@ -126,28 +136,51 @@ class YarcheNative:
                             # locator supplies the address; no browser preference is changed.
                             store=candidate
                             code=category(req.query);offers={};seen=set();offset=0;total=None;pages=0
+                            stop_reason = None
                             while pages<42 and time.monotonic()-started<80:
-                                data=await read(f'/get_discounts/{code}/day/{store.id}/{offset}/24/')
+                                try:
+                                    data=await read(f'/get_discounts/{code}/day/{store.id}/{offset}/24/')
+                                except BudgetExceeded:
+                                    stop_reason = 'request_budget'
+                                    break
                                 rows=data.get('discounts');count=data.get('total_count')
-                                if not isinstance(rows,list) or not isinstance(count,int) or count<0:raise ValueError('Unknown native response')
+                                if (not isinstance(rows,list) or len(rows)>24 or type(count) is not int or count<0
+                                        or not all(isinstance(row,dict) and row.get('id') for row in rows)):
+                                    raise ValueError('Unknown native response')
+                                if total is not None and count != total:
+                                    stop_reason = 'catalog_total_changed'
+                                    break
                                 total=count;pages+=1;observed=now()
+                                ids={str(row['id']) for row in rows}
+                                if ids and ids.issubset(seen):
+                                    stop_reason = 'repeated_page'
+                                    break
                                 for row in rows:
-                                    offer=parse_product(row,store,observed,code)
-                                    if row.get('id') in seen:continue
-                                    seen.add(row.get('id'))
+                                    offer=parse_product(row,store,observed,code,offset)
+                                    sku=str(row['id'])
+                                    if sku in seen:continue
+                                    seen.add(sku)
                                     if offer and relevance(offer,req):
                                         offer.id=store.id+':'+offer.id
                                         offers[offer.id]=offer
                                 offset+=len(rows)
-                                if not rows or offset>=total or len(offers)>=req.per_source_limit:break
+                                if not rows or offset>=total:
+                                    break
+                                if len(offers)>=req.per_source_limit:
+                                    stop_reason = 'offer_limit'
+                                    break
                                 await asyncio.sleep(.3)
 
                             found=list(offers.values())[:req.per_source_limit]
-                            all_offers.extend(found);stores.append(store)
-                            limited=offset<(total or 0) or len(offers)>len(found);truncated |= limited
+                            all_offers.extend(found)
+                            if pages:
+                                stores.append(store)
+                            limited=bool(stop_reason) or not pages or offset!=(total or 0) or len(offers)>len(found) or len(seen)!=offset
+                            truncated |= limited
                             branches.append({'store_id':store.id,'address':store.address,'distance_m':store.distance_m,
-                                'state':'offers' if found else 'no_matches','offers_count':len(found),
-                                'category_total':total,'rows_read':offset,'truncated':limited})
+                                'state':'offers' if found else 'not_checked' if not pages else 'unavailable' if limited else 'no_matches',
+                                'offers_count':len(found),'category':code,'category_total':total,'rows_read':offset,
+                                'unique_rows':len(seen),'truncated':limited,'stop_reason':stop_reason})
                         except PermissionError:
                             raise
                         except (httpx.HTTPError,ValueError,TypeError,KeyError):
@@ -155,7 +188,8 @@ class YarcheNative:
                                 'state':'unavailable','reason':'Филиал или его цены не подтверждены'})
                             truncated=True
                     failed.unlink(missing_ok=True)
-                    return SourceResult(source='yarche',status='partial',offers=all_offers,stores=stores,
+                    return SourceResult(source='yarche',status='partial' if stores else 'error',
+                        read_method='api' if stores else 'access_check',offers=all_offers,stores=stores,
                         truncated=truncated,browser_evidence={'catalog_channel':'direct','scope':'published_promotions',
                             'locator':f'/get_shops/{city_id}','discovered_branches':len(nearby),'branches':branches},
                         message=f'Прямые акции Ярче: прочитано {len(stores)} из {len(nearby)} филиалов в радиусе. '

@@ -16,6 +16,7 @@ PRICE_SCOPE_LABELS = {
     'vkusvill_base_basket': '«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле',
     'edadeal': 'Опубликованные акции Едадила',
     'fasol_promotions': 'Опубликованные акции ценового региона',
+    'retailer_branch_promotion_feed': 'Опубликованные акции «Ярче!»',
 }
 
 
@@ -202,9 +203,10 @@ def merge_observations(data,journal):
                 datetime.fromisoformat(example['observed_at'].replace('Z','+00:00'))>=
                 datetime.fromisoformat(row['observed_at'].replace('Z','+00:00'))):
             channel = str(example.get('sales_channel','direct'))
+            scope = PRICE_SCOPE_LABELS.get(example.get('price_context_method')) or PRICE_SCOPE_LABELS.get(channel)
             row.update(candidate,address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
                 distance_m=metres,url=example.get('url') or '',last_price_example=example,
-                catalog_scope=PRICE_SCOPE_LABELS.get(channel, 'Адресный каталог · '+channel))
+                catalog_scope=scope or 'Адресный каталог · '+channel)
     data['stores'].sort(key=lambda r:(r['source'],r['distance_m'],str(r['id'])))
 
 

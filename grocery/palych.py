@@ -2,12 +2,13 @@
 import asyncio
 import json
 import re
+from collections import Counter
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient, BudgetExceeded
 
 from .models import Offer, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number
@@ -15,6 +16,11 @@ from .ranking import normalized_address, relevance
 
 BASE = 'https://msk.palich.ru'
 SELECT = '/local/inc/ajax/step-modal.php'
+PRODUCT_PATH = re.compile(r'/catalog/[a-z_\d-]+/(\d+)/[a-z_\d-]+/')
+
+
+class EmptyPickupSelector(ValueError):
+    pass
 
 
 def stores_from_page(text, req):
@@ -38,6 +44,8 @@ def stores_from_page(text, req):
 
 
 def selector_identity(layout, store):
+    if not re.search(r'\bdata-shops-item=', layout):
+        raise EmptyPickupSelector('Official pickup selector contains no shops')
     for tag in re.findall(r'<div\b[^>]*>', layout):
         attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
         if attrs.get('data-shops-item') != store.id:
@@ -118,6 +126,43 @@ def parse_card(row, store, stamp, timing):
                   timing or 'Дата получения заказа неизвестна; оформление заказа не проверялось.', 'КБЖУ не прочитаны.']))
 
 
+def published_stock(response, product_id, path, stores):
+    expected_url = BASE + path
+    if str(response.url) != expected_url:
+        return None
+    match = PRODUCT_PATH.fullmatch(path)
+    if not match or match[1] != product_id:
+        return None
+    products = []
+    for data in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', response.text, re.S):
+        try:
+            item = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get('@type') == 'Product':
+            products.append(item)
+    if len(products) != 1 or products[0].get('url') != expected_url or not products[0].get('name'):
+        return None
+    title = re.search(r'<div class="product-shops-head__title">В наличии в (\d+) магазин(?:е|ах)</div>',
+                      response.text)
+    listing = re.search(r'<ul class="product-shops-list(?: [^"]*)?">(.*?)</ul>', response.text, re.S)
+    if not title or not listing:
+        return None
+    addresses = [normalized_address(clean(entry)) for entry in re.findall(
+        r'<div class="product-shops-item__text">([^<]+)</div>', listing[1])]
+    if len(addresses) != int(title[1]):
+        return None
+    store_addresses = [normalized_address(store.address) for store in stores]
+    directory_counts = Counter(store_addresses)
+    listing_counts = Counter(addresses)
+    matches = [
+        store.id for store, address in zip(stores, store_addresses)
+        if address and directory_counts[address] == listing_counts[address] == 1
+    ]
+    return {'product_id':product_id, 'name':clean(products[0]['name']), 'url':expected_url,
+            'observed_at':now(), 'published_store_rows':len(addresses), 'matched_store_ids':matches}
+
+
 class Palych:
     id, name, background_http = 'u_palycha', 'У Палыча', True
 
@@ -155,6 +200,28 @@ class Palych:
             response = await client.get('/'); response.raise_for_status(); validate_context(response.text, store)
             return list(offers.values())[:req.per_source_limit], len(offers) > req.per_source_limit, timing
 
+    async def read_public_stock(self, req, stores, observations):
+        async with self.client() as client:
+            response = await client.get('/search/', params={'q':req.query})
+            response.raise_for_status()
+            if response.url.scheme != 'https' or response.url.host != 'msk.palich.ru' or response.url.path != '/search/':
+                return
+            parser = ProductCards(); parser.feed(response.text)
+            candidates = {}
+            for row in parser.cards:
+                path = row.get('url', '')
+                match = PRODUCT_PATH.fullmatch(path)
+                if match and match[1] == row['id']:
+                    candidates.setdefault(row['id'], path)
+            for product_id, path in list(candidates.items())[:min(2, req.per_source_limit)]:
+                response = await client.get(path)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                observation = published_stock(response, product_id, path, stores)
+                if observation:
+                    observations.append(observation)
+
     async def search(self, req):
         stores = await self.local_stores(req)
         if not stores:
@@ -163,17 +230,38 @@ class Palych:
         async def read(store):
             async with gate:
                 try:
-                    return await self.read_store(req, store)
+                    return await self.read_store(req, store), None
+                except EmptyPickupSelector:
+                    return None, 'pickup_selector_empty'
+                except BudgetExceeded:
+                    return None, 'request_budget'
                 except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                    return None
-        results = await asyncio.gather(*(read(store) for store in stores))
+                    return None, 'pickup_context_unverified'
+        outcomes = await asyncio.gather(*(read(store) for store in stores))
+        results, errors = zip(*outcomes)
         offers = [offer for result in results if result for offer in result[0]]
         branches = [dict(store_id=store.id, address=store.address, distance_m=store.distance_m,
-                        state='unavailable' if result is None else 'offers' if result[0] else 'no_matches')
-                    for store, result in zip(stores, results)]
-        return SourceResult(source=self.id, status='partial' if any(r is not None for r in results) else 'error',
-            read_method='api', observed_at=now(),
+                        state='not_checked' if error == 'request_budget' else 'unavailable' if error
+                        else 'offers' if result[0] else 'no_matches', reason=error)
+                    for store, result, error in zip(stores, results, errors)]
+        verified = sum(result is not None for result in results)
+        reason = errors[0] if not verified and len(set(errors)) == 1 else None
+        observations = []
+        stock_error = None
+        if reason == 'pickup_selector_empty':
+            try:
+                await self.read_public_stock(req, stores, observations)
+            except BudgetExceeded:
+                stock_error = 'request_budget'
+            except (httpx.HTTPError, ValueError):
+                stock_error = 'public_stock_unverified'
+        return SourceResult(source=self.id, status='partial' if verified else 'error',
+            error_code=reason or ('pickup_context_unverified' if not verified else None),
+            read_method='api' if verified else 'access_check', observed_at=now(),
             offers=offers, stores=stores, truncated=True,
-            browser_evidence={'catalog_channel':'palych_pickup_preorder', 'scope':'pickup_preorder', 'branches':branches},
-            message=f'Каталог предзаказа У Палыча с получением в {sum(r is not None for r in results)} из {len(stores)} найденных магазинов. '
-                    'Первая страница поиска. Цена на полке и возможность купить сразу неизвестны; срок получения указан в предупреждениях товаров.')
+            browser_evidence={'catalog_channel':'palych_pickup_preorder', 'scope':'pickup_preorder', 'branches':branches,
+                              'public_stock':{'scope':'published_store_list', 'items':observations,
+                                              'stop_reason':stock_error}},
+            message=f'Каталог предзаказа У Палыча с получением в {verified} из {len(stores)} найденных магазинов. '
+                    'Цена на полке и возможность купить сразу неизвестны. '
+                    + ('Есть отдельные наблюдения из опубликованного списка наличия, без цен.' if observations else ''))
