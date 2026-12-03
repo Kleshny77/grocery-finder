@@ -11,6 +11,7 @@ from .dixy_native import DixyNative
 from .lenta import Lenta
 from .magnolia import Magnolia
 from .bristol import Bristol
+from .winelab import WinelabNative
 from .kb_mobile import KBMobile, CatalogError as KBError
 from .budget import BudgetExceeded
 from .perekrestok_continuation import PerekrestokContinuation
@@ -23,7 +24,7 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -52,6 +53,13 @@ def same_branch(actual, expected):
             and normalized_address(actual.address) == normalized_address(expected.address)
             and all(value is not None for value in (actual.latitude, actual.longitude, expected.latitude, expected.longitude))
             and distance(actual.latitude, actual.longitude, expected.latitude, expected.longitude) <= 30)
+
+
+def same_winelab_branch(actual, expected, locator_only=False):
+    # A verified native POS card may supply the locator's previously missing address.
+    if locator_only and not expected.address and actual.address:
+        expected = expected.model_copy(update={'address': actual.address})
+    return bool(actual.address) and same_branch(actual, expected)
 
 
 async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=False):
@@ -153,6 +161,7 @@ async def more(engine,search_id,request):
         magnolia=request.source=='magnolia'
         kb=request.source=='krasnoe_beloe'
         bristol=request.source=='bristol'
+        winelab=request.source=='winelab'
         local_budget_stops = {'request_budget','time_limit'}
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
@@ -169,7 +178,7 @@ async def more(engine,search_id,request):
         if kb and state.get('kb_manifest_day') != observation_day(time.time()):
             return {'status':'manifest_expired','pages_read':0,'search_id':search_id,
                     'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
-        if ((dixy_addressed or lenta or magnolia or bristol) and cursor_position(state,following=True)
+        if ((dixy_addressed or lenta or magnolia or bristol or winelab) and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
                    engine.catalog_queue.restart_offset_index)(snapshot.request,state)
@@ -180,7 +189,7 @@ async def more(engine,search_id,request):
         yielded = False
         async def read_pages(active_worker=None):
             nonlocal state, reason, restarted, failure_scope, yielded
-            for _ in range(request.max_pages):
+            for _ in range(1 if winelab else request.max_pages):
                 req=snapshot.request.model_copy(update={'sources':[request.source],'query':state['query'],
                     'match_queries':[],'refresh':True,'pyaterochka_store':None,'catalog_offset':0})
                 if request.source=='pyaterochka':
@@ -204,6 +213,9 @@ async def more(engine,search_id,request):
                     expected=Store.model_validate(state['store'])
                     reader=active_worker
                     reader.continuation_state=state
+                elif winelab:
+                    expected=Store.model_validate(state['store'])
+                    reader=WinelabNative()
                 elif kb:
                     reader, native_client = active_worker
                 else:
@@ -213,7 +225,8 @@ async def more(engine,search_id,request):
                     reader.verify_boundary = not pages
                 remaining=deadline-asyncio.get_running_loop().time()
                 if remaining<=0:reason='time_limit';break
-                operation = (reader.continue_catalog(native_client,req,state) if kb else
+                operation = (reader.continue_catalog(req,state,request.max_pages) if winelab else
+                             reader.continue_catalog(native_client,req,state) if kb else
                              reader.read_catalog(req) if active_worker else reader.search(req))
                 try:result=await asyncio.wait_for(operation,remaining)
                 except asyncio.TimeoutError:
@@ -221,7 +234,7 @@ async def more(engine,search_id,request):
                     reason='time_limit'
                     break
                 except BudgetExceeded:
-                    if not bristol:
+                    if not (bristol or winelab):
                         raise
                     reason='request_budget'
                     break
@@ -232,13 +245,16 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_offset = ((dixy_addressed or lenta or bristol) and len(result.stores) == 1
-                    and same_branch(result.stores[0], expected)
+                restart_offset = ((dixy_addressed or lenta or bristol or winelab) and len(result.stores) == 1
+                    and (same_winelab_branch(result.stores[0], expected,state.get('winelab_locator_only',False))
+                         if winelab else same_branch(result.stores[0], expected))
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
                 restart_magnolia = (magnolia and len(result.stores) == 1 and same_branch(result.stores[0], expected)
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
                 if (result.source == request.source and result.error_code == 'page_changed'
                         and not restarted and (restart_branch or restart_address or restart_offset or restart_magnolia)):
+                    if winelab and (details := result.browser_evidence.get('read_failure')):
+                        state = state | {'read_failure':details}
                     state = (engine.catalog_queue.restart_offset_index(snapshot.request, state,
                                  result.browser_evidence.get('pagination_restart_total')) if restart_offset
                              else engine.catalog_queue.restart_paged_index(snapshot.request, state))
@@ -246,7 +262,7 @@ async def more(engine,search_id,request):
                     reason = 'index_restarted'
                     restarted = True
                     continue
-                if bristol and (result.source != request.source or result.cache_hit
+                if (bristol or winelab) and (result.source != request.source or result.cache_hit
                         or result.status not in {'ok','partial'} or result.read_method == 'access_check'):
                     reason=result.error_code or result.status
                     failure_scope=result.browser_evidence.get('failure_scope')
@@ -258,7 +274,7 @@ async def more(engine,search_id,request):
                     if details := result.browser_evidence.get('read_failure'):
                         state = state | {'read_failure':details}
                     break
-                if bristol and result.error_code:
+                if (bristol or winelab) and result.error_code:
                     next_state={**next_state,'stop_reason':next_state.get('stop_reason') or result.error_code}
                 if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia','bristol'}:
                     actual=Store.model_validate(next_state['store'])
@@ -267,13 +283,17 @@ async def more(engine,search_id,request):
                         valid = valid and state.get('shop_id') is not None and all(
                             key in state and key in next_state and next_state[key] == state[key]
                             for key in ('shop_id','community_id'))
+                elif winelab:
+                    actual=Store.model_validate(next_state['store'])
+                    valid=(next_state.get('winelab_locator_only') is False and
+                           same_winelab_branch(actual,expected,state.get('winelab_locator_only',False)))
                 else:
                     valid=normalized_address(next_state.get('selected_address'))==normalized_address(state.get('selected_address'))
                 if not valid:reason='context_unverified';break
                 position=cursor_position(state,following=True)
                 following=cursor_position(next_state,following=True)
                 if cursor_position(next_state)!=position or (following is not None and following<=position):
-                    reason=next_state.get('stop_reason') or (result.error_code if kb or bristol else None) or 'pagination_ignored'
+                    reason=next_state.get('stop_reason') or (result.error_code if kb or bristol or winelab else None) or 'pagination_ignored'
                     if cursor_position(next_state)==position and (details := next_state.get('read_failure')):
                         state = state | {'read_failure':details}
                         failure_scope = 'branch'
@@ -288,15 +308,15 @@ async def more(engine,search_id,request):
                     pages.clear()
                     reason='index_restarted'
                     break
-                if bristol and not same_day and position != 0:
+                if (bristol or winelab) and not same_day and position != 0:
                     state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
                     pages.clear()
                     reason='index_restarted'
                     break
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
-                if same_day and previous_total!=next_total and not ((dixy_addressed or lenta or bristol) and previous_total is None):
-                    if (dixy_addressed or bristol) and isinstance(next_total,int):
+                if same_day and previous_total!=next_total and not ((dixy_addressed or lenta or bristol or winelab) and previous_total is None):
+                    if (dixy_addressed or bristol or winelab) and isinstance(next_total,int):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -308,7 +328,7 @@ async def more(engine,search_id,request):
                     reason='pagination_gap'
                     break
                 if seen.intersection(observed) or len(set(observed))!=len(observed):
-                    if (dixy_addressed or bristol) and not restarted and len(set(observed))==len(observed):
+                    if (dixy_addressed or bristol or winelab) and not restarted and len(set(observed))==len(observed):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -316,12 +336,13 @@ async def more(engine,search_id,request):
                     break
                 if not same_day:
                     pages.clear()
-                next_state.update(seen_ids=sorted(seen|set(observed)),read_at=stamp)
+                next_state.update(seen_ids=sorted(seen|set(observed)),
+                                  read_at=next_state.get('read_at',stamp) if winelab else stamp)
                 state=next_state;pages.append(result)
-                reason=state.get('stop_reason') or (result.error_code if kb or bristol else None)
+                reason=state.get('stop_reason') or (result.error_code if kb or bristol or winelab else None)
                 saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,
-                                                         pages_read=len(observed) if kb else 1,
-                                                         error=None if (kb or bristol) and reason in local_budget_stops else reason,
+                                                         pages_read=state.get('pages_read',0) if winelab else len(observed) if kb else 1,
+                                                         error=None if (kb or bristol or winelab) and reason in local_budget_stops else reason,
                                                          offers=result.offers,observation=(req,result))
                 failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
@@ -377,8 +398,9 @@ async def more(engine,search_id,request):
         if reason=='index_restarted':
             return {'status':'index_restarted','pages_read':0,'search_id':search_id,
                     'next_position':cursor_position(state, following=True),
+                    **({'read_failure':state['read_failure']} if 'read_failure' in state else {}),
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
-        if reason and (not pages or reason!=state.get('stop_reason')) and not ((kb or bristol) and reason in local_budget_stops):
+        if reason and (not pages or reason!=state.get('stop_reason')) and not ((kb or bristol or winelab) and reason in local_budget_stops):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
@@ -388,13 +410,23 @@ async def more(engine,search_id,request):
             latest = pages[-1]
             original.stores = latest.stores
             original.browser_evidence.update(latest.browser_evidence)
-        merged={reference_key(o):o for o in original.offers} if not restarted and observation_day(state['read_at'])==previous_day else {}
+        elif winelab:
+            latest = pages[-1]
+            stores = {store.id:store for store in (*original.stores,*latest.stores)}
+            branches = {row['store_id']:row for row in
+                        (*original.browser_evidence.get('branches',[]),*latest.browser_evidence.get('branches',[]))}
+            original.stores = list(stores.values())
+            original.browser_evidence.update(branches=list(branches.values()),verified_branch_count=len(stores))
+        same_pass = not restarted and observation_day(state['read_at'])==previous_day
+        merged={reference_key(o):o for o in original.offers
+                if same_pass or winelab and o.store and o.store.id!=request.store_id}
         for result in pages:
             for o in result.offers:merged[reference_key(o)]=o
         original.offers=list(merged.values())
         original.browser_evidence['pagination']=[p for p in original.browser_evidence.get('pagination',[]) if not same_cursor(p,state)]+[state]
         response=engine._comparison(snapshot.request,snapshot.results,search_id)
-        response['continuation']={'pages_read':len(pages),'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
+        response['continuation']={'pages_read':state['pages_read'] if winelab else len(pages),
+            'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
             'yielded_after_page':yielded,
             'note':'Добавлены выбранные страницы/карточки. У прежних цен остаётся своё время; для непрочитанных карточек страница повторяется с проверкой порядка SKU.'}
         return response
