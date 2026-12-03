@@ -113,7 +113,7 @@ def checkpoint_tables(queue):
                 for name in ('cursors', 'catalog_batches', 'catalog_observations')}
 
 
-@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy'])
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy', 'lenta'])
 @pytest.mark.parametrize('pages_read,error,restart', [(1, None, False), (0, 'rate_limited', False), (0, None, True)])
 def test_stale_checkpoint_cannot_rewind_queue_status_or_append_price_projections(
         tmp_path, monkeypatch, source, pages_read, error, restart):
@@ -152,7 +152,7 @@ def test_stale_checkpoint_cannot_rewind_queue_status_or_append_price_projections
     assert queue.get(saved['id'])['state'] == saved['state']
 
 
-@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy'])
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy', 'lenta'])
 def test_current_zero_page_failure_can_pause_cursor_then_new_read_can_advance(tmp_path, monkeypatch, source):
     from grocery.catalog_queue import CatalogQueue
 
@@ -174,7 +174,7 @@ def test_current_zero_page_failure_can_pause_cursor_then_new_read_can_advance(tm
     assert resumed['state']['read_at'] == clock[0] and resumed['seen_ids'] == ['current', 'next']
 
 
-@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'dixy'])
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'dixy', 'lenta'])
 def test_explicit_restart_establishes_new_read_boundary_for_late_pre_restart_reply(tmp_path, monkeypatch, source):
     from grocery.catalog_queue import CatalogQueue
 
@@ -185,7 +185,7 @@ def test_explicit_restart_establishes_new_read_boundary_for_late_pre_restart_rep
     previous = checkpoint_state(source, clock[0], 2, 'previous')
     saved = queue.record(request, previous, advance=True)
     clock[0] += 10
-    restart = (queue.restart_dixy_index if source == 'dixy' else queue.restart_paged_index)(request, saved['state'])
+    restart = (queue.restart_offset_index if source in {'dixy', 'lenta'} else queue.restart_paged_index)(request, saved['state'])
     current = queue.get(saved['id'])
     assert restart['read_at'] == clock[0] and current['seen_ids'] == []
     before = checkpoint_tables(queue)

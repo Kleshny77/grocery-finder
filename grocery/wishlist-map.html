@@ -34,7 +34,7 @@ const css=name=>getComputedStyle(document.documentElement).getPropertyValue('--'
 function node(tag,attrs={},parent=svg,text){const n=document.createElementNS(NS,tag);for(const[k,v]of Object.entries(attrs))n.setAttribute(k,v);if(text!==undefined)n.textContent=text;parent.append(n);return n}
 function passes(s){switch($('#mode').value){case'registry':return s.in_registry;case'covered':return s.required&&s.has_price_example;case'branch_catalog':return s.required&&Boolean(s.price_evidence_by_scope?.branch_catalog);case'promotions':return s.required&&Boolean(s.price_evidence_by_scope?.promotions);case'wishlist':return s.wishlist>0;case'required':return s.required;case'unshown':return s.required&&!s.reviewed;case'gaps':return s.required&&!s.has_price_example;default:return s.reviewed>0}}
 function coverageView(){return ['registry','covered','branch_catalog','promotions','required','gaps'].includes($('#mode').value)}
-function accessIssue(s){return ['unavailable','network_blocked','context_mismatch','prices_hidden','error','needs_login'].includes(s.last_attempt?.state)}
+function accessIssue(s){return ['unavailable','network_blocked','context_mismatch','prices_hidden','prices_unverified','error','needs_login'].includes(s.last_attempt?.state)}
 function old(s){
     const scoped=s.price_evidence_by_scope||{};
     const selectedScope=scoped[$('#mode').value];

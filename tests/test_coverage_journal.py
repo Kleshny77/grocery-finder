@@ -62,7 +62,7 @@ def test_latest_prices_stay_available_per_allowed_channel(tmp_path):
     assert journal.path.read_bytes()==before
 
 
-@pytest.mark.parametrize('state',['empty_catalog','context_mismatch','prices_unpublished'])
+@pytest.mark.parametrize('state',['empty_catalog','context_mismatch','prices_unpublished','prices_unverified'])
 def test_empty_or_wrong_catalog_records_attempt_without_erasing_price(tmp_path,state):
     journal=CoverageJournal(tmp_path);req=SearchRequest(query='молоко');result=sample()
     journal.record(req,result)
@@ -75,6 +75,17 @@ def test_empty_or_wrong_catalog_records_attempt_without_erasing_price(tmp_path,s
     other=CoverageJournal(tmp_path/'empty');other.path.parent.mkdir()
     other.record(req,failed)
     assert 'last_price_example' not in other.data['branches']['pyaterochka:37']
+
+
+def test_unpriced_scanner_candidates_keep_reason_without_recording_a_price(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    store = sample().stores[0]
+    journal.record(SearchRequest(query='молоко'), SourceResult(source='auchan', status='partial', stores=[store],
+        browser_evidence={'branches':[{'store_id':store.id, 'state':'prices_unverified',
+            'sales_channel':'auchan_store_scanner', 'price_failures':{'scanner_ean_not_found':2}}]}))
+    entry = load_journal(journal.path)['branches'][f'auchan:{store.id}']
+    assert entry['last_attempt']['price_failures'] == {'scanner_ean_not_found':2}
+    assert 'last_price_example' not in entry and 'last_catalog_read' not in entry
 
 
 def test_overlay_uses_home_coordinates_and_exact_branch_ids(tmp_path):

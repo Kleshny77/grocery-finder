@@ -16,7 +16,8 @@ PROMOTION_READ_STATES = READ_STATES | {'prices_hidden', 'prices_unpublished'}
 PROMOTION_SCOPES = {'published_promotions', 'published_district_promotions', 'promotions'}
 
 
-def read_attempt(source, state, stamp, query, *, channel=None, method=None, declared_scope=None, scan=None):
+def read_attempt(source, state, stamp, query, *, channel=None, method=None, declared_scope=None,
+                 scan=None, price_failures=None):
     if not declared_scope and state == 'read_no_discounts':
         declared_scope = 'published_promotions'
     if not declared_scope and isinstance(scan, dict) and scan.get('kind') in PROMOTION_SCOPES:
@@ -29,6 +30,8 @@ def read_attempt(source, state, stamp, query, *, channel=None, method=None, decl
         attempt['read_method'] = method
     if declared_scope:
         attempt['scope'] = declared_scope
+    if price_failures:
+        attempt['price_failures'] = price_failures
     return attempt
 
 
@@ -216,10 +219,11 @@ class CoverageJournal:
                 'prices_hidden' if read.get('state') == 'offers' and
                     read.get('sales_channel') not in channel_prices.get(store_id, {}) else read.get('state'),
                 read['observed_at'], request.query, channel=read.get('sales_channel'), method=read['read_method'],
-                declared_scope=read.get('scope'), scan=read.get('scan'))) for read in observed]
+                declared_scope=read.get('scope'), scan=read.get('scan'),
+                price_failures=read.get('price_failures'))) for read in observed]
             attempts = [(read, attempt) for read, attempt in attempts if attempt['state'] in {
                 'offers','no_matches','read_no_discounts','unavailable','unmapped','not_checked','prices_hidden',
-                'empty_catalog','context_mismatch','prices_unpublished'}]
+                'empty_catalog','context_mismatch','prices_unpublished','prices_unverified'}]
             if not attempts:
                 continue
             _, attempt = max(attempts, key=lambda pair: (pair[1]['observed_at'], pair[1]['state'] == 'offers'))
