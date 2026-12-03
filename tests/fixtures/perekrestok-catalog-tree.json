@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "category": {"id": 12, "title": "Молочные продукты", "parentId": null},
+      "children": [
+        {"category": {"id": 373, "title": "Творог", "parentId": 12}, "hasAvailableProducts": true, "children": []}
+      ]
+    }
+  ],
+  "fixture_note": "Synthetic public taxonomy contract; not a live branch observation."
+}
