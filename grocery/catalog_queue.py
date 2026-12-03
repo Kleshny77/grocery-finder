@@ -400,6 +400,8 @@ class CatalogQueue:
                      'retry_after':0}
             if retry.get('reasons'):
                 summary['reasons'] = retry['reasons']
+            if retry.get('read_failure'):
+                summary['read_failure'] = retry['read_failure']
             if finished_sweep:
                 dry_sweeps = 0 if confirmed_in_sweep or not days else min(4, dry_sweeps + 1)
                 if days:

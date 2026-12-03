@@ -24,12 +24,14 @@ def row(i,address=ADDRESS):
             'priceSimple':'79.99','canBuy':True,'symbol':'шт','store':{'storeAddress':address}}
 
 
-def connect(monkeypatch,mode=None):
+def connect(monkeypatch,mode=None,*,failed_article=None):
     calls=[]
     def handler(req):
         calls.append(req)
         if req.url.host=='sort.diginetica.net':
             start=int(req.url.params['offset'])
+            if mode=='index_rate_limit' and start==10:
+                return httpx.Response(429,text='test-private-upstream-message')
             total = 31 if mode=='changed_total' and start==10 else 30
             items=candidates(start)[:min(int(req.url.params['size']), max(0,total-start))]
             if mode=='off_query':
@@ -48,9 +50,16 @@ def connect(monkeypatch,mode=None):
                     'properties':{'balloonContentBody':ADDRESS}}])
             assert q['action']==['saveStore'] and q['store_id']==['1']
             assert 'cookie' not in req.headers
+            if mode=='store_unavailable':
+                return httpx.Response(503,text='test-private-upstream-message')
             return httpx.Response(200,text=' ',headers={'Set-Cookie':'selected=1; Path=/'})
         assert req.headers['cookie']=='selected=1'
         i=int(req.url.params['searchQuery'])
+        if i==failed_article:
+            if mode=='article_timeout':
+                raise httpx.ReadTimeout('test-private-upstream-message',request=req)
+            if mode=='article_schema':
+                return httpx.Response(200,json={'products':[[]]})
         if (mode=='budget' and i==102) or (mode=='weighted_budget' and i==101):
             raise BudgetExceeded()
         if mode=='missing' and i==102:
@@ -230,6 +239,82 @@ async def test_http_dixy_continues_immediately_after_a_saved_budget_checkpoint(t
         assert progress['unique_products_read'] == 30 and progress['complete']
         assert not progress['full_assortment_verified']
     finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('mode','successful_articles','diagnostic'),[
+    ('article_timeout',0,{'stage':'article','code':'timeout'}),
+    ('article_schema',3,{'stage':'article','code':'schema_changed'}),
+    ('store_unavailable',0,{'stage':'store_selection','code':'temporary','http_status':503}),
+    ('index_rate_limit',0,{'stage':'index','code':'rate_limited','http_status':429}),
+])
+async def test_dixy_queue_pauses_at_unread_article_and_persists_safe_cause(tmp_path, monkeypatch, mode,
+                                                                       successful_articles, diagnostic):
+    from fastapi import FastAPI
+    from grocery.catalog_queue import CatalogQueue, CURSOR_FAILURE_COOLDOWN
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    connect(monkeypatch)
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    failed_article = 110 + successful_articles
+    try:
+        first = await Dixy(engine.transport).search(req)
+        engine._save_snapshot(req,[first])
+        cursor, = engine.catalog_queue.rows()
+        attempts = connect(monkeypatch,mode,failed_article=failed_article)
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            async def submit():
+                body = {'queue_id':cursor['id'],'max_pages':1,'max_requests':20,'budget_seconds':25}
+                state = (await client.post('/api/catalog-queue/continue',json=body)).raise_for_status().json()
+                job_id = state['job_id']
+                while state.get('status')=='running':
+                    state = (await client.get('/api/catalog-queue/jobs/'+job_id)).raise_for_status().json()
+                return job_id, state
+
+            job_id, state = await submit()
+            got = (await client.get('/api/catalog-progress')).raise_for_status().json()
+            visible, = got['pending_reads']
+            assert visible['last_stop_reason'] == diagnostic['code']
+            assert visible['last_read_failure'] == diagnostic
+            assert visible['next_position'] == 10 + successful_articles
+            assert 'test-private-upstream-message' not in str(got)
+            assert 'test-private-upstream-message' not in str(state)
+
+            saved = CatalogQueue(tmp_path).get(cursor['id'])
+            assert saved['status']=='paused' and saved['state']['read_failure']==diagnostic
+            assert saved['retry_after'] - saved['last_attempt'] == CURSOR_FAILURE_COOLDOWN
+            assert len(saved['seen_ids']) == 10 + successful_articles
+            assert str(failed_article) not in saved['seen_ids'] + saved['unresolved_ids']
+            assert all(row['store']['id']=='1' for row in got['passes'])
+
+            recovered = SearchJobs(engine.search, storage_path=tmp_path/'cursor-jobs.sqlite3')
+            try:
+                assert await recovered.poll(job_id,wait_seconds=0) == state
+            finally:
+                await recovered.close()
+            calls_before = len(attempts)
+            _, backoff = await submit()
+            assert backoff['status']=='backoff' and len(attempts)==calls_before
+
+            real_time = time.time
+            with monkeypatch.context() as elapsed:
+                elapsed.setattr(time,'time',lambda:real_time() + CURSOR_FAILURE_COOLDOWN + 1)
+                new_calls = connect(elapsed)
+                await submit()
+            first_article = next(call.url.params['searchQuery'] for call in new_calls
+                                 if call.url.path=='/ajax/json.php')
+            assert first_article == str(failed_article)
+            fresh = CatalogQueue(tmp_path).get(cursor['id'])
+            assert fresh['status']=='pending' and not fresh['state'].get('read_failure')
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
         await engine.transport.close()
 
 

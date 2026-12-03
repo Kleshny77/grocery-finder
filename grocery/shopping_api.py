@@ -350,6 +350,7 @@ def install(app,engine,jobs):
                 'queue_id':row['id'],'can_retry_prices':can_retry_prices(row),'price_retry':retry,
                 'status':row['status'],'last_error':row.get('last_error'),'last_attempt':row['last_attempt'],
                 'last_stop_reason':row.get('last_error') or saved.get('stop_reason'),
+                'last_read_failure':saved.get('read_failure'),
                 'last_price_at':price.get('observed_at'),'next_attempt_after':next_attempt or None})
         last_tick = background.get('last_tick_at')
         saved_passes=CatalogProgress(runtime).rows()
