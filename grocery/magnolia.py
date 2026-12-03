@@ -4,7 +4,7 @@ import html
 import json
 import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin,urlsplit
+from urllib.parse import parse_qs,urljoin,urlsplit
 import httpx
 from .budget import BudgetClient
 from .models import Nutrition,Offer,SourceResult,Store,now
@@ -37,6 +37,7 @@ def validate_context(text,store):
     state=json.loads(m[1])
     if not state.get('hasStore') or str((state.get('store') or {}).get('id'))!=store.id or state.get('pickup') is not True:
         raise ValueError('Wrong selected branch or mode')
+    return state
 
 
 async def select_pickup(client, store):
@@ -188,6 +189,15 @@ def parse_card(row,store,stamp):
         warnings=['Прямой каталог самовывоза выбранного филиала. Кассовая цена и физический остаток не проверялись.']))
 
 
+def search_page_matches(url, query, page):
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or parts.netloc != 'shop.mgnl.ru' or parts.path != '/catalog/':
+        return False
+    params = parse_qs(parts.query)
+    positions = [values for key, values in params.items() if re.fullmatch(r'PAGEN_\d+', key)]
+    return params.get('q') == [query] and (positions == [[str(page)]] or (page == 1 and not positions))
+
+
 class Magnolia:
     id,name='magnolia','Магнолия'
     background_http=True
@@ -205,29 +215,55 @@ class Magnolia:
                     async with self.client() as c:
                         region = await select_pickup(c, store)
                         path='/catalog/';params={'q':req.query};offers={};pages=0;limited=False
+                        seen, echoed_regions = set(), set()
+                        duplicates = 0
+                        stop_reason = None
                         while pages<4:
-                            r=await c.get(path,params=params);r.raise_for_status();validate_context(r.text,store)
+                            try:
+                                r=await c.get(path,params=params)
+                                r.raise_for_status()
+                                state = validate_context(r.text, store)
+                                if not search_page_matches(str(r.url), req.query, pages+1):
+                                    raise ValueError('Returned search or page did not match')
+                            except (httpx.HTTPError,ValueError,KeyError,TypeError):
+                                if not pages:
+                                    raise
+                                limited, stop_reason = True, 'page_unavailable'
+                                break
                             parser=Cards();parser.feed(r.text);stamp=now();pages+=1
+                            page_region = state.get('regionId')
+                            echoed_regions.add(str(page_region) if page_region else None)
+                            ids = [row['data-m-product'] for row in parser.cards]
+                            fresh_ids = set(ids) - seen
+                            duplicates += len(ids) - len(fresh_ids)
+                            if ids and not fresh_ids:
+                                limited, stop_reason = True, 'repeated_page'
+                                break
+                            seen.update(ids)
                             for row in parser.cards:
                                 offer=parse_card(row,store,stamp)
                                 if offer and relevance(offer,req):offers[offer.id]=offer
                             limited=bool(parser.next)
                             if not parser.next or len(offers)>=req.per_source_limit:break
                             next_url=urljoin(BASE,html.unescape(parser.next))
-                            if urlsplit(next_url).netloc!='shop.mgnl.ru' or urlsplit(next_url).path!='/catalog/':raise ValueError('Unexpected next page')
+                            if not search_page_matches(next_url, req.query, pages+1):
+                                stop_reason = 'pagination_context_changed'
+                                break
                             path=next_url;params=None
-                        return list(offers.values())[:req.per_source_limit],limited or len(offers)>req.per_source_limit,pages,region
+                        evidence = {'pages_read':pages, 'selector_region_id':region, 'region_confirmed_on_pages':echoed_regions=={region},
+                                    'unique_skus_returned':len(seen), 'duplicate_sku_rows':duplicates, 'stop_reason':stop_reason}
+                        return list(offers.values())[:req.per_source_limit],limited or bool(duplicates) or len(offers)>req.per_source_limit,evidence
                 except (httpx.HTTPError,ValueError,KeyError,TypeError):return None
         results=await asyncio.gather(*(read(s) for s in stores));offers=[];branches=[];truncated=False
         for s,result in zip(stores,results):
             b={'store_id':s.id,'address':s.address,'distance_m':s.distance_m}
             if result is None:b.update(state='unavailable');truncated=True
             else:
-                found,limited,pages,region=result;offers.extend(found);truncated|=limited
-                b.update(state='offers' if found else 'no_matches',offers_count=len(found),truncated=limited,pages_read=pages,price_region_id=region)
+                found,limited,evidence=result;offers.extend(found);truncated|=limited
+                b.update(state='offers' if found else 'no_matches',offers_count=len(found),truncated=limited,**evidence)
             branches.append(b)
         checked=sum(x is not None for x in results)
         return SourceResult(source=self.id,status='partial' if checked else 'error',offers=offers,stores=stores,
             truncated=truncated,browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup','branches':branches},
             message=f'Магнолия: каталог самовывоза прочитан для {checked} из {len(stores)} филиалов в радиусе. '
-                'Магазин и ценовой регион выбираются отдельно; контекст проверяется на каждой странице. До четырёх страниц на филиал; КБЖУ и физические остатки неизвестны.')
+                'Магазин подтверждается на каждой странице. Код региона из селектора отмечен отдельно. До четырёх страниц на филиал; КБЖУ и физические остатки неизвестны.')

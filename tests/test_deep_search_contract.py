@@ -203,19 +203,23 @@ async def test_search_discloses_branch_failures_and_unchecked_directory_points(t
 
 
 @pytest.mark.asyncio
-async def test_promotions_match_does_not_imply_ordinary_branch_catalog(tmp_path, monkeypatch):
-    source = SourceResult(source='chizhik', status='partial', stores=[STORE],
-        offers=[local_offer('promotion', 'Батат', source='chizhik', sales_channel='edadeal')],
-        browser_evidence={'scope':'published_promotions', 'branches':[{'store_id':STORE.id, 'state':'offers'}]})
-    engine = make_engine(tmp_path, monkeypatch, [registry_item('chizhik')], {'chizhik':source})
+@pytest.mark.parametrize('name,channel,scope', [
+    ('chizhik','edadeal','published_promotions'),
+    ('fasol','fasol_promotions','published_district_promotions'),
+])
+async def test_promotions_match_does_not_imply_ordinary_branch_catalog(tmp_path, monkeypatch, name, channel, scope):
+    source = SourceResult(source=name, status='partial', stores=[STORE],
+        offers=[local_offer('promotion', 'Батат', source=name, sales_channel=channel)],
+        browser_evidence={'scope':scope, 'branches':[{'store_id':STORE.id, 'state':'offers'}]})
+    engine = make_engine(tmp_path, monkeypatch, [registry_item(name)], {name:source})
     monkeypatch.setattr(coverage_module, 'coverage_inventory', lambda sources, observations: {'stores':[]})
-    request = SearchRequest(query='батат', sources=['chizhik'])
+    request = SearchRequest(query='батат', sources=[name])
     try:
         result = await engine.search(request)
         check, = result['sources']
-        assert check['catalog_scope'] == 'published_promotions'
+        assert check['catalog_scope'] == scope
         assert check['branch_checks'][0]['state'] == 'prices_observed'
         assert not check['assortment_complete']
-        assert result['comparison_gaps']['sources'][0]['reasons'] == ['published_promotions']
+        assert result['comparison_gaps']['sources'][0]['reasons'] == [scope]
     finally:
         await engine.transport.close()

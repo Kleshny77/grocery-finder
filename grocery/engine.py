@@ -192,8 +192,8 @@ def comparison_gaps(sources, branches=()):
             reasons.append('stale')
         if not source['catalog_received']:
             reasons.append(source.get('error_code') or source['readiness'])
-        elif source.get('catalog_scope') == 'published_promotions':
-            reasons.append('published_promotions')
+        elif source.get('catalog_scope') in {'published_promotions', 'published_district_promotions'}:
+            reasons.append(source['catalog_scope'])
         elif source.get('truncated') or source.get('status') == 'partial':
             reasons.append('partial_query')
         elif not source.get('matched_offer_count'):
@@ -318,8 +318,9 @@ class Engine:
         summary['catalog_scope'] = 'partial_query' if result.truncated or result.status == 'partial' else 'query_results'
         capable = (catalog_capable(info, result.source in self.providers, result.read_method)
                    and result.status in SUCCESS_STATUSES and result.read_method != 'access_check')
-        if capable and result.browser_evidence.get('scope') == 'published_promotions':
-            summary['catalog_scope'] = 'published_promotions'
+        declared_scope = result.browser_evidence.get('scope')
+        if capable and declared_scope in {'published_promotions', 'published_district_promotions'}:
+            summary['catalog_scope'] = declared_scope
         scoped = [offer.model_copy(deep=True) for offer in allowed_offers if offer.source == result.source] if capable else []
         ranked = rank(scoped, request) if capable else None
         priced = set(ranked['accepted_branch_ids']) if ranked else set()
