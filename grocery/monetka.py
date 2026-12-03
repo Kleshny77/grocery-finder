@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlencode
 
+import httpx
+
+from .budget import BudgetExceeded
 from .models import Nutrition, Offer, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
 from .ranking import relevance
@@ -32,13 +35,13 @@ def parse_product(raw, store, req, observed):
     amount, unit = amount_from_name(name)
     qty = number(raw.get("count"))
     unavailable = (raw.get("features") or {}).get("isBlockedForSale") is True or qty == 0
-    offer = finalize_offer(Offer(id=str(raw["id"]), source="monetka", name=name,
+    offer = finalize_offer(Offer(id=str(raw["id"]), catalog_product_id=str(raw["id"]), source="monetka", name=name,
         url=f"https://monetka.ru/product/{raw.get('slug', '')}-{raw['id']}/",
         price_rub=price / 100,
         regular_price_rub=(number(prices.get("priceRegular")) or price) / 100,
         requires_loyalty=bool(prices.get("isLoyaltyCardPrice")), amount=amount,
         amount_unit=unit, price_basis="package",
-        store=store, store_context_verified=True, stock=qty,
+        store=store, store_context_verified=True, price_context_method="monetka_native_mm_hub_store_id", stock=qty,
         availability="unavailable" if unavailable else "confirmed" if qty and qty > 0 else "unknown",
         fulfillment="delivery_candidate", nutrition=Nutrition(), observed_at=observed,
         evidence_urls=[API + "/catalog/v1/items?" + urlencode({"stores":store.id,"channel":"lo","retailBrand":BRAND,"query":req.query})],
@@ -64,7 +67,13 @@ class Monetka:
         if not isinstance(raw_stores,list) or not isinstance(hubs,list):
             raise RuntimeError("Формат списка магазинов Монетки изменился.")
         aliases = {str(s.get("id")).lstrip("0"):s for s in raw_stores if s.get("type") == "MM"}
+        physical_nearby = 0
+        for raw in aliases.values():
+            lat, lon = number(raw.get("lat")), number(raw.get("long"))
+            if lat is not None and lon is not None:
+                physical_nearby += distance(req.location.latitude, req.location.longitude, lat, lon) <= req.location.radius_m
         pairs = []
+        seen_hubs = set()
         for hub in hubs:
             if hub.get("shopType") != "MM":
                 continue
@@ -72,30 +81,64 @@ class Monetka:
             if not raw:
                 continue
             lat,lon = number(raw.get("lat")),number(raw.get("long"))
-            if lat is None or lon is None or hub.get("id") is None:
+            if lat is None or lon is None or hub.get("id") is None or str(hub["id"]) in seen_hubs:
                 continue
+            seen_hubs.add(str(hub["id"]))
             store = Store(id=str(hub["id"]),name=self.name,address=clean(hub.get("address")),
                 latitude=lat,longitude=lon,distance_m=distance(req.location.latitude,req.location.longitude,lat,lon))
             pairs.append(store)
         pairs.sort(key=lambda s:s.distance_m)
-        selected = [s for s in pairs if s.distance_m <= req.location.radius_m] or pairs[:1]
+        nearby_hubs = [s for s in pairs if s.distance_m <= req.location.radius_m]
+        selected = nearby_hubs or pairs[:1]
+        locator = {"physical_mm_count":len(aliases), "physical_mm_nearby":physical_nearby,
+                   "matched_mm_hubs":len(pairs), "nearby_matched_mm_hubs":len(nearby_hubs)}
+        evidence = {"locator":locator, "catalog_channel":"monetka_mm_hub",
+                    "selection_scope":"nearby_hubs" if nearby_hubs else "out_of_radius_reference" if selected else "no_mapped_hub"}
         if not selected:
-            return SourceResult(source=self.id,status="partial",message="Нативный каталог не вернул хаб Монетки для проверки. Это не подтверждение отсутствия доставки по адресу.")
-        offers,total = [],0
+            return SourceResult(source=self.id, status="partial", read_method="access_check", truncated=True,
+                error_code="no_mapped_mm_hub", browser_evidence=evidence,
+                message="Справочник прочитан, сопоставленные хабы Монетки отсутствуют в ответе. Адресный каталог не подтверждён.")
+        offers, branches = [], []
+        stop_reason = None
         for store in selected:
-            r = await self.t.http.get(API + "/catalog/v1/items",params={"stores":store.id,
-                "channel":"lo","retailBrand":BRAND,"query":req.query,"limit":req.per_source_limit}, headers=HEADERS)
-            r.raise_for_status()
-            data = r.json()
-            if not isinstance(data.get("items"),list):
-                raise RuntimeError("Формат нативной витрины Монетки изменился.")
+            branch = {"store_id":store.id, "address":store.address, "distance_m":store.distance_m}
+            branches.append(branch)
+            if stop_reason:
+                branch.update(state="not_checked", reason=stop_reason)
+                continue
+            try:
+                r = await self.t.http.get(API + "/catalog/v1/items",params={"stores":store.id,
+                    "channel":"lo","retailBrand":BRAND,"query":req.query,"limit":req.per_source_limit}, headers=HEADERS)
+                r.raise_for_status()
+                data = r.json()
+                rows = data.get("items") if isinstance(data, dict) else None
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    raise ValueError("Формат нативной витрины Монетки изменился")
+            except BudgetExceeded:
+                stop_reason = "request_budget"
+                branch.update(state="not_checked", reason=stop_reason)
+                continue
+            except (httpx.HTTPError, ValueError):
+                stop_reason = "hub_read_failed"
+                branch.update(state="unavailable", reason=stop_reason)
+                continue
             observed = now()
-            total += int(data.get("total") or 0)
-            offers.extend(o for p in data["items"] if (o := parse_product(p,store,req,observed)) is not None)
-        note = "Проверена ограниченная нативная витрина хаба MM (Монетка); полный каталог и доставка на выбранный дом не подтверждены."
+            scoped = [row for row in rows if str(row.get("storeId")) == store.id]
+            matched = [o for row in scoped if (o := parse_product(row,store,req,observed)) is not None]
+            offers.extend(matched)
+            total = number(data.get("total"))
+            state = ("offers" if matched else "no_matches" if scoped else
+                     "store_context_unverified" if rows else "empty_feed" if total == 0 else "unavailable")
+            branch.update(state=state, returned_rows=len(rows), scoped_rows=len(scoped),
+                          reported_total=int(total) if total is not None and total >= 0 and total.is_integer() else None,
+                          observed_at=observed)
+        evidence.update(branches=branches, stop_reason=stop_reason)
+        note = "Проверена ограниченная нативная витрина хаба MM (Монетка). Полный каталог и доставка на выбранный дом не подтверждены."
         if not offers:
             note += " Витрина не вернула подходящие предложения. Это не означает, что в магазине нет товара."
         if selected[0].distance_m > req.location.radius_m:
             note += " Проверяемый магазин находится за пределами заданного радиуса."
-        return SourceResult(source=self.id,status="partial",offers=offers,stores=selected,
-            message=note,truncated=total > req.per_source_limit * len(selected))
+        return SourceResult(source=self.id, status="partial", offers=offers, stores=selected,
+            read_method="api" if any(b.get("scoped_rows") for b in branches) else "access_check",
+            error_code=stop_reason or ("empty_mm_hub_feed" if all(b["state"] == "empty_feed" for b in branches) else None),
+            message=note, truncated=True, browser_evidence=evidence)

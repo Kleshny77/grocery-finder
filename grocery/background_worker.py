@@ -80,7 +80,8 @@ class BackgroundCatalogWorker:
                 message=f'{self.name}: предыдущая попытка не открыла адресный каталог. Повторные запуски временно ограничены, чтобы не нагружать Mac и сайт.')
         python, browser = Path(config.get('python', '')), Path(config.get('browser', ''))
         if not config.get('enabled') or not python.is_file() or not browser.is_file():
-            return SourceResult(source=self.id, status='disabled', message=f'Фоновый каталог {self.name} не настроен.')
+            return SourceResult(source=self.id, status='disabled', read_method='access_check',
+                                message=f'Фоновый каталог {self.name} не настроен.')
         env = {k: v for k, v in os.environ.items() if not any(s in k.upper() for s in ('API_KEY', 'TOKEN', 'PASSWORD'))}
         fd = os.open(runtime / f'background-{self.worker_name}.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.fchmod(fd, 0o600)
@@ -106,14 +107,14 @@ class BackgroundCatalogWorker:
                     if type(status) is int and 100 <= status <= 599:
                         message+=f' HTTP {status}.'
                     return SourceResult(source=self.id,
-                        status='network_blocked',
+                        status='network_blocked', read_method='access_check',
                         error_code=access_code(status, reason),
                         browser_evidence={'failure_scope':'source', 'http_status':status},
                         message=message)
                 cooldown_path.unlink(missing_ok=True)
                 return await operation()
         except (NetworkBlocked, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError) as error:
-            return SourceResult(source=self.id, status='network_blocked',
+            return SourceResult(source=self.id, status='network_blocked', read_method='access_check',
                 error_code=(error.code if isinstance(error, CatalogAccessBlocked) else
                             'schema_changed' if isinstance(error, CatalogFormatError) else
                             'timeout' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed'),
