@@ -192,6 +192,7 @@ async def test_magnolia_preserves_validated_boundaries_and_prices_when_budget_ru
 @pytest.mark.parametrize('fault,expected_status', [
     (None,None), ('changed_boundary','index_restarted'), ('overlap','overlapping_pages'),
     ('wrong_branch','context_unverified'), ('conflicting_region','context_unverified'),
+    ('malformed_state','context_unverified'),
     ('pager_changed','pagination_context_changed'), ('query_filter_added','pagination_context_changed'),
     ('next_missing','pagination_unverified'), ('redirect','page_unavailable'),
 ])
@@ -221,6 +222,8 @@ async def test_magnolia_continues_saved_api_queue_in_a_new_engine(tmp_path, monk
             return httpx.Response(200,text=pickup_page(ids,navigation=verified_next))
         if fault == 'redirect':
             return httpx.Response(302,headers={'Location':'https://example.net/'})
+        if fault == 'malformed_state':
+            return httpx.Response(200,text='<script id="mgnl-state">[]</script>')
         navigation = LAST_PAGE
         if fault == 'pager_changed':
             navigation = '<link rel="next" href="/catalog/?q=молоко&amp;PAGEN_1=3">'
