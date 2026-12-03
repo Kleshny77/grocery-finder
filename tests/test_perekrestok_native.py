@@ -702,11 +702,13 @@ async def test_c04_category_feed_keeps_sku_scope_and_requires_matching_branch(se
                                "personal": "hidden-fixture-value"}]}
 
     reader = Reader()
-    if second_sap == "OTHER":
-        with pytest.raises(ValueError, match="catalog_tree_sap_changed"):
-            await catalog.read_category_products(reader, "410", "117", max_pages=2)
-        return
     result = await catalog.read_category_products(reader, "410", "117", max_pages=2)
+    if second_sap == "OTHER":
+        assert result["status"] == "partial" and result["failed_page"]["page"] == 2
+        assert len(result["pages"]) == 1 and result["pages"][0]["sku_rows"] == ["123"]
+        assert not result["end_of_feed_reported"] and reader.calls[-1][0] == "user/current"
+        assert catalog.saved_category_boundary(result,"410",117) == (1,["123"],{"123"})
+        return
     calls = [body for route, method, body in reader.calls if route == "catalog/product/feed" and method == "POST"]
     assert calls == [{"filter": {"category": 117}, "page": number, "perPage": 48,
                       "withBestProductReviews": False} for number in (1, 2)]
@@ -721,8 +723,8 @@ async def test_c04_category_feed_keeps_sku_scope_and_requires_matching_branch(se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("anchor_sku", ["302", "changed"])
-async def test_c04_category_continuation_verifies_same_page_before_reading_tail(anchor_sku):
+@pytest.mark.parametrize("anchor_sku,third_sku", [("302","303"),("changed","303"),("302","301")])
+async def test_c04_category_continuation_verifies_same_page_before_reading_tail(anchor_sku,third_sku):
     class Reader(CatalogTreeReader):
         async def rpc(self, route, method="GET", body=None):
             if route != "catalog/product/feed":
@@ -730,12 +732,14 @@ async def test_c04_category_continuation_verifies_same_page_before_reading_tail(
             self.calls.append((route, method, body))
             number = body["page"]
             return {"sapId": "2017", "paginator": {"current": number, "nextPageExists": number == 2},
-                    "items": [{"masterData": {"plu": anchor_sku if number == 2 else "303"}}]}
+                    "items": [{"masterData": {"plu": anchor_sku if number == 2 else third_sku}}]}
 
     previous = {"source": "perekrestok", "scope": "selected_store_category_feed", "status": "observed",
                 "selected_store_verified": True, "selected_store": {"id": "410", "address": CATALOG_TREE_ADDRESS},
                 "selected_sap_id": "2017", "request_filter": {"category": 117},
-                "pages": [{"page": 2, "paginator": {"current": 2, "nextPageExists": True},
+                "pages": [{"page": 1, "paginator": {"current": 1, "nextPageExists": True},
+                           "sku_rows": ["301"], "overlap_with_previous_pages": 0},
+                          {"page": 2, "paginator": {"current": 2, "nextPageExists": True},
                            "sku_rows": ["302"], "overlap_with_previous_pages": 0}]}
     reader = Reader()
     result = await catalog.read_category_products(reader, "410", "117", max_pages=1, previous=previous)
@@ -743,7 +747,11 @@ async def test_c04_category_continuation_verifies_same_page_before_reading_tail(
     assert result["checked_boundary_page"] == 2 and not result["full_assortment_verified"]
     if anchor_sku == "302":
         assert pages == [2,3] and result["end_of_feed_reported"]
-        assert result["unique_skus_returned"] == 1 and result["pages"][0]["sku_rows"] == ["303"]
+        assert result["prior_sku_ids"] == ["301","302"]
+        assert result["unique_skus_returned"] == 1 and result["pages"][0]["sku_rows"] == [third_sku]
+        if third_sku == "301":
+            assert result["status"] == "partial" and result["error_code"] == "category_page_overlap"
+            assert result["pages"][0]["overlap_with_previous_pages"] == 1
     else:
         assert pages == [2] and result["error_code"] == "category_page_changed"
 

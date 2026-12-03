@@ -17,6 +17,7 @@ from .normalize import clean
 from .perekrestok import API, Perekrestok, parse_product, product_categories, product_sku, selected_store, verify_selection
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
+from .transport import NetworkBlocked
 
 
 CONTAINERS = {"items", "catalogs", "sections", "categories", "children", "category"}
@@ -166,7 +167,7 @@ def saved_category_boundary(previous, store_id, category_id):
     pages = previous.get("pages")
     store = previous.get("selected_store")
     if (previous.get("source") != "perekrestok" or previous.get("scope") != "selected_store_category_feed"
-            or previous.get("status") != "observed" or previous.get("selected_store_verified") is not True
+            or previous.get("status") not in ("observed","partial") or previous.get("selected_store_verified") is not True
             or not isinstance(store, dict) or store.get("id") != str(store_id)
             or not isinstance(store.get("address"), str) or not store["address"].strip()
             or previous.get("request_filter") != {"category": category_id}
@@ -175,11 +176,27 @@ def saved_category_boundary(previous, store_id, category_id):
     pager, skus = last.get("paginator"), last.get("sku_rows")
     if (not isinstance(pager, dict) or pager.get("nextPageExists") is not True
             or type(page := last.get("page")) is not int or page < 1 or pager.get("current") != page
-            or not isinstance(skus, list) or not 1 <= len(skus) <= CATEGORY_PAGE_SIZE
-            or not all(isinstance(sku, str) and sku for sku in skus) or len(skus) != len(set(skus))
-            or last.get("overlap_with_previous_pages") != 0):
+            or not isinstance(skus, list)):
         raise ValueError("category_resume_boundary_unverified")
-    return page, skus
+    before_page = previous.get("checked_boundary_page")
+    prior = previous.get("prior_sku_ids", [])
+    if (not isinstance(prior, list) or len(prior) != len({sku for sku in prior if isinstance(sku,str) and sku})
+            or (before_page is not None and (type(before_page) is not int or before_page < 1 or not prior))
+            or (before_page is None and prior)):
+        raise ValueError("category_resume_boundary_unverified")
+    seen = set(prior)
+    if page != (before_page or 0) + len(pages):
+        raise ValueError("category_resume_boundary_unverified")
+    for expected, entry in enumerate(pages,(before_page or 0)+1):
+        row_ids = entry.get("sku_rows") if isinstance(entry,dict) else None
+        if (not isinstance(row_ids,list) or not 1 <= len(row_ids) <= CATEGORY_PAGE_SIZE
+                or not all(isinstance(sku,str) and sku for sku in row_ids)
+                or type(entry.get("page")) is not int or entry["page"] != expected
+                or entry.get("overlap_with_previous_pages") != 0
+                or len(row_ids) != len(set(row_ids)) or seen.intersection(row_ids)):
+            raise ValueError("category_resume_boundary_unverified")
+        seen.update(row_ids)
+    return page, skus, seen
 
 
 async def read_category_products(reader, store_id, category_id, *, max_pages, previous=None):
@@ -193,12 +210,12 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
     boundary = None if previous is None else saved_category_boundary(previous, store_id, category_id)
     store, sap = await select_catalog_store(reader, store_id)
     page_start = 1
-    boundary_skus = set()
+    prior_skus = set()
     if boundary:
         if (previous.get("selected_sap_id") != sap or
                 normalized_address(previous["selected_store"].get("address")) != normalized_address(store.address)):
             raise ValueError("category_resume_branch_changed")
-        previous_page, expected_skus = boundary
+        previous_page, expected_skus, prior_skus = boundary
         _, pager, anchor_rows = await category_page(reader, store, sap, category_id, previous_page)
         if [product_sku(item) for item in anchor_rows] != expected_skus or not pager["nextPageExists"]:
             verify_selection(await reader.rpc("user/current"), store, sap)
@@ -206,12 +223,21 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
                     "error_code": "category_page_changed", "checked_boundary_page": previous_page,
                     "full_assortment_verified": False}
         page_start = previous_page + 1
-        boundary_skus = set(expected_skus)
     pages = []
     seen = set()
     rejections = Counter()
+    failure = None
     for page in range(page_start, page_start + max_pages):
-        data, pager, items = await category_page(reader, store, sap, category_id, page)
+        try:
+            data, pager, items = await category_page(reader, store, sap, category_id, page)
+        except (ValueError, NetworkBlocked, asyncio.TimeoutError, BudgetExceeded) as error:
+            if not pages or getattr(reader,"access_blocked",False):
+                raise
+            failure = {"page": page, "error_code": "category_page_context_unverified" if isinstance(error,ValueError)
+                       else "category_page_read_failed"}
+            if type(status := getattr(reader,"access_http_status",None)) is int:
+                failure["http_status"] = status
+            break
         observed_at = now()
         sku_rows = [product_sku(item) for item in items]
         skus = {sku for sku in sku_rows if sku is not None}
@@ -221,7 +247,7 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
         pages.append({
             "page": page, "observed_at": observed_at, "rows_returned": len(items), "sku_rows": sku_rows,
             "duplicate_sku_rows": len(items) - sku_rows.count(None) - len(skus),
-            "overlap_with_previous_pages": len((seen | boundary_skus) & skus), "sku_categories": product_categories(items),
+            "overlap_with_previous_pages": len((seen | prior_skus) & skus), "sku_categories": product_categories(items),
             "paginator": {key: pager[key] for key in PAGE_COUNTER_FIELDS & pager.keys()
                           if type(pager[key]) in {int, bool}},
             "paginator_shape": response_shape(pager), "response_shape": response_shape(data),
@@ -229,17 +255,23 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
             "offers": [offer.model_dump(include=fields, exclude_none=True) for offer in offers],
         })
         seen.update(skus)
-        if pages[-1]["overlap_with_previous_pages"] or pages[-1]["duplicate_sku_rows"] or not pager["nextPageExists"]:
+        if pages[-1]["overlap_with_previous_pages"] or pages[-1]["duplicate_sku_rows"]:
+            failure = {"page":page,"error_code":"category_page_overlap"}
+            break
+        if not pager["nextPageExists"]:
             break
     verify_selection(await reader.rpc("user/current"), store, sap)
-    return {"source": "perekrestok", "sales_channel": "direct", "status": "observed",
+    result = {"source": "perekrestok", "sales_channel": "direct", "status": "partial" if failure else "observed",
             "read_method": "native_browser", "source_url": API + "catalog/product/feed",
             "selected_store": store.model_dump(), "selected_sap_id": sap, "selected_store_verified": True,
             "request_filter": {"category": category_id}, "scope": "selected_store_category_feed",
-            "checked_boundary_page": page_start - 1 if boundary else None,
+            "checked_boundary_page": page_start - 1 if boundary else None, "prior_sku_ids": sorted(prior_skus),
             "pages": pages, "unique_skus_returned": len(seen), "price_rejection_counts": dict(rejections),
             "end_of_feed_reported": not pages[-1]["paginator"]["nextPageExists"],
             "category_product_counts_verified": False, "full_assortment_verified": False}
+    if failure:
+        result.update(error_code=failure["error_code"],failed_page=failure)
+    return result
 
 
 async def read_category_summary(reader, store_id, category_id):
