@@ -93,6 +93,29 @@ def test_inconsistent_delta_total_rolls_back_removal_and_new_price(tmp_path):
     assert generations.status(ident, '2')['sku_in_last_valid_generation']['last_price']['rub'] == 50
 
 
+def test_delta_count_tracks_membership_transitions(tmp_path):
+    snapshots, generations = prepare(tmp_path)
+    ident = full(snapshots, [row('1'), row('2'), row('3')])
+    assert generations.finish_snapshot(ident)['status'] == 'accepted'
+    context = snapshots.context(ident)
+    first = generations.apply_delta(context, change_id='first', base_revision='v1', revision='v2',
+        observed_at=stamp(1), reported_total=2, changes=[
+            {'kind':'removed', 'sku':'1'}, {'kind':'removed', 'sku':'4'}, {'kind':'unavailable', 'sku':'5'},
+            {'kind':'upsert', 'sku':'2', 'row':row('2', price=75)},
+        ])
+    assert first['status'] == 'accepted' and first['unique_skus'] == 2
+    second = generations.apply_delta(context, change_id='second', base_revision='v2', revision='v3',
+        observed_at=stamp(2), reported_total=4, changes=[
+            {'kind':'upsert', 'sku':'1', 'row':row('1')}, {'kind':'seasonal', 'sku':'3'},
+            {'kind':'removed', 'sku':'4'}, {'kind':'upsert', 'sku':'5', 'row':row('5')},
+        ])
+    assert second['status'] == 'accepted' and second['unique_skus'] == 4
+    assert generations.status(ident)['last_valid_generation']['unique_skus'] == 4
+    present = {sku for sku in ('1', '2', '3', '4', '5')
+               if generations.status(ident, sku)['sku_in_last_valid_generation']['membership'] == 'present'}
+    assert present == {'1', '2', '3', '5'}
+
+
 def test_suspicious_exports_are_sealed_without_replacing_the_latest_valid_generation(tmp_path):
     snapshots, generations = prepare(tmp_path)
     baseline = full(snapshots, [row(str(sku)) for sku in range(24)])
