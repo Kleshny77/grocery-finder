@@ -7,7 +7,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime
-from .catalog_progress import CatalogProgress, observation_day
+from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
@@ -209,6 +209,57 @@ def am_listing_progress(state, previous=None):
     elif type(batch.get('next_offset')) is not int or batch['next_offset'] != len(rows) or not ids:
         raise ValueError('am_listing_window_unverified')
     return {key:batch[key] for key in ('offset','next_offset','total','complete','ids','pages_read','observed_at')}
+
+
+def am_card_observations(state, result, skus, stamp):
+    """Keep exact seller statements even when the card withholds a numeric price."""
+    if (state.get('source')!='amwine' or cursor_channel(state)!='direct'
+            or state.get('scope') not in {'suggestions_then_branch_cards','category_then_branch_cards'}
+            or result is None or result.source!='amwine' or result.status not in {'ok','partial'}
+            or result.cache_hit or result.read_method!='api'):
+        return {}
+    store = state.get('store') or {}
+    candidates = state.get('am_candidates')
+    records = result.browser_evidence.get('card_observations')
+    if (not normalized_address(store.get('address')) or not isinstance(candidates,list)
+            or not isinstance(records,list) or not isinstance(state.get('am_internal_id'),str)):
+        return {}
+    candidates_by_article = {}
+    for candidate in candidates:
+        article = candidate.get('article') if isinstance(candidate,dict) else None
+        if isinstance(article,str) and article in skus:
+            candidates_by_article[article] = None if article in candidates_by_article else candidate
+    accepted, conflicts = {}, set()
+    for record in records:
+        if not isinstance(record,dict):
+            continue
+        sku = record.get('retailer_article')
+        if not isinstance(sku,str) or not sku or sku not in skus or sku in conflicts:
+            continue
+        candidate = candidates_by_article.get(sku)
+        if candidate is None:
+            continue
+        path = candidate.get('path')
+        observed = card_observed_time(record.get('observed_at'))
+        if (type(record.get('native_product_id')) not in {str,int}
+                or str(record['native_product_id']) != str(candidate.get('id'))
+                or record.get('store_id')!=store.get('id')
+                or record.get('am_internal_id')!=state['am_internal_id']
+                or not isinstance(path,str) or not path.startswith('/catalog/') or '?' in path or '#' in path
+                or record.get('url')!='https://amwine.ru'+path
+                or record.get('published_availability') not in ('in_stock','out_of_stock','limited','unknown')
+                or record.get('nutrition_basis')!='unknown' or record.get('nutrition_status')!='not_read'
+                or record.get('physical_stock_verified') is not False
+                or observed is None or not 0 <= stamp-observed <= 300):
+            continue
+        card = {key:record[key] for key in ('retailer_article','native_product_id','store_id','am_internal_id','url',
+                'observed_at','published_availability','nutrition_basis','nutrition_status','physical_stock_verified')}
+        if sku in accepted and accepted[sku]!=card:
+            accepted.pop(sku)
+            conflicts.add(sku)
+        else:
+            accepted[sku] = card
+    return accepted
 
 
 def is_dixy_budget_checkpoint(state, error):
@@ -453,6 +504,7 @@ class CatalogQueue:
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         error=error or state.get('stop_reason')
         branch_prices = None
+        branch_cards = None
         listing_batch = None
         if state['source'] in {'bristol','winelab','amwine'}:
             state = {**state, 'scope': ('category_then_branch_cards' if state.get('am_category') else
@@ -469,10 +521,13 @@ class CatalogQueue:
                 listing_batch = state['am_listing_batch']
             if result is not None and state['source'] == 'bristol':
                 error = error or result.error_code or (result.status if result.status not in {'ok','partial'} else None)
-            accepted = exact_branch_price_offers(state, result, set(processed))
+            articles = set(processed)
+            accepted = exact_branch_price_offers(state, result, articles)
             branch_prices = exact_branch_price_evidence(accepted)
+            if state['source']=='amwine':
+                branch_cards = am_card_observations(state,result,articles,observed_at)
             gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
-                    for sku in set(processed)-branch_prices.keys()}
+                    for sku in articles-branch_prices.keys()}
             if state['source'] != 'amwine' or pages_read:
                 state.update(unresolved_product_ids=sorted(gaps),unresolved_reasons=gaps)
             if error in {'request_budget','time_limit'}:
@@ -577,7 +632,7 @@ class CatalogQueue:
                     depths.append(dict(**common,scope='category_then_branch_cards',ids=processed,offset=position,
                         next_offset=following,total=card_total,complete=row['status']=='complete',pages_read=pages_read,
                         observed_at=observed_at,sku_prices=branch_prices or {},sku_price_gaps=state.get('unresolved_reasons',{}),
-                        sku_categories={sku:[state['am_category']] for sku in processed},
+                        sku_categories={sku:[state['am_category']] for sku in processed},sku_card_observations=branch_cards,
                         pass_context=json.dumps(context+['category_then_branch_cards'])))
                 self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
                                    offers=offers,observation=observation)
@@ -587,7 +642,7 @@ class CatalogQueue:
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if state['source'] == 'amwine':
-                    depth.update(total=None,pass_context=state.get('am_internal_id'))
+                    depth.update(total=None,pass_context=state.get('am_internal_id'),sku_card_observations=branch_cards)
                 if pages_read and 'sku_categories' in state:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:

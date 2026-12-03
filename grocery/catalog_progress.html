@@ -107,6 +107,15 @@ function position(next){
  if(Array.isArray(next))return 'Страница '+(next[0]+1)+(next[1]?', с карточки '+(next[1]+1):'');
  return 'С позиции '+(next+1);
 }
+function cardAvailability(x){
+ const stock=x.card_observations;
+ if(!stock?.checked_for_availability)return '';
+ return '<small>Наличие по данным продавца · карточек '+stock.checked_for_availability+' из '+x.unique_products_read
+  +' · '+stock.seller_in_stock+' в наличии · '+stock.seller_out_of_stock+' нет'
+  +(stock.seller_limited?' · '+stock.seller_limited+' ограниченно':'')
+  +(stock.seller_unknown?' · '+stock.seller_unknown+' без статуса':'')
+  +' · физический остаток неизвестен</small>';
+}
 async function load(){
  try{
   const response=await fetch('/api/catalog-progress',{cache:'no-store'});
@@ -148,6 +157,7 @@ async function load(){
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
    +(x.sku_price_observations?'<small>Сохранены адресные цены для '
      +x.sku_price_observations.with_saved_price_evidence+' из '+x.unique_products_read+' прочитанных артикулов</small>':'')
+   +cardAvailability(x)
    +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')

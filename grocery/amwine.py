@@ -27,6 +27,7 @@ CATEGORY_SCOPE = "category_then_branch_cards"
 CHOCOLATE_QUERY = "категория шоколада"
 CHOCOLATE_PATH = "/catalog/product/konditerskie_izdeliya/shokolad/"
 ACCESS_STOPS = {"needs_login","http_forbidden","rate_limited"}
+PUBLISHED_AVAILABILITY = {"InStock":"in_stock", "OutOfStock":"out_of_stock", "LimitedAvailability":"limited"}
 
 
 class AmwineReadError(ValueError):
@@ -180,14 +181,18 @@ def listing_rows(html):
     return page.cards,total
 
 
-def native_offer(product, candidate, store, url, *, category=None, query=None):
-    article = candidate["article"]
-    if str(product.get("sku"))!=article:
-        raise AmwineReadError("product_context_unverified")
-    name = clean(product.get("name"))
-    if not name:
-        raise AmwineReadError("product_context_unverified")
-    terms = product.get("offers")
+def published_availability(terms):
+    marker = terms.get("availability") if isinstance(terms,dict) else None
+    if not isinstance(marker,str):
+        return "unknown"
+    for prefix in ("https://schema.org/", "http://schema.org/"):
+        if marker.startswith(prefix):
+            marker = marker.removeprefix(prefix)
+            break
+    return PUBLISHED_AVAILABILITY.get(marker,"unknown")
+
+
+def native_offer(name, terms, observation, candidate, store, *, category=None, query=None):
     if not isinstance(terms,dict) or terms.get("priceCurrency")!="RUB":
         return None
     raw = terms.get("price")
@@ -197,16 +202,29 @@ def native_offer(product, candidate, store, url, *, category=None, query=None):
     if not value or value<=0 or not math.isfinite(value):
         return None
     amount,unit = amount_from_name(name)
-    unavailable = str(terms.get("availability","")).endswith("OutOfStock")
-    read = {"scope":"branch_product_card","retailer_article":article}
+    unavailable = observation["published_availability"]=="out_of_stock"
+    url = observation["url"]
+    read = {"scope":"branch_product_card","retailer_article":observation["retailer_article"]}
     if category:
         read.update(scope="published_category",category_path=category,match_query=query.casefold().strip())
     return finalize_offer(Offer(id=f"{store.id}:{candidate['id']}",catalog_product_id=candidate["id"],
         source="amwine",name=name,url=url,price_rub=value,amount=amount,amount_unit=unit,store=store,
-        store_context_verified=True,catalog_context_verified=True,fulfillment="pickup",observed_at=now(),
+        store_context_verified=True,catalog_context_verified=True,fulfillment="pickup",observed_at=observation["observed_at"],
         availability="unavailable" if unavailable else "unknown",
         metrics={"catalog_read":read},
         evidence_urls=[SELECTOR,url],warnings=["Цена карточки выбранного магазина. Физический остаток неизвестен."]))
+
+
+def native_card(product, candidate, store, internal_id, url, *, category=None, query=None):
+    name = clean(product.get("name"))
+    if not name or str(product.get("sku"))!=candidate["article"]:
+        raise AmwineReadError("product_context_unverified")
+    terms = product.get("offers")
+    observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],
+        store_id=store.id,am_internal_id=internal_id,url=url,observed_at=now(),
+        published_availability=published_availability(terms),nutrition_basis="unknown",
+        nutrition_status="not_read",physical_stock_verified=False)
+    return observation,native_offer(name,terms,observation,candidate,store,category=category,query=query)
 
 
 class Amwine:
@@ -314,7 +332,7 @@ class Amwine:
         category = checkpoint.get("am_category")
         offset = checkpoint["next_offset"]
         candidates = checkpoint["am_candidates"]
-        processed,priced,gaps = [],[],{}
+        processed,priced,observations,gaps = [],[],[],{}
         stop = None
         try:
             budget = current_budget.get()
@@ -348,8 +366,9 @@ class Amwine:
                         if card_path(str(page.url)) is None:
                             raise AmwineReadError("product_context_unverified")
                         require_selected(page.text,store,internal_id)
-                        offer = native_offer(product_from_html(page.text),candidate,store,url,
-                                             category=category,query=req.query)
+                        observation,offer = native_card(product_from_html(page.text),candidate,store,internal_id,url,
+                                                        category=category,query=req.query)
+                        observations.append(observation)
                         if offer is None:
                             gaps[article] = "numeric_price_missing"
                         else:
@@ -367,7 +386,7 @@ class Amwine:
             unresolved_reasons=gaps,stop_reason=None if stop=="request_budget" else stop,read_at=time.time())
         visible = [offer for offer in priced if relevance(offer,req)]
         stale = sum(reason=="card_missing" for reason in gaps.values())
-        verified_cards = len(processed)-stale
+        verified_cards = len(observations)
         branch = dict(store_id=store.id,address=store.address,offers=len(visible),checked_cards=len(processed),
             stale_cards=stale,verified_product_cards=verified_cards,reason=stop,
             candidate_rows=checkpoint.get("am_returned_candidates"),saved_candidates=checkpoint["total_index_hits"],
@@ -375,7 +394,7 @@ class Amwine:
             declared_category_skus=checkpoint.get("am_listing_total"),
             state="offers" if visible else "unavailable" if (stop and stop!="request_budget" or gaps) else
                   "no_matches" if finished else "not_checked")
-        evidence = dict(branches=[branch],pagination=[checkpoint],stop_reason=stop,
+        evidence = dict(branches=[branch],pagination=[checkpoint],card_observations=observations,stop_reason=stop,
                         verified_branch_count=int(verified_cards>0),
                         failure_scope="source" if stop in ACCESS_STOPS else "branch" if stop else None)
         if category and stop=="page_changed":
@@ -410,7 +429,7 @@ class Amwine:
         except (ValueError,KeyError,TypeError,httpx.HTTPError) as error:
             return SourceResult(source=self.id,status="network_blocked",error_code=failure_code(error),
                                 read_method="access_check")
-        offers,priced,branches,pagination = [],[],[],[]
+        offers,priced,branches,pagination,observations = [],[],[],[],[]
         stop = None
         # Each branch uses its own anonymous session.
         for store,internal_id in stores:
@@ -426,11 +445,16 @@ class Amwine:
             priced.extend(result.catalog_price_evidence)
             branches.extend(result.browser_evidence["branches"])
             pagination.extend(result.browser_evidence["pagination"])
+            observations.extend(result.browser_evidence["card_observations"])
             if result.error_code in ACCESS_STOPS | {"request_budget"}:
                 stop = result.error_code
+        scope_description = ("Официальный раздел шоколада и карточки выбранных филиалов."
+                             if req.query.casefold().strip()==CHOCOLATE_QUERY else
+                             "Карточки выбранных филиалов из ограниченной выдачи подсказок.")
         return SourceResult(source=self.id,status="partial" if stores else "unsupported_region",error_code=stop,
             offers=offers,catalog_price_evidence=priced,stores=[s for s,_ in stores],truncated=True,
             read_method="api",browser_evidence=dict(branches=branches,pagination=pagination,stop_reason=stop,
+                card_observations=observations,
                 scanned_store_count=sum(b["state"]!="not_checked" for b in branches),
                 verified_branch_count=sum(bool(b.get("verified_product_cards")) for b in branches)),
-            message="Адресные цены карточек из ограниченной выдачи подсказок. Глубина ассортимента филиалов неизвестна.")
+            message=scope_description+" Глубина всего ассортимента филиалов неизвестна.")
