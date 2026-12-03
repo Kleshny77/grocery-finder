@@ -68,7 +68,13 @@ class Bristol(BackgroundCatalogWorker):
     async def read_catalog(self, req):
         stores, offers, failed, hidden, branches = [], [], [], 0, []
         observed = now()
+        budget_stopped = False
         for store, raw in await self.nearby(req):
+            if budget_stopped:
+                branches.append(dict(store_id=store.id, address=store.address, state='not_checked',
+                                     stop_reason='request_budget'))
+                continue
+            seen, matched, total, pages = set(), [], None, 0
             try:
                 card = await self.api('/api/v2/shops/' + str(raw['id']))
                 shop = card.get('shop') or {}
@@ -77,7 +83,7 @@ class Bristol(BackgroundCatalogWorker):
                     branches.append(dict(store_id=store.id, address=store.address, state='unavailable'))
                     continue
                 stores.append(store)
-                seen, matched, complete, stop, total, pages = set(), [], False, 'page_limit', None, 0
+                complete, stop = False, 'page_limit'
                 # Native page size; bounded even when most rows hide prices or
                 # do not match. One search must not walk an unlimited catalog.
                 for page in range(1, 6):
@@ -123,10 +129,17 @@ class Bristol(BackgroundCatalogWorker):
                     state='offers' if matched else 'no_matches', matched=len(matched),
                     search_pages=pages, search_rows=len(seen), search_total=total,
                     search_complete=complete, stop_reason=stop))
+            except BudgetExceeded:
+                budget_stopped = True
+                branches.append(dict(store_id=store.id, address=store.address,
+                    state='offers' if matched else 'not_checked', matched=len(matched),
+                    search_pages=pages, search_rows=len(seen), search_total=total,
+                    search_complete=False, stop_reason='request_budget'))
             except NetworkBlocked:
                 failed.append(store.id)
                 branches.append(dict(store_id=store.id, address=store.address, state='unavailable'))
-        return SourceResult(source=self.id, status='error' if failed and not stores else 'partial' if failed or not offers else 'ok',
+        return SourceResult(source=self.id, status='error' if failed and not stores else 'partial' if failed or not offers or budget_stopped else 'ok',
+            error_code='request_budget' if budget_stopped else None,
             offers=offers, stores=stores, observed_at=observed, read_method='native_browser', truncated=True,
             browser_evidence={'transport':'headless_camoufox_api','failed_stores':failed,
                 'hidden_price_count':hidden, 'branches':branches},

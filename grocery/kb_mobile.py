@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient, BudgetExceeded
 
 from .models import Offer, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
@@ -199,6 +199,7 @@ class KBMobile:
         # resolved through where_buy, whose rows repeat shop IDs and addresses.
         products, offers, unpriced, failures = {}, [], [], []
         search_complete = False
+        stop_reason = None
         for offset in (0, PAGE_SIZE):
             try:
                 rows = await self.get(client, '/v1/products/search/', type='full', text=req.query,
@@ -222,13 +223,18 @@ class KBMobile:
                     break
                 if len(products) >= min(MAX_PRODUCTS, req.per_source_limit):
                     break
+            except BudgetExceeded:
+                stop_reason = 'request_budget'
+                break
             except (CatalogError, httpx.HTTPError, ValueError):
                 failures.append('search')
                 break
         checked_products = 0
         for code, product in list(products.items())[:min(MAX_PRODUCTS, req.per_source_limit)]:
+            if stop_reason:
+                break
             if time.monotonic()+4 >= deadline:
-                failures.append('time_limit')
+                stop_reason = 'time_limit'
                 break
             try:
                 await asyncio.sleep(.15)
@@ -260,13 +266,18 @@ class KBMobile:
                         measure=clean(product.get('measure')), store_ids=hidden_here,
                         review_reference='mobile:'+code, observed_at=stamp,
                         reason='В ответе этого филиала нет раскрытой числовой цены'))
+            except BudgetExceeded:
+                stop_reason = 'request_budget'
+                break
             except (CatalogError, httpx.HTTPError, ValueError):
                 failures.append(code)
                 break  # A refusal is not a reason to hammer the next products.
+        incomplete = bool(failures or stop_reason)
         for branch in branches.values():
             branch.update(state='offers' if branch['matched'] else 'prices_hidden' if branch['hidden_price_count']
                 else 'unavailable' if branch['context_mismatch_count'] or branch['missing_price_count']
-                else 'not_checked' if failures else 'no_matches', reason=None if not failures else 'Часть запросов не выполнена')
+                else 'not_checked' if incomplete else 'no_matches',
+                reason=stop_reason or ('Часть запросов не выполнена' if failures else None))
             if branch['context_mismatch_count']:
                 branch['reason'] = 'Часть ответов не подтвердила адрес и координаты филиала; эти цены исключены'
             if branch['mobile_shop_id'] not in selected_codes:
@@ -274,18 +285,19 @@ class KBMobile:
         contexts = sorted(branches.values(), key=lambda b:b['distance_m'])
         priced = sum(b['matched'] > 0 for b in contexts)
         return SourceResult(source='krasnoe_beloe', status='error' if failures and not checked_products else 'partial',
-            offers=offers, stores=sorted(stores.values(), key=lambda s:s.distance_m), read_method='api', truncated=True,
+            error_code=stop_reason, offers=offers, stores=sorted(stores.values(), key=lambda s:s.distance_m),
+            read_method='api' if checked_products or search_complete else 'access_check', truncated=True,
             browser_evidence={'transport':'mobile_http', 'branches':contexts, 'unpriced_products':unpriced,
                 'hidden_price_count':sum(b['hidden_price_count'] for b in contexts), 'failed_products':failures,
                 'missing_price_count':sum(b['missing_price_count'] for b in contexts),
                 'requested_store_count':len(selected_codes), 'store_limit':MAX_STORES,
                 'discovered_products':len(products), 'checked_products':checked_products,
-                'discovery_complete':search_complete, 'locator_nearby':len(stores),
+                'discovery_complete':search_complete, 'locator_nearby':len(stores), 'stop_reason':stop_reason,
                 'hidden_price_policy_url':'https://krasnoeibeloe.ru/about/backstage/tsena-ogon/'},
             message=f'К&Б: мобильный API, {len(stores)} филиалов в радиусе; точные цены найдены в {priced}. '
                 f'Проверено товаров: {checked_products}; поиск ограничен двумя страницами и {MAX_PRODUCTS} карточками. '
                 'Скрытые цены не заменяются средними; такие товары перечислены отдельно. '
-                'КБЖУ и физический остаток неизвестны.' + (' Часть чтений не завершена.' if failures else ''))
+                'КБЖУ и физический остаток неизвестны.' + (' Часть чтений не завершена.' if incomplete else ''))
 
 
 def parse_reviews(product, rows):

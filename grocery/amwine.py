@@ -7,7 +7,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient, BudgetExceeded
 
 from .models import Offer, SourceResult, Store
 from .normalize import amount_from_name, clean, distance, finalize_offer, number, nutrition_from_text
@@ -74,9 +74,13 @@ class Amwine:
                     latitude=lat, longitude=lon, distance_m=dist), row["ID"]))
         stores.sort(key=lambda pair: pair[0].distance_m)
         branches = []
+        stop_reason = None
         # Each shop has a separate anonymous cookie jar. Never change the user's session.
         for store, internal_id in stores:
-            count = 0
+            if stop_reason:
+                branches.append(dict(store_id=store.id, address=store.address, state="not_checked", reason=stop_reason))
+                continue
+            count, checked, stale = 0, 0, 0
             try:
                 async with BudgetClient(timeout=12, follow_redirects=True) as client:
                     response = await client.post(BASE + "/local/templates/design2025/ajax/shop/remember.php",
@@ -100,23 +104,32 @@ class Amwine:
                     candidates = search.json().get("products")
                     if not isinstance(candidates, list):
                         raise ValueError("Поиск не вернул список товаров")
-                    checked = 0
+                    seen = set()
                     for candidate in candidates:
                         if candidate.get("available") is False:
                             continue
                         if checked >= min(req.per_source_limit, 6):
                             break
                         url = urljoin(BASE, candidate.get("link_url", ""))
-                        if urlparse(url).hostname != "amwine.ru" or not urlparse(url).path.startswith("/catalog/"):
+                        path = urlparse(url)
+                        if path.scheme != "https" or path.hostname != "amwine.ru" or not path.path.startswith("/catalog/"):
                             continue
+                        article = (candidate.get("attributes", {}).get("article") or [""])[0]
+                        key = (path.path, str(article))
+                        if key in seen:
+                            continue
+                        seen.add(key)
                         checked += 1
                         page = await client.get(url)
+                        if page.status_code in {404, 410}:
+                            stale += 1
+                            continue
                         page.raise_for_status()
                         current = selected_shop(page.text)
                         if str(current.get("XML_ID")) != store.id or str(current.get("ID")) != internal_id:
                             raise ValueError("Контекст магазина изменился при чтении цены")
                         product = product_from_html(page.text)
-                        if str(product.get("sku")) != str((candidate.get("attributes", {}).get("article") or [""])[0]):
+                        if not article or str(product.get("sku")) != str(article):
                             raise ValueError("Карточка не соответствует найденному товару")
                         price = product.get("offers") or {}
                         amount, unit = amount_from_name(product.get("name", ""))
@@ -132,18 +145,27 @@ class Amwine:
                             amount=amount, amount_unit=unit, store=store, store_context_verified=True,
                             catalog_context_verified=True, fulfillment="pickup",
                             availability="unavailable" if unavailable else "unknown",
+                            metrics={"catalog_read":{"scope":"branch_product_card", "retailer_article":str(article)}},
                             nutrition=nutrition_from_text(""), evidence_urls=[SELECTOR, url], warnings=notes)
                         if relevance(o, req):
                             offers.append(finalize_offer(o))
                             count += 1
-                branches.append({"store_id": store.id, "address": store.address, "state": "offers" if count else "no_matches", "offers": count})
+                branches.append(dict(store_id=store.id, address=store.address,
+                                     state="offers" if count else "unavailable" if stale else "no_matches",
+                                     offers=count, checked_cards=checked, stale_cards=stale, candidate_rows=len(candidates)))
+            except BudgetExceeded:
+                stop_reason = "request_budget"
+                branches.append(dict(store_id=store.id, address=store.address, state="offers" if count else "not_checked",
+                                     offers=count, checked_cards=checked, stale_cards=stale, reason=stop_reason))
             except (ValueError, KeyError, TypeError, httpx.HTTPError):
                 # A failed branch cannot silently become an empty assortment.
                 failures.append(store.address)
                 branches.append({"store_id": store.id, "address": store.address, "state": "unavailable", "offers": count})
         return SourceResult(source=self.id, status="partial" if offers or not failures else "error",
-            offers=offers, stores=[s for s, _ in stores], truncated=True,
+            error_code=stop_reason, offers=offers, stores=[s for s, _ in stores], truncated=True,
+            read_method="access_check" if stop_reason and all(b["state"] == "not_checked" for b in branches) else "api",
             message="Каталог конкретных магазинов: поиск на сайте и свежая цена каждой возвращённой карточки. "
                 "До шести подходящих карточек на магазин. КБЖУ на этих страницах не обнаружены."
                 + (" Не прочитаны: " + "; ".join(failures) if failures else ""),
-            browser_evidence={"branches": branches, "scanned_store_count": len(branches)})
+            browser_evidence={"branches": branches, "stop_reason": stop_reason,
+                              "scanned_store_count": sum(b["state"] != "not_checked" for b in branches)})

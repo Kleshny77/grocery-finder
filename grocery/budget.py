@@ -16,6 +16,12 @@ class Budget:
     reserved: int = 0
     guaranteed: int = 0
 
+    def remaining(self):
+        own = max(0, self.limit - self.used - self.reserved)
+        if self.parent is None:
+            return own
+        return min(own, self.parent.remaining() + self.guaranteed)
+
     def reserve(self, count):
         # Keep half the shared budget immediately available for larger catalogs.
         quota = (self.limit - self.used - self.reserved) // (2 * count)

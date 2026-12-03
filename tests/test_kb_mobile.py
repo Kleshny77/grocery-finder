@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from grocery.budget import BudgetExceeded
 from grocery.kb_mobile import KBMobile, shop_offer, CatalogError
 from grocery.models import SearchRequest, Store
 
@@ -47,18 +48,26 @@ async def test_public_directories_are_joined_and_hidden_prices_stay_separate(tmp
 
 
 @pytest.mark.asyncio
-async def test_later_failure_keeps_prior_confirmed_prices_without_inventing_rest(tmp_path):
+@pytest.mark.parametrize("stopped_by_budget", [False, True])
+async def test_later_failure_keeps_prior_confirmed_prices_without_inventing_rest(tmp_path, stopped_by_budget):
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r:httpx.Response(503))) as http:
         class Reader(KBMobile):
             async def get(self, client, route, **params):
                 if 'shops/find' in route:return {'shops':[SHOP]}
                 if 'products/search' in route:return [PRODUCT, dict(PRODUCT, product_id=10)]
                 if '/32988/' in route:return dict(PRODUCT, shops=[SHOP])
+                if stopped_by_budget:
+                    raise BudgetExceeded('catalog request limit')
                 raise CatalogError('read refused')
         result = await Reader(SimpleNamespace(runtime=tmp_path, http=http)).read_catalog(None, SearchRequest(query='мороженое'))
     assert result.status == 'partial' and len(result.offers) == 1
     assert result.offers[0].store.id == 'mobile:21126'
-    assert result.browser_evidence['failed_products'] == ['10']
+    if stopped_by_budget:
+        assert result.error_code == 'request_budget'
+        assert result.browser_evidence['checked_products'] == 1
+        assert result.browser_evidence['branches'][0]['state'] == 'offers'
+    else:
+        assert result.browser_evidence['failed_products'] == ['10']
 
 
 @pytest.mark.asyncio

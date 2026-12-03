@@ -12,7 +12,7 @@ import re
 from urllib.parse import urljoin
 
 import httpx
-from .budget import BudgetClient
+from .budget import BudgetClient, BudgetExceeded, current_budget
 
 from .models import Offer, SearchRequest, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
@@ -129,10 +129,19 @@ class WinelabNative:
             if not _selected(await self._json(client, CONTEXT), store):
                 raise ValueError("Выбранный код или адрес ВинЛаба не совпадает с карточкой филиала")
             offers, seen, truncated = [], set(), False
+            budget = current_budget.get()
             for page in range(min(5, math.ceil(req.per_source_limit / 20))):
+                # The last read verifies the whole branch after the search.
+                if budget and budget.remaining() < 2:
+                    if page == 0:
+                        raise BudgetExceeded("Лимита не хватило на чтение каталога и сверку адреса")
+                    truncated = True
+                    break
                 data = await self._json(client, "/search/results", params={"q": req.query + ":relevance", "page": page})
                 observed_at = now()
-                products = data.get("results") or []
+                products = data.get("results")
+                if not isinstance(products, list):
+                    raise ValueError("Поиск не вернул список товаров")
                 for product in products:
                     ident = str(product.get("code") or "")
                     price = ordinary_price(product)
@@ -146,7 +155,7 @@ class WinelabNative:
                     # Search recommendations can include unrelated items. The same
                     # relevance gate as comparison is applied before they are kept.
                     offer = finalize_offer(Offer(
-                        id=ident, source=self.id, name=clean(product.get("name")), price_rub=price,
+                        id=ident, catalog_product_id=ident, source=self.id, name=clean(product.get("name")), price_rub=price,
                         store=store, fulfillment="pickup", store_context_verified=True,
                         price_context_method="winelab_pos_code_and_address_readback",
                         stock=stock, availability=availability, observed_at=observed_at,
@@ -159,7 +168,11 @@ class WinelabNative:
                         offers.append(offer)
                 pagination = data.get("pagination") or {}
                 page_count = number(pagination.get("numberOfPages"))
-                if not products or (page_count is not None and page + 1 >= page_count):
+                if page_count is not None and page + 1 >= page_count:
+                    truncated = False
+                    break
+                if not products:
+                    truncated = page_count is not None
                     break
                 truncated = True
             # A context change invalidates the whole response, not just its label.
@@ -171,7 +184,10 @@ class WinelabNative:
         try:
             async with self.client_factory() as client:
                 nearby, truncated = await self._nearby(client, req)
-        except Exception:
+        except BudgetExceeded:
+            return SourceResult(source=self.id, status="partial", read_method="access_check", truncated=True,
+                                error_code="request_budget", message="Исчерпан лимит чтения справочника ВинЛаба.")
+        except (httpx.HTTPError, ValueError, TypeError):
             return SourceResult(source=self.id, status="network_blocked", read_method="access_check",
                                 message="Нативный список магазинов ВинЛаб недоступен; местные цены и остатки не проверены.")
         if not nearby:
@@ -180,24 +196,48 @@ class WinelabNative:
                                     message="Прочитана часть справочника; филиалы в радиусе пока не сопоставлены.")
             return SourceResult(source=self.id, status="unsupported_region",
                                 message="В официальном справочнике нет филиала ВинЛаба в заданном радиусе.")
-        sem = asyncio.Semaphore(3)
-        async def read(code, coords):
-            async with sem:
-                return await self._store(code, coords, req)
-        results = await asyncio.gather(*(read(code, coords) for code, coords in nearby.items()), return_exceptions=True)
-        stores, offers, failed = [], [], 0
-        for result in results:
-            if isinstance(result, BaseException):
-                failed += 1
-                continue
-            store, products, limited = result
-            stores.append(store)
-            offers.extend(products)
-            truncated |= limited
-        if not stores:
-            return SourceResult(source=self.id, status="error", truncated=True,
-                                message=f"Не удалось подтвердить выбранный каталог ни для одной из {len(nearby)} точек.")
-        return SourceResult(source=self.id, status="partial" if failed or truncated else "ok", offers=offers,
-                            stores=stores, truncated=truncated or bool(failed),
-                            message=f"Проверено точек в радиусе: {len(stores)} из {len(nearby)}. Выбранный магазин проверен до и после поиска; явный остаток и обычная цена BASE. Недоступно точек: {failed}. Поисковая выборка ограничена." if truncated else
-                                    f"Проверено точек в радиусе: {len(stores)} из {len(nearby)}; обычная цена BASE. Недоступно точек: {failed}.")
+        targets = sorted(nearby.items(), key=lambda item: (distance(
+            req.location.latitude, req.location.longitude, *item[1]), item[0]))
+        budget = current_budget.get()
+        max_store_reads = 5 + min(5, math.ceil(req.per_source_limit / 20))
+        stores, offers, branches = [], [], []
+        index, not_checked = 0, 0
+        while index < len(targets):
+            remaining = budget.remaining() if budget else 3 * max_store_reads
+            if remaining < 6:
+                pending = targets[index:]
+                branches.extend(dict(store_id=code, state="not_checked", reason="request_budget")
+                                for code, _ in pending)
+                not_checked += len(pending)
+                break
+            count = min(3, max(1, remaining // max_store_reads))
+            batch = targets[index:index + count]
+            index += len(batch)
+            results = await asyncio.gather(*(self._store(code, coords, req) for code, coords in batch),
+                                           return_exceptions=True)
+            for (code, _), result in zip(batch, results):
+                if isinstance(result, BudgetExceeded):
+                    not_checked += 1
+                    branches.append(dict(store_id=code, state="not_checked", reason="request_budget"))
+                    continue
+                if isinstance(result, (httpx.HTTPError, ValueError, TypeError)):
+                    branches.append(dict(store_id=code, state="unavailable", reason="store_context_unverified"))
+                    continue
+                if isinstance(result, BaseException):
+                    raise result
+                store, products, limited = result
+                stores.append(store)
+                offers.extend(products)
+                truncated |= limited
+                branches.append(dict(store_id=code, address=store.address, truncated=limited,
+                                     state="offers" if products else "unavailable" if limited else "no_matches"))
+        failed = len(nearby) - len(stores) - not_checked
+        partial = truncated or bool(failed or not_checked)
+        return SourceResult(source=self.id, status="partial" if not_checked or (stores and partial) else "ok" if stores else "error",
+                            offers=offers, stores=stores, truncated=partial,
+                            error_code="request_budget" if not_checked else None,
+                            read_method="api" if stores else "access_check",
+                            browser_evidence={"branches": branches, "verified_branch_count": len(stores)},
+                            message=f"ВинЛаб: подтверждено {len(stores)} из {len(nearby)} точек. "
+                                    f"Недоступно {failed}, пропущено по лимиту {not_checked}. "
+                                    "Филиал проверяется до и после поиска. Показана обычная цена BASE.")

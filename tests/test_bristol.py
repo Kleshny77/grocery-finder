@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import pytest
 
 from grocery.bristol import Bristol, BristolPromotions, exact_price
+from grocery.budget import BudgetExceeded
 from grocery.models import SearchRequest
 from grocery.promotion_scan import PromotionScanRequest
 
@@ -39,8 +40,8 @@ async def test_search_requires_official_branch_card_and_rejects_candy(card_id,co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('repeat', [False, True])
-async def test_next_page_keeps_branch_scope_and_stops_on_overlap(repeat):
+@pytest.mark.parametrize('reason', ['end', 'overlapping_page', 'request_budget'])
+async def test_next_page_keeps_branch_scope_and_retains_prices(reason):
     provider = Bristol(SimpleNamespace())
     pages = []
     async def api(path, **params):
@@ -51,7 +52,9 @@ async def test_next_page_keeps_branch_scope_and_stops_on_overlap(repeat):
             return {'shop':{'number':'branch-a'}}
         assert params['shop_number'] == 'branch-a' and params['count'] == 24
         pages.append(params['page'])
-        first = params['page'] == 1 or repeat
+        if params['page'] == 2 and reason == 'request_budget':
+            raise BudgetExceeded('catalog request limit')
+        first = params['page'] == 1 or reason == 'overlapping_page'
         ids = range(24) if first else range(24, 26)
         return {'products_count':26, 'promo_products':[
             {'id':i, 'name':f'Напиток Кола {i} 1л', 'prices':{'regular_price':75}}
@@ -59,11 +62,11 @@ async def test_next_page_keeps_branch_scope_and_stops_on_overlap(repeat):
     provider.api = api
     result = await provider.read_catalog(SearchRequest(query='кола'))
     assert pages == [1, 2]
-    assert len(result.offers) == (24 if repeat else 26)
+    assert len(result.offers) == (26 if reason == 'end' else 24)
     assert len({o.id for o in result.offers}) == len(result.offers)
     branch = result.browser_evidence['branches'][0]
-    assert branch['search_complete'] is (not repeat)
-    assert branch['stop_reason'] == ('overlapping_page' if repeat else 'end')
+    assert branch['search_complete'] is (reason == 'end')
+    assert branch['stop_reason'] == reason
 
 
 @pytest.mark.asyncio
