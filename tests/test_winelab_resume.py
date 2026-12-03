@@ -1,5 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
 from urllib.parse import parse_qs
 
 import httpx
@@ -15,7 +17,7 @@ from grocery.models import SearchRequest
 from grocery.price_history import key
 from grocery.shopping_api import install
 from grocery.winelab import CONTEXT, WinelabNative
-from tests.test_winelab import product
+from tests.test_winelab import NativeSessions, product
 
 
 class WinelabAPI:
@@ -78,6 +80,13 @@ def stored_prices(engine):
     prices = {identity: (stamp, price) for identity, stamp, price in rows}
     assert len(prices) == len(rows)
     return prices
+
+
+def stored_pass(runtime):
+    with sqlite3.connect(runtime/'catalog-progress.sqlite3') as db:
+        rows = [json.loads(data) for data, in db.execute('SELECT data FROM passes')]
+    row, = rows
+    return row
 
 
 @pytest.mark.asyncio
@@ -170,6 +179,7 @@ async def test_winelab_queue_completes_only_pending_verified_branches(tmp_path, 
         assert set(depth) == verified
         assert all(row['scope'] == 'search_results' and row['pages'] == 1 and row['unique_products_read'] == 1
                    and row['full_assortment_verified'] is False for row in depth.values())
+        assert all(row['card_observations']['with_catalog_quantity'] == 1 for row in depth.values())
         prices = stored_prices(engine)
         assert len(prices) == len(verified)
         assert {identity: prices[identity] for identity in initial_prices} == initial_prices
@@ -179,6 +189,72 @@ async def test_winelab_queue_completes_only_pending_verified_branches(tmp_path, 
         await app.state.shopping_refresh_jobs.close()
         await jobs.close()
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_winelab_queue_preserves_stock_independently_of_base_price(tmp_path, monkeypatch):
+    fixture = NativeSessions(count=1)
+    fixture.page_products = [
+        [product(), dict(product(7), code='without-base', volumePrices=[])],
+        [dict(product(0), code='preorder', isPreorder=True, maxQty=5, volumePrices=[]),
+         dict(product(0), code='out', isPreorder=False),
+         dict(product('8 bottles'), code='unverified-stock'),
+         dict(product(4), code='blocked', disabled=True)],
+    ]
+    monkeypatch.setattr(WinelabNative,'default_client',staticmethod(fixture.client))
+    clock = datetime.now(timezone.utc)
+    first_stamp = (clock-timedelta(seconds=10)).isoformat()
+    stamp = first_stamp
+    monkeypatch.setattr('grocery.winelab.now', lambda:stamp)
+    request = SearchRequest(query='вода',sources=['winelab'],per_source_limit=10)
+    engine = Engine(tmp_path)
+    try:
+        await engine.search(request)
+        saved, = engine.catalog_queue.rows()
+        assert saved['status']=='pending' and saved['state']['next_offset']==2
+        initial = stored_pass(tmp_path)
+        assert set(initial['sku_prices'])=={'water'}
+        exact = initial['sku_card_observations']
+        assert exact['without-base']['catalog_quantity']==7 and exact['without-base']['observed_at']==first_stamp
+        assert exact['without-base']['published_availability']=='in_stock'
+    finally:
+        await engine.transport.close()
+
+    stamp = clock.isoformat()
+    reopened = Engine(tmp_path)
+    app = FastAPI()
+    jobs = SearchJobs(reopened.search)
+    install(app,reopened,jobs)
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            response = (await client.post('/api/catalog-queue/continue',json={'queue_id':saved['id'],
+                'expected_last_attempt':saved['last_attempt'],'max_pages':1,'max_requests':9})).raise_for_status().json()
+            while response.get('status')=='running':
+                response = (await client.get('/api/catalog-queue/jobs/'+response['job_id'])).raise_for_status().json()
+            progress = (await client.get('/api/catalog-progress')).raise_for_status().json()
+        assert fixture.sessions[-1]['pages']==[1,2]
+        assert reopened.catalog_queue.get(saved['id'])['status']=='complete'
+        current = stored_pass(tmp_path)
+        evidence = current['sku_card_observations']
+        assert all(evidence[key]==value for key,value in exact.items())
+        assert current['sku_prices']['water']==initial['sku_prices']['water']
+        assert evidence['preorder']['catalog_quantity']==0 and evidence['preorder']['preorder'] is True
+        assert evidence['preorder']['published_availability']=='unknown' and 'preorder' not in current['sku_prices']
+        assert evidence['out']['published_availability']=='out_of_stock'
+        assert evidence['unverified-stock']['catalog_quantity'] is None
+        assert evidence['blocked']['catalog_quantity']==4 and evidence['blocked']['order_blocked'] is True
+        assert all(not card['physical_stock_verified'] for card in evidence.values())
+        row, = progress['passes']
+        stock = row['card_observations']
+        assert row['scope']=='search_results' and not row['full_assortment_verified']
+        assert stock['checked_for_availability']==6 and stock['with_catalog_quantity']==5
+        assert stock['seller_in_stock']==2 and stock['seller_out_of_stock']==1
+        assert stock['seller_preorder']==stock['seller_order_blocked']==1
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await reopened.transport.close()
 
 
 @pytest.mark.asyncio
