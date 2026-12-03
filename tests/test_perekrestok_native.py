@@ -413,3 +413,261 @@ async def test_mixed_channels_keep_direct_prices_and_each_channels_failed_branch
     assert {o.sales_channel for o in result.offers}=={'direct','edadeal'}
     direct=result.browser_evidence['channel_results'][0]
     assert direct['truncated'] and direct['branches'][1]['state']=='unavailable'
+
+
+# C04: isolated native taxonomy metadata; fixture assertions make no live requests.
+import json
+from pathlib import Path
+from grocery import perekrestok_catalog as catalog
+from grocery.budget import consume, current_budget
+from grocery.models import SourceResult
+from grocery.perekrestok_routes import allowed_route
+
+
+CATALOG_TREE_FIXTURE = json.loads((Path(__file__).parent / "fixtures/perekrestok-catalog-tree.json").read_text())
+CATALOG_TREE_ADDRESS = "Москва, Измайловское шоссе д. 71 А"
+CATALOG_TREE_CONTEXT = {"mode": "catalog", "shop": {"id": 410, "sapId": "2017", "address": CATALOG_TREE_ADDRESS}}
+
+
+class CatalogTreeReader:
+    def __init__(self, tree=None):
+        self.tree = deepcopy(CATALOG_TREE_FIXTURE if tree is None else tree)
+        self.calls = []
+        self.before = deepcopy(CATALOG_TREE_CONTEXT)
+        self.after = deepcopy(CATALOG_TREE_CONTEXT)
+
+    async def rpc(self, route, method="GET", body=None):
+        consume()
+        self.calls.append((route, method, body))
+        if route == "shop/points":
+            return {"items": [{"id": 410, "location": {"coordinates": [37.752526, 55.789558]}}]}
+        if route == "delivery/mode/pickup/410":
+            return deepcopy(CATALOG_TREE_CONTEXT)
+        if route == "user/current":
+            return deepcopy(self.after if any(call[0] == "catalog" for call in self.calls) else self.before)
+        assert route == "catalog" and method == "GET" and body is None
+        return self.tree
+
+
+@pytest.mark.asyncio
+async def test_c04_selected_session_alone_does_not_make_a_tree_branch_specific():
+    reader = CatalogTreeReader()
+    reader.tree.update(token="private-fixture-sentinel", headers={"auth": "private-fixture-sentinel"})
+    reader.tree["items"][0]["category"]["auth"] = "private-fixture-sentinel"
+    result = await catalog.read_catalog_tree(reader, "410")
+    assert result["status"] == "observed" and result["scope"] == "general_catalog_tree"
+    assert result["selected_store_verified"] and not result["tree_branch_verified"]
+    assert result["selected_store"]["id"] == "410" and result["selected_store"]["address"] == CATALOG_TREE_ADDRESS
+    assert result["selected_sap_id"] == "2017"
+    assert not result["full_category_tree_verified"] and not result["category_product_counts_verified"]
+    assert not result["full_assortment_verified"]
+    assert result["tree"]["items"][0]["children"][0]["category"] == {"id": 373, "title": "Творог", "parentId": 12}
+    assert "private-fixture-sentinel" not in json.dumps(result)
+    assert [call[:2] for call in reader.calls] == [
+        ("shop/points", "GET"), ("delivery/mode/pickup/410", "PUT"),
+        ("user/current", "GET"), ("catalog", "GET"), ("user/current", "GET")]
+
+
+@pytest.mark.asyncio
+async def test_c04_explicit_matching_response_sap_binds_tree_but_does_not_prove_completeness():
+    result = await catalog.read_catalog_tree(CatalogTreeReader(CATALOG_TREE_FIXTURE | {"sapId": "2017"}), "410")
+    assert result["scope"] == "selected_store_catalog_tree" and result["tree_branch_verified"]
+    assert not result["full_category_tree_verified"] and not result["full_assortment_verified"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{"sapId": "OTHER"}, {"shopId": 998},
+                                   {"shop": {"id": 410, "sapId": "OTHER"}}])
+async def test_c04_explicit_other_catalog_context_is_rejected(extra):
+    with pytest.raises(ValueError, match="catalog_tree_(sap|store)_changed"):
+        await catalog.read_catalog_tree(CatalogTreeReader(CATALOG_TREE_FIXTURE | extra), "410")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_c04_native_selection_must_match_before_and_after_catalog(when):
+    reader = CatalogTreeReader()
+    getattr(reader, when)["shop"]["sapId"] = "OTHER"
+    with pytest.raises(ValueError, match="Selected retail branch mismatch"):
+        await catalog.read_catalog_tree(reader, "410")
+    assert any(call[0] == "catalog" for call in reader.calls) is (when == "after")
+
+
+@pytest.mark.asyncio
+async def test_c04_unknown_response_shape_cannot_be_called_a_category_tree():
+    result = await catalog.read_catalog_tree(CatalogTreeReader({"sapId": "2017", "unrecognized": []}), "410")
+    assert result["status"] == "partial" and result["error_code"] == "catalog_tree_schema_unverified"
+    assert result["selected_store_verified"] and not result["tree_branch_verified"]
+    assert result["tree"] is None
+
+
+def test_c04_worker_adds_only_bodyless_get_catalog_to_existing_permissions():
+    assert allowed_route("catalog")
+    assert allowed_route("shop/points") and allowed_route("user/current")
+    assert allowed_route("delivery/mode/pickup/410", "PUT")
+    assert allowed_route("catalog/product/feed", "POST", {})
+    for route, method, body in [("catalog", "POST", {}), ("catalog", "GET", {}), ("catalog/", "GET", None),
+                                ("catalog/tree", "POST", {}), ("catalog/category/373/full", "GET", None),
+                                ("https://example.com/catalog", "GET", None), ("catalog?shopId=410", "GET", None)]:
+        assert not allowed_route(route, method, body)
+
+
+@pytest.mark.asyncio
+async def test_c04_excluded_source_does_not_start_native_requests(monkeypatch):
+    monkeypatch.setattr(catalog, "sales_scope_allowed", lambda *args: False)
+    reader = CatalogTreeReader()
+    assert (await catalog.read_catalog_tree(reader, "410"))["status"] == "disabled"
+    assert reader.calls == []
+    assert (await catalog.inspect_catalog(SimpleNamespace(), "410"))["status"] == "disabled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [4, 6])
+async def test_c04_local_inspection_reuses_worker_and_request_budget_and_closes_it(tmp_path, monkeypatch, limit):
+    instances = []
+    class Worker(CatalogTreeReader):
+        def __init__(self, transport):
+            super().__init__()
+            self.closed = False
+            instances.append(self)
+
+        async def with_worker(self, operation, *, ready_timeout):
+            assert ready_timeout == 45
+            return await operation()
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(catalog, "Perekrestok", Worker)
+    result = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410", max_requests=limit)
+    assert result["status"] == ("partial" if limit == 4 else "observed")
+    assert result.get("error_code") == ("request_budget" if limit == 4 else None)
+    assert result["request_budget"] == {"limit": limit, "used": min(5, limit)}
+    assert instances[0].closed and current_budget.get() is None
+    if limit == 4:
+        assert "tree" not in result  # A missed after-readback cannot publish the tree.
+
+
+@pytest.mark.asyncio
+async def test_c04_normal_worker_block_or_cooldown_does_not_start_an_alternative_reader(tmp_path, monkeypatch):
+    class Blocked:
+        def __init__(self, transport):
+            pass
+
+        async def with_worker(self, operation, **kwargs):
+            return SourceResult(source="perekrestok", status="network_blocked", error_code="cooldown",
+                                browser_evidence={"failure_scope": "source", "http_status": 403,
+                                                  "headers": {"auth": "private-fixture-sentinel"}})
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(catalog, "Perekrestok", Blocked)
+    result = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410")
+    assert result["status"] == "network_blocked" and result["error_code"] == "cooldown"
+    assert result["failure_scope"] == "source" and result["http_status"] == 403
+    assert "private-fixture-sentinel" not in json.dumps(result)
+    assert result["request_budget"]["used"] == 0 and "tree" not in result
+
+
+def test_c04_worker_runtime_argument_keeps_old_default_without_copying_sessions(tmp_path):
+    from grocery.perekrestok_routes import worker_runtime
+    default = tmp_path / "checkout" / ".runtime"
+    actual = tmp_path / "service" / ".runtime"
+    assert worker_runtime(["worker.py", "browser"], default) == default
+    assert worker_runtime(["worker.py", "browser", str(actual)], default) == actual.resolve()
+
+
+@pytest.mark.asyncio
+async def test_c04_native_launcher_passes_the_same_runtime_to_worker(tmp_path, monkeypatch):
+    from grocery.perekrestok import Perekrestok
+    (tmp_path / "background-x5.json").write_text(json.dumps({"enabled": True, "python": "fixture-python", "browser": "fixture-browser"}))
+    launched = []
+    async def spawn(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace()
+    reader = Perekrestok(SimpleNamespace(runtime=tmp_path))
+    async def receive(timeout):
+        return {"ready": True}
+    async def close():
+        pass
+    async def operation():
+        return {"status": "fixture"}
+    monkeypatch.setattr("grocery.perekrestok.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(reader, "receive", receive)
+    monkeypatch.setattr(reader, "close", close)
+    assert await reader._run_worker(operation, ready_timeout=45) == {"status": "fixture"}
+    assert launched[0][0] == "fixture-python" and launched[0][2] == "fixture-browser"
+    assert launched[0][3] == str(tmp_path.resolve())
+
+
+@pytest.mark.asyncio
+async def test_c04_selected_branch_mismatch_is_not_reported_as_a_source_denial(tmp_path, monkeypatch):
+    class Changed(CatalogTreeReader):
+        def __init__(self, transport):
+            super().__init__()
+            self.after["shop"]["id"] = 998
+        async def with_worker(self, operation, **kwargs):
+            return await operation()
+        async def close(self):
+            pass
+    monkeypatch.setattr(catalog, "Perekrestok", Changed)
+    result = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410")
+    assert result["error_code"] == "context_unverified" and result["failure_scope"] == "branch"
+    assert "http_status" not in result and "tree" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data,expected", [
+    ({"unknownShape": {"token": "private-fixture-sentinel"}, "count": 0, "flag": False,
+      "empty": None, "rows": [], "secret-value-with-dashes": "private-fixture-sentinel"},
+     {"root_type": "object", "fields": {"unknownShape": "object", "count": "number", "flag": "boolean",
+                                          "empty": "null", "rows": "array"}, "fields_truncated": False}),
+    (None, {"root_type": "null"}),
+    ("private-fixture-sentinel", {"root_type": "string"}),
+])
+async def test_c04_unknown_schema_keeps_only_bounded_field_names_and_types(data, expected):
+    reader = CatalogTreeReader()
+    reader.tree = data
+    result = await catalog.read_catalog_tree(reader, "410")
+    assert result["response_shape"] == expected
+    assert result["status"] == "partial" and result["tree"] is None
+    assert "private-fixture-sentinel" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_c04_native_array_tree_is_general_and_never_implicitly_bound_to_store():
+    result = await catalog.read_catalog_tree(CatalogTreeReader(CATALOG_TREE_FIXTURE["items"]), "410")
+    assert result["response_shape"] == {"root_type": "array"}
+    assert result["scope"] == "general_catalog_tree" and not result["tree_branch_verified"]
+    assert result["tree"][0]["category"]["id"] == 12
+
+
+def test_c04_response_shape_is_limited_and_does_not_export_values():
+    data = {"field_" + str(i): "private-fixture-sentinel" for i in range(100)}
+    summary = catalog.response_shape(data)
+    assert len(summary["fields"]) == 64 and summary["fields_truncated"]
+    assert "private-fixture-sentinel" not in json.dumps(summary)
+
+
+@pytest.mark.asyncio
+async def test_c04_metadata_does_not_weaken_existing_object_rpc_contract(monkeypatch):
+    from grocery.perekrestok import Perekrestok
+    reader = Perekrestok(SimpleNamespace())
+    class Input:
+        def write(self, data):
+            pass
+        async def drain(self):
+            pass
+    reader.process = SimpleNamespace(stdin=Input())
+    async def receive(timeout):
+        return {"status": 200, "data": {"content": []}}
+    async def no_wait(*args):
+        pass
+    monkeypatch.setattr(reader, "receive", receive)
+    monkeypatch.setattr("grocery.perekrestok.asyncio.sleep", no_wait)
+    with pytest.raises(ValueError, match="Invalid catalog response"):
+        await reader.rpc("catalog")
+    with pytest.raises(ValueError, match="Invalid catalog response"):
+        await reader.rpc("shop/points")
+    with pytest.raises(ValueError, match="Invalid catalog response"):
+        await reader.rpc("catalog/product/feed", "POST", {})

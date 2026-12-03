@@ -4,11 +4,11 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 from camoufox.async_api import AsyncCamoufox
 
 from grocery.browser_cache import limit_firefox_cache
+from grocery.perekrestok_routes import allowed_route, worker_runtime
 
 OUTPUT = sys.stdout
 BASE = 'https://www.perekrestok.ru/api/customer/1.4.1.0/'
@@ -18,7 +18,7 @@ def send(data):
 
 async def main():
     os.umask(0o077)
-    runtime=Path(__file__).resolve().parent/'.runtime'
+    runtime=worker_runtime(sys.argv, Path(__file__).resolve().parent/'.runtime')
     options=json.loads((runtime/'background-x5-options.json').read_text())
     options.update(headless=True,executable_path=sys.argv[1],
         user_data_dir=str(runtime/'profiles/perekrestok-background'))
@@ -52,10 +52,7 @@ async def main():
             request=json.loads(line)
             if request.get('close'):break
             route=request.get('route','');method=request.get('method','GET');body=request.get('body')
-            allowed=(method=='GET' and re.fullmatch(r'(?:shop/(?:points|[0-9]+)|user/current)',route) or
-                method=='PUT' and re.fullmatch(r'delivery/mode/pickup/[0-9]+',route) or
-                method=='POST' and route=='catalog/product/feed' and isinstance(body,dict))
-            if not allowed:send({'error':'unsupported_catalog_route'});continue
+            if not allowed_route(route,method,body):send({'error':'unsupported_catalog_route'});continue
             try:
                 result=await page.evaluate('''async({url,method,body,headers})=>{
                     const r=await fetch(url,{method,body:body?JSON.stringify(body):undefined,

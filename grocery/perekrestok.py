@@ -224,6 +224,7 @@ class Perekrestok(BackgroundX5):
                 started=time.monotonic()
                 self.process=await asyncio.create_subprocess_exec(config['python'],
                     str(Path(__file__).resolve().parents[1]/'background-perekrestok-worker.py'),config['browser'],
+                    str(runtime.resolve()),
                     stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=log,
                     env=env,start_new_session=True,limit=16*1024*1024)
                 try:ready=await self.receive(ready_timeout)
