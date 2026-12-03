@@ -252,13 +252,14 @@ from .lenta_native import LentaNative,parse_native_product
 
 class DixySelected(DixyNative):
     async def read_catalog(self,items):
-        from .dixy import Dixy,SUGGESTIONS
+        from .dixy import Dixy,SUGGESTIONS,split_store_contexts
         from .dixy_native import product_rows
         from urllib.parse import urlencode
         result=[];selected=None
         req=SearchRequest(query='товар')
         directory=await self.read({'action':'stores'})
-        stores={s.id:s for raw in directory.get('items',[]) if (s:=Dixy._store(raw,req))}
+        unique,_=split_store_contexts([s for raw in directory.get('items',[]) if (s:=Dixy._store(raw,req))])
+        stores={s.id:s for s in unique}
         for old in items:
             store=stores.get(old.store.id) if old.store else None
             if not store or not old.url or old.sales_channel!='dixy_web_store':result.append(None);continue
@@ -269,7 +270,7 @@ class DixySelected(DixyNative):
             raw=product_rows(await self.read({'action':'search','query':query}),query)
             raw=[dict(r,_observed_at=now(),_evidence=SUGGESTIONS+'?'+urlencode({'block':'quickSearch','searchQuery':query})) for r in raw if str(r.get('id'))==old.id]
             offers,_,_=Dixy.parse_offers(store,req.model_copy(update={'query':old.name}),raw,note='Точечная проверка артикула выбранного магазина')
-            for o in offers:o.sales_channel='dixy_web_store';o.availability='unknown'
+            for o in offers:o.sales_channel='dixy_web_store'
             result.append(offers[0] if len(offers)==1 else None)
         return result
 

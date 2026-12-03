@@ -26,6 +26,7 @@ jobs:
       - name: Run queue and recovery regressions
         run: >-
           python -m pytest -q tests/test_jobs.py tests/test_dixy_catalog.py
+          tests/test_dixy.py tests/test_dixy_native.py
           tests/test_backlog_jobs.py tests/test_background_maintenance.py
       - name: Run deep catalog regressions
         run: >-
