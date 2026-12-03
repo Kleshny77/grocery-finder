@@ -92,6 +92,11 @@ def kbju_complete(nutrition):
     return bool(nutrition) and all(field in nutrition for field in ('kcal','protein','fat','carbs'))
 
 
+def unresolved_detail_conflicts(detail):
+    return {field for field, event in (detail.get('last_conflicts') or {}).items()
+            if not event.get('matched_again_at')}
+
+
 class CatalogSnapshots:
     def __init__(self, path, *, read_only=False):
         self.path = path
@@ -196,8 +201,10 @@ class CatalogSnapshots:
                     if row['price_state'] != 'excluded_adult' and row.get('name')}
         if not retry:
             return {sku:name for sku,name in observed.items() if sku not in checked}
-        unresolved = (sku for sku, detail in checked.items() if sku in observed and detail['state'] != 'excluded_adult'
-                      and (not detail.get('category_ids') or not kbju_complete(detail.get('nutrition'))))
+        unresolved = (sku for sku, detail in checked.items()
+                      if sku in observed and detail.get('last_attempt_state',detail['state']) != 'excluded_adult'
+                      and (not detail.get('category_ids') or not kbju_complete(detail.get('nutrition'))
+                           or unresolved_detail_conflicts(detail)))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
 
     def record_detail(self, ident, sku, evidence, stamp):
@@ -229,14 +236,20 @@ class CatalogSnapshots:
                     payload.update(category_ids=categories,category_observed_at=stamp)
                 elif categories and set(categories) != set(earlier_categories):
                     conflicts['categories'] = {'observed_at':stamp,'category_ids':categories}
+                elif categories and 'categories' in conflicts and 'matched_again_at' not in conflicts['categories']:
+                    conflicts['categories'] = conflicts['categories'] | {'matched_again_at':stamp}
                 earlier = previous.get('nutrition') or {}
-                if nutrition and nutrition != earlier:
+                if nutrition:
                     changed = sorted(field for field in earlier.keys() & nutrition.keys()
                                      if earlier[field] != nutrition[field])
                     if changed:
                         conflicts['nutrition'] = {'observed_at':stamp,'nutrition':nutrition,'changed_fields':changed}
                     elif earlier.keys() <= nutrition.keys():
-                        payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
+                        if nutrition != earlier:
+                            payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
+                        for field in ('nutrition','nutrition_blocks'):
+                            if field in conflicts and 'matched_again_at' not in conflicts[field]:
+                                conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if conflicts:
                 payload['last_conflicts'] = conflicts
             db.execute('INSERT OR REPLACE INTO deep_snapshot_details VALUES (?,?,?,?)',
@@ -283,6 +296,10 @@ class CatalogSnapshots:
                               if detail.get('category_ids')}
         detail_categories = Counter(category for categories in detail_memberships.values() for category in categories)
         detail_nutrition = {sku for sku, detail in details.items() if detail.get('nutrition')}
+        full_kbju = {sku for sku in detail_nutrition if kbju_complete(details[sku]['nutrition'])}
+        detail_conflicts = {sku: unresolved_detail_conflicts(detail) for sku, detail in details.items()}
+        category_conflicts = {sku for sku, fields in detail_conflicts.items() if 'categories' in fields}
+        nutrition_conflicts = {sku for sku, fields in detail_conflicts.items() if fields & {'nutrition','nutrition_blocks'}}
         published_counts = [p['category_counts'] for p in pages if p['category_counts'] is not None]
         expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
         category_ids = sorted(by_category.keys() | (expected_categories or {}).keys())
@@ -323,7 +340,11 @@ class CatalogSnapshots:
                 'category_missing_after_enrichment_skus':len(uncategorized - detail_memberships.keys()),
                 'overlapping_category_memberships':detail_categories.total()-len(detail_memberships),
                 'nutrition_observed_skus':len(detail_nutrition),
-                'full_kbju_skus':sum(kbju_complete(details[sku]['nutrition']) for sku in detail_nutrition)},
+                'full_kbju_skus':len(full_kbju),
+                'unresolved_conflict_skus':len(category_conflicts | nutrition_conflicts),
+                'unresolved_category_conflict_skus':len(category_conflicts),
+                'unresolved_nutrition_conflict_skus':len(nutrition_conflicts),
+                'full_kbju_without_conflicts_skus':len(full_kbju - nutrition_conflicts)},
             'freshness':freshness,
             'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
             **authority}

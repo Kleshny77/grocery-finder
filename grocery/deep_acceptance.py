@@ -182,6 +182,14 @@ def render_shared(manifests, journal, basket, baseline):
             ]
             if (missing := details.get('category_missing_after_enrichment_skus')) is not None:
                 lines.append(f"- SKU без категории после чтения карточек: {count(missing)}.")
+            if (conflicts := details.get('unresolved_conflict_skus')) is not None:
+                lines.append(
+                    f"- SKU с открытыми расхождениями: {count(conflicts)}. "
+                    f"По категориям: {count(details['unresolved_category_conflict_skus'])}. "
+                    f"По КБЖУ: {count(details['unresolved_nutrition_conflict_skus'])}. "
+                    f"Полный КБЖУ без открытых расхождений: "
+                    f"{ratio(details['full_kbju_without_conflicts_skus'], details['attempted_skus'])}."
+                )
         for field, label in (('price', 'Цена'), ('stock', 'Наличие')):
             freshness = (m.get('freshness') or {}).get(field)
             if freshness is not None:
