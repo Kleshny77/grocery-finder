@@ -59,6 +59,8 @@ async def check_snapshot_boundary(reader, store, store_type, previous, offset, s
         raise ValueError('snapshot_boundary_missing')
     data = await native_page(reader, store, store_type, previous['offset'], sort=sort)
     rows, following, total = validated_page(data, store.id, previous['offset'], set())
+    if data['pagination'].get('limit') != PAGE_SIZE:
+        raise ValueError('page_context_mismatch')
     if total != previous['total']:
         raise ValueError('catalog_total_changed')
     if following != offset or [str(row['id']) for row in rows] != [row['sku'] for row in previous['rows']]:
@@ -120,7 +122,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             next_offset = manifest['next_unread_offset']
             if offset != next_offset:
                 saved = snapshots.page(ident, offset)
-                if saved and next_offset is not None and len(saved['rows']) == PAGE_SIZE:
+                if (saved and next_offset is not None
+                        and (saved['next_offset'] == next_offset or len(saved['rows']) == PAGE_SIZE)):
                     offset = next_offset
                 else:
                     return {'status':'complete','source':'magnit','snapshot':manifest | publication,

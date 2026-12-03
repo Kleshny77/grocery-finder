@@ -151,6 +151,10 @@ async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
             assert body['storeCode'] == STORE.id and body['catalogType'] == '1' and body['sort'] == SORT
             if (offset,limit) == (0,1):
                 return {'pagination':{**page,'hasMore':False,'nextOffset':None,'totalCount':0},'items':[]}
+            if offset == 40:
+                return {'pagination':{**page,'hasMore':False,'nextOffset':None,'totalCount':41},
+                        'items':[{'id':'40','name':'Творог 40 200 г','price':12000,
+                                  'storeCode':STORE.id,'catalogType':'1'}]}
             branch = '999' if offset and case == 'different_branch' else STORE.id
             return {'pagination':{**page,'hasMore':True,'nextOffset':41 if not offset else 40,'totalCount':41},
                 'items':[{'id':str(j),'name':f'Творог {j} 200 г','price':12000,
@@ -176,13 +180,22 @@ async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
             'suffix_offset':1,'suffix_rows':39,'source_next_offset':41}
         saved = CatalogSnapshots(depth.path).manifest(snapshot['id'])
         assert saved['gaps'] == snapshot['gaps']
+
+        # The client may retry the already saved first window after losing its response.
+        resume = request.model_copy(update={'snapshot_id':snapshot['id'],'page_offset':0})
+        resumed = (await scan_snapshot(source,depth,resume,[(STORE,'1')],time.monotonic()+10))['snapshot']
+        assert source.calls == [(0,40),(0,1),(1,39),(0,40),(40,40)]
+        assert resumed['gaps'] == [gap] and resumed['unique_skus'] == 40
+        check, = resumed['resume_boundary_checks']
+        assert check['offset'] == 0 and check['next_offset'] == 40
+        assert resumed['reached_tail'] and not resumed['published_catalog_complete']
     else:
         expected = [(0,40)] if case == 'budget' else [(0,40),(0,1),(1,39)]
         assert source.calls == expected and 'empty_prefix_probe' not in gap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case',['replacement','reorder','overlap_next','price_only','budget'])
+@pytest.mark.parametrize('case',['replacement','reorder','page_size','overlap_next','price_only','budget'])
 async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp_path,case):
     from grocery.budget import Budget, consume, current_budget
 
@@ -203,7 +216,8 @@ async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp
             if offset == 40 and case == 'overlap_next':
                 sku_ids = [40]
             price = 99999 if case == 'price_only' and self.calls.count(0) == 2 else 12000
-            return {'pagination':{'offset':offset,'limit':40,'hasMore':offset==0,
+            limit = 20 if case == 'page_size' and self.calls.count(0) == 2 else 40
+            return {'pagination':{'offset':offset,'limit':limit,'hasMore':offset==0,
                     'nextOffset':40 if offset==0 else None,'totalCount':41},
                 'items':[{'id':str(sku),'name':f'Творог {sku} 200 г','price':price,
                           'storeCode':STORE.id,'catalogType':'1'} for sku in sku_ids]}
@@ -239,7 +253,7 @@ async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp
         assert source.calls == [0] and result['stop_reason'] == 'budget'
         assert snapshot['snapshot_decision'] is None
     else:
-        expected = 'repeated_page' if case == 'overlap_next' else 'snapshot_boundary_changed'
+        expected = {'overlap_next':'repeated_page','page_size':'page_context_mismatch'}.get(case,'snapshot_boundary_changed')
         assert source.calls == ([0,0,40] if case == 'overlap_next' else [0,0])
         assert result['stop_reason'] == expected
         assert snapshot['snapshot_decision']['status'] == 'quarantined'
