@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+import hashlib
+import json
 import math
 import re
 
 from .budget import Budget, BudgetExceeded, current_budget
-from .models import SearchRequest, SourceResult, now
+from .models import Nutrition, SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
 from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_sku, retail_availability,
                           selected_store, verify_selection)
@@ -203,10 +205,16 @@ async def read_product_detail(reader, store_id, product_id, expected_name):
     data = await reader.rpc(route)
     observed_at = now()
     verify_selection(await reader.rpc("user/current"), store, sap)
+    return product_detail_evidence(data, store, sap, str(product_id), expected_name, observed_at, now())
+
+
+def product_detail_evidence(data, store, sap, product_id, expected_name, observed_at, context_checked_at):
+    route = "catalog/product/plu" + product_id
+    expected_amount = amount_from_name(expected_name)
     branch_bound = response_binding(data, store, sap)
     result = {"source": "perekrestok", "sales_channel": "direct", "status": "partial",
               "read_method": "native_browser", "transport": "headless_camoufox_api",
-              "source_url": API + route, "observed_at": observed_at, "context_checked_at": now(),
+              "source_url": API + route, "observed_at": observed_at, "context_checked_at": context_checked_at,
               "response_shape": response_shape(data), "requested_sku": str(product_id),
               "label_field_shapes": {key: {"container": response_shape(data[key]),
                   "first_item": response_shape(data[key][0]) if data[key] else None}
@@ -240,6 +248,164 @@ async def read_product_detail(reader, store_id, product_id, expected_name):
                       nutrition_observed_at=observed_at,label_state='observed',
                       nutrition_complete=all(getattr(nutrition,key) is not None for key in ('kcal','protein','fat','carbs')))
     return result
+
+
+def category_label_queue(report, store_id):
+    store = report.get("selected_store") if isinstance(report, dict) else None
+    if (not isinstance(store, dict) or store.get("id") != str(store_id)
+            or not isinstance(store.get("address"), str) or not normalized_address(store["address"])
+            or report.get("source") != "perekrestok" or report.get("sales_channel") != "direct"
+            or report.get("source_url") != API + "catalog/product/feed"
+            or report.get("scope") != "selected_store_category_feed" or report.get("status") != "observed"
+            or report.get("selected_store_verified") is not True
+            or not isinstance(sap := report.get("selected_sap_id"), str) or not sap
+            or not isinstance(filters := report.get("request_filter"), dict)
+            or type(category := filters.get("category")) is not int or category < 1
+            or not isinstance(pages := report.get("pages"), list) or not 1 <= len(pages) <= 2):
+        raise ValueError("label_category_report_unverified")
+    candidates = {}
+    seen = set()
+    excluded = set()
+    windows = []
+    for page in pages:
+        if (not isinstance(page, dict) or not isinstance(rows := page.get("sku_rows"), list)
+                or len(rows) > CATEGORY_PAGE_SIZE or not isinstance(page.get("observed_at"), str)
+                or any(sku is not None and (not isinstance(sku, str) or not re.fullmatch(r"[1-9][0-9]{0,13}", sku))
+                       for sku in rows)):
+            raise ValueError("label_category_page_unverified")
+        page_skus = {sku for sku in rows if sku is not None}
+        if len(page_skus) != len(rows) - rows.count(None) or seen & page_skus:
+            raise ValueError("label_category_page_overlap")
+        seen.update(page_skus)
+        titles = {}
+        # Older verified reports only carried titles for offers with a numeric price.
+        for field, key in (("product_observations", "sku"), ("offers", "catalog_product_id")):
+            entries = page.get(field, [])
+            if not isinstance(entries, list):
+                raise ValueError("label_category_row_unverified")
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(sku := entry.get(key), str) or sku not in page_skus:
+                    raise ValueError("label_category_row_unverified")
+                if entry.get("price_rejection") == "adult_excluded":
+                    excluded.add(sku)
+                    continue
+                name = entry.get("name")
+                if isinstance(name, str) and 1 <= len(name) <= 500 and amount_from_name(clean(name))[0] is not None:
+                    title = clean(name)
+                    if sku in titles and titles[sku].casefold() != title.casefold():
+                        raise ValueError("label_category_variant_ambiguous")
+                    titles[sku] = title
+        candidates.update((sku, titles[sku]) for sku in rows if sku in titles and sku not in excluded)
+        windows.append((page["observed_at"], rows))
+    identity = [str(store_id), normalized_address(store["address"]), sap, category, windows, list(candidates.items())]
+    fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    return {"store_id": str(store_id), "store_address": store["address"], "sap_id": sap, "category_id": category,
+            "seed_fingerprint": fingerprint, "seed_observed_skus": len(seen), "excluded_skus": len(excluded),
+            "candidates": candidates}
+
+
+def label_checkpoint(attempt, queue, sku, name):
+    if (not isinstance(attempt, dict) or attempt.get("status") not in ("observed", "partial")
+            or attempt.get("requested_sku") != sku or attempt.get("expected_name") != name
+            or attempt.get("source_url") != API + "catalog/product/plu" + sku
+            or not isinstance(attempt.get("observed_at"), str) or not isinstance(attempt.get("context_checked_at"), str)):
+        raise ValueError("label_resume_unverified")
+    fields = ("requested_sku", "expected_name", "source_url", "observed_at", "context_checked_at", "status")
+    result = {key: attempt[key] for key in fields}
+    if attempt.get("status") == "partial" and attempt.get("error_code") == "label_detail_not_found":
+        if attempt.get("http_status") != 404:
+            raise ValueError("label_resume_unverified")
+        return result | {"error_code": "label_detail_not_found", "http_status": 404}
+    branch = attempt.get("selected_store")
+    if (attempt.get("source") != "perekrestok" or attempt.get("sales_channel") != "direct"
+            or attempt.get("selected_store_verified") is not True or attempt.get("selected_sap_id") != queue["sap_id"]
+            or not isinstance(branch, dict) or branch.get("id") != queue["store_id"]
+            or not isinstance(branch.get("address"), str)
+            or normalized_address(branch["address"]) != normalized_address(queue["store_address"])
+            or type(branch_bound := attempt.get("detail_branch_verified")) is not bool
+            or attempt.get("scope") != ("selected_store_product_detail" if branch_bound else "general_product_detail")):
+        raise ValueError("label_resume_unverified")
+    result.update(source="perekrestok", sales_channel="direct", selected_store_verified=True,
+                  selected_sap_id=queue["sap_id"], selected_store={"id": queue["store_id"], "address": queue["store_address"]},
+                  detail_branch_verified=branch_bound, scope=attempt["scope"], nutrition_verified=False,
+                  product_identity_verified=attempt.get("product_identity_verified") is True,
+                  variant_verified=attempt.get("variant_verified") is True)
+    if result["status"] == "partial" and attempt.get("error_code") in (
+            "product_identity_unverified", "product_variant_unverified"):
+        return result | {"error_code": attempt["error_code"]}
+    if (result["status"] != "observed" or not result["product_identity_verified"] or not result["variant_verified"]
+            or attempt.get("sku") != sku or not isinstance(title := attempt.get("title"), str)
+            or title.casefold() != name.casefold()):
+        raise ValueError("label_resume_unverified")
+    result.update(sku=sku, title=title)
+    if attempt.get("nutrition_verified") is True:
+        nutrition = Nutrition.model_validate(attempt.get("nutrition"), strict=True)
+        values = [getattr(nutrition, key) for key in ("kcal", "protein", "fat", "carbs", "fiber")]
+        if (nutrition.basis == "unknown" or nutrition.basis != attempt.get("nutrition_basis")
+                or attempt.get("nutrition_observed_at") != attempt["observed_at"]
+                or all(value is None for value in values)
+                or any(value is not None and not math.isfinite(value) for value in values)):
+            raise ValueError("label_resume_unverified")
+        result.update(nutrition=nutrition.model_dump(exclude_none=True), nutrition_verified=True,
+                      nutrition_basis=nutrition.basis, nutrition_observed_at=attempt["observed_at"],
+                      nutrition_complete=all(value is not None for value in values[:4]))
+    return result
+
+
+def category_label_resume(previous, queue):
+    if previous is None:
+        return []
+    if (not isinstance(previous, dict) or previous.get("source") != "perekrestok"
+            or previous.get("scope") != "category_product_labels"
+            or previous.get("seed_fingerprint") != queue["seed_fingerprint"]
+            or not isinstance(attempts := previous.get("attempts"), list)
+            or len(attempts) > len(queue["candidates"])):
+        raise ValueError("label_resume_unverified")
+    return [label_checkpoint(attempt, queue, sku, name)
+            for (sku, name), attempt in zip(queue["candidates"].items(), attempts)]
+
+
+def label_queue_result(queue, attempts, new_requests=0):
+    return {
+        "source": "perekrestok", "sales_channel": "direct", "scope": "category_product_labels",
+        "store_id": queue["store_id"], "category_id": queue["category_id"], "seed_fingerprint": queue["seed_fingerprint"],
+        "status": "observed" if new_requests or attempts else "partial",
+        "seed_observed_skus": queue["seed_observed_skus"], "eligible_skus": len(queue["candidates"]),
+        "excluded_skus": queue["excluded_skus"],
+        "missing_exact_variant": queue["seed_observed_skus"] - queue["excluded_skus"] - len(queue["candidates"]),
+        "pending_skus": len(queue["candidates"]) - len(attempts), "new_detail_requests": new_requests,
+        "nutrition_verified_skus": sum(row.get("nutrition_verified") is True for row in attempts),
+        "complete_kbju_skus": sum(row.get("nutrition_complete") is True for row in attempts),
+        "attempts": attempts, "full_assortment_verified": False,
+    }
+
+
+async def read_category_labels(reader, queue, attempts, limit):
+    store, sap = await select_catalog_store(reader, queue["store_id"])
+    if sap != queue["sap_id"] or normalized_address(store.address) != normalized_address(queue["store_address"]):
+        raise ValueError("label_category_branch_changed")
+    details = []
+    pending = list(queue["candidates"].items())[len(attempts):len(attempts) + limit]
+    for sku, name in pending:
+        try:
+            data = await reader.rpc("catalog/product/plu" + sku)
+        except NetworkBlocked:
+            if getattr(reader, "access_http_status", None) != 404:
+                raise
+            data = None
+        details.append((sku, name, data, now()))
+    verify_selection(await reader.rpc("user/current"), store, sap)
+    context_checked_at = now()
+    accepted = []
+    for sku, name, data, observed_at in details:
+        if data is None:
+            attempt = {"requested_sku": sku, "status": "partial", "error_code": "label_detail_not_found",
+                       "http_status": 404, "observed_at": observed_at, "context_checked_at": context_checked_at,
+                       "source_url": API + "catalog/product/plu" + sku}
+        else:
+            attempt = product_detail_evidence(data, store, sap, sku, name, observed_at, context_checked_at)
+        accepted.append(label_checkpoint(attempt | {"expected_name": name}, queue, sku, name))
+    return label_queue_result(queue, attempts + accepted, len(details))
 
 
 async def category_page(reader, store, sap, category_id, page):
@@ -314,6 +480,8 @@ def category_product_evidence(items, sku_rows, store, observed_at, rejections):
             continue
         availability = retail_availability(item)
         observation = {"sku": sku, "availability": availability, "price_rejection": next(iter(row_rejections), None)}
+        if isinstance(title := item.get("title"), str) and 1 <= len(title) <= 500:
+            observation["name"] = clean(title)
         if availability != "unknown":
             observation.update(stock_observed_at=observed_at, stock_evidence="perekrestok_retail_feed_balance_state")
         retail_category = item.get("catalogPrimaryCategory")
@@ -453,7 +621,7 @@ async def read_category_summary(reader, store_id, category_id):
 
 
 async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6, category_id=None, previous=None,
-                          category_summary=False, product_id=None, expected_name=None):
+                          category_summary=False, product_id=None, expected_name=None, labels_from=None, labels_previous=None):
     """Reuse the configured source policy, worker lock and normal failure backoff."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -476,6 +644,19 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             raise ValueError("expected_product_package_required")
     elif expected_name is not None:
         raise ValueError("expected_name_requires_product_id")
+    if labels_previous is not None and labels_from is None:
+        raise ValueError("label_resume_requires_category_report")
+    queue = None
+    if labels_from is not None:
+        if category_id is not None or product_id is not None:
+            raise ValueError("category_labels_require_separate_request")
+        queue = category_label_queue(labels_from, store_id)
+        attempts = category_label_resume(labels_previous, queue)
+        if len(attempts) == len(queue["candidates"]) or max_requests <= 4:
+            result = label_queue_result(queue, attempts)
+            if result["pending_skus"]:
+                result.update(status="partial", error_code="request_budget")
+            return result | {"request_budget": {"used": 0, "limit": max_requests}}
     category_cost = 4 if previous is None else 5
     if category_id is not None and max_requests <= category_cost:
         return {"source": "perekrestok", "status": "partial", "error_code": "request_budget",
@@ -487,6 +668,8 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     reader = Perekrestok(transport)
     async def read():
         try:
+            if queue is not None:
+                return await read_category_labels(reader, queue, attempts, max_requests - 4)
             if product_id is not None:
                 return await read_product_detail(reader, store_id, product_id, expected_name)
             if category_id is not None:
@@ -525,4 +708,6 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     finally:
         current_budget.reset(token)
         await reader.close()
+    if queue is not None and result.get("scope") != "category_product_labels":
+        result = label_queue_result(queue, attempts) | result
     return result | {"request_budget": {"used": budget.used, "limit": budget.limit}}

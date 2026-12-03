@@ -4,6 +4,8 @@ Uses --runtime or this checkout's private .runtime and the anonymous worker.
 With --category, reads the product feed for one official category.
 With --product and --expected-name, diagnoses one exact PLU detail without
 normalizing unknown nutrition fields or reading prices.
+With --labels-from, reads up to two exact PLUs from a verified category window.
+Pass the previous output using --labels-resume to continue the same window.
 """
 import argparse
 import asyncio
@@ -19,7 +21,8 @@ async def run(args):
     try:
         return await inspect_catalog(transport, args.store, budget_seconds=args.budget_seconds,
             max_requests=args.max_requests, category_id=args.category, previous=args.previous,
-            category_summary=args.summary, product_id=args.product, expected_name=args.expected_name)
+            category_summary=args.summary, product_id=args.product, expected_name=args.expected_name,
+            labels_from=args.labels_from, labels_previous=args.labels_resume)
     finally:
         await transport.close()
 
@@ -27,8 +30,11 @@ async def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Дерево, категория или точная карточка выбранного Перекрёстка.")
     parser.add_argument("--store", required=True, help="Один ID филиала из нативного локатора, например 998.")
-    parser.add_argument("--category", help="Числовой ID категории из официальной навигации.")
-    parser.add_argument("--product", help="Один числовой PLU для диагностики точной карточки.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--category", help="Числовой ID категории из официальной навигации.")
+    mode.add_argument("--product", help="Один числовой PLU для диагностики точной карточки.")
+    mode.add_argument("--labels-from", type=Path, help="Адресный отчёт категории для чтения этикеток.")
+    parser.add_argument("--labels-resume", type=Path, help="Предыдущий отчёт этикеток для того же окна категории.")
     parser.add_argument("--expected-name", help="Точное название с упаковкой из адресной товарной выдачи.")
     category_mode = parser.add_mutually_exclusive_group()
     category_mode.add_argument("--resume", type=Path, help="Предыдущий отчёт JSON по тому же магазину и категории.")
@@ -46,13 +52,19 @@ if __name__ == "__main__":
         parser.error("--expected-name требует --product")
     if args.summary and args.category is None:
         parser.error("--summary требует --category")
-    if args.resume is not None:
-        if args.category is None:
-            parser.error("--resume требует --category")
+    if args.resume is not None and args.category is None:
+        parser.error("--resume требует --category")
+    if args.labels_resume is not None and args.labels_from is None:
+        parser.error("--labels-resume требует --labels-from")
+    for field in ("resume", "labels_from", "labels_resume"):
+        path = getattr(args, field)
+        if path is None:
+            continue
         try:
-            args.previous = json.loads(args.resume.read_text())
+            report = json.loads(path.read_text())
         except (OSError, ValueError):
-            parser.error("Предыдущий отчёт категории должен быть читаемым JSON.")
-        if not isinstance(args.previous, dict):
-            parser.error("Предыдущий отчёт категории должен быть объектом JSON.")
+            parser.error(f"--{field.replace('_', '-')} требует читаемый JSON.")
+        if not isinstance(report, dict):
+            parser.error(f"--{field.replace('_', '-')} требует объект JSON.")
+        setattr(args, "previous" if field == "resume" else field, report)
     print(json.dumps(asyncio.run(run(args)), ensure_ascii=False, indent=2))
