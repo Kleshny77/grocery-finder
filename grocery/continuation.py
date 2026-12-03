@@ -286,6 +286,9 @@ async def more(engine,search_id,request):
                         or result.status not in {'ok','partial'} or result.read_method == 'access_check'):
                     reason=result.error_code or result.status
                     failure_scope=result.browser_evidence.get('failure_scope')
+                    if bristol and result.source=='bristol' and not result.cache_hit:
+                        if details := result.browser_evidence.get('read_failure'):
+                            state = state | {'read_failure':details}
                     break
                 next_state=next((p for p in result.browser_evidence.get('pagination',[]) if same_cursor(p,state)),None)
                 if next_state is None:
@@ -482,6 +485,8 @@ async def more(engine,search_id,request):
             if isinstance(failure,SourceResult):
                 reason=failure.error_code or failure.status
                 failure_scope=failure.browser_evidence.get('failure_scope')
+                if bristol and (details := failure.browser_evidence.get('read_failure')):
+                    state = state | {'read_failure':details}
         else:
             await read_pages()
         if reason=='index_restarted':
