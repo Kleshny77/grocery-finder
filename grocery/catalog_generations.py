@@ -200,10 +200,9 @@ class CatalogGenerations:
                 reason = None
             if not reason:
                 db.execute('SAVEPOINT apply_delta_rows')
+                count = head['unique_skus']
                 for change in changes:
-                    self._apply_change(db, scope, accepted_context, observed_at, change)
-                count = db.execute("""SELECT count(*) FROM deep_catalog_rows
-                    WHERE scope=? AND json_extract(data,'$.membership')='present'""", (scope,)).fetchone()[0]
+                    count += self._apply_change(db, scope, accepted_context, observed_at, change)
                 if reported_total is not None and count != reported_total:
                     db.execute('ROLLBACK TO apply_delta_rows')
                     reason = 'delta_total_mismatch'
@@ -226,6 +225,7 @@ class CatalogGenerations:
         sku, kind = change['sku'], change['kind']
         prior = db.execute('SELECT data FROM deep_catalog_rows WHERE scope=? AND sku=?', (scope, sku)).fetchone()
         value = json.loads(prior[0]) if prior else {'membership':'unknown','last_seen_at':None,'last_price':None,'name':None}
+        was_present = value['membership'] == 'present'
         if kind == 'upsert':
             value = scoped_row(context, change['row'], stamp, 'native_delta')
         elif kind == 'removed':
@@ -233,3 +233,4 @@ class CatalogGenerations:
         elif value['membership'] != 'removed':
             value.update(state=kind, state_observed_at=stamp, state_evidence='native_delta')
         db.execute('INSERT OR REPLACE INTO deep_catalog_rows VALUES(?,?,?)', (scope, sku, encoded(value)))
+        return int(value['membership'] == 'present') - int(was_present)
