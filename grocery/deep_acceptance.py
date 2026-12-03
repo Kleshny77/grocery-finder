@@ -32,10 +32,11 @@ def validate_manifest(m):
     if m['published_catalog_complete'] and (
         unique != total or m['gaps'] or m['duplicate_rows'] or m['source_limited']
         or not m['source_revision'] or not m['reached_tail']
+        or m.get('reported_totals') != [total] or m.get('level') != 'published_catalog_complete'
     ):
         raise ValueError(f"{m['id']} inconsistent completeness claim")
-    if m['shelf_assortment_complete'] and m['shelf_reference'] == 'independent_reference_missing':
-        raise ValueError(f"{m['id']} missing shelf reference")
+    if m['shelf_assortment_complete']:
+        raise ValueError(f"{m['id']} shelf reconciliation is not supported by this manifest")
 
 
 def verify_evidence(manifests, journal, basket):
@@ -68,14 +69,16 @@ def render(manifests, journal, basket, baseline):
         '# Приёмка глубокого покрытия · два филиала «Магнита»', '',
         'Время в отчёте указано по Москве. Источник данных — сохранённые снимки и журнал артикулов.',
         'Доли ассортимента считаются от числа позиций, объявленного онлайн-каталогом филиала.', '',
-        '| Филиал и канал | Начало → конец (МСК) | Уникальные SKU | С ценой | С наблюдением наличия | С КБЖУ | Страницы |',
+        '| Филиал и канал | Начало → конец (МСК) | Уникальные SKU | С сопоставимой ценой | С наблюдением наличия | С КБЖУ | Страницы |',
         '|---|---|---:|---:|---:|---:|---:|',
     ]
     for m in manifests:
         total = m['reported_total']
+        verified = m.get('verified_priced_skus')
+        prices = fraction(verified, total) if verified is not None else 'не измерено'
         lines.append(
             f"| {m['store_id']} · {m['channel']} | {moscow(m['start'])} → {moscow(m['end'])} | "
-            f"{fraction(m['unique_skus'], total)} | {fraction(m.get('verified_priced_skus', m['price_states'].get('priced', 0)), total)} | "
+            f"{fraction(m['unique_skus'], total)} | {prices} | "
             f"{fraction(m['availability_observed_skus'], total)} | {fraction(m['nutrition_observed_skus'], total)} | {m['pages']} |"
         )
     lines += ['', '## Ограничения каждого снимка', '']

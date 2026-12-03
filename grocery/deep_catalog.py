@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from math import isfinite
+from pathlib import Path
 import sqlite3
 import uuid
 
@@ -88,32 +89,40 @@ def freshness_policy(clock, price, stock):
 
 
 class CatalogSnapshots:
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
         self.path = path
-        with closing(sqlite3.connect(path)) as db, db:
+        self.read_only = read_only
+        if read_only:
+            return
+        with closing(self.connect()) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS deep_snapshots(id TEXT PRIMARY KEY, context TEXT NOT NULL, started_at TEXT NOT NULL)')
             db.execute('''CREATE TABLE IF NOT EXISTS deep_snapshot_decisions(
                 snapshot_id TEXT PRIMARY KEY, data TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS deep_pages(snapshot_id TEXT NOT NULL, offset INTEGER NOT NULL,
                 recorded_at TEXT NOT NULL, content_hash TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,offset))''')
 
+    def connect(self):
+        if self.read_only:
+            return sqlite3.connect(Path(self.path).resolve().as_uri() + '?mode=ro', uri=True)
+        return sqlite3.connect(self.path)
+
     def start(self, source, store, channel, sort, page_size, *, zone=None, revision=None, scope='published_catalog', schema=1):
         context = {'source':source, 'store':store, 'channel':channel, 'sort':sort, 'page_size':page_size,
                    'zone':zone, 'source_revision':revision, 'scope':scope, 'schema':schema}
         ident = uuid.uuid4().hex
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute('INSERT INTO deep_snapshots VALUES(?,?,?)', (ident,encoded(context),now()))
         return ident
 
     def context(self, ident):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self.connect()) as db:
             row = db.execute('SELECT context,started_at FROM deep_snapshots WHERE id=?',(ident,)).fetchone()
         if row is None:
             raise ValueError('snapshot_unknown')
         return dict(json.loads(row[0]), started_at=row[1])
 
     def page(self, ident, offset):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self.connect()) as db:
             row = db.execute('SELECT data FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
         return json.loads(row[0]) if row else None
 
@@ -145,7 +154,7 @@ class CatalogSnapshots:
                 normalized['offer'] = {k:v for k,v in normalized['offer'].items() if k != 'stock_observed_at'}
             hash_rows.append(normalized)
         fingerprint = hashlib.sha256(encoded(dict(payload, rows=hash_rows)).encode()).hexdigest()
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT content_hash FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
             if previous:
@@ -158,7 +167,7 @@ class CatalogSnapshots:
         return True
 
     def pages(self, ident):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self.connect()) as db:
             entries = db.execute('SELECT data,recorded_at FROM deep_pages WHERE snapshot_id=? ORDER BY offset',(ident,)).fetchall()
         return [dict(json.loads(raw), observed_at=stamp) for raw,stamp in entries]
 
