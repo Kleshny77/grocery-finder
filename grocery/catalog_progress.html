@@ -49,7 +49,11 @@ const backgroundStates={running:'Читает следующие страниц�
  daily_catchup_running:'Догоняет пропущенную ежедневную проверку',daily_catchup_finished:'Выполнил пропущенную ежедневную проверку'};
 const startupErrors={catalog_startup_timeout:'Локальный сервер не успел запуститься',startup_lock_timeout:'Другой процесс ещё запускает локальный сервер',
  catalog_process_exited:'Локальный сервер завершился при запуске',unexpected_local_service:'Порт занят другим локальным сервисом'};
-const priceFailures={article_not_in_store_response:'Нет точной карточки в ответе',variant_mismatch:'Артикул есть, название или фасовка расходятся',
+const priceFailures={article_not_in_store_response:'Исторический ответ: точная карточка не подтверждена',
+ empty_article_response:'Пустой ответ на артикул; адресные данные не получены',
+ other_articles_for_selected_store:'Филиал подтверждён другими товарами; нужная карточка не получена',
+ suggestions_store_context_unverified:'Подсказки получены; адрес филиала не подтверждён',
+ price_evidence_missing:'Нет сохранённой проверяемой цены',variant_mismatch:'Артикул есть, название или фасовка расходятся',
  article_identity_conflict:'Артикул в карточке расходится со ссылкой',ambiguous_card:'Несколько совпавших карточек',
  store_context_unverified:'Филиал не подтвердился',reason_not_recorded:'Историческая причина не сохранена',
  price_hidden:'Цена скрыта',numeric_price_missing:'Нет числовой цены',weighted_price_unverified:'Единица цены не подтверждена',

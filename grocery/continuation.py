@@ -13,7 +13,7 @@ from .normalize import distance
 from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
-                            cursor_position, price_retry_backoff, processed_ids)
+                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
@@ -101,6 +101,7 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
         reader.continuation_state={**state,'next_offset':offset,'limit':INDEX_PAGE_SIZE}
         reader.price_retry_ids=candidates
         result = None
+        started = time.time()
         try:
             result=await asyncio.wait_for(reader.search(request),max(5,budget_seconds-5))
         except asyncio.TimeoutError:
@@ -111,13 +112,16 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
                 evidence={'stop_reason':result.error_code or 'context_or_index_unverified'}
                 if details := result.browser_evidence.get('read_failure'):
                     evidence['read_failure'] = details
-        observed = (request,result) if result and evidence.get('attempted_ids') else None
         checkpoint = {'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence}
+        observed = None
+        if result is not None and checkpoint['attempted_ids']:
+            claimed = (candidates & set(checkpoint['attempted_ids'])) - set(checkpoint['unresolved_ids'])
+            result = dixy_retry_result(state, result, claimed, started)
+            observed = (request, result)
         if repair_evidence:
             summary = queue.finish_price_evidence_repair(row,checkpoint,candidates,observation=observed)
         else:
-            summary = queue.finish_price_retry(row,checkpoint,offers=result.offers if result else (),
-                                               observation=observed)
+            summary = queue.finish_price_retry(row,checkpoint,observation=observed)
         if result and (scope := result.browser_evidence.get('failure_scope')):
             summary['failure_scope'] = scope
         if not repair_evidence and summary.get('confirmed') and result and result.offers:

@@ -10,11 +10,17 @@ from .transport import NetworkBlocked
 from .worker_limit import add_worker_time, catalog_slot
 
 
-class CatalogAccessBlocked(NetworkBlocked):
+class CatalogHTTPError(NetworkBlocked):
+    def __init__(self, status, message='Магазин отклонил чтение каталога в фоне.'):
+        super().__init__(message)
+        self.http_status = response_http_status(status)
+
+
+class CatalogAccessBlocked(CatalogHTTPError):
     """The retailer explicitly rejected an HTTP read."""
 
     def __init__(self, status):
-        super().__init__('Магазин ограничил доступ к каталогу.')
+        super().__init__(status, 'Магазин ограничил доступ к каталогу.')
         self.code = access_code(status)
 
 
@@ -24,6 +30,10 @@ class CatalogFormatError(NetworkBlocked):
 
 def access_code(status, default='access_check'):
     return {401: 'needs_login', 403: 'http_forbidden', 429: 'rate_limited'}.get(status, default)
+
+
+def response_http_status(status):
+    return status if type(status) is int and 100 <= status <= 599 else None
 
 
 class BackgroundCatalogWorker:
@@ -50,10 +60,11 @@ class BackgroundCatalogWorker:
             raw = await self.receive(timeout)
         finally:
             add_worker_time('worker_read_seconds', started)
-        if raw.get('status') in {401, 403, 429}:
-            raise CatalogAccessBlocked(raw['status'])
-        if raw.get('status') != 200:
-            raise NetworkBlocked('Магазин отклонил чтение каталога в фоне.')
+        status = raw.get('status')
+        if status in {401, 403, 429}:
+            raise CatalogAccessBlocked(status)
+        if status != 200:
+            raise CatalogHTTPError(status)
         if not isinstance(raw.get('data'), dict):
             raise CatalogFormatError('Ответ HTTP 200 не содержит данных каталога.')
         return raw['data']
@@ -64,6 +75,9 @@ class BackgroundCatalogWorker:
     async def with_worker(self, operation, *, ready_timeout=55):
         async with catalog_slot(self.t.runtime, self.t.background_catalog_lock):
             return await self._run_worker(operation, ready_timeout)
+
+    def startup_failure_evidence(self, evidence, code, status=None):
+        return evidence
 
     async def _run_worker(self, operation, ready_timeout):
         runtime = self.t.runtime
@@ -103,22 +117,27 @@ class BackgroundCatalogWorker:
                     issue=ready.get('error')
                     reason=issue if issue in {'captcha', 'catalog_layout_unverified', 'needs_setup'} else 'access_check'
                     status=ready.get('http_status')
+                    code=access_code(status, reason)
                     message=f'{self.name}: фоновая сессия не открыла каталог.'
                     if type(status) is int and 100 <= status <= 599:
                         message+=f' HTTP {status}.'
                     return SourceResult(source=self.id,
                         status='network_blocked', read_method='access_check',
-                        error_code=access_code(status, reason),
-                        browser_evidence={'failure_scope':'source', 'http_status':status},
+                        error_code=code,
+                        browser_evidence=self.startup_failure_evidence(
+                            {'failure_scope':'source', 'http_status':status}, code, status),
                         message=message)
                 cooldown_path.unlink(missing_ok=True)
                 return await operation()
         except (NetworkBlocked, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError) as error:
+            code = (error.code if isinstance(error, CatalogAccessBlocked) else
+                    'schema_changed' if isinstance(error, CatalogFormatError) else
+                    'timeout' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
+            evidence = {'failure_scope':'branch' if ready and ready.get('ready') and self.worker_name=='dixy' else 'source'}
+            if not ready or not ready.get('ready'):
+                evidence = self.startup_failure_evidence(evidence, code, getattr(error, 'http_status', None))
             return SourceResult(source=self.id, status='network_blocked', read_method='access_check',
-                error_code=(error.code if isinstance(error, CatalogAccessBlocked) else
-                            'schema_changed' if isinstance(error, CatalogFormatError) else
-                            'timeout' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed'),
-                browser_evidence={'failure_scope':'branch' if ready and ready.get('ready') and self.worker_name=='dixy' else 'source'},
+                error_code=code, browser_evidence=evidence,
                 message=f'Не удалось прочитать каталог {self.name} в фоне.')
         finally:
             await self.close()
