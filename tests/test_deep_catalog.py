@@ -131,3 +131,50 @@ async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
     assert finished['snapshot']['unique_skus'] == 41
     assert finished['snapshot']['snapshot_decision']['reason'] == 'source_revision_missing'
     assert source.sorts == [snapshot['sort'], snapshot['sort']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case',['localized','different_branch','budget'])
+async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
+    from grocery.budget import Budget, consume, current_budget
+
+    class Source:
+        def __init__(self):
+            self.calls = []
+
+        async def post(self,path,body):
+            consume()
+            page = body['pagination']
+            offset,limit = page['offset'],page['limit']
+            self.calls.append((offset,limit))
+            assert body['storeCode'] == STORE.id and body['catalogType'] == '1' and body['sort'] == SORT
+            if (offset,limit) == (0,1):
+                return {'pagination':{**page,'hasMore':False,'nextOffset':None,'totalCount':0},'items':[]}
+            branch = '999' if offset and case == 'different_branch' else STORE.id
+            return {'pagination':{**page,'hasMore':True,'nextOffset':41 if not offset else 40,'totalCount':41},
+                'items':[{'id':str(j),'name':f'Творог {j} 200 г','price':12000,
+                          'storeCode':branch,'catalogType':'1'} for j in range(1,40)]}
+
+    source = Source()
+    depth = CatalogProgress(tmp_path)
+    request = PromotionScanRequest(source='magnit',store_ids=[STORE.id],record_snapshot=True,max_pages=1)
+    token = current_budget.set(Budget(2 if case == 'budget' else 3))
+    try:
+        result = await scan_snapshot(source,depth,request,[(STORE,'1')],time.monotonic()+10)
+    finally:
+        current_budget.reset(token)
+    snapshot = result['snapshot']
+    assert snapshot['unique_skus'] == 39 and snapshot['reported_total'] == 41
+    assert snapshot['next_unread_offset'] == 40 and not snapshot['published_catalog_complete']
+    gap, next_window = snapshot['gaps']
+    assert next_window == {'offset':40,'expected':1,'received':0,'reason':'not_requested'}
+    assert gap['reason'] == 'source_short_page'
+    if case == 'localized':
+        assert source.calls == [(0,40),(0,1),(1,39)]
+        assert gap['empty_prefix_probe'] == {'offset':0,'positions':1,'prefix_reported_total':0,
+            'suffix_offset':1,'suffix_rows':39,'source_next_offset':41}
+        saved = CatalogSnapshots(depth.path).manifest(snapshot['id'])
+        assert saved['gaps'] == snapshot['gaps']
+    else:
+        expected = [(0,40)] if case == 'budget' else [(0,40),(0,1),(1,39)]
+        assert source.calls == expected and 'empty_prefix_probe' not in gap

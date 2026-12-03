@@ -2,16 +2,19 @@
 import asyncio
 import time
 from collections import Counter
+
+import httpx
 from .models import SourceResult,Offer,now
 from .providers import Magnit,store_model,magnit_regular_price,magnit_multibuy_badge
 from .discounts import checkout_prices
 from .live_product import parse_branch
-from .budget import current_budget
+from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
 from .deep_catalog import CatalogSnapshots, branch_matches
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .offer_state import evidence_age
+from .transport import NetworkBlocked
 
 PAGE_SIZE=40
 SORT = {'order':'asc','type':'price'}
@@ -20,10 +23,35 @@ CHANNEL = 'magnit_in_store'
 UNVERSIONED_RESUME_SECONDS = 900
 
 
-async def native_page(reader, store, store_type, offset, *, sort=SORT):
+async def native_page(reader, store, store_type, offset, *, sort=SORT, limit=PAGE_SIZE):
     return await reader.post('/webgate/v2/goods/search', {
-        'term':'','pagination':{'limit':PAGE_SIZE,'offset':offset},'sort':sort,
+        'term':'','pagination':{'limit':limit,'offset':offset},'sort':sort,
         'includeAdultGoods':False,'storeCode':store.id,'storeType':store_type,'catalogType':'1'})
+
+
+async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sort):
+    """Locate a missing prefix without treating its zero total as a catalog total."""
+    missing = PAGE_SIZE - len(rows)
+    prefix = await native_page(reader, store, store_type, offset, sort=sort, limit=missing)
+    p = prefix.get('pagination') if isinstance(prefix, dict) else None
+    if (not isinstance(p, dict) or p.get('offset') != offset or p.get('limit') != missing
+            or prefix.get('items') != [] or type(p.get('totalCount')) is not int
+            or p['totalCount'] != 0 or p.get('hasMore') is not False):
+        return None
+
+    suffix = await native_page(reader, store, store_type, offset + missing, sort=sort, limit=len(rows))
+    p = suffix.get('pagination') if isinstance(suffix, dict) else None
+    if (not isinstance(p, dict) or p.get('limit') != len(rows)
+            or p.get('totalCount') != total or p.get('nextOffset') != offset + PAGE_SIZE):
+        return None
+    try:
+        anchored_rows, _, _ = validated_page(suffix, store.id, offset + missing, set())
+    except ValueError:
+        return None
+    if [str(row['id']) for row in anchored_rows] != [str(row['id']) for row in rows]:
+        return None
+    return {'offset':offset, 'positions':missing, 'prefix_reported_total':0,
+            'suffix_offset':offset + missing, 'suffix_rows':len(rows)}
 
 
 def snapshot_row(raw, store, store_type, observed_at=None):
@@ -88,6 +116,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE)
         reported_total = None
     error = None
+    probed = False
     for _ in range(request.max_pages):
         budget = current_budget.get()
         if time.monotonic() >= deadline or (budget and budget.exhausted):
@@ -101,10 +130,21 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                 raise ValueError('catalog_total_changed')
             reported_total = total
             stamp = now()
+            probe = None
+            if (not probed and following == offset + PAGE_SIZE and 0 < len(rows) < PAGE_SIZE
+                    and (not budget or budget.remaining() >= 2) and deadline - time.monotonic() >= 2):
+                probed = True
+                try:
+                    probe = await asyncio.wait_for(probe_empty_prefix(reader, store, store_type, offset, rows, total, sort),
+                                                   deadline-time.monotonic())
+                    if probe:
+                        probe['source_next_offset'] = data['pagination'].get('nextOffset')
+                except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
+                    error = type(exc).__name__
             snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
                              next_offset=following,rows=[snapshot_row(row,store,store_type,stamp) for row in rows],
-                             observed_at=stamp)
-            if following is None:
+                             observed_at=stamp,empty_prefix_probe=probe)
+            if error or following is None:
                 break
             offset = following
         except Exception as exc:

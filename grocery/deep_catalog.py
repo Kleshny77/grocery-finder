@@ -127,7 +127,7 @@ class CatalogSnapshots:
         return json.loads(row[0]) if row else None
 
     def record(self, ident, *, store, channel, offset, total, next_offset, rows, observed_at,
-               source_revision=None, source_limited=False, category_counts=None):
+               source_revision=None, source_limited=False, category_counts=None, empty_prefix_probe=None):
         expected = self.context(ident)
         if not branch_matches(expected['store'],store) or expected['channel'] != channel:
             raise ValueError('snapshot_context_changed')
@@ -154,6 +154,8 @@ class CatalogSnapshots:
                 normalized['offer'] = {k:v for k,v in normalized['offer'].items() if k != 'stock_observed_at'}
             hash_rows.append(normalized)
         fingerprint = hashlib.sha256(encoded(dict(payload, rows=hash_rows)).encode()).hexdigest()
+        if empty_prefix_probe is not None:
+            payload['empty_prefix_probe'] = empty_prefix_probe
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT content_hash FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
@@ -190,8 +192,11 @@ class CatalogSnapshots:
                 count = len(page['rows']) if page else 0
                 expected = min(size,total-start)
                 if count < expected:
-                    gaps.append({'offset':start,'expected':expected,'received':count,
-                                 'reason':'source_short_page' if page else 'not_requested'})
+                    gap = {'offset':start,'expected':expected,'received':count,
+                           'reason':'source_short_page' if page else 'not_requested'}
+                    if page and page.get('empty_prefix_probe'):
+                        gap['empty_prefix_probe'] = page['empty_prefix_probe']
+                    gaps.append(gap)
         full_positions = bool(total is not None and total==len(ids) and not gaps and end)
         consistency = len(totals)==1 and not duplicates
         limited = any(p['source_limited'] for p in pages)
