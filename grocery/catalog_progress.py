@@ -104,6 +104,32 @@ class CatalogProgress:
             db.execute('INSERT OR REPLACE INTO passes VALUES(?,?)',(k,json.dumps(r,ensure_ascii=False)))
         return r
 
+    def record_price_evidence(self, source, store, channel, query, pass_observed_at, sku_prices, *, batch_id):
+        from .offer_state import evidence_age
+        from .ranking import normalized_address
+
+        key = pass_key(source,store['id'],channel,query)
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+            if not found:
+                return
+            row = json.loads(found[0])
+            if (row.get('last_attempt_at')!=pass_observed_at
+                    or normalized_address(row['store'].get('address'))!=normalized_address(store.get('address'))):
+                return
+            applied = db.execute('INSERT OR IGNORE INTO page_receipts VALUES(?,?)',(batch_id,time.time()))
+            if not applied.rowcount:
+                return
+            prices = row.setdefault('sku_prices', {})
+            clock = datetime.now(timezone.utc)
+            for sku in set(row['ids']) & sku_prices.keys():
+                current_age = evidence_age(sku_prices[sku].get('observed_at'),as_of=clock)
+                previous_age = evidence_age((prices.get(sku) or {}).get('observed_at'),as_of=clock)
+                if current_age is not None and current_age>=0 and (previous_age is None or current_age<previous_age):
+                    prices[sku] = sku_prices[sku]
+            db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
+
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         with closing(sqlite3.connect(self.path)) as db:rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]

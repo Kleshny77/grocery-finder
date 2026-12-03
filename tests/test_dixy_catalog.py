@@ -394,6 +394,9 @@ async def test_http_dixy_does_not_finish_todays_index_on_yesterdays_tail(tmp_pat
 
 @pytest.mark.asyncio
 async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_cursor(tmp_path, monkeypatch):
+    from sqlite3 import OperationalError
+    from grocery.catalog_queue import CatalogQueue
+
     calls = connect(monkeypatch, 'missing')
     engine = Engine(tmp_path)
     req = SearchRequest(query='творог',per_source_limit=10)
@@ -409,8 +412,21 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
     assert row['unresolved_reasons'] == {
         '100':'numeric_price_missing','102':'variant_mismatch','110':'price_hidden',
     }
+    before, = CatalogProgress(tmp_path).rows()
     try:
-        result = await retry_prices(engine,row['id'],45)
+        def interrupted_projection(*args, **kwargs):
+            raise OperationalError('test interruption before applying the price')
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(CatalogProgress,'record_price_evidence',interrupted_projection)
+            result = await retry_prices(engine,row['id'],45)
+        restarted = CatalogQueue(tmp_path)
+        batch, = restarted.batches(pending='depth')
+        assert batch['depth']['price_evidence_only']
+        assert batch['depth']['sku_prices']['100']['price_rub'] == 79.99
+        restarted.project_depth()
+        restarted.project_depth()
+        assert restarted.batches(pending='depth') == []
         searched = [call.url.params['searchQuery'] for call in calls if call.url.path=='/ajax/json.php']
         assert searched == ['100','102']
         assert (result['checked'],result['confirmed'],result['remaining']) == (2,1,2)
@@ -432,12 +448,52 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
                 response = await client.get('/api/catalog-progress')
             pending, = response.json()['pending_reads']
             assert pending['unresolved_price_reasons'] == {'article_not_in_store_response':1,'price_hidden':1}
+            progress, = response.json()['passes']
+            assert progress['sku_price_observations'] == {
+                'with_saved_price_evidence':1,'without_saved_price_evidence':2,
+            }
+            for field in ('unique_products_read','pages','total','scope','last_observed_at','last_attempt_at','complete'):
+                assert progress[field] == before[field]
+            assert not progress.get('duplicate_or_invalid_ids')
         finally:
             await app.state.cursor_jobs.close()
             await jobs.close()
 
     finally:
         await engine.transport.close()
+
+
+def test_price_retry_enriches_the_same_past_pass_and_ignores_a_replaced_pass(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime, timedelta, timezone
+
+    progress = CatalogProgress(tmp_path)
+    scope = {'source':'dixy','store':{'id':'1','address':ADDRESS},'channel':'dixy_http_store',
+             'query':'творог'}
+    today = datetime.now(timezone.utc)
+    past = (today-timedelta(days=1)).timestamp()
+    progress.record(**scope,ids=['100','101'],offset=0,total=2,complete=True,observed_at=past)
+
+    prices = {'100':{'price_rub':79.99,'observed_at':today.isoformat()},
+              '999':{'price_rub':10,'observed_at':today.isoformat()}}
+    progress.record_price_evidence(**scope,pass_observed_at=past,sku_prices=prices,batch_id='retry')
+    current, = progress.rows()
+    assert not current['fresh'] and current['last_observed_at']==past
+    assert current['sku_price_observations'] == {
+        'with_saved_price_evidence':1,'without_saved_price_evidence':1,
+    }
+    older_prices = {'100':{'price_rub':99.99,'observed_at':(today-timedelta(minutes=1)).isoformat()}}
+    progress.record_price_evidence(**scope,pass_observed_at=past,sku_prices=older_prices,batch_id='older-retry')
+    with closing(sqlite3.connect(progress.path)) as db:
+        manifest = json.loads(db.execute('SELECT data FROM passes').fetchone()[0])
+    assert manifest['sku_prices'] == {'100':prices['100']}
+
+    progress.record(**scope,ids=['100','101'],offset=0,total=2,complete=True,observed_at=today.timestamp())
+    progress.record_price_evidence(**scope,pass_observed_at=past,sku_prices=prices,batch_id='late-retry')
+    current, = progress.rows()
+    assert current['fresh'] and 'sku_price_observations' not in current
 
 
 def test_article_and_package_must_both_match_and_index_shape_is_bounded():
