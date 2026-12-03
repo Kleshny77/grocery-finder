@@ -29,9 +29,11 @@ class NativeSessions:
         self.wrong_detail = False
         self.conditional_only = False
         self.disabled = False
+        self.page_products = None
+        self.unset_page_metadata = False
 
     def client(self):
-        state = {"pos": None, "searches": 0, "readbacks": 0, "posts": []}
+        state = {"pos": None, "searches": 0, "readbacks": 0, "posts": [], "pages": []}
         self.sessions.append(state)
 
         def handle(request):
@@ -69,6 +71,15 @@ class NativeSessions:
             if path == "/search/results":
                 assert state["pos"] is not None
                 state["searches"] += 1
+                requested_page = int(request.url.params["page"])
+                state["pages"].append(requested_page)
+                page = requested_page - 1
+                assert page>=0
+                if self.page_products is not None:
+                    return httpx.Response(200,json={"results":self.page_products[page],"pagination":{
+                        "currentPage":-1 if self.unset_page_metadata else page,"pageSize":0,
+                        "numberOfPages":len(self.page_products),
+                        "totalNumberOfResults":sum(map(len,self.page_products))}})
                 p = product(self.stock)
                 p["disabled"] = self.disabled
                 if self.conditional_only:
@@ -159,6 +170,48 @@ def test_bulk_and_non_ruble_base_prices_are_not_single_package_prices():
     p["volumePrices"][0]["minQuantity"] = 1
     p["volumePrices"][0]["currencyIso"] = "EUR"
     assert ordinary_price(p) is None
+
+
+def test_conflicting_base_prices_do_not_yield_a_package_price():
+    p = product()
+    p["volumePrices"].append(dict(p["volumePrices"][0],value=125))
+    assert ordinary_price(p) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_boundary", [False, True])
+async def test_resume_rechecks_the_ordered_winelab_page_before_reading_two_more(changed_boundary):
+    native = NativeSessions(count=1)
+    native.unset_page_metadata = True
+    native.page_products = [[dict(product(),code=sku) for sku in page] for page in (("a","b"),("c","d"),("e",))]
+    reader = WinelabNative(native.client)
+    request = SearchRequest(query="вода",per_source_limit=10)
+    initial = await reader.search(request)
+    state, = initial.browser_evidence["pagination"]
+    assert state["next_offset"]==2 and state["winelab_next_page"]==1
+    assert state["boundary_ids"]==["a","b"]
+    if changed_boundary:
+        native.page_products[0].reverse()
+    budget = Budget(8)
+    token = current_budget.set(budget)
+    try:
+        result = await reader.continue_catalog(request,state,max_pages=2)
+    finally:
+        current_budget.reset(token)
+    assert native.sessions[-1]["readbacks"]==2
+    if changed_boundary:
+        assert native.sessions[-1]["pages"]==[1]
+        assert result.error_code=="page_changed" and not result.offers
+        assert result.browser_evidence["pagination_restart_store_id"]=="P0"
+        assert not result.browser_evidence["pagination"]
+        assert result.browser_evidence["read_failure"]=={
+            "stage":"boundary","cause":"sku_order_changed","page":1,"old_rows":2,"new_rows":2,"overlap":2}
+    else:
+        assert native.sessions[-1]["pages"]==[1,2,3] and budget.used==8
+        done, = result.browser_evidence["pagination"]
+        assert done["pages_read"]==2 and done["next_offset"] is None
+        assert done["product_ids"]==["c","d","e"]
+        assert [o.catalog_product_id for o in result.catalog_price_evidence]==["c","d","e"]
 
 
 @pytest.mark.asyncio
