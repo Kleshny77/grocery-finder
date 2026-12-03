@@ -16,6 +16,7 @@ STRUCTURAL_FAILURES = {
     'page_context_mismatch', 'store_context_mismatch', 'catalog_mode_mismatch', 'invalid_continuation',
     'invalid_total', 'catalog_total_changed', 'repeated_page', 'snapshot_changed_window',
     'snapshot_revision_changed', 'snapshot_repeated_sku', 'snapshot_invalid_window',
+    'snapshot_boundary_changed', 'snapshot_boundary_missing',
     'snapshot_nonadjacent_cursor', 'incomplete_tail', 'catalog_schema_invalid', 'unversioned_continuation_expired',
 }
 DELTA_KINDS = {'upsert', 'removed', 'seasonal', 'unavailable', 'read_error', 'unknown'}

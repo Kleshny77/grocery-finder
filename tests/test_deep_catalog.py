@@ -101,7 +101,8 @@ async def test_existing_promotion_collector_resumes_after_interruption_without_d
                                  [(STORE,'1')],time.monotonic()+3)
     assert second['snapshot']['unique_skus']==41 and second['snapshot']['reached_tail']
     assert not second['snapshot']['published_catalog_complete']
-    assert source.calls == [0,40,40]
+    assert source.calls == [0,40,0,40]
+    assert second['snapshot']['resume_boundary_checks'][0]['offset'] == 0
 
 
 @pytest.mark.asyncio
@@ -130,7 +131,7 @@ async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
     finished = await scan_snapshot(source,depth,resume,[(STORE,'1')],time.monotonic()+3)
     assert finished['snapshot']['unique_skus'] == 41
     assert finished['snapshot']['snapshot_decision']['reason'] == 'source_revision_missing'
-    assert source.sorts == [snapshot['sort'], snapshot['sort']]
+    assert source.sorts == [snapshot['sort']]*3
 
 
 @pytest.mark.asyncio
@@ -178,3 +179,67 @@ async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
     else:
         expected = [(0,40)] if case == 'budget' else [(0,40),(0,1),(1,39)]
         assert source.calls == expected and 'empty_prefix_probe' not in gap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case',['replacement','reorder','overlap_next','price_only','budget'])
+async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp_path,case):
+    from grocery.budget import Budget, consume, current_budget
+
+    class Source:
+        def __init__(self):
+            self.calls = []
+
+        async def post(self,path,body):
+            consume()
+            offset = body['pagination']['offset']
+            self.calls.append(offset)
+            sku_ids = list(range(1,41)) if offset == 0 else [41]
+            if self.calls.count(0) == 2 and offset == 0:
+                if case == 'replacement':
+                    sku_ids[0] = 900
+                elif case == 'reorder':
+                    sku_ids[:2] = [2,1]
+            if offset == 40 and case == 'overlap_next':
+                sku_ids = [40]
+            price = 99999 if case == 'price_only' and self.calls.count(0) == 2 else 12000
+            return {'pagination':{'offset':offset,'limit':40,'hasMore':offset==0,
+                    'nextOffset':40 if offset==0 else None,'totalCount':41},
+                'items':[{'id':str(sku),'name':f'Творог {sku} 200 г','price':price,
+                          'storeCode':STORE.id,'catalogType':'1'} for sku in sku_ids]}
+
+    depth = CatalogProgress(tmp_path)
+    source = Source()
+    request = PromotionScanRequest(source='magnit',store_ids=[STORE.id],record_snapshot=True,max_pages=1)
+    first = await scan_snapshot(source,depth,request,[(STORE,'1')],time.monotonic()+3)
+    sid = first['snapshot']['id']
+    snapshots = CatalogSnapshots(depth.path)
+    saved_page = snapshots.page(sid,0)
+
+    token = current_budget.set(Budget(1 if case == 'budget' else 2))
+    try:
+        continuation = request.model_copy(update={'snapshot_id':sid,'page_offset':40})
+        result = await scan_snapshot(source,depth,continuation,[(STORE,'1')],time.monotonic()+3)
+    finally:
+        current_budget.reset(token)
+    snapshot = result['snapshot']
+    assert snapshot['reported_total'] == 41 and not snapshot['published_catalog_complete']
+    assert snapshots.page(sid,0) == saved_page
+    if case == 'price_only':
+        boundary, = snapshot['resume_boundary_checks']
+        assert boundary['offset'] == 0 and boundary['next_offset'] == 40 and boundary['rows'] == 40
+        assert snapshot['unique_skus'] == 41 and snapshot['reached_tail']
+        assert source.calls == [0,0,40]
+        return
+
+    assert snapshot['unique_skus'] == 40 and snapshot['next_unread_offset'] == 40
+    assert not snapshot['resume_boundary_checks']
+    assert snapshots.page(sid,40) is None
+    if case == 'budget':
+        assert source.calls == [0] and result['stop_reason'] == 'budget'
+        assert snapshot['snapshot_decision'] is None
+    else:
+        expected = 'repeated_page' if case == 'overlap_next' else 'snapshot_boundary_changed'
+        assert source.calls == ([0,0,40] if case == 'overlap_next' else [0,0])
+        assert result['stop_reason'] == expected
+        assert snapshot['snapshot_decision']['status'] == 'quarantined'

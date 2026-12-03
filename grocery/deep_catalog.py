@@ -127,7 +127,8 @@ class CatalogSnapshots:
         return json.loads(row[0]) if row else None
 
     def record(self, ident, *, store, channel, offset, total, next_offset, rows, observed_at,
-               source_revision=None, source_limited=False, category_counts=None, empty_prefix_probe=None):
+               source_revision=None, source_limited=False, category_counts=None, empty_prefix_probe=None,
+               resume_boundary=None):
         expected = self.context(ident)
         if not branch_matches(expected['store'],store) or expected['channel'] != channel:
             raise ValueError('snapshot_context_changed')
@@ -156,6 +157,8 @@ class CatalogSnapshots:
         fingerprint = hashlib.sha256(encoded(dict(payload, rows=hash_rows)).encode()).hexdigest()
         if empty_prefix_probe is not None:
             payload['empty_prefix_probe'] = empty_prefix_probe
+        if resume_boundary is not None:
+            payload['resume_boundary'] = resume_boundary
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT content_hash FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
@@ -234,6 +237,7 @@ class CatalogSnapshots:
             'end':max((p['observed_at'] for p in pages),default=None),'source_revision':context['source_revision'],
             'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),
             'duplicate_rows':duplicates,'gaps':gaps,'source_limited':limited,'reached_tail':end,
+            'resume_boundary_checks':[p['resume_boundary'] for p in pages if p.get('resume_boundary')],
             'missing_category_count':len(uncategorized),'category_tree_observed':expected_categories is not None,
             'categories':[{'category':c,'expected':(expected_categories or {}).get(c),'observed_unique_skus':len(by_category[c])}
                           for c in category_ids],
