@@ -69,6 +69,15 @@ async def test_native_directory_and_response_address_are_independent(monkeypatch
     assert state['sku_categories'] == {RAW['xml_id']: ['39']}
     assert state['unresolved_reasons'] == {RAW['xml_id']: 'price_hidden'}
     assert not result.offers
+    assert not result.catalog_price_evidence
+
+    monkeypatch.setattr(reader, 'read', read)
+    result = await reader.read_catalog(request.model_copy(update={'query':'творог'}))
+    assert not result.offers
+    proof, = result.catalog_price_evidence
+    assert proof.sales_channel == 'dixy_web_store' and proof.store_context_verified
+    assert proof.price_context_method == 'native_store_directory_and_product_address'
+    assert proof.price_rub == 119.99
 
 
 def test_malformed_empty_catalog_is_not_no_matches():
