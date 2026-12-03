@@ -83,6 +83,7 @@ class DixyNative(BackgroundCatalogWorker):
                                 message='Индекс Дикси не прочитан; продолжение не подтверждено.')
         branches = [dict(store_id=s.id, address=s.address, state='not_read') for s in stores]
         offers, pagination = [], []
+        catalog_price_evidence = []
         price_retry = None
         deadline = asyncio.get_running_loop().time() + 55
         stop = None
@@ -120,18 +121,19 @@ class DixyNative(BackgroundCatalogWorker):
                         'time_limit' if isinstance(error, asyncio.TimeoutError) else 'catalog_read_failed')
                 branch['state'] = 'unavailable'
             if continuation:
-                found, wrong, weighted, unresolved, categories = Dixy.article_page_offers(
+                found, wrong, weighted, unresolved, categories, price_evidence = Dixy.article_page_offers(
                     store, req, products, attempted, note=SCOPE, exact_retry=self.price_retry_ids is not None)
             else:
                 found, wrong, weighted = Dixy.parse_offers(store, req, products, note=SCOPE)
-                unresolved, categories = [], {}
+                unresolved, categories, price_evidence = [], {}, []
             found = [o for o in found if o.store_context_verified]
-            for offer in found:
+            for offer in (*found, *price_evidence):
                 offer.sales_channel = 'dixy_web_store'
                 offer.price_context_method = 'native_store_directory_and_product_address'
                 offer.evidence_urls.append(BASE + '/ajax/stores-json.php')
                 offer.warnings.append('Покупка/самовывоз не проверяются; это цены адресного каталога сайта.')
             offers.extend(found)
+            catalog_price_evidence.extend(price_evidence)
             if products or not stop:
                 branch.update(state='offers' if found else 'context_mismatch' if wrong else 'no_matches',
                               offers=len(found), observed_at=now(), rejected_contexts=wrong,
@@ -157,7 +159,8 @@ class DixyNative(BackgroundCatalogWorker):
                 branches.append(dict(store_id=s.id, address=s.address, state='context_mismatch'))
         return SourceResult(source=self.id, status='partial', read_method='native_browser',
             error_code=stop if not pagination and not price_retry else None,
-            offers=offers, stores=stores, truncated=True,
+            offers=offers, catalog_price_evidence=catalog_price_evidence,
+            stores=stores, truncated=True,
             browser_evidence={'transport': 'isolated_headless_chromium_native_api', 'branches': branches,
                               'official_nearby_store_records': nearby_count,
                               'native_scope_store_ids': sorted(target_ids) if target_ids is not None else None,

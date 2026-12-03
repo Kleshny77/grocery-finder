@@ -480,7 +480,7 @@ class Dixy:
                 found, wrong, skipped, state, price_evidence = await self._offers(
                     store, req, delivery=delivery, discovery=discovery)
                 if not delivery and store.id not in pickup_ids:
-                    for offer in found:
+                    for offer in (*found, *price_evidence):
                         if offer.store_context_verified:
                             offer.evidence_urls.append(STORE_MAP)
                             offer.metrics.setdefault('catalog_read', {})['directory'] = 'official_store_map'
