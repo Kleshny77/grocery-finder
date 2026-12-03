@@ -15,13 +15,14 @@ from .offer_state import evidence_age
 
 PAGE_SIZE=40
 SORT = {'order':'asc','type':'price'}
+SNAPSHOT_SORTS = {'price':SORT, 'popularity':{'order':'desc','type':'popularity'}}
 CHANNEL = 'magnit_in_store'
 UNVERSIONED_RESUME_SECONDS = 900
 
 
-async def native_page(reader, store, store_type, offset):
+async def native_page(reader, store, store_type, offset, *, sort=SORT):
     return await reader.post('/webgate/v2/goods/search', {
-        'term':'','pagination':{'limit':PAGE_SIZE,'offset':offset},'sort':SORT,
+        'term':'','pagination':{'limit':PAGE_SIZE,'offset':offset},'sort':sort,
         'includeAdultGoods':False,'storeCode':store.id,'storeType':store_type,'catalogType':'1'})
 
 
@@ -54,10 +55,11 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     selected = store.model_dump()
     ident = request.snapshot_id
     offset = request.page_offset
+    sort = SNAPSHOT_SORTS[request.snapshot_sort]
     if ident:
         try:
             context = snapshots.context(ident)
-            if not branch_matches(context['store'],selected) or context['channel']!=CHANNEL or context['sort']!=SORT:
+            if not branch_matches(context['store'],selected) or context['channel']!=CHANNEL or context['sort']!=sort:
                 raise ValueError('snapshot_context_changed')
             manifest = snapshots.manifest(ident)
             publication = generations.status(ident)
@@ -83,7 +85,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         except ValueError as error:
             return {'status':'error','stop_reason':str(error),'source':'magnit'}
     else:
-        ident = snapshots.start('magnit',selected,CHANNEL,SORT,PAGE_SIZE)
+        ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE)
         reported_total = None
     error = None
     for _ in range(request.max_pages):
@@ -92,7 +94,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             error = 'budget'
             break
         try:
-            data = await asyncio.wait_for(native_page(reader,store,store_type,offset),
+            data = await asyncio.wait_for(native_page(reader,store,store_type,offset,sort=sort),
                                           max(.1,deadline-time.monotonic()))
             rows, following, total = validated_page(data,store.id,offset,set())
             if reported_total is not None and total != reported_total:
