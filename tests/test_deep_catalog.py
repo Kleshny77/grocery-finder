@@ -85,7 +85,8 @@ def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_p
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
     record(snapshots,ident,0,1,[ROW])
     category = ['produce']
-    initial = {'state':'verified','category_ids':category,'nutrition':{'basis':'100g','protein':1.6}}
+    label = {'basis':'100g','kcal':20,'protein':1.6,'fat':0.5,'carbs':2}
+    initial = {'state':'verified','category_ids':category,'nutrition':label}
     snapshots.record_detail(ident,'1',initial,STAMP)
     newer = '2026-12-03T00:01:00+00:00'
     contradictory = {'basis':'100ml','protein':1.9,'fat':1.5}
@@ -102,9 +103,35 @@ def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_p
     trace = snapshots.trace(ident,'1')['detail_observation']
     assert trace['nutrition'] == initial['nutrition'] and trace['nutrition_observed_at'] == STAMP
     assert trace['last_conflicts'] == {
-        'nutrition':{'observed_at':newer, 'nutrition':contradictory,'changed_fields':['basis','protein']},
+        'nutrition':{'observed_at':newer, 'nutrition':contradictory,'changed_fields':['basis','fat','protein']},
         'nutrition_blocks':{'observed_at':latest},
     }
+    observations = snapshots.manifest(ident)['detail_observations']
+    assert observations['full_kbju_skus'] == 1
+    assert observations['full_kbju_without_conflicts_skus'] == 0
+    assert observations['unresolved_nutrition_conflict_skus'] == 1
+    assert snapshots.detail_candidates(ident, retry=True) == {'1':ROW['name']}
+
+    snapshots.record_detail(ident,'1',{'state':'context_unverified'},'2026-12-03T00:03:00+00:00')
+    snapshots.record_detail(ident,'1',{**initial,'nutrition':{'basis':'100g','protein':1.6}},
+                            '2026-12-03T00:04:00+00:00')
+    assert snapshots.details(ident)['1']['last_conflicts'] == trace['last_conflicts']
+    assert snapshots.detail_candidates(ident, retry=True) == {'1':ROW['name']}
+
+    confirmed_at = '2026-12-03T00:05:00+00:00'
+    snapshots.record_detail(ident,'1',initial,confirmed_at)
+    confirmed = snapshots.details(ident)['1']
+    assert confirmed['last_conflicts'] == {
+        field:event | {'matched_again_at':confirmed_at} for field,event in trace['last_conflicts'].items()
+    }
+    assert confirmed['nutrition_observed_at'] == STAMP
+    assert not snapshots.detail_candidates(ident, retry=True)
+    observations = snapshots.manifest(ident)['detail_observations']
+    assert observations['full_kbju_without_conflicts_skus'] == 1
+    assert observations['unresolved_conflict_skus'] == 0
+
+    snapshots.record_detail(ident,'1',{**initial,'nutrition':contradictory},'2026-12-03T00:06:00+00:00')
+    assert snapshots.detail_candidates(ident, retry=True) == {'1':ROW['name']}
 
 
 @pytest.mark.asyncio

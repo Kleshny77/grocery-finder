@@ -146,6 +146,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
     initial_page = snapshots.page(sid,0)
     calls = []
     retrying = False
+    confirming = False
 
     async def directory(self, request):
         return [{'externalId':{'storeCode':STORE.id},'storeTypeV2':'MM','address':STORE.address,
@@ -161,7 +162,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
         calls.append(sku)
         names = {'1000':'Батат','1001':'Рис','1002':'Сладкий картофель с другой фасовкой 250 г'}
         catalog_type = '3' if sku == '1001' and not retrying else '1'
-        categories = [99] if retrying else [10,20,10,True,0]
+        categories = [99] if retrying and not confirming else [10,20,10,True,0]
         observed_label = label if retrying else {**label,'parameters':label['parameters'][:-1]}
         return {'id':sku,'name':names[sku],'storeCode':STORE.id,
                 'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType={catalog_type}',
@@ -195,6 +196,8 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
                 'attempted_skus':3,'verified_cards':1,'category_observed_skus':1,
                 'category_missing_after_enrichment_skus':2,'overlapping_category_memberships':1,
                 'nutrition_observed_skus':1,'full_kbju_skus':0,
+                'unresolved_conflict_skus':0,'unresolved_category_conflict_skus':0,
+                'unresolved_nutrition_conflict_skus':0,'full_kbju_without_conflicts_skus':0,
             }
             assert manifest['detail_categories'] == [
                 {'category':'10','expected':None,'observed_unique_skus':1},
@@ -220,6 +223,8 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             observations = recovered['snapshot']['detail_observations']
             assert observations['full_kbju_skus'] == 2
             assert observations['category_missing_after_enrichment_skus'] == 1
+            assert observations['unresolved_conflict_skus'] == observations['unresolved_category_conflict_skus'] == 1
+            assert observations['full_kbju_without_conflicts_skus'] == 2
             updated = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
             assert updated['category_ids'] == ['10','20']
             assert updated['last_conflicts']['categories'] == {
@@ -228,8 +233,17 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             assert updated['nutrition']['carbs'] == 20.2
             assert updated['category_observed_at'] == good['detail_observation']['category_observed_at']
             assert updated['nutrition_observed_at'] > good['detail_observation']['nutrition_observed_at']
+
+            confirming = True
+            recheck = await submit({**request,'snapshot_retry_details':True})
+            assert recheck['details_attempted'] == 2
+            assert recheck['snapshot']['detail_observations']['unresolved_conflict_skus'] == 0
+            confirmed = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
+            assert confirmed['last_conflicts']['categories'] == updated['last_conflicts']['categories'] | {
+                'matched_again_at':confirmed['observed_at']}
+            assert confirmed['category_observed_at'] == updated['category_observed_at']
         assert snapshots.page(sid,0) == initial_page
-        assert calls == ['1000','1001','1002','1000','1001']
+        assert calls == ['1000','1001','1002','1000','1001','1002','1000']
     finally:
         await jobs.close()
 
