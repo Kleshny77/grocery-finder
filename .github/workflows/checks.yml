@@ -36,6 +36,7 @@ jobs:
           tests/test_perekrestok_labels_engine.py tests/test_perekrestok_label_lists.py
           tests/test_background_ozon.py tests/test_ozon_fresh.py tests/test_ozon_selected_refresh.py
           tests/test_lenta.py tests/test_lenta_native.py tests/test_auchan_scanner.py
+          tests/test_vkusvill_retail.py tests/test_vkusvill_provider_auth.py tests/test_vkusvill_auth.py
           tests/test_yarche_native.py tests/test_yarche_retail.py tests/test_palych.py
           tests/test_fixprice.py tests/test_kb_mobile.py tests/test_krasnoe_beloe.py
           tests/test_bristol.py tests/test_winelab.py tests/test_amwine.py

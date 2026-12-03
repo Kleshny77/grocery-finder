@@ -46,6 +46,8 @@ from .eda import AzbukaEda
 from .okey import Okey
 from .kuper import KuperAccess
 from .vkusvill_auth import VkusvillAuth, VkusvillAuthError
+from .vkusvill_retail import POLICY_CANDIDATES as VKUSVILL_POLICY_CANDIDATES
+from .vkusvill_retail import exact_stock_evidence as vkusvill_exact_stock
 from .vkusvill_retail import retail_offers as vkusvill_retail_offers, reviewed_store_location
 
 
@@ -183,12 +185,14 @@ class Vkusvill(Provider):
         reported_totals = set()
         category_filters = {}
         truncated = False
+        card_url = None
         if sku:
             data = await self.call("vkusvill_product_details", {"id": int(sku)})
             if str(data.get("id")) != sku:
                 return SourceResult(source=self.id, status="partial", read_method="access_check", error_code="sku_context",
                                     message="Карточка ВкусВилла не подтвердила запрошенный артикул.")
             found = [data]
+            card_url = data.get("url")
         else:
             found = []
             for page in range(1, math.ceil(req.per_source_limit / 10) + 1):
@@ -221,6 +225,8 @@ class Vkusvill(Provider):
             if authenticated:
                 o.fulfillment = "delivery_candidate"
                 o.warnings.append("Каталог получен с личной авторизацией. Адрес в аккаунте ещё не сверён с домом; остаток физического магазина не подтверждён.")
+            elif sku:
+                o.warnings.append("Общая цена каталога ВкусВилл. Для цены филиала нужен отдельный источник.")
             elif nearest and nearest.distance_m <= req.location.radius_m:
                 o.store, o.fulfillment = nearest, "pickup"
                 o.warnings.append("Рядом есть магазин ВкусВилл, но официальный MCP не позволяет выбрать физическую точку и подтвердить её цену и остаток.")
@@ -239,6 +245,7 @@ class Vkusvill(Provider):
                          "category_filters": [{"id": key, "name": label} for key, label in category_filters.items()]}
         evidence = {}
         if not authenticated:
+            retail = []
             try:
                 retail, evidence = await vkusvill_retail_offers(self.t.http, req, offers, stores)
                 if retail:
@@ -247,8 +254,15 @@ class Vkusvill(Provider):
                     message += (f" Для {len(qualified)} точных товаров «Базовой корзины» применено официальное правило "
                         "равных московских цен; формат магазина и его текущий остаток проверены отдельно. "
                         "Остальные товары остаются без подтверждённой цены физического магазина.")
+            except BudgetExceeded:
+                evidence = {'scope': 'uniform_price_policy_subset', 'state': 'request_budget'}
             except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
                 evidence = {'scope': 'uniform_price_policy_subset', 'state': 'not_verified'}
+            if sku and sku not in VKUSVILL_POLICY_CANDIDATES and stores:
+                stock = await vkusvill_exact_stock(self.t.http, req, sku, card_url, stores)
+                evidence['public_stock'] = stock
+                if stock['confirmed_store_count']:
+                    message += " Карта сети отдельно подтвердила остаток по артикулу; цена в этих филиалах неизвестна."
         return SourceResult(source=self.id, status="partial", offers=offers, stores=stores,
                             truncated=truncated, message=message,
                             browser_evidence={**evidence, "search_window": search_window})
