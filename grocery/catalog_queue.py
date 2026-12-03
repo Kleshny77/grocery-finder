@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
+from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
@@ -144,9 +145,13 @@ def fixprice_published_category(state):
     """Validate the menu from the chosen branch session and fingerprint its ID/path pairs."""
     category_id, path = state['fp_category_id'], state['fp_category']
     category = {'category_id':category_id, 'path':path, 'pfm':state['fp_pfm']}
+    root = state.get('fp_category_kind') == 'food_root'
     menu = state.get('fp_menu')
+    if root:
+        category.update(kind='food_root', head_verified=state.get('fp_head_verified') is True)
     if menu is None:
-        if state['pages_read'] and (category_id,path) != FIXPRICE_LEGACY_DAIRY:
+        if (root and (state['fp_seen'] or state['next_offset'] != 0)
+                or state['pages_read'] and (category_id,path) != FIXPRICE_LEGACY_DAIRY):
             raise ValueError('fixprice_menu_missing')
         return category
     if not isinstance(menu,dict):
@@ -167,8 +172,11 @@ def fixprice_published_category(state):
             raise ValueError('fixprice_menu_leaf_unverified')
         categories[ident] = {'id':ident, 'path':route, 'title':title}
         paths.add(route)
-    selected = categories.get(category_id)
-    if not selected or selected['path'] != path:
+    selected = menu.get('root') if root else categories.get(category_id)
+    if (not isinstance(selected,dict) or selected.get('path') != path
+            or type(selected.get('id')) is not int or selected['id'] != category_id
+            or not isinstance(selected.get('title'),str) or not selected['title'].strip()
+            or re.search(r'[\x00-\x1f\x7f]',selected['title'])):
         raise ValueError('fixprice_menu_selection_unverified')
     entries = [categories[ident] for ident in sorted(categories)]
     fingerprint = hashlib.sha256(json.dumps([(leaf['id'],leaf['path']) for leaf in entries]).encode()).hexdigest()
@@ -181,16 +189,22 @@ def fixprice_progress(state, previous=None):
     """Verify native row keys and immutable store, PFM, page size and category."""
     scope = state.get('scope')
     category, category_id = state.get('fp_category'), state.get('fp_category_id')
+    kind = state.get('fp_category_kind')
+    root = kind == 'food_root'
     if (state.get('source') != 'fixprice' or cursor_channel(state) != 'direct'
             or scope not in {'search_results', FIXPRICE_CATEGORY_SCOPE}
             or not isinstance(state.get('fp_pfm'), str) or not state['fp_pfm'].strip()
             or type(state.get('fp_page_size')) is not int or not 1 <= state['fp_page_size'] <= 40):
         raise ValueError('fixprice_context_unverified')
     if scope == FIXPRICE_CATEGORY_SCOPE:
-        if (not isinstance(category,str) or not FIXPRICE_FOOD_LEAF_PATH.fullmatch(category)
-                or type(category_id) is not int or category_id <= 0):
+        if root:
+            if (type(category_id) is not int or (category_id,category) != (FIXPRICE_FOOD_CATEGORY_ID,FIXPRICE_FOOD_ROOT)
+                    or 'fp_category_parent_id' not in state or state['fp_category_parent_id'] is not None):
+                raise ValueError('fixprice_category_unverified')
+        elif (kind is not None or not isinstance(category,str) or not FIXPRICE_FOOD_LEAF_PATH.fullmatch(category)
+                or type(category_id) is not int or category_id <= 0 or category_id == FIXPRICE_FOOD_CATEGORY_ID):
             raise ValueError('fixprice_category_unverified')
-    elif category is not None or category_id is not None or state.get('fp_menu') is not None:
+    elif any(value is not None for value in (category,category_id,kind,state.get('fp_menu'))):
         raise ValueError('fixprice_category_unverified')
     offset, following = state.get('offset'), state.get('next_offset')
     ids, seen, boundary = state.get('product_ids'), state.get('fp_seen'), state.get('fp_boundary')
@@ -213,6 +227,12 @@ def fixprice_progress(state, previous=None):
             previous_menu = fixprice_published_category(previous)['menu']
             if not menu or menu['fingerprint'] != previous_menu['fingerprint']:
                 raise ValueError('fixprice_menu_changed')
+    if root:
+        head = state.get('fp_head')
+        verified = state.get('fp_head_verified')
+        if (head != seen[:size] or type(verified) is not bool or verified != (following is None)
+                or offset and previous and head != previous.get('fp_head')):
+            raise ValueError('fixprice_head_unverified')
     if following is None:
         if total is None or total != len(seen) or next_page is not None:
             raise ValueError('fixprice_tail_unverified')
@@ -844,8 +864,13 @@ class CatalogQueue:
                 if state['source'] == 'fixprice':
                     depth['pass_context'] = json.dumps(fixprice_cursor_scope(state))
                     if scope == FIXPRICE_CATEGORY_SCOPE:
-                        depth.update(sku_categories={sku:[str(state['fp_category_id'])] for sku in processed},
-                                     sku_card_observations=branch_cards,
+                        if published_category.get('kind') == 'food_root':
+                            menu_ids = {leaf['id'] for leaf in published_category.get('menu', {}).get('categories', [])}
+                            memberships = {sku:[str(card['native_category_id'])] if card['native_category_id'] in menu_ids else []
+                                           for sku,card in (branch_cards or {}).items()}
+                        else:
+                            memberships = {sku:[str(state['fp_category_id'])] for sku in processed}
+                        depth.update(sku_categories=memberships, sku_card_observations=branch_cards,
                                      published_category=published_category)
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
@@ -895,6 +920,8 @@ class CatalogQueue:
             elif state['source'] == 'fixprice':
                 state.update(fp_boundary=[],fp_seen=[],fp_next_page=1)
                 state.pop('fp_menu',None)
+                if state.get('fp_category_kind') == 'food_root':
+                    state.update(fp_head=[],fp_head_verified=False)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 

@@ -12,7 +12,7 @@ import re
 import time
 
 import httpx
-from .budget import BudgetClient, BudgetExceeded
+from .budget import BudgetClient, BudgetExceeded, current_budget
 
 from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
@@ -106,11 +106,26 @@ def select_food_category(leaves, name):
     return matches[0]
 
 
-def product_in_category(row, category_path, category_id, parent_id):
+def product_in_category(row, category_path, category_id, parent_id, food_leaves=()):
     category = row.get("category") if isinstance(row,dict) else None
     if not isinstance(category,dict) or not isinstance(row.get("url"),str):
         return False
     parent, url = category.get("parentCategory"), row["url"]
+    if category_path==FOOD_ROOT and category_id==FOOD_CATEGORY_ID and parent_id is None:
+        native_id = category.get("id")
+        if type(native_id) is not int:
+            return False
+        leaf = next((leaf for leaf in food_leaves if leaf["id"]==native_id),None)
+        publication = (leaf["path"],leaf["parent_id"]) if leaf else CARD_COLLECTIONS.get(native_id)
+        if publication is None:
+            return False
+        group, expected_parent = publication
+        correct_parent = (parent is None if expected_parent is None else isinstance(parent,dict)
+                          and type(parent.get("id")) is int and parent["id"]==expected_parent)
+        ident = row.get("id")
+        # Root reconciliations proved these native card routes, including root-only rows.
+        return bool(correct_parent and type(ident) in (str,int) and re.fullmatch(r"[0-9]+",str(ident))
+                    and re.fullmatch(re.escape(group)+rf"/p-{re.escape(str(ident))}-[a-z0-9_-]+/?",url))
     if category.get("id")==category_id:
         return isinstance(parent,dict) and parent.get("id")==parent_id and url.startswith(category_path+"/")
     native_id = category.get("id")
@@ -225,7 +240,32 @@ class FixPriceNative:
     async def _category_checkpoint(self, client, req, store, pfm, state, selector):
         groups = (await self._read(client,"GET","/category/menu")).json()
         leaves = food_menu_categories(groups)
-        selected = select_food_category(leaves,selector)
+        native_root = next(row for row in groups if isinstance(row,dict) and row.get("id")==FOOD_CATEGORY_ID)
+        root_title = clean(native_root.get("title"))
+        root_requested = selector==FOOD_ROOT or bool(root_title and selector==root_title.casefold())
+        if root_requested:
+            if not root_title or native_root.get("parentId") is not None:
+                raise CatalogReadError("category_context_unverified")
+            selected = dict(id=FOOD_CATEGORY_ID,path=FOOD_ROOT,title=root_title,parent_id=None)
+            if state:
+                previous_menu = state.get("fp_menu")
+                if previous_menu is not None and not isinstance(previous_menu,dict):
+                    raise CatalogReadError("category_context_unverified")
+                previous_root = (previous_menu or {}).get("root")
+                fresh_start = (previous_menu is None and state.get("offset")==state.get("next_offset")==0
+                               and state.get("pages_read")==0 and state.get("fp_next_page")==1
+                               and all(state.get(key)==[] for key in ("product_ids","fp_seen","fp_boundary","fp_head")))
+                head = state.get("fp_head")
+                if (state.get("fp_category_kind")!="food_root" or not fresh_start and
+                        (not isinstance(previous_root,dict) or previous_root.get("id")!=FOOD_CATEGORY_ID
+                         or previous_root.get("path")!=FOOD_ROOT)
+                        or not isinstance(head,list) or head!=state.get("fp_seen",[])[:state["fp_page_size"]]
+                        or state.get("fp_head_verified") is not False):
+                    raise CatalogReadError("category_context_unverified")
+        else:
+            if state and state.get("fp_category_kind") is not None:
+                raise CatalogReadError("category_context_unverified")
+            selected = select_food_category(leaves,selector)
         if state and (state.get("fp_category")!=selected["path"] or state.get("fp_category_id")!=selected["id"]
                       or state.get("fp_category_parent_id",FOOD_CATEGORY_ID)!=selected["parent_id"]):
             raise CatalogReadError("category_context_unverified")
@@ -238,15 +278,19 @@ class FixPriceNative:
         checkpoint.update(scope="published_product_category",fp_category=selected["path"],fp_category_id=selected["id"],
                           fp_category_parent_id=selected["parent_id"],
                           fp_menu=dict(observed_at=now(),categories=leaves))
+        if root_requested:
+            checkpoint.update(fp_category_kind="food_root",fp_head=list(state["fp_head"]) if state else [],
+                              fp_head_verified=False)
+            checkpoint["fp_menu"]["root"] = {key:selected[key] for key in ("id","path","title")}
         return checkpoint
 
-    async def _search_page(self, client, query, page, size, category=None, category_id=None, parent_id=None):
+    async def _search_page(self, client, query, page, size, category=None, category_id=None, parent_id=None, food_leaves=()):
         params = dict(page=page,sort="min",limit=size)
         if category:
             response = await self._read(client,"POST","/product/in/"+category,params=params,
                 json=dict(category=category,brand=[],badge=[],price=[],isDividedPrice=False,isSpecialPrice=False))
             products = response.json()
-            if not isinstance(products,list) or not all(product_in_category(row,category,category_id,parent_id) for row in products):
+            if not isinstance(products,list) or not all(product_in_category(row,category,category_id,parent_id,food_leaves) for row in products):
                 raise CatalogReadError("category_context_unverified")
         else:
             response = await self._read(client,"POST","/product/search",params=dict(params,autocomplete=0),
@@ -332,6 +376,9 @@ class FixPriceNative:
         category = checkpoint.get("fp_category")
         category_id = checkpoint.get("fp_category_id")
         category_parent = checkpoint.get("fp_category_parent_id")
+        root_requested = checkpoint.get("fp_category_kind")=="food_root"
+        food_leaves = checkpoint.get("fp_menu",{}).get("categories",[]) if root_requested else ()
+        head = list(checkpoint.get("fp_head",[]))
         size = checkpoint.get("fp_page_size",min(40,req.per_source_limit))
         start = checkpoint.get("fp_next_page",1)
         offset = checkpoint.get("next_offset",0)
@@ -345,19 +392,30 @@ class FixPriceNative:
         next_page,boundary = start,prior_boundary
         try:
             if start>1:
-                _,previous,reported_total = await self._search_page(client,req.query,start-1,size,category,category_id,category_parent)
+                _,previous,reported_total = await self._search_page(client,req.query,start-1,size,category,category_id,category_parent,food_leaves)
                 if previous!=prior_boundary or reported_total!=total:
                     raise CatalogReadError("page_changed")
             for page in range(start,start+bound):
-                products,keys,reported_total = await self._search_page(client,req.query,page,size,category,category_id,category_parent)
+                products,keys,reported_total = await self._search_page(client,req.query,page,size,category,category_id,category_parent,food_leaves)
                 after = len(ordered)+len(keys)
                 if ((start>1 or pages) and reported_total!=total or seen.intersection(keys)
                         or reported_total is not None and after>reported_total):
                     raise CatalogReadError("page_changed")
-                finished = reported_total is not None and after==reported_total
-                short = len(keys)<size and not finished
+                reached_end = reported_total is not None and after==reported_total
+                short = len(keys)<size and not reached_end
                 if short and (start>1 or pages):
                     raise CatalogReadError("short_page" if reported_total is not None else "total_unreported")
+                if root_requested and reached_end:
+                    budget = current_budget.get()
+                    if budget is not None and budget.remaining()<1:
+                        raise BudgetExceeded("Лимит контрольного чтения каталога исчерпан")
+                    _,checked_head,checked_total = await self._search_page(
+                        client,req.query,1,size,category,category_id,category_parent,food_leaves)
+                    expected_head = head if ordered else keys
+                    if checked_head!=expected_head or checked_total!=reported_total:
+                        raise CatalogReadError("page_changed")
+                    checkpoint["fp_head_verified"] = True
+                finished = reached_end
                 observed = now()
                 for key,product in zip(keys,products):
                     if category:
@@ -376,6 +434,9 @@ class FixPriceNative:
                 total = reported_total
                 seen.update(keys)
                 ordered.extend(keys)
+                if root_requested and page==1:
+                    head = list(keys)
+                    checkpoint["fp_head"] = head
                 pages += 1
                 next_page,boundary = page+1,keys
                 if finished or short:

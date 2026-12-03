@@ -84,6 +84,38 @@ def fixprice_listing_evidence(passes):
     }
 
 
+def fixprice_parent_progress(parent, complete_leaves, leaf_count):
+    if parent is None:
+        return None
+    category = parent['published_category']
+    keys = set(parent['ids'])
+    head_verified = category.get('head_verified') is True
+    complete = parent['complete'] and category.get('menu_verified_from_start') is True and head_verified
+    compared = complete and leaf_count > 0 and len(complete_leaves) == leaf_count
+    evidence = fixprice_listing_evidence([parent])
+    evidence['listing_rows'] = evidence.pop('rows_across_completed_leaves')
+    result = {
+        'scope':'published_food_root', 'category_id':category['category_id'], 'path':category['path'],
+        'title':category['title'], 'total':parent['total'], 'unique_products_read':len(keys),
+        'started_at':parent['started_at'], 'last_observed_at':parent['last_observed_at'],
+        'complete':complete, 'head_verified':head_verified, 'compared_to_all_leaves':compared,
+        'root_only_keys':None, 'leaf_only_keys':None, 'overlap_keys':None,
+        'listing_evidence':evidence,
+    }
+    if compared:
+        leaf_keys = {sku for row in complete_leaves.values() for sku in row['ids']}
+        root_only = keys - leaf_keys
+        prices = parent.get('sku_prices', {})
+        cards = parent.get('sku_card_observations', {})
+        result.update(
+            root_only_keys=len(root_only), leaf_only_keys=len(leaf_keys - keys), overlap_keys=len(keys & leaf_keys),
+            root_only_examples=[{'key':sku, 'has_price':sku in prices, 'native_category_id':cards.get(sku, {}).get('native_category_id'),
+                                 'publisher_age_marker':cards.get(sku, {}).get('publisher_age_marker')}
+                                for sku in sorted(root_only)[:40]],
+        )
+    return result
+
+
 class CatalogProgress:
     def __init__(self,runtime):
         self.path=runtime/'catalog-progress.sqlite3'
@@ -278,14 +310,20 @@ class CatalogProgress:
         menu = active[0][1]
         leaves = {(leaf['id'],leaf['path']) for leaf in menu['categories']}
         complete = {}
+        parent = None
         for _, row, compared_menu in observed:
             category = row['published_category']
+            if (compared_menu['fingerprint'] != fingerprint
+                    or category['pfm'] != active_pfm
+                    or normalized_address(row['store'].get('address')) != address
+                    or not 0 <= stamp-row['last_observed_at'] <= 86400):
+                continue
+            if category.get('kind') == 'food_root':
+                if parent is None or row['last_attempt_at'] > parent['last_attempt_at']:
+                    parent = row
+                continue
             leaf = category['category_id'],category['path']
-            if (compared_menu['fingerprint']==fingerprint
-                    and category['pfm']==active_pfm
-                    and normalized_address(row['store'].get('address'))==address and leaf in leaves
-                    and row['complete'] and category.get('menu_verified_from_start')
-                    and 0 <= stamp-row['last_observed_at'] <= 86400):
+            if leaf in leaves and row['complete'] and category.get('menu_verified_from_start'):
                 previous = complete.get(leaf)
                 if previous is None or row['last_observed_at'] > previous['last_observed_at']:
                     complete[leaf] = row
@@ -293,6 +331,7 @@ class CatalogProgress:
                 'completed_leaf_count':len(complete), 'completed_leaf_ids':sorted(ident for ident,_ in complete),
                 'remaining_leaves':[leaf for leaf in menu['categories'] if (leaf['id'],leaf['path']) not in complete],
                 'listing_evidence':fixprice_listing_evidence(complete.values()),
+                'parent':fixprice_parent_progress(parent,complete,len(leaves)),
                 'full_assortment_verified':False}
 
     def rows(self):
