@@ -136,6 +136,7 @@ async def test_pyaterochka_uses_native_http_transport_for_map_search_and_details
     transport = NativeTransport()
     result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
     assert len(result.offers) == 3
+    assert {offer.catalog_product_id for offer in result.offers} == {'123'}
     assert any(url.endswith('/stores/map') for url, _ in transport.calls)
     assert any(url.endswith('/search') for url, _ in transport.calls)
     assert any('/products/' in url for url, _ in transport.calls)

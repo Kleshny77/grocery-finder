@@ -70,6 +70,43 @@ async def test_wrong_shop_in_feed_discards_prices():
             return {'sapId':'OTHER','paginator':{'current':1},'items':[ROW]}
     result=await Reader().read_catalog(SearchRequest(query='кола'))
     assert result.offers==[] and result.browser_evidence['branches'][0]['state']=='unavailable'
+    assert 'initial_search_counts' not in result.browser_evidence['branches'][0]
+
+
+@pytest.mark.asyncio
+async def test_search_depth_counts_unique_skus_across_overlapping_pages():
+    repeated = dict(ROW, primaryCategory={'id': 42})
+    unpriced = dict(ROW, masterData=dict(ROW['masterData'], plu='unpriced'), priceTag={})
+
+    class Reader(Perekrestok):
+        def __init__(self):
+            self.access_blocked = False
+
+        async def rpc(self, route, method='GET', body=None):
+            if route == 'shop/points':
+                return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
+            if route == 'delivery/mode/pickup/410':
+                return SELECTION
+            page = body['page']
+            return {
+                'sapId': '2017',
+                'paginator': {'current': page, 'nextPageExists': page == 1},
+                'items': [ROW, {}] if page == 1 else [repeated, unpriced],
+            }
+
+    result = await Reader().read_catalog(SearchRequest(query='кола'))
+    branch = result.browser_evidence['branches'][0]
+    assert branch['rows_read'] == 4
+    assert len(result.offers) == 1
+    assert branch['initial_search_counts'] == {
+        'scope': 'search_results',
+        'rows_returned': 4,
+        'unique_skus_returned': 2,
+        'duplicate_sku_rows': 1,
+        'rows_without_sku': 1,
+        'observed_category_ids': ['42'],
+        'skus_without_category': 1,
+    }
 
 
 @pytest.mark.asyncio
