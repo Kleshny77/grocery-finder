@@ -99,6 +99,39 @@ def nonnegative_integer(raw):
     return None
 
 
+def published_stock_state(quantity, preorder, blocked):
+    if type(quantity) is not int or quantity < 0:
+        return "unknown"
+    if quantity > 0 and preorder is not True and not blocked:
+        return "in_stock"
+    if quantity == 0 and preorder is False:
+        return "out_of_stock"
+    return "unknown"
+
+
+def order_blocked(product):
+    return (product.get("disabled") is True or product.get("addToCartDisabled") is True
+            or product.get("purchasable") is False or product.get("availableInCurrentStore") is False)
+
+
+def stock_observation(product, ident, store, observed_at):
+    stock = product.get("stock")
+    raw = stock.get("stockLevel") if isinstance(stock, dict) else None
+    quantity = raw if type(raw) is int and raw >= 0 else None
+    if isinstance(raw, str) and re.fullmatch(r"0|[1-9][0-9]*", raw):
+        try:
+            quantity = int(raw)
+        except ValueError:
+            pass
+    preorder = product.get("isPreorder")
+    preorder = preorder if type(preorder) is bool else None
+    blocked = order_blocked(product)
+    return dict(retailer_article=ident, store_id=store.id, store_address=store.address,
+                observed_at=observed_at, catalog_quantity=quantity, preorder=preorder,
+                order_blocked=blocked, published_availability=published_stock_state(quantity, preorder, blocked),
+                nutrition_status="not_read", physical_stock_verified=False)
+
+
 def native_offer(product, ident, store, observed_at):
     price = ordinary_price(product)
     name = clean(product.get("name"))
@@ -106,8 +139,7 @@ def native_offer(product, ident, store, observed_at):
         return None
     stock_data = product.get("stock")
     stock = number(stock_data.get("stockLevel")) if isinstance(stock_data,dict) else None
-    blocked = (product.get("disabled") is True or product.get("addToCartDisabled") is True
-               or product.get("purchasable") is False or product.get("availableInCurrentStore") is False)
+    blocked = order_blocked(product)
     availability = ("unavailable" if blocked or stock is not None and stock<=0 else
                     "confirmed" if stock is not None else "unknown")
     return finalize_offer(Offer(
@@ -239,6 +271,7 @@ class WinelabNative:
             page_limit = max_pages if max_pages is not None else min(5,math.ceil(req.per_source_limit/20))
             seen = set(prior.get("seen_ids",[])) | set(boundary)
             offers, priced, ordered, gaps = [], [], [], {}
+            stock_observations = []
             pages = 0
             ended, stop, read_failure = False,None,None
             if budget and budget.remaining() < (3 if start else 2):
@@ -273,6 +306,7 @@ class WinelabNative:
                         raise PosReadError("pagination_gap")
                     observed_at = now()
                     for sku,product in zip(ids,products):
+                        stock_observations.append(stock_observation(product,sku,store,observed_at))
                         offer = native_offer(product,sku,store,observed_at)
                         if offer is None:
                             gaps[sku] = "base_price_unverified"
@@ -300,8 +334,9 @@ class WinelabNative:
         branch = dict(store_id=code,address=store.address,truncated=not ended,search_pages=pages,
                       search_rows=len(ordered),search_total=total,search_complete=ended,
                       state="offers" if offers else "no_matches" if ended else "unavailable",
-                      stop_reason=stop)
-        evidence = dict(branches=[branch],pagination=[checkpoint] if pages else [],verified_branch_count=1)
+                      stop_reason=stop,pos_readback_verified=True)
+        evidence = dict(branches=[branch],pagination=[checkpoint] if pages else [],verified_branch_count=1,
+                        stock_observations=stock_observations)
         if read_failure:
             checkpoint["read_failure"] = read_failure
             evidence["read_failure"] = read_failure
@@ -345,6 +380,7 @@ class WinelabNative:
         budget = current_budget.get()
         max_store_reads = 5 + min(5, math.ceil(req.per_source_limit / 20))
         stores, offers, priced, branches, pagination = [], [], [], [], []
+        stock_observations = []
         index, not_checked = 0, 0
         access_stop = None
 
@@ -387,6 +423,7 @@ class WinelabNative:
                     stores.extend(result.stores)
                     offers.extend(result.offers)
                     priced.extend(result.catalog_price_evidence)
+                    stock_observations.extend(result.browser_evidence.get("stock_observations",[]))
                     truncated |= result.truncated
                     pagination.extend(checkpoints)
                     branches.extend(result.browser_evidence["branches"])
@@ -399,6 +436,7 @@ class WinelabNative:
                             error_code=access_stop or ("request_budget" if not_checked else None),
                             read_method="api" if stores else "access_check",
                             browser_evidence={"branches":branches,"pagination":pagination,
+                                              "stock_observations":stock_observations,
                                               "verified_branch_count":len(stores)},
                             message=f"ВинЛаб: подтверждено {len(stores)} из {len(nearby)} точек. "
                                     f"Недоступно {failed}, пропущено по лимиту {not_checked}. "

@@ -14,6 +14,7 @@ from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAG
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
+from .winelab import published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
 DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
@@ -489,6 +490,63 @@ def fixprice_category_stock(state, result, skus, stamp):
     return accepted
 
 
+def winelab_stock_observations(state, result, skus, stamp):
+    """Keep published quantities from a verified branch page, independently of BASE prices."""
+    if (state.get('source')!='winelab' or state.get('scope')!='search_results'
+            or cursor_channel(state)!='direct' or state.get('winelab_locator_only') is not False
+            or result is None or result.source!='winelab' or result.status not in {'ok','partial'}
+            or result.cache_hit or result.read_method!='api'
+            or type(stamp) not in {int,float} or not math.isfinite(stamp)):
+        return None
+    store = state['store']
+    store_id, address = store['id'], normalized_address(store.get('address'))
+    records = result.browser_evidence.get('stock_observations')
+    branches = result.browser_evidence.get('branches')
+    checkpoints = result.browser_evidence.get('pagination')
+    if not address or not all(isinstance(value,list) for value in (records,branches,checkpoints)):
+        return None
+    branch = [row for row in branches if isinstance(row,dict) and row.get('store_id')==store_id]
+    saved = [row for row in checkpoints if isinstance(row,dict) and isinstance(row.get('store'),dict)
+             and row['store'].get('id')==store_id]
+    if (len(branch)!=1 or branch[0].get('pos_readback_verified') is not True
+            or normalized_address(branch[0].get('address'))!=address or len(saved)!=1):
+        return None
+    checkpoint = saved[0]
+    checkpoint_fields = ('source','scope','query','read_at','offset','next_offset','product_ids','pages_read')
+    if (any(checkpoint.get(key)!=state.get(key) for key in checkpoint_fields)
+            or cursor_channel(checkpoint)!='direct' or checkpoint.get('winelab_locator_only') is not False
+            or normalized_address(checkpoint['store'].get('address'))!=address
+            or any(checkpoint['store'].get(key)!=store.get(key) for key in ('latitude','longitude'))):
+        return None
+
+    accepted, conflicts = {}, set()
+    fields = {'retailer_article','store_id','store_address','observed_at','catalog_quantity','preorder',
+              'order_blocked','published_availability','nutrition_status','physical_stock_verified'}
+    for record in records:
+        if not isinstance(record,dict) or not fields.issubset(record):
+            continue
+        sku, quantity = record['retailer_article'], record['catalog_quantity']
+        preorder, blocked = record['preorder'], record['order_blocked']
+        observed = card_observed_time(record['observed_at'])
+        if (not isinstance(sku,str) or not sku or sku not in skus or sku in conflicts
+                or record['store_id']!=store_id or not isinstance(record['store_address'],str)
+                or normalized_address(record['store_address'])!=address
+                or (quantity is not None and (type(quantity) is not int or quantity<0))
+                or (preorder is not None and type(preorder) is not bool) or type(blocked) is not bool
+                or record['nutrition_status']!='not_read' or record['physical_stock_verified'] is not False
+                or observed is None or not 0 <= stamp-observed <= 300
+                or record['published_availability']!=published_stock_state(quantity,preorder,blocked)):
+            continue
+        stock = {key:record[key] for key in fields}
+        stock['store_address'] = store['address']
+        if sku in accepted and accepted[sku]!=stock:
+            accepted.pop(sku)
+            conflicts.add(sku)
+        else:
+            accepted[sku] = stock
+    return accepted
+
+
 def is_dixy_budget_checkpoint(state, error):
     if (error != 'request_budget' or state.get('stop_reason') != error or state['source'] != 'dixy'
             or cursor_channel(state) not in DIXY_STORE_CHANNELS
@@ -768,6 +826,8 @@ class CatalogQueue:
             branch_prices = exact_branch_price_evidence(accepted)
             if state['source']=='amwine':
                 branch_cards = am_card_observations(state,result,articles,observed_at)
+            elif state['source']=='winelab' and pages_read:
+                branch_cards = winelab_stock_observations(state,result,articles,observed_at)
             elif state['source']=='fixprice' and state['scope']==FIXPRICE_CATEGORY_SCOPE:
                 branch_cards = fixprice_category_stock(state,result,articles,observed_at)
             gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
@@ -907,6 +967,8 @@ class CatalogQueue:
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if state['source'] == 'amwine':
                     depth.update(total=None,pass_context=state.get('am_internal_id'),sku_card_observations=branch_cards)
+                if state['source'] == 'winelab' and branch_cards is not None:
+                    depth['sku_card_observations'] = branch_cards
                 if state['source'] == 'fixprice':
                     depth['pass_context'] = json.dumps(fixprice_cursor_scope(state))
                     if scope == FIXPRICE_CATEGORY_SCOPE:

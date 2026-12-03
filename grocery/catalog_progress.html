@@ -116,11 +116,13 @@ function position(next){
 function cardAvailability(x){
  const stock=x.card_observations;
  if(!stock?.checked_for_availability)return '';
- const label=x.source==='fixprice'?'Наличие в каталоге самовывоза':'Наличие по данным продавца';
+ const label=['fixprice','winelab'].includes(x.source)?'Наличие в каталоге самовывоза':'Наличие по данным продавца';
  return '<small>'+label+' · карточек '+stock.checked_for_availability+' из '+x.unique_products_read
   +' · '+stock.seller_in_stock+' в наличии · '+stock.seller_out_of_stock+' нет'
   +(stock.seller_limited?' · '+stock.seller_limited+' ограниченно':'')
   +(stock.seller_unknown?' · '+stock.seller_unknown+' без статуса':'')
+  +(stock.with_catalog_quantity!=null?' · количество указано для '+stock.with_catalog_quantity:'')
+  +(stock.seller_preorder?' · предзаказ: '+stock.seller_preorder:'')
   +' · физический остаток неизвестен</small>';
 }
 async function load(){
