@@ -177,7 +177,10 @@ def fixprice_cursor_scope(state):
 
 def bristol_cursor_scope(state):
     if state['source'] == 'bristol' and state.get('scope') == BRISTOL_CATEGORY_SCOPE:
-        return (BRISTOL_CATEGORY_SCOPE, state.get('bristol_category_id'), state.get('bristol_category_slug'))
+        scope = (BRISTOL_CATEGORY_SCOPE, state.get('bristol_category_id'), state.get('bristol_category_slug'))
+        if state.get('bristol_category_parent_id') is not None:
+            scope += (state['bristol_category_parent_id'],)
+        return scope
     return ()
 
 
@@ -188,7 +191,12 @@ def bristol_published_menu(state, category, observed_at):
     categories, count = menu.get('categories'), menu.get('retailer_menu_rows')
     stamp = card_observed_time(menu.get('observed_at'))
     selected = {'id':category['category_id'],'title':category['title'],'slug':category['slug']}
-    if (not isinstance(categories,list) or type(count) is not int or len(categories)>count
+    if 'parent_id' in category:
+        selected.update(parent_id=category['parent_id'], parent_title=category['parent_title'])
+    if (not isinstance(categories,list) or type(count) is not int
+            or not all(isinstance(item,dict) and type(item.get('id')) is int
+                       and type(item.get('parent_id',item['id'])) is int for item in categories)
+            or len({item.get('parent_id',item['id']) for item in categories})>count
             or selected not in categories or stamp is None or not 0 <= observed_at-stamp <= 300
             or menu.get('fingerprint') != food_menu_fingerprint(categories,count)):
         return None
@@ -346,7 +354,8 @@ def exact_branch_price_offers(state, result, skus):
         if bristol_category:
             read = offer.metrics.get('catalog_read')
             if (not isinstance(read,dict) or read.get('scope') != 'published_category'
-                    or type(read.get('category_id')) is not int or read['category_id'] != bristol_category[1]):
+                    or type(read.get('category_id')) is not int or read['category_id'] != bristol_category[1]
+                    or read.get('parent_category_id') != state.get('bristol_category_parent_id')):
                 continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
@@ -826,12 +835,19 @@ class CatalogQueue:
             if state['scope']==FIXPRICE_CATEGORY_SCOPE:
                 published_category = fixprice_published_category(state)
         elif bristol_category:
-            _, category_id, slug = bristol_category
+            category_id, slug = bristol_category[1:3]
             title = state.get('bristol_category_title')
             if type(category_id) is not int or not isinstance(title,str) or not title or not isinstance(slug,str) or not slug:
                 raise ValueError('bristol_category_context_unverified')
             published_category = {'category_id':category_id,'title':title,'slug':slug,
                                   'head_verified':state.get('bristol_category_head_verified') is True}
+            parent_id = state.get('bristol_category_parent_id')
+            if parent_id is not None:
+                parent_title = state.get('bristol_category_parent_title')
+                if (type(parent_id) is not int or parent_id<=0 or parent_id==category_id
+                        or not isinstance(parent_title,str) or not parent_title):
+                    raise ValueError('bristol_category_context_unverified')
+                published_category.update(parent_id=parent_id, parent_title=parent_title)
             if menu := bristol_published_menu(state,published_category,observed_at):
                 published_category['bristol_food_menu'] = menu
             if following is None and not published_category['head_verified']:
