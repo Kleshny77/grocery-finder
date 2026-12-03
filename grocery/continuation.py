@@ -229,9 +229,11 @@ async def more(engine,search_id,request):
                 next_state.update(seen_ids=sorted(seen|set(observed)),read_at=stamp)
                 state=next_state;pages.append(result)
                 reason=state.get('stop_reason')
-                engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=1,error=reason,
-                                            offers=result.offers,observation=(req,result))
+                saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=1,error=reason,
+                                                         offers=result.offers,observation=(req,result))
                 failure_scope = result.browser_evidence.get('failure_scope')
+                if reason == 'request_budget' and saved_page and not saved_page['last_error']:
+                    failure_scope = None
                 if reason or following is None:break
                 if request.yield_at_page_boundary:
                     # Admit tasks queued by the event loop before starting another network read.

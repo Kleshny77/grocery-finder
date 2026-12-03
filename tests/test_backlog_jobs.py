@@ -250,6 +250,33 @@ def test_dixy_price_retries_slow_down_only_after_an_unproductive_sweep(tmp_path)
     assert stored['state']['next_offset'] is None and stored['unresolved_ids'] == ['b','c']
 
 
+@pytest.mark.parametrize(('reason','pages_read','ids','status'), [
+    ('request_budget',1,['1','2'],'pending'),
+    ('request_budget',0,['1','2'],'paused'),
+    ('request_budget',1,['1','1'],'paused'),
+    ('request_budget',1,['1'],'paused'),
+    ('rate_limited',1,['1','2'],'paused'),
+    ('time_limit',1,['1','2'],'paused'),
+])
+def test_dixy_only_resumes_without_backoff_when_the_job_saved_a_contiguous_budget_slice(
+        tmp_path,reason,pages_read,ids,status):
+    from grocery.catalog_queue import CatalogQueue, scheduled_at
+
+    queue = CatalogQueue(tmp_path)
+    req = SearchRequest(query='творог')
+    state = {'source':'dixy','query':req.query,'sales_channel':'dixy_http_store',
+             'scope':'network_index_then_store_article_prices',
+             'store':{'id':'100','address':'Москва, Тестовая, 1'},
+             'offset':7,'next_offset':9,'total_index_hits':30,'stop_reason':reason,'product_ids':ids}
+    row = queue.record(req,state,advance=True,pages_read=pages_read)
+    assert row['status'] == status
+    assert (scheduled_at(row,{}) == 0) == (status == 'pending')
+    if status == 'pending':
+        assert scheduled_at(row,{'source_paused_until':{'dixy':400}}) == 400
+    else:
+        assert row['last_error'] == reason
+
+
 @pytest.mark.asyncio
 async def test_worker_slots_serialize_independent_instances(tmp_path):
     active=0;maximum=0

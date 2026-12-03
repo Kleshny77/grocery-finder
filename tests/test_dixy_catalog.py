@@ -30,10 +30,10 @@ def connect(monkeypatch,mode=None):
         calls.append(req)
         if req.url.host=='sort.diginetica.net':
             start=int(req.url.params['offset'])
-            items=candidates(start)[:int(req.url.params['size'])]
+            total = 31 if mode=='changed_total' and start==10 else 30
+            items=candidates(start)[:min(int(req.url.params['size']), max(0,total-start))]
             if mode=='changed_boundary' and start==7:
                 items[0]={'id':'200','name':'Творог марка 200 200г'}
-            total = 31 if mode=='changed_total' and start==10 else 30
             return httpx.Response(200,json={'products':items,'totalHits':total})
         if req.url.path=='/':return httpx.Response(200)
         if req.url.path=='/ajax/stores-json.php':return httpx.Response(200,json=[])
@@ -104,6 +104,38 @@ async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tm
         assert recorded['id'] in {o.id for o in snap.results[0].offers[10:]}
         assert recorded['observed_at'] >= stamp
     finally:await e.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_http_dixy_continues_immediately_after_a_saved_budget_checkpoint(tmp_path, monkeypatch):
+    connect(monkeypatch, 'budget')
+    engine = Engine(tmp_path)
+    req = SearchRequest(query='творог',per_source_limit=10)
+    try:
+        first = await Dixy(engine.transport).search(req)
+        sid = engine._save_snapshot(req, [first])
+        cursor = first.browser_evidence['pagination'][0]
+        saved = engine.catalog_queue.current(req,cursor)
+        assert saved['state']['next_offset'] == 2 and saved['state']['stop_reason'] == 'request_budget'
+        assert saved['status'] == 'pending' and saved['retry_after'] == 0 and saved['last_error'] is None
+        assert engine.catalog_queue.next()['id'] == saved['id']
+
+        calls = connect(monkeypatch)
+        result = await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
+        assert result['continuation']['cursor']['next_offset'] == 12
+        assert [int(r.url.params['offset']) for r in calls if r.url.host=='sort.diginetica.net'] == [0,2]
+        for expected in (22,None):
+            result = await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
+            assert result['continuation']['cursor']['next_offset'] == expected
+
+        finished = engine.catalog_queue.current(req,cursor)
+        assert finished['status'] == 'complete' and len(finished['seen_ids']) == 30
+        assert len(engine._get_snapshot(sid).results[0].offers) == 30
+        progress, = CatalogProgress(tmp_path).rows()
+        assert progress['unique_products_read'] == 30 and progress['complete']
+        assert not progress['full_assortment_verified']
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
@@ -203,12 +235,13 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter'])
+@pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter', 'budget_checkpoint'])
 async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp_path, monkeypatch, scenario):
     e=Engine(tmp_path)
     req=SearchRequest(query='творог')
     store=Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     state={'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_web_store','query':req.query,
+           'scope':'network_index_then_store_article_prices',
            'offset':0,'next_offset':0,'limit':10,'total_index_hits':3,'product_ids':[],'pages_read':0}
     starts=[]
     offsets=[]
@@ -238,8 +271,12 @@ async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp
                     'product_ids':[str(offset+1)],'unresolved_product_ids':[str(offset+1)],'pages_read':1}
         if scenario=='changed_total' and offset==1:
             next_state['total_index_hits']=4
+        evidence = {'pagination':[next_state]}
+        if scenario=='budget_checkpoint' and offset==1:
+            next_state['stop_reason'] = 'request_budget'
+            evidence['failure_scope'] = 'branch'
         return SourceResult(source='dixy',status='partial',stores=[store],
-                            browser_evidence={'pagination':[next_state]})
+                            browser_evidence=evidence)
 
     monkeypatch.setattr(DixyNative,'with_worker',with_worker)
     monkeypatch.setattr(DixyNative,'read_catalog',page)
@@ -260,6 +297,10 @@ async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp
             assert offsets==[0] and observed_foreground==[1]
             assert result['continuation']['yielded_after_page']
             assert saved['status']=='pending' and saved['state']['next_offset']==1
+        elif scenario=='budget_checkpoint':
+            assert offsets==[0,1] and result['continuation']['stop_reason']=='request_budget'
+            assert result['continuation']['failure_scope'] is None
+            assert saved['status']=='pending' and saved['state']['next_offset']==2 and saved['retry_after']==0
         else:
             blocked=scenario=='blocked'
             assert offsets==[0,1,2]
