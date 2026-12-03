@@ -1,11 +1,11 @@
 """Native store suggestions with optional exact-article continuation."""
 import asyncio
-from collections import Counter
 from urllib.parse import urlencode
 import httpx
 from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
 from .budget import BudgetExceeded
-from .dixy import Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, same_address, split_store_contexts
+from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, price_retry_evidence,
+                   same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
 from .transport import NetworkBlocked
@@ -72,12 +72,9 @@ class DixyNative(BackgroundCatalogWorker):
             offset = continuation['next_offset'] if continuation else 0
             limit = continuation['limit'] if continuation else INDEX_PAGE_SIZE
             if (continuation and len(stores)==1 and self.price_retry_ids is None
-                    and getattr(self,'verify_boundary',False) and 0 < offset and continuation.get('product_ids')):
-                tail = continuation['product_ids'][-min(offset, 3):]
-                anchor = await index._index(req, offset-len(tail), len(tail))
-                if [str(row['id']) for row in anchor['products']] != tail:
-                    return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
-                        browser_evidence={'pagination_restart_store_id':stores[0].id})
+                    and getattr(self,'verify_boundary',False) and not await index.index_boundary_matches(req, continuation)):
+                return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
+                    browser_evidence={'pagination_restart_store_id':stores[0].id})
             discovery = await index._index(req, offset, limit)
         except (httpx.HTTPError, ValueError):
             pass
@@ -141,14 +138,7 @@ class DixyNative(BackgroundCatalogWorker):
             if self.price_retry_ids is not None:
                 # This is a separate index walk. Skip already priced articles
                 # without moving the saved catalog continuation.
-                end = discovery['offset'] + len(discovery['products'])
-                price_retry = {
-                    'attempted_ids': attempted, 'unresolved_ids': unresolved,
-                    'next_offset': discovery['offset'] if stop else end if end < discovery['total'] else None,
-                    'stop_reason': stop,
-                }
-                if unresolved:
-                    price_retry['reasons'] = dict(Counter(failures[sku] for sku in unresolved))
+                price_retry = price_retry_evidence(discovery, attempted, unresolved, failures, stop)
             elif discovery and (not stop or attempted):
                 end = discovery['offset'] + len(attempted) if continuation else 0
                 pagination.append(dict(source=self.id, store=store.model_dump(), query=req.query,

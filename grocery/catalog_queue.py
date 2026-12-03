@@ -11,6 +11,7 @@ from .ranking import normalized_address
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
 DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
 CURSOR_FAILURE_COOLDOWN = 15 * 60
+DIXY_STORE_CHANNELS = frozenset({'dixy_http_store', 'dixy_web_store'})
 
 def cursor_channel(state):
     return state.get('sales_channel') or (
@@ -45,7 +46,7 @@ def unresolved_days(row):
 
 def can_retry_prices(row):
     return (row['source']=='dixy' and row['status']=='complete'
-            and cursor_channel(row['state'])=='dixy_web_store' and bool(row['unresolved_ids']))
+            and cursor_channel(row['state']) in DIXY_STORE_CHANNELS and bool(row['unresolved_ids']))
 
 
 def price_retry_backoff(retry):
@@ -259,7 +260,7 @@ class CatalogQueue:
             if not catalog_store and (address:=state.get('selected_address')):
                 catalog_store={'id':'delivery:'+normalized_address(address),'address':address,'name':'Ozon Fresh · доставка'}
                 scope='delivery_search'
-            if pages_read and catalog_store:
+            if catalog_store and (pages_read or (restart_index and state['source']=='dixy')):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
@@ -308,7 +309,7 @@ class CatalogQueue:
         row['unresolved_ids']=sorted(days)
         row['unresolved_products_from_prior_days']=sum(day != today for day in days.values())
         if (row.get('last_error')=='catalog_total_changed' and row['source']=='dixy'
-                and cursor_channel(row['state'])=='dixy_web_store'):
+                and cursor_channel(row['state']) in DIXY_STORE_CHANNELS):
             row['retry_after']=0
         return row
 
