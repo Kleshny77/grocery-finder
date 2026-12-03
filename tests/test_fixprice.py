@@ -120,6 +120,41 @@ def test_structured_per_ml_nutrients_do_not_inherit_calories_per_gram():
     assert label.basis == "100ml" and label.protein == 2 and label.kcal is None
 
 
+def test_partial_structured_nutrients_keep_missing_values_from_same_basis_text():
+    label = product_nutrition({"extraDescriptions": [
+        {"alias": "nutritionalValue", "value": "На 100 г: белки 2 г, жиры 0 г, углеводы 3 г. 20 ккал."},
+        {"alias": "nutritionalValueSeparated", "value": {"description": "На 100 г", "protein": "2"}},
+    ]})
+    assert (label.basis, label.kcal, label.protein, label.fat, label.carbs) == ("100g", 20, 2, 0, 3)
+    assert label.fiber is None and "20 ккал" in label.evidence
+
+
+@pytest.mark.parametrize("structured", [
+    {"description": "На 100 г", "protein": 5},
+    {"description": "На 100 г", "protein": -2},
+    {"description": "На порцию", "protein": 2},
+])
+def test_structured_nutrient_conflict_negative_or_unknown_basis_blocks_text_merge(structured):
+    label = product_nutrition({"extraDescriptions": [
+        {"alias": "nutritionalValue", "value": "На 100 г: белки 2 г, жиры 0 г, углеводы 3 г. 20 ккал."},
+        {"alias": "nutritionalValueSeparated", "value": structured},
+    ]})
+    assert label.kcal is label.fat is label.carbs is label.fiber is None
+    assert label.protein == (structured["protein"] if structured["protein"] >= 0 else None)
+
+
+def test_structured_energy_has_no_assumed_kcal_unit_or_unknown_basis_merge():
+    label = product_nutrition({"extraDescriptions": [
+        {"alias": "nutritionalValue", "value": "Белки 2 г, жиры 1 г. 20 ккал."},
+        {"alias": "nutritionalValueSeparated", "value": {"description": "На порцию", "energyValue": 84}},
+    ]})
+    assert label.basis == "unknown" and label.kcal is label.protein is label.fat is None
+    structured_only = product_nutrition({"extraDescriptions": [
+        {"alias": "nutritionalValueSeparated", "value": {"description": "На 100 г", "energyValue": 84, "protein": 2}},
+    ]})
+    assert structured_only.kcal is None and structured_only.protein == 2
+
+
 @pytest.mark.asyncio
 async def test_request_limit_in_optional_details_preserves_branch_prices():
     native = NativeFixPrice()
