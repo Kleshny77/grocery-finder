@@ -503,12 +503,14 @@ async def test_c04_unknown_response_shape_cannot_be_called_a_category_tree():
 
 def test_c04_worker_adds_only_bodyless_get_catalog_to_existing_permissions():
     assert allowed_route("catalog")
+    assert allowed_route("catalog/category/feed/117")
     assert allowed_route("shop/points") and allowed_route("user/current")
     assert allowed_route("delivery/mode/pickup/410", "PUT")
     assert allowed_route("catalog/product/feed", "POST", {})
     for route, method, body in [("catalog", "POST", {}), ("catalog", "GET", {}), ("catalog/", "GET", None),
                                 ("catalog/tree", "POST", {}), ("catalog/category/373/full", "GET", None),
-                                ("https://example.com/catalog", "GET", None), ("catalog?shopId=410", "GET", None)]:
+                                ("https://example.com/catalog", "GET", None), ("catalog?shopId=410", "GET", None),
+                                ("catalog/category/feed/117", "GET", {}), ("catalog/category/feed/117?shopId=410", "GET", None)]:
         assert not allowed_route(route, method, body)
 
 
@@ -671,3 +673,95 @@ async def test_c04_metadata_does_not_weaken_existing_object_rpc_contract(monkeyp
         await reader.rpc("shop/points")
     with pytest.raises(ValueError, match="Invalid catalog response"):
         await reader.rpc("catalog/product/feed", "POST", {})
+
+    from grocery.transport import NetworkBlocked
+    async def missing(timeout):
+        return {"status": 404, "data": None}
+    monkeypatch.setattr(reader, "receive", missing)
+    with pytest.raises(NetworkBlocked, match="HTTP 404"):
+        await reader.rpc("catalog/category/feed/117")
+    assert reader.access_http_status == 404 and reader.access_scope == "branch"
+    assert not reader.access_blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_sap,second_sku", [("2017", 123), ("2017", 124), ("OTHER", 124)])
+async def test_c04_category_feed_keeps_sku_scope_and_requires_matching_branch(second_sap, second_sku):
+    class Reader(CatalogTreeReader):
+        async def rpc(self, route, method="GET", body=None):
+            if route != "catalog/product/feed":
+                return await super().rpc(route, method, body)
+            self.calls.append((route, method, body))
+            number = body["page"]
+            return {"sapId": "2017" if number == 1 else second_sap, "categoryId": 117,
+                    "paginator": {"current": number, "nextPageExists": number == 1, "totalItems": 2},
+                    "items": [{"masterData": {"plu": 123 if number == 1 else second_sku, "slug": "tvorog",
+                                              "unitName": "шт", "quantum": 1000},
+                               "priceTag": {"price": 4999}, "title": "Творог 125 г",
+                               "primaryCategory": {"id": 373}, "balanceState": "few",
+                               "personal": "hidden-fixture-value"}]}
+
+    reader = Reader()
+    if second_sap == "OTHER":
+        with pytest.raises(ValueError, match="catalog_tree_sap_changed"):
+            await catalog.read_category_products(reader, "410", "117", max_pages=2)
+        return
+    result = await catalog.read_category_products(reader, "410", "117", max_pages=2)
+    calls = [body for route, method, body in reader.calls if route == "catalog/product/feed" and method == "POST"]
+    assert calls == [{"filter": {"category": 117}, "page": number, "perPage": 48,
+                      "withBestProductReviews": False} for number in (1, 2)]
+    assert (reader.calls[-1][0], result["request_filter"]) == ("user/current", {"category": 117})
+    assert result["pages"][0]["sku_categories"] == {"123": ["373"]}
+    assert result["pages"][0]["offers"][0]["price_rub"] == 49.99
+    assert result["pages"][0]["paginator"]["totalItems"] == 2
+    assert result["unique_skus_returned"] == len({123, second_sku})
+    assert result["pages"][1]["overlap_with_previous_pages"] == int(second_sku == 123)
+    assert not result["category_product_counts_verified"] and not result["full_assortment_verified"]
+    assert "hidden-fixture-value" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchor_sku", ["302", "changed"])
+async def test_c04_category_continuation_verifies_same_page_before_reading_tail(anchor_sku):
+    class Reader(CatalogTreeReader):
+        async def rpc(self, route, method="GET", body=None):
+            if route != "catalog/product/feed":
+                return await super().rpc(route, method, body)
+            self.calls.append((route, method, body))
+            number = body["page"]
+            return {"sapId": "2017", "paginator": {"current": number, "nextPageExists": number == 2},
+                    "items": [{"masterData": {"plu": anchor_sku if number == 2 else "303"}}]}
+
+    previous = {"source": "perekrestok", "scope": "selected_store_category_feed", "status": "observed",
+                "selected_store_verified": True, "selected_store": {"id": "410", "address": CATALOG_TREE_ADDRESS},
+                "selected_sap_id": "2017", "request_filter": {"category": 117},
+                "pages": [{"page": 2, "paginator": {"current": 2, "nextPageExists": True},
+                           "sku_rows": ["302"], "overlap_with_previous_pages": 0}]}
+    reader = Reader()
+    result = await catalog.read_category_products(reader, "410", "117", max_pages=1, previous=previous)
+    pages = [body["page"] for route, _, body in reader.calls if route == "catalog/product/feed"]
+    assert result["checked_boundary_page"] == 2 and not result["full_assortment_verified"]
+    if anchor_sku == "302":
+        assert pages == [2,3] and result["end_of_feed_reported"]
+        assert result["unique_skus_returned"] == 1 and result["pages"][0]["sku_rows"] == ["303"]
+    else:
+        assert pages == [2] and result["error_code"] == "category_page_changed"
+
+
+@pytest.mark.asyncio
+async def test_c04_widget_group_count_is_not_the_length_of_the_product_preview():
+    class Reader(CatalogTreeReader):
+        async def rpc(self, route, method="GET", body=None):
+            if route != "catalog/category/feed/117":
+                return await super().rpc(route, method, body)
+            assert method == "GET" and body is None
+            return {"category": {"id": 117, "title": "Творог", "catalogs": [1,2]},
+                    "items": [{"category": {"id": 117, "title": "Творог"},
+                               "count": 75, "products": [{"masterData": {"plu": 625}}]}]}
+
+    result = await catalog.read_category_summary(Reader(), "410", "117")
+    assert result["groups"] == [{"category_id": "117", "title": "Творог", "publisher_count": 75,
+                                 "preview_sku_rows": ["625"]}]
+    assert result["catalog_ids"] == ["1","2"]
+    assert result["scope"] == "general_category_widgets" and not result["category_branch_verified"]
+    assert not result["category_product_counts_verified"] and not result["full_assortment_verified"]

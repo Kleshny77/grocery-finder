@@ -7,7 +7,7 @@ def allowed_route(route, method="GET", body=None):
     if not isinstance(route, str):
         return False
     if method == "GET":
-        if route == "catalog":
+        if route == "catalog" or re.fullmatch(r"catalog/category/feed/[1-9][0-9]{0,11}", route):
             return body is None
         return re.fullmatch(r"(?:shop/(?:points|[0-9]+)|user/current)", route) is not None
     if method == "PUT":
