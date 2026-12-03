@@ -12,6 +12,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <p id="status" role="status">Загружаю состояние.</p>
 <p id="background-status"></p>
 <p id="last-checks"></p>
+<p id="fixprice-parent" hidden></p>
 <h2>Очередь по сетям</h2>
 <p>Один артикул может встречаться в нескольких запросах и филиалах.</p>
 <div class="scroll"><table>
@@ -120,9 +121,19 @@ function cardAvailability(x){
 }
 async function load(){
  try{
-  const response=await fetch('/api/catalog-progress',{cache:'no-store'});
+  const fixpriceStore=new URLSearchParams(location.search).get('fixprice_store_id');
+  const query=fixpriceStore?'?'+new URLSearchParams({fixprice_store_id:fixpriceStore}):'';
+  const response=await fetch('/api/catalog-progress'+query,{cache:'no-store'});
   if(!response.ok)throw Error(response.status);
   const data=await response.json();
+  const menu=data.fixprice_menu, parent=menu?.parent, parentStatus=$('fixprice-parent');
+  parentStatus.hidden=!menu;
+  if(menu){
+   parentStatus.textContent='Fix Price №'+fixpriceStore+' · разделов прочитано '+menu.completed_leaf_count+' из '+menu.declared_leaf_count+
+    (parent?' · Общая витрина: '+parent.unique_products_read+' из '+(parent.total??'неизвестно')+
+      (parent.compared_to_all_leaves?' · Только в общей витрине: '+parent.root_only_keys+' · Только в разделах: '+parent.leaf_only_keys:'')
+      :' · Общая витрина ещё не прочитана');
+  }
   const counts=data.queue_counters;
   $('status').textContent=counts?'Готовы к чтению · '+counts.ready+' запросов. Готовы к перепроверке цен · '+counts.ready_price_retries+
    (counts.next_attempt_after?' · Ближайшее окончание паузы '+time(counts.next_attempt_after):'')+'. '+data.note:data.note;
@@ -153,7 +164,8 @@ async function load(){
    +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
   $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
-   +'<small>'+esc(x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
+   +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
+     x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
    +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
    +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')

@@ -91,7 +91,7 @@ class FixPriceAPI:
         return BudgetClient(transport=httpx.MockTransport(handle))
 
 
-async def continue_saved_search(engine, saved):
+async def continue_saved_search(engine, saved, *, max_requests=16):
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app, engine, jobs)
@@ -99,7 +99,7 @@ async def continue_saved_search(engine, saved):
         async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
             async def submit():
                 body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
-                        'max_pages': 2, 'max_requests': 16, 'budget_seconds': 25}
+                        'max_pages': 2, 'max_requests': max_requests, 'budget_seconds': 25}
                 state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
                 while state.get('status') == 'running':
                     job_id = state['job_id']
