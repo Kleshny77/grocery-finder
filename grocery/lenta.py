@@ -11,6 +11,24 @@ from .product_media import attach_photo
 
 BASE = 'https://integration.api.lenta.com'
 CHANNEL = 'locc'
+HUB_FORMATS = {'hypermarket': 'HM', 'supermarket': 'SM'}
+
+
+def search_window(rows, store_code, reported_count):
+    """Count verified rows by SKU and category within this search page."""
+    ids, categories = set(), {}
+    for row in rows:
+        if str(row.get('storeId')).lstrip('0') != str(store_code).lstrip('0') or not row.get('id'):
+            continue
+        sku = str(row['id'])
+        ids.add(sku)
+        if category := row.get('categoryId'):
+            categories.setdefault(str(category), set()).add(sku)
+    return {
+        'source_reported_count': reported_count,
+        'unique_candidate_skus': len(ids),
+        'category_candidate_counts': {category: len(skus) for category, skus in sorted(categories.items())},
+    }
 
 
 def directory_groups(rows, req):
@@ -108,8 +126,11 @@ class Lenta:
         async def read(group):
             row = group[0]
             address=', '.join(filter(None,(row.get('cityName'),row['address'])))
+            formats = {item.get('type') for item in group}
             branch = dict(store_id='tms:' + str(row['id']), address=clean(address),
-                          state='unmapped', directory_ids=[str(r['id']) for r in group], sales_channel='lenta_online_pickup')
+                          state='unmapped', directory_ids=[str(r['id']) for r in group],
+                          store_format=None,
+                          sales_channel='lenta_online_pickup')
             store = None
             async with gate:
                 try:
@@ -119,11 +140,18 @@ class Lenta:
                     if not store:
                         return [], None, branch, False
                     branch.update(store_id=store.id, address=store.address, distance_m=store.distance_m, state='unavailable')
+                    shop_types = {h.get('shopType') for h in hubs.get('hubs', []) if str(h.get('id')) == store.id}
+                    expected_type = HUB_FORMATS.get(row.get('type'))
+                    if len(formats) == 1 and expected_type and shop_types == {expected_type}:
+                        branch['store_format'] = row['type']
                     params = dict(stores=store.id, channel=CHANNEL, retailBrand='lo', query=req.query,
                                   limit=req.per_source_limit, offset=0)
                     data = await self.t.json(BASE + '/catalog/v1/items', params=params)
                     stamp = now()
-                    if not data.get('items') and number(data.get('total')) == 0:
+                    items = data.get('items')
+                    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                        raise ValueError('Missing search rows')
+                    if not items and number(data.get('total')) == 0:
                         # A query with zero hits does not prove an empty shop.
                         # Distinguish it from an entirely unavailable online catalog.
                         probe = await self.t.json(BASE + '/catalog/v1/items',
@@ -132,12 +160,13 @@ class Lenta:
                             branch.update(state='empty_catalog', observed_at=stamp,
                                           message='API не отдаёт товары даже без поискового фильтра; физический ассортимент неизвестен.')
                             return [], store, branch, True
-                    offers = [offer for raw in data.get('items', [])
+                    offers = [offer for raw in items
                               if (offer := parse_product(raw, store, stamp, req.query)) and relevance(offer, req)]
-                    wrong_store = sum(str(p.get('storeId')) != store.id for p in data.get('items', []))
+                    wrong_store = sum(str(p.get('storeId')) != store.id for p in items)
                     branch.update(state='offers' if offers else 'context_mismatch' if wrong_store else 'no_matches',
-                                  observed_at=stamp, offers=len(offers), rejected_store_contexts=wrong_store)
-                    return offers, store, branch, (number(data.get('total')) or 0) > len(data.get('items', []))
+                                  observed_at=stamp, offers=len(offers), rejected_store_contexts=wrong_store,
+                                  search_window=search_window(items, store.id, data.get('total') if not wrong_store else None))
+                    return offers, store, branch, (number(data.get('total')) or 0) > len(items)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
                     branch.update(state='unavailable', error=type(error).__name__)
                     return [], store, branch, False

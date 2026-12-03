@@ -3,7 +3,7 @@ from .background_worker import BackgroundCatalogWorker
 from .models import SourceResult, now
 from .normalize import distance, number
 from .ranking import normalized_address, relevance
-from .lenta import parse_product
+from .lenta import parse_product, search_window
 from .transport import NetworkBlocked
 
 
@@ -70,7 +70,8 @@ class LentaNative(BackgroundCatalogWorker):
                 offers.extend(found)
                 branch.update(state='offers' if found else 'context_mismatch' if wrong else 'no_matches',
                     native_store_id=native['id'],native_alias=native['alias'],observed_at=stamp,
-                    offers=len(found),rows_read=len(rows),total=data.get('total'),rejected_store_contexts=wrong)
+                    offers=len(found),rows_read=len(rows),total=data.get('total'),rejected_store_contexts=wrong,
+                    search_window=search_window(rows,native['alias'],data.get('total') if not wrong else None))
             except NetworkBlocked:branch['state']='unavailable'
         return SourceResult(source=self.id,status='partial',offers=offers,stores=stores,truncated=True,
             read_method='native_browser',browser_evidence={'transport':'headless_camoufox_api','branches':branches},
