@@ -33,6 +33,14 @@ from .shopping import SelectionConflict
 from .discounts import checkout_prices
 
 
+def resolve_saved_offers(engine, values):
+    offers=[Offer.model_validate(value) for value in values]
+    if any(offer.source=='perekrestok' and offer.sales_channel=='direct' for offer in offers):
+        from .perekrestok_labels import PerekrestokLabels
+        offers=PerekrestokLabels(engine.transport.runtime).apply_offers(offers)
+    return offers
+
+
 def comparison(original,latest):
     a,b=Offer.model_validate(original),Offer.model_validate(latest)
     same=context_equal(a,b)
@@ -104,7 +112,12 @@ def list_view(engine,list_id):
     media=Media(engine)
     feedback=FieldFeedback(engine.transport.runtime)
     states=feedback.states()
-    models=[Offer.model_validate(x['offer']) for x in data['items']]
+    models=resolve_saved_offers(engine,[x['offer'] for x in data['items']])
+    for x,o in zip(data['items'],models):
+        origin=o.metrics.get('nutrition_observation')
+        if origin and origin!=(x['offer'].get('metrics') or {}).get('nutrition_observation'):
+            x['offer']={**x['offer'],'nutrition':o.nutrition.model_dump(),
+                        'metrics':(x['offer'].get('metrics') or {}) | {'nutrition_observation':origin}}
     candidates=[o for o,x in zip(models,data['items']) if x['recommendation_eligible']]
     candidates += [Offer.model_validate(r['current']) for r in reviewed if r.get('current') and r.get('recommendation_eligible') and allowed(Offer.model_validate(r['current']))]
     for o in models:o.metrics['market']={'status':'no_exact_current_match','other_chain_min_rub':None}
@@ -161,6 +174,11 @@ def list_view(engine,list_id):
 
 def verified_nutrition(o,content):
     from .models import Nutrition
+    origin=o.metrics.get('nutrition_observation') or {}
+    if (o.source=='perekrestok' and o.sales_channel=='direct' and o.nutrition.basis!='unknown' and isinstance(origin,dict)
+            and origin.get('scope') in {'general_product_detail','selected_store_product_detail','perekrestok_product_label'}
+            and origin.get('observed_at') and origin.get('source_url')):
+        return o
     data=(content or {}).get('nutrition')
     if not data:
         return o
@@ -181,11 +199,15 @@ def nutrition_summary(o,*,unit_rub=None):
         protein=n.protein*10 if (o.price_basis,n.basis) in {('kg','100g'),('liter','100ml')} and n.protein else None
     volume=1000 if o.price_basis=='liter' else o.amount if o.amount_unit=='ml' and o.price_basis in {'package','piece'} else None
     per_protein=round(price/protein,4) if protein and protein>0 else None
-    return {'label':n.model_dump(),'package_kcal':round(n.kcal*factor,2) if factor and n.kcal is not None else None,
+    result={'label':n.model_dump(),'package_kcal':round(n.kcal*factor,2) if factor and n.kcal is not None else None,
             'price_per_10g_protein_rub':round(price*10/protein,2) if per_protein is not None else None,
             'price_per_g_protein_rub':per_protein,'price_per_ml_rub':round(price/volume,4) if volume else None,
             'comparable_basis':factor is not None,'fiber_status':'unknown' if n.fiber is None else 'observed',
             'note':'На упаковку считаем только при совпадении единиц этикетки и фасовки. Неизвестное значение не равно нулю.'}
+    origin=o.metrics.get('nutrition_observation')
+    if o.source=='perekrestok' and isinstance(origin,dict):
+        result['observation']={key:origin[key] for key in ('scope','observed_at','source_url','cache_hit') if key in origin}
+    return result
 
 
 class Media:
@@ -471,7 +493,7 @@ async def route_lists(data,*,max_distance_m=3000,discounts_only=True,purchase_mo
         snap = walking_snap_distances(raw,len(nodes))
         if any(snap[i] is not None and snap[i] > MAX_APPROACH_METRES for i in {0,end_index}):
             return {**base,'status':'routing_unavailable','message':'Пешеходный путь не подтвердил точку начала или финиша.'}
-        from .shopping import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
+        from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
 
         def market_saving(item):
             market=item.get('market') or {}; peer=market.get('cheapest_alternative') or {}
@@ -652,7 +674,7 @@ def install(app,engine):
     def entry(list_id,item_id):
         found=next((x for x in engine.shopping.read('lists',list_id)['items'] if x['id']==item_id),None)
         if not found:raise HTTPException(404,'Товар не найден')
-        return Offer.model_validate(found['offer'])
+        return resolve_saved_offers(engine,[found['offer']])[0]
     @router.get('/lists/{list_id}',response_class=HTMLResponse)
     async def page(list_id:str):
         get(list_id)

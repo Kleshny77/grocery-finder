@@ -249,6 +249,7 @@ async def test_release_selection_refresh_route_pdf_and_field_feedback(tmp_path, 
     import base64
     import os
     import subprocess
+    import sys
     from datetime import datetime, timedelta, timezone
 
     from grocery import list_workflow, selected_refresh

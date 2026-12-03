@@ -207,7 +207,8 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
         evidence_urls=[API+'shop/'+store.id,API+'catalog/product/feed'],
         warnings=[warning]))
     if nutrition.basis!='unknown':
-        offer.metrics['nutrition_observation']={'scope':'perekrestok_product_label','observed_at':stamp}
+        offer.metrics['nutrition_observation']={'scope':'perekrestok_product_label','observed_at':stamp,
+                                                'source_url':API+'catalog/product/feed','cache_hit':False}
     image=row.get('image') or {}
     if isinstance(image,dict):
         template=image.get('cropUrlTemplate')
