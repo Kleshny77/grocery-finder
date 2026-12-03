@@ -14,6 +14,28 @@ from grocery.price_history import key
 from grocery.shopping_api import install
 
 
+async def continue_bristol(engine, saved):
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app, engine, jobs)
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            async def submit():
+                body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
+                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
+                state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
+                job_id = state['job_id']
+                while state.get('status') == 'running':
+                    state = (await client.get(f'/api/catalog-queue/jobs/{job_id}')).raise_for_status().json()
+                return state
+
+            return await asyncio.wait_for(submit(), timeout=10)
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('boundary', ['unchanged', 'reordered', 'replaced'])
 async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatch, boundary):
@@ -95,21 +117,8 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
     resumed = True
     calls.clear()
     reopened = Engine(tmp_path)
-    app = FastAPI()
-    jobs = SearchJobs(reopened.search)
-    install(app, reopened, jobs)
     try:
-        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
-            async def continue_from_queue():
-                body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
-                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
-                state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
-                job_id = state['job_id']
-                while state.get('status') == 'running':
-                    state = (await client.get(f'/api/catalog-queue/jobs/{job_id}')).raise_for_status().json()
-                return state
-
-            result = await asyncio.wait_for(continue_from_queue(), timeout=10)
+        result = await continue_bristol(reopened, saved)
 
         updated = reopened.catalog_queue.get(saved['id'])
         assert updated['full_assortment_verified'] is False
@@ -144,7 +153,135 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
                 ]
                 assert db.execute('SELECT COUNT(*) FROM prices WHERE observed = ?', (resumed_stamp,)).fetchone() == (26,)
     finally:
-        await app.state.cursor_jobs.close()
-        await app.state.shopping_refresh_jobs.close()
-        await jobs.close()
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory'],
+                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory'])
+async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp_path, monkeypatch, bad_tail):
+    scope = 'published_product_category'
+    category = {'id': 135, 'name': 'Молочные продукты, сыр, яйца', 'slug': 'molochnye-produkty-syr-qjca-135'}
+    shop = {
+        'number': '10000000-0000-4000-8000-000000000001', 'id': 990001, 'community_id': 12,
+        'name': 'Москва, Тестовая улица, 9', 'lat': 55.8, 'lon': 37.75, 'store_status': 'opened',
+    }
+    request = SearchRequest(
+        query='категория 135', sources=['bristol'], per_source_limit=10,
+        location={'source': 'test', 'address': shop['name'], 'latitude': shop['lat'],
+                  'longitude': shop['lon'], 'radius_m': 100},
+    )
+    calls = []
+    resumed = False
+    observed = datetime.now(timezone.utc)
+    original_stamp = (observed - timedelta(seconds=30)).isoformat()
+    resumed_stamp = observed.isoformat()
+    head = [str(sku) for sku in range(2001, 2025)]
+    tail = ['2025', '2026']
+    hidden = '2002'
+
+    async def api(self, path, **params):
+        if path == '/api/v3/shops/by_square':
+            return {'shops': [shop]}
+        if path == '/api/v2/shops/990001':
+            return {'shop': shop}
+        if path == '/api/v2/regular/catalog/categories':
+            assert params == {'consumer': 'website', 'shop_number': shop['number']}
+            return {'regular_categories': [category]}
+        assert path == '/api/v3/products'
+        page = params['page']
+        assert params == {
+            'shop_number': shop['number'], 'community_id': shop['community_id'], 'category_id': 135,
+            'page': page, 'count': 24, 'products_without_shop': False,
+        }
+        assert page in (1, 2)
+        calls.append(page)
+        rows = []
+        for sku in head if page == 1 else tail:
+            prices = {'regular_price': 213 if resumed and page == 1 else 75}
+            if sku == hidden:
+                prices = {'type': 'one_price_yellow_to', 'price_to': 77, 'regular_price': 99}
+            category_token = '999' if page == 2 and sku == tail[-1] and bad_tail == 'subcategory' else '178'
+            rows.append({'id': int(sku), 'name': f'Творог {sku} 200 г', 'prices': prices,
+                         'categories': [category_token]})
+        breadcrumb_id = 999 if page == 2 and bad_tail == 'breadcrumb' else 135
+        return {
+            'category_name': category['name'],
+            'breadcrumbs': [{'url': '/', 'name': 'Главная'}, {'url': '/catalog', 'name': 'Каталог'},
+                            {'url': f'/category/{breadcrumb_id}', 'name': category['name']}],
+            'filters': [{'filter_by': 'subcategory_list', 'items': [{'id': 178, 'name': 'Молочные продукты'}]}],
+            'promo_products': rows,
+        }
+
+    async def with_worker(self, operation, *, ready_timeout=55):
+        return await operation()
+
+    monkeypatch.setattr(Bristol, 'api', api)
+    monkeypatch.setattr(Bristol, 'with_worker', with_worker)
+    monkeypatch.setattr('grocery.bristol.now', lambda: resumed_stamp if resumed else original_stamp)
+
+    initial = Engine(tmp_path)
+    try:
+        response = await initial.search(request)
+        source, = initial._get_snapshot(response['search_id']).results
+        assert calls == [1]
+        assert {offer.catalog_product_id for offer in source.catalog_price_evidence} == set(head) - {hidden}
+        first_offer = next(offer for offer in source.catalog_price_evidence if offer.catalog_product_id == head[0])
+        offer_key = key(first_offer)
+        saved, = initial.catalog_queue.rows()
+        state = saved['state']
+        assert saved['status'] == 'pending' and saved['seen_ids'] == head
+        assert saved['unresolved_ids'] == [hidden]
+        assert state['scope'] == scope and state['next_offset'] == 24 and state['total_index_hits'] is None
+        assert state['bristol_category_id'] == category['id']
+        assert state['bristol_category_title'] == category['name']
+        assert state['bristol_category_slug'] == category['slug']
+        assert state['bristol_category_head'] == head and state['bristol_category_head_verified'] is False
+    finally:
+        await initial.transport.close()
+
+    resumed = True
+    calls.clear()
+    reopened = Engine(tmp_path)
+    try:
+        result = await continue_bristol(reopened, saved)
+        updated = reopened.catalog_queue.get(saved['id'])
+        depth, = CatalogProgress(tmp_path).rows()
+        assert depth['store']['id'] == shop['number'] and depth['scope'] == scope
+        assert depth['total'] is None and depth['complete'] is False and depth['full_assortment_verified'] is False
+        published = depth['published_category']
+        assert published['category_id'] == category['id']
+        assert published['title'] == category['name'] and published['slug'] == category['slug']
+        assert published['head_verified'] is (bad_tail is None)
+        prices = depth['sku_price_observations']
+        assert prices['with_saved_price_evidence'] == (23 if bad_tail else 25)
+
+        if bad_tail:
+            assert calls == [1, 2]
+            assert result['status'] == 'category_context_unverified' and result['pages_read'] == 0
+            assert updated['state']['next_offset'] == 24 and updated['seen_ids'] == head
+            assert depth['unique_products_read'] == 24 and depth['end_reached'] is False
+        else:
+            assert calls == [1, 2, 1]
+            assert result['continuation']['pages_read'] == 1
+            assert updated['status'] == 'complete' and updated['state']['next_offset'] is None
+            assert updated['seen_ids'] == head + tail and updated['unresolved_ids'] == [hidden]
+            assert updated['state']['bristol_category_head_verified'] is True
+            assert depth['unique_products_read'] == 26 and depth['end_reached'] is True
+            source, = reopened._get_snapshot(result['search_id']).results
+            suffix = [offer for offer in source.offers if offer.catalog_product_id in tail]
+            assert {offer.catalog_product_id for offer in suffix} == set(tail)
+            for offer in suffix:
+                assert offer.price_rub == 75 and offer.observed_at == resumed_stamp
+                assert offer.store.id == shop['number'] and offer.store_context_verified
+                assert offer.stock is None and offer.availability == 'unknown'
+
+        with reopened.price_history.connect() as db:
+            assert db.execute('SELECT observed, price FROM prices WHERE identity = ?', (offer_key,)).fetchall() == [
+                (original_stamp, 75),
+            ]
+            assert db.execute('SELECT COUNT(*) FROM prices WHERE observed = ?', (resumed_stamp,)).fetchone() == (
+                0 if bad_tail else 2,
+            )
+    finally:
         await reopened.transport.close()
