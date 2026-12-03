@@ -23,7 +23,7 @@ from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
                             cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
-                            fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
+                            bristol_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
@@ -52,7 +52,7 @@ def same_cursor(a,b):
             value += (state['am_category'],)
         if state['source']=='fixprice':
             value += fixprice_cursor_scope(state)
-        return value
+        return value + bristol_cursor_scope(state)
     return identity(a)==identity(b)
 
 
@@ -417,7 +417,7 @@ async def more(engine,search_id,request):
                     break
                 if not same_day:
                     pages.clear()
-                if fixprice:
+                if fixprice or bristol_cursor_scope(next_state):
                     accepted=exact_branch_price_offers(next_state,result,set(observed))
                     accepted_ids={id(offer) for offer in accepted}
                     result=result.model_copy(update={

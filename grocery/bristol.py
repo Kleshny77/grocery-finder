@@ -14,12 +14,23 @@ from .transport import NetworkBlocked
 PAGE_SIZE = 24
 SEARCH_PAGE_LIMIT = 5
 RANGE_PRICE_TYPES = {'one_price_yellow_to', 'one_price_white_to'}
+CATEGORY_SCOPE = 'published_product_category'
+FOOD_CATEGORY_IDS = frozenset(range(129, 139))
 
 
 class BristolReadError(NetworkBlocked):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+def category_selector(query):
+    words = clean(query).casefold().split(maxsplit=1)
+    if not words or words[0] != 'категория':
+        return None
+    if len(words) != 2 or not words[1]:
+        raise BristolReadError('category_context_unverified')
+    return words[1]
 
 
 def numeric_price(raw):
@@ -145,23 +156,104 @@ class Bristol(BackgroundCatalogWorker):
             raise BristolReadError('schema_changed')
         return rows, ids, total
 
-    async def read_branch(self, req, store, raw, state=None):
+    async def selected_category(self, selector, store, state=None):
+        data = await self.api('/api/v2/regular/catalog/categories', consumer='website', shop_number=store.id)
+        rows = data.get('regular_categories') if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise BristolReadError('category_context_unverified')
+        matches = [row for row in rows if selector in (str(row.get('id')), clean(row.get('name')).casefold())]
+        if len(matches) != 1:
+            raise BristolReadError('category_context_unverified')
+        row = matches[0]
+        ident, title, slug = row.get('id'), clean(row.get('name')), row.get('slug')
+        if (type(ident) is not int or ident not in FOOD_CATEGORY_IDS or not title
+                or not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug)):
+            raise BristolReadError('category_context_unverified')
+        selected = dict(bristol_category_id=ident, bristol_category_title=title, bristol_category_slug=slug)
+        if state and (state.get('scope') != CATEGORY_SCOPE
+                      or any(state.get(key) != value for key, value in selected.items())):
+            raise BristolReadError('category_context_unverified')
+        return selected
+
+    async def category_page(self, store, raw, page, category):
+        ident, title = category['bristol_category_id'], category['bristol_category_title']
+        data = await self.api('/api/v3/products', shop_number=store.id, community_id=raw.get('community_id'),
+                              category_id=ident, page=page, count=PAGE_SIZE, products_without_shop=False)
+        if not isinstance(data, dict):
+            raise BristolReadError('category_context_unverified')
+        rows, breadcrumbs, filters = data.get('promo_products'), data.get('breadcrumbs'), data.get('filters')
+        if (data.get('category_name') != title or not isinstance(breadcrumbs, list) or not breadcrumbs
+                or not isinstance(breadcrumbs[-1], dict)
+                or breadcrumbs[-1].get('url') != '/category/' + str(ident)
+                or clean(breadcrumbs[-1].get('name')) != title
+                or not isinstance(filters, list) or not all(isinstance(item, dict) for item in filters)):
+            raise BristolReadError('category_context_unverified')
+        if not isinstance(rows, list) or len(rows) > PAGE_SIZE or not all(isinstance(row, dict) for row in rows):
+            raise BristolReadError('schema_changed')
+        if any('shop_number' in item and str(item['shop_number']) != store.id for item in (data, *rows)):
+            raise BristolReadError('store_context_unverified')
+        children = [item for item in filters if item.get('filter_by') == 'subcategory_list']
+        allowed = {str(ident)}
+        if len(children) > 1:
+            raise BristolReadError('category_context_unverified')
+        if children:
+            items = children[0].get('items')
+            if (not isinstance(items, list) or not all(isinstance(item, dict)
+                    and type(item.get('id')) is int and item['id'] > 0 and clean(item.get('name')) for item in items)
+                    or len({item['id'] for item in items}) != len(items)):
+                raise BristolReadError('category_context_unverified')
+            allowed.update(str(item['id']) for item in items)
+        for row in rows:
+            membership = row.get('categories')
+            if (not isinstance(membership, list) or not all(type(value) in (str, int)
+                    and str(value).isascii() and str(value).isdecimal() for value in membership)
+                    or not allowed.intersection(map(str, membership))):
+                raise BristolReadError('category_context_unverified')
+        ids = [str(row['id']) for row in rows if type(row.get('id')) in (str, int)
+               and str(row['id']).isascii() and str(row['id']).isdecimal()]
+        if len(ids) != len(rows) or len(set(ids)) != len(ids):
+            raise BristolReadError('overlapping_page')
+        total = data.get('products_count')
+        if isinstance(total, str) and total.isascii() and total.isdecimal():
+            total = int(total)
+        if total is not None and (type(total) is not int or total < 0):
+            raise BristolReadError('schema_changed')
+        return rows, ids, total
+
+    async def read_branch(self, req, store, raw, state=None, category=None):
         offset = state['next_offset'] if state else 0
         total = state.get('total_index_hits') if state else None
         previous = state.get('boundary_ids',[]) if state else []
         seen, ordered, visible, priced, gaps = set(previous), [], [], [], {}
         ending, pages, stop = False, 0, None
+        head = state.get('bristol_category_head') if state and offset else None
+        head_verified = False
+        if category and offset and (not isinstance(head, list) or not head
+                or not all(isinstance(sku, str) and sku.isascii() and sku.isdecimal() for sku in head)
+                or len(head) > PAGE_SIZE or len(set(head)) != len(head)):
+            raise BristolReadError('category_context_unverified')
+        if category and state:
+            seen.update(state.get('seen_ids', []))
         first_page = offset//PAGE_SIZE + 1
         page_limit = 1 if state else SEARCH_PAGE_LIMIT
+
+        async def read_page(page):
+            if category:
+                return await self.category_page(store, raw, page, category)
+            return await self.search_page(req, store, raw, page)
+
         try:
             if offset%PAGE_SIZE:
                 raise BristolReadError('pagination_gap')
             if offset and self.verify_boundary:
-                _, ids, reported = await self.search_page(req,store,raw,first_page-1)
+                _, ids, reported = await read_page(first_page-1)
                 if ids!=previous or reported!=total:
                     raise BristolReadError('page_changed')
             for page in range(first_page,first_page+page_limit):
-                rows, ids, reported = await self.search_page(req,store,raw,page)
+                budget = current_budget.get()
+                if category and budget and budget.remaining() < 2:
+                    raise BudgetExceeded('Нужен лимит на страницу и итоговую сверку филиала')
+                rows, ids, reported = await read_page(page)
                 if (offset or pages) and total!=reported:
                     raise BristolReadError('page_changed' if state else 'changed_total')
                 total = reported
@@ -170,9 +262,25 @@ class Bristol(BackgroundCatalogWorker):
                 after = offset+len(ordered)+len(ids)
                 if total is not None and (after>total or (len(ids)<PAGE_SIZE and after<total)):
                     raise BristolReadError('short_page')
+                candidate_ending = after == total if total is not None else len(ids) < PAGE_SIZE
+                if category:
+                    if head is None:
+                        head = list(ids)
+                    if candidate_ending:
+                        if budget and budget.remaining() < 2:
+                            raise BudgetExceeded('Нужен лимит на начало категории и итоговую сверку филиала')
+                        _, repeated_head, head_total = await read_page(1)
+                        if repeated_head != head or head_total != total:
+                            raise BristolReadError('page_changed')
+                        head_verified = True
                 for sku, product in zip(ids,rows):
-                    offer = product_offer(product,store,raw['id'])
+                    offer = product_offer(product,store,raw['id'],'products' if category else 'products/search')
                     if offer:
+                        if category:
+                            offer.metrics['catalog_read'] = dict(scope='published_category',
+                                category_id=category['bristol_category_id'], category_title=category['bristol_category_title'],
+                                category_slug=category['bristol_category_slug'],
+                                match_query=req.query.lower().replace('ё', 'е').strip())
                         priced.append(offer)
                         if relevance(offer,req) and len(visible)<req.per_source_limit:
                             visible.append(offer)
@@ -188,7 +296,7 @@ class Bristol(BackgroundCatalogWorker):
                 ordered.extend(ids)
                 previous = ids
                 pages += 1
-                ending = after==total if total is not None else len(ids)<PAGE_SIZE
+                ending = candidate_ending
                 if ending or len(visible)>=req.per_source_limit:
                     break
         except BudgetExceeded:
@@ -198,21 +306,37 @@ class Bristol(BackgroundCatalogWorker):
                                                   else 'catalog_read_failed')
         checkpoint = None
         if pages:
-            checkpoint = dict(source=self.id,sales_channel='direct',scope='search_results',query=req.query,
+            checkpoint = dict(source=self.id,sales_channel='direct',scope=CATEGORY_SCOPE if category else 'search_results',query=req.query,
                 store=store.model_dump(),shop_id=raw['id'],community_id=raw.get('community_id'),
                 offset=offset,next_offset=None if ending else offset+len(ordered),total_index_hits=total,
                 product_ids=ordered,boundary_ids=previous,pages_read=pages,unresolved_product_ids=list(gaps),
                 unresolved_reasons=gaps,stop_reason=None if stop=='request_budget' else stop)
+            if category:
+                checkpoint.update(category, bristol_category_head=head, bristol_category_head_verified=head_verified,
+                                  read_at=time.time())
         branch = dict(store_id=store.id,address=store.address,
             state='offers' if visible else 'no_matches' if pages else 'unavailable', matched=len(visible),
-            search_pages=pages,search_rows=len(ordered),search_total=total,search_complete=ending,
+            search_pages=pages,search_rows=len(ordered),search_total=total,
+            search_complete=ending and (category is None or total is not None),
             stop_reason=stop or ('end' if ending else 'offer_limit' if len(visible)>=req.per_source_limit else 'page_limit'),
             numeric_prices=len(priced),unresolved_prices=len(gaps),
             hidden_prices=sum(cause in {'price_range_only','numeric_price_missing'} for cause in gaps.values()))
+        if category:
+            branch.update(scope=CATEGORY_SCOPE, **category, bristol_category_head_verified=head_verified,
+                          category_natural_end=ending)
         return checkpoint, branch, visible, priced, stop
 
     async def read_catalog(self, req):
         state = self.continuation_state
+        try:
+            selector = category_selector(req.query)
+        except BristolReadError as error:
+            return SourceResult(source=self.id,status='error',error_code=error.code,read_method='access_check',
+                                message='Укажите точное название или ID проверенной продовольственной категории «Бристоля».')
+        if state is not None and ((selector is not None) != (state.get('scope') == CATEGORY_SCOPE)):
+            return SourceResult(source=self.id,status='error',error_code='category_context_unverified',
+                                read_method='access_check',message='Сохранённая область каталога не совпала с запросом.')
+        saved_branch_cached = self.continuation_branch is not None
         if state is not None:
             try:
                 candidates = [await self.verified_saved_branch(req,state)]
@@ -226,10 +350,18 @@ class Bristol(BackgroundCatalogWorker):
         for store,raw in candidates:
             if not stopped:
                 try:
-                    if state is None:
+                    if state is None or selector is not None and saved_branch_cached:
                         await self.verify_shop(store,raw)
-                    stores.append(store)
-                    checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state)
+                    category = await self.selected_category(selector,store,state) if selector is not None else None
+                    if category is None:
+                        stores.append(store)
+                    checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state,category)
+                    if category is not None:
+                        if reason in {'rate_limited','http_forbidden','needs_login'}:
+                            raise CatalogAccessBlocked({'rate_limited':429,'http_forbidden':403,'needs_login':401}[reason])
+                        await self.verify_shop(store,raw)
+                        if checkpoint or reason == 'page_changed':
+                            stores.append(store)
                 except BudgetExceeded:
                     stopped = 'request_budget'
                 except CatalogAccessBlocked as error:
@@ -250,13 +382,16 @@ class Bristol(BackgroundCatalogWorker):
             branches.append(dict(store_id=store.id,address=store.address,state='not_checked',stop_reason=stopped))
         evidence = dict(transport='headless_camoufox_api',branches=branches,pagination=pagination,
             hidden_price_count=sum(branch.get('hidden_prices',0) for branch in branches))
+        if selector is not None:
+            evidence['scope'] = CATEGORY_SCOPE
         if state is not None and stopped=='page_changed':
             evidence['pagination_restart_store_id'] = state['store']['id']
         if stopped in {'rate_limited','http_forbidden','needs_login'}:
             evidence['failure_scope'] = 'source'
         return SourceResult(source=self.id,status='partial' if stores else 'error',error_code=stopped,
             offers=offers,catalog_price_evidence=priced,stores=stores,read_method='native_browser',truncated=True,
-            browser_evidence=evidence,message='Адресная выдача «Бристоля» по поисковому слову. '
+            browser_evidence=evidence,message=('Адресная продовольственная категория «Бристоля». '
+                if selector is not None else 'Адресная выдача «Бристоля» по поисковому слову. ')+
                 'Цены сохранены по филиалам. КБЖУ, полный ассортимент и физические остатки неизвестны.')
 
 

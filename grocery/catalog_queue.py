@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime
+from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAGE_SIZE as KB_PAGE_SIZE, usable_category_manifest
@@ -174,6 +175,12 @@ def fixprice_cursor_scope(state):
     return context
 
 
+def bristol_cursor_scope(state):
+    if state['source'] == 'bristol' and state.get('scope') == BRISTOL_CATEGORY_SCOPE:
+        return (BRISTOL_CATEGORY_SCOPE, state.get('bristol_category_id'), state.get('bristol_category_slug'))
+    return ()
+
+
 def fixprice_published_category(state):
     """Validate the menu from the chosen branch session and fingerprint its ID/path pairs."""
     category_id, path = state['fp_category_id'], state['fp_category']
@@ -284,6 +291,7 @@ def exact_branch_price_offers(state, result, skus):
     if (result is None or result.source != source or result.status not in {'ok','partial'}
             or result.cache_hit or result.read_method == 'access_check' or cursor_channel(state) != 'direct'):
         return []
+    bristol_category = bristol_cursor_scope(state)
     store = state['store']
     if not normalized_address(store.get('address')) or state.get('winelab_locator_only'):
         return []
@@ -321,6 +329,11 @@ def exact_branch_price_offers(state, result, skus):
                         or type(read.get('category_id')) is not int
                         or read.get('category_id') != state['fp_category_id']):
                     continue
+        if bristol_category:
+            read = offer.metrics.get('catalog_read')
+            if (not isinstance(read,dict) or read.get('scope') != 'published_category'
+                    or type(read.get('category_id')) is not int or read['category_id'] != bristol_category[1]):
+                continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
                 or distance(*coords) > 30):
@@ -688,6 +701,7 @@ class CatalogQueue:
                 context+= (state['am_category'],)
         if state['source']=='fixprice':
             context+= fixprice_cursor_scope(state)
+        context+= bristol_cursor_scope(state)
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -784,6 +798,7 @@ class CatalogQueue:
         if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine','fixprice'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
+        bristol_category = bristol_cursor_scope(state)
         key=self.key(state,request)
         stamp=time.time()
         observed_at=state.get('read_at',stamp)
@@ -796,6 +811,15 @@ class CatalogQueue:
             fixprice_progress(state)
             if state['scope']==FIXPRICE_CATEGORY_SCOPE:
                 published_category = fixprice_published_category(state)
+        elif bristol_category:
+            _, category_id, slug = bristol_category
+            title = state.get('bristol_category_title')
+            if type(category_id) is not int or not isinstance(title,str) or not title or not isinstance(slug,str) or not slug:
+                raise ValueError('bristol_category_context_unverified')
+            published_category = {'category_id':category_id,'title':title,'slug':slug,
+                                  'head_verified':state.get('bristol_category_head_verified') is True}
+            if following is None and not published_category['head_verified']:
+                error = error or 'bristol_category_head_unverified'
         error=error or state.get('stop_reason')
         branch_prices = None
         branch_cards = None
@@ -807,7 +831,7 @@ class CatalogQueue:
             if state['source']=='amwine':
                 state = {**state, 'scope': 'category_then_branch_cards' if state.get('am_category') else
                          'suggestions_then_branch_cards'}
-            elif state['source'] != 'fixprice':
+            elif state['source'] != 'fixprice' and not bristol_category:
                 state = {**state, 'scope': 'search_results'}
             result = observation[1] if observation else catalog_result
             if (state['source']=='amwine' and state.get('am_category') and state.get('am_listing_batch')
@@ -980,6 +1004,10 @@ class CatalogQueue:
                             memberships = {sku:[str(state['fp_category_id'])] for sku in processed}
                         depth.update(sku_categories=memberships, sku_card_observations=branch_cards,
                                      published_category=published_category)
+                if bristol_category:
+                    depth.update(pass_context=json.dumps(bristol_category),
+                                 sku_categories={sku:[str(bristol_category[1])] for sku in processed},
+                                 published_category=published_category)
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -1018,7 +1046,9 @@ class CatalogQueue:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):
                 state.pop(key,None)
-            if state['source'] == 'winelab':
+            if bristol_cursor_scope(state):
+                state.update(bristol_category_head=[],bristol_category_head_verified=False)
+            elif state['source'] == 'winelab':
                 state['winelab_next_page'] = 0
             elif state['source'] == 'amwine':
                 state.update(am_candidates=None,am_manifest_day=None,total_index_hits=None)
