@@ -1,0 +1,158 @@
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from grocery.budget import consume
+from grocery.catalog_generations import CatalogGenerations
+from grocery.catalog_progress import CatalogProgress
+from grocery.deep_catalog import CatalogSnapshots
+from grocery.magnit_scan import SORT
+from grocery.models import Store, now
+from grocery.promotion_scan import install
+
+
+STORE = Store(id='500', name='Магнит', address='Москва, Тестовая улица, 9',
+              latitude=55.8, longitude=37.75, distance_m=0)
+EGGS = {'id': 64047, 'title': 'Яйца'}
+MILK = {'id': 64048, 'title': 'Молоко'}
+DAIRY = {'id': 63963, 'title': 'Молочный прилавок'}
+SCOPE = 'published_product_category'
+FIRST_SKU = '1001'
+BODY = {'source': 'magnit', 'store_ids': [STORE.id], 'record_snapshot': True, 'max_pages': 1,
+        'snapshot_category_id': EGGS['id'], 'max_requests': 10, 'budget_seconds': 25,
+        'location': {'source': 'test', 'address': STORE.address, 'latitude': STORE.latitude,
+                     'longitude': STORE.longitude, 'radius_m': 100}}
+
+
+class MagnitCategoryAPI:
+    def __init__(self, *, bad_tail):
+        self.bad_tail = bad_tail
+        self.resumed = False
+        self.pages = []
+
+    async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
+        consume()
+        assert urlsplit(url).hostname == 'magnit.ru'
+        path = urlsplit(url).path
+        if path == '/webgate/v1/stores-facade/search/detail':
+            assert method == 'POST'
+            return {'items': [{'externalId': {'storeCode': STORE.id}, 'storeTypeV2': 'MM', 'address': STORE.address,
+                               'coordinates': {'latitude': STORE.latitude, 'longitude': STORE.longitude}}]}
+        if path == f'/webgate/v3/categories/store/{STORE.id}':
+            assert method == 'GET' and params == {'storetype': '1', 'catalogtype': '1'}
+            return {'items': [{'id': DAIRY['id'], 'name': DAIRY['title'], 'seoCode': 'molochnyy-prilavok',
+                               'catalogType': '1', 'children': [
+                                   {'id': EGGS['id'], 'name': EGGS['title'], 'seoCode': 'yaytsa', 'catalogType': '1'},
+                                   {'id': MILK['id'], 'name': MILK['title'], 'seoCode': 'moloko', 'catalogType': '1'},
+                               ]}]}
+        if path == f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}':
+            assert method == 'GET' and params == {'storetype': '1', 'catalogtype': '1'}
+            return {'id': FIRST_SKU, 'name': f'Яйца {FIRST_SKU} 10 шт', 'storeCode': STORE.id, 'categories': [115651],
+                    'pageUrl': f'https://magnit.ru/product/{FIRST_SKU}?shopCode={STORE.id}&shopType=1&catalogType=1'}
+        assert path == '/webgate/v2/goods/search' and method == 'POST'
+        assert json['categories'] == [EGGS['id']]
+        assert json['storeCode'] == STORE.id and json['storeType'] == '1' and json['catalogType'] == '1'
+        assert json['sort'] == SORT and not json.get('term')
+        page = json['pagination']
+        offset = page['offset']
+        assert offset in (0, 40) and page['limit'] == 40
+        self.pages.append(offset)
+        branch = '999' if offset and self.bad_tail == 'foreign-branch' else STORE.id
+        category = MILK if offset and self.bad_tail == 'foreign-echo' else EGGS
+        price = 99999 if self.resumed and offset == 0 else 12000
+        return {'category': category, 'offerCategoryIds': [115651], 'pagination': {
+                    **page, 'hasMore': offset == 0, 'nextOffset': 40 if offset == 0 else None, 'totalCount': 41},
+                'items': [{'id': str(sku), 'name': f'Яйца {sku} 10 шт', 'price': price, 'quantity': 3,
+                           'storeCode': branch, 'catalogType': '1'}
+                          for sku in range(1001 + offset, 1001 + min(41, offset + 40))]}
+
+
+@asynccontextmanager
+async def scan_client(runtime, upstream):
+    transport = SimpleNamespace(runtime=runtime, json=upstream.read)
+    engine = SimpleNamespace(transport=transport, search_lock=asyncio.Lock())
+    app = FastAPI()
+    jobs = install(app, engine)
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            yield client
+    finally:
+        await jobs.close()
+
+
+async def submit_snapshot(client, body):
+    async def submit():
+        result = (await client.post('/api/promotion-scan-jobs/start', json=body)).raise_for_status().json()
+        while result['status'] == 'running':
+            result = (await client.get(f"/api/promotion-scan-jobs/{result['job_id']}")).raise_for_status().json()
+        return result
+
+    return await asyncio.wait_for(submit(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_tail', [None, 'foreign-echo', 'foreign-branch'],
+                         ids=['complete-category-listing', 'foreign-category-echo', 'foreign-store-row'])
+async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_root(tmp_path, bad_tail):
+    upstream = MagnitCategoryAPI(bad_tail=bad_tail)
+    path = CatalogProgress(tmp_path).path
+    ledger = CatalogSnapshots(path)
+    root = ledger.start('magnit', STORE.model_dump(), 'magnit_in_store', SORT, 40, revision='synthetic-revision')
+    ledger.record(root, store=STORE.model_dump(), channel='magnit_in_store', offset=0, total=1, next_offset=None,
+                  rows=[{'sku': '9000', 'name': 'Рис', 'price_state': 'unsupported_price_basis', 'offer': None}],
+                  observed_at=now(), source_revision='synthetic-revision')
+    assert CatalogGenerations(ledger).finish_snapshot(root)['status'] == 'accepted'
+
+    async with scan_client(tmp_path, upstream) as client:
+        initial = await submit_snapshot(client, BODY)
+        assert initial['stop_reason'] is None and upstream.pages == [0]
+        first = initial['snapshot']
+        sid = first['id']
+        assert first['level'] == SCOPE and first['unique_skus'] == 40
+        assert first['reported_total'] == 41 and first['next_unread_offset'] == 40
+        assert first['category_listing']['declared_count_matched'] is False
+        assert ledger.context(sid)['category'] == {**EGGS, 'path': [DAIRY, EGGS]}
+        original_page = ledger.page(sid, 0)
+        assert original_page['category_echo'] == EGGS
+
+    upstream.resumed = True
+    async with scan_client(tmp_path, upstream) as client:
+        resumed = await submit_snapshot(client, {**BODY, 'snapshot_id': sid, 'page_offset': 40})
+        assert upstream.pages == ([0, 0, 40] if bad_tail else [0, 0, 40, 0])
+        manifest = (await client.get(f'/api/catalog-snapshots/{sid}')).raise_for_status().json()
+        root_manifest = (await client.get(f'/api/catalog-snapshots/{root}')).raise_for_status().json()
+        reopened = CatalogSnapshots(path)
+        assert reopened.page(sid, 0) == original_page
+        assert manifest['level'] == SCOPE and manifest['reported_total'] == 41
+        assert manifest['published_catalog_complete'] is False and manifest['shelf_assortment_complete'] is False
+        assert manifest['last_valid_generation'] is None and manifest['last_valid_is_this_snapshot'] is False
+        assert root_manifest['last_valid_generation']['generation_id'] == root
+        assert root_manifest['published_catalog_complete'] is True
+        category = manifest['category_listing']
+        assert category['id'] == EGGS['id'] and category['title'] == EGGS['title'] and category['path'] == [DAIRY, EGGS]
+        assert category['reported_total'] == 41
+        assert category['category_echo_verified_for_all_windows'] is True
+        if bad_tail:
+            expected_reason = 'category_context_mismatch' if bad_tail == 'foreign-echo' else 'store_context_mismatch'
+            assert resumed['stop_reason'] == expected_reason
+            assert manifest['pages'] == 1 and manifest['unique_skus'] == 40 and manifest['next_unread_offset'] == 40
+            assert category['observed_unique_skus'] == 40 and not category['head_rechecked']
+            assert category['declared_count_matched'] is False and reopened.page(sid, 40) is None
+        else:
+            assert resumed['stop_reason'] is None
+            assert manifest['pages'] == 2 and manifest['unique_skus'] == manifest['verified_priced_skus'] == 41
+            assert manifest['reached_tail'] and manifest['next_unread_offset'] is None
+            assert category['observed_unique_skus'] == 41 and category['head_rechecked'] is True
+            assert category['declared_count_matched'] is True
+            tail = reopened.page(sid, 40)
+            assert tail['category_echo'] == EGGS and tail['category_head_replay']
+            enriched = await submit_snapshot(client, {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1})
+            assert enriched.get('stop_reason') is None and enriched.get('details_attempted') == 1, enriched
+            trace = (await client.get(f'/api/catalog-snapshots/{sid}', params={'sku': FIRST_SKU})).raise_for_status().json()
+            assert trace['detail_observation']['category_ids'] == ['115651']
+            assert '115651' not in trace['listing_category_ids']

@@ -30,6 +30,24 @@ def branch_matches(first, second):
     return all(type(value) in {int,float} and isfinite(value) for value in coords) and distance(*coords) <= 25
 
 
+CATEGORY_SCOPE = 'published_product_category'
+
+
+def checked_category(category):
+    if (not isinstance(category,dict) or type(category.get('id')) is not int or category['id']<=0
+            or not isinstance(category.get('title'),str) or not category['title'].strip()):
+        raise ValueError('snapshot_category_context_invalid')
+    path = category.get('path')
+    if (not isinstance(path,list) or not path or not all(isinstance(node,dict)
+            and type(node.get('id')) is int and node['id']>0
+            and isinstance(node.get('title'),str) and node['title'].strip() for node in path)
+            or len({node['id'] for node in path})!=len(path)
+            or path[-1]['id']!=category['id'] or path[-1]['title']!=category['title']):
+        raise ValueError('snapshot_category_context_invalid')
+    return {'id':category['id'],'title':category['title'],
+            'path':[{'id':node['id'],'title':node['title']} for node in path]}
+
+
 def published_evidence(*, scope, revision, full_positions, consistency, source_limited, shelf_reference=False):
     online_complete = bool(scope == 'published_catalog' and revision and full_positions and consistency and not source_limited)
     return {
@@ -117,9 +135,14 @@ class CatalogSnapshots:
             return sqlite3.connect(Path(self.path).resolve().as_uri() + '?mode=ro', uri=True)
         return sqlite3.connect(self.path)
 
-    def start(self, source, store, channel, sort, page_size, *, zone=None, revision=None, scope='published_catalog', schema=1):
+    def start(self, source, store, channel, sort, page_size, *, zone=None, revision=None,
+              scope='published_catalog', schema=1, category=None):
         context = {'source':source, 'store':store, 'channel':channel, 'sort':sort, 'page_size':page_size,
                    'zone':zone, 'source_revision':revision, 'scope':scope, 'schema':schema}
+        if scope==CATEGORY_SCOPE:
+            context['category'] = checked_category(category)
+        elif category is not None:
+            raise ValueError('snapshot_category_context_invalid')
         ident = uuid.uuid4().hex
         with closing(self.connect()) as db, db:
             db.execute('INSERT INTO deep_snapshots VALUES(?,?,?)', (ident,encoded(context),now()))
@@ -139,13 +162,20 @@ class CatalogSnapshots:
 
     def record(self, ident, *, store, channel, offset, total, next_offset, rows, observed_at,
                source_revision=None, source_limited=False, category_counts=None, empty_prefix_probe=None,
-               resume_boundary=None, prefix_transition=None):
+               resume_boundary=None, prefix_transition=None, category_echo=None, category_head_replay=None):
         expected = self.context(ident)
         if not branch_matches(expected['store'],store) or expected['channel'] != channel:
             raise ValueError('snapshot_context_changed')
+        category = expected.get('category')
+        if category and (not isinstance(category_echo,dict) or type(category_echo.get('id')) is not int
+                         or category_echo.get('id')!=category['id'] or category_echo.get('title')!=category['title']):
+            raise ValueError('category_context_mismatch')
+        if category_echo is not None and not category:
+            raise ValueError('category_context_mismatch')
         size = expected['page_size']
-        if (type(total) is not int or type(offset) is not int or offset < 0 or offset % size or total <= offset or
-                len(rows) > min(total-offset,size)):
+        empty_category = category and total==0 and offset==0 and next_offset is None and not rows
+        if (type(total) is not int or type(offset) is not int or offset < 0 or offset % size
+                or (total<=offset and not empty_category) or len(rows) > min(total-offset,size)):
             raise ValueError('snapshot_invalid_window')
         if next_offset is None and offset + size < total:
             raise ValueError('incomplete_tail')
@@ -158,6 +188,8 @@ class CatalogSnapshots:
             raise ValueError('snapshot_repeated_sku')
         payload = {'offset':offset,'total':total,'next_offset':next_offset,'rows':rows,
                    'source_revision':source_revision,'source_limited':source_limited,'category_counts':category_counts}
+        if category:
+            payload['category_echo'] = {'id':category_echo['id'],'title':category_echo['title']}
         # Page replays compare content, independent of the new read's clock.
         hash_rows = []
         for row in rows:
@@ -172,6 +204,17 @@ class CatalogSnapshots:
             payload['resume_boundary'] = resume_boundary
         if prefix_transition is not None:
             payload['prefix_transition'] = prefix_transition
+        if category_head_replay is not None:
+            head = (self.page(ident,0) or {}).get('rows') if offset else rows
+            if (not category or next_offset is not None or not isinstance(category_head_replay,dict)
+                    or type(category_head_replay.get('category_id')) is not int
+                    or category_head_replay['category_id']!=category['id']
+                    or type(category_head_replay.get('total')) is not int or category_head_replay['total']!=total
+                    or evidence_age(category_head_replay.get('observed_at')) is None
+                    or not isinstance(head,list)
+                    or category_head_replay.get('ordered_sku_ids')!=[row['sku'] for row in head]):
+                raise ValueError('snapshot_category_head_mismatch')
+            payload['category_head_replay'] = category_head_replay
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT content_hash FROM deep_pages WHERE snapshot_id=? AND offset=?',(ident,offset)).fetchone()
@@ -286,6 +329,15 @@ class CatalogSnapshots:
         limited = any(p['source_limited'] for p in pages)
         authority = published_evidence(scope=context['scope'],revision=context['source_revision'],
             full_positions=full_positions,consistency=consistency,source_limited=limited)
+        if category := context.get('category'):
+            echo = {'id':category['id'],'title':category['title']}
+            reader_verified = bool(pages) and all(page.get('category_echo')==echo for page in pages)
+            head_replay = (pages[-1].get('category_head_replay') or {}) if end else {}
+            authority['category_listing'] = {**category,'reported_total':total,'observed_unique_skus':len(ids),
+                'category_echo_verified_for_all_windows':reader_verified,'head_rechecked':bool(head_replay),
+                'head_rechecked_at':head_replay.get('observed_at'),
+                'declared_count_matched':bool(reader_verified and head_replay and full_positions
+                                              and consistency and not limited)}
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
         by_category = defaultdict(set)
         categorized = set()
@@ -382,6 +434,7 @@ class CatalogSnapshots:
             state = 'comparable_price'
         return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
                 'listing_category_ids':row.get('category_ids') or [],
+                **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 'detail_observation':self.details(ident,sku).get(sku),
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
