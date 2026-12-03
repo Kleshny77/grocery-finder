@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from grocery.deep_acceptance import render
+from grocery.deep_acceptance import render, render_shared
 from grocery.discounts import apply_quantity_promotion, checkout_prices, distinct_offers
 from grocery.live_product import parse_branch
 from grocery.magnit_scan import snapshot_row
@@ -170,3 +170,28 @@ def test_acceptance_repeats_bytes_and_rejects_an_invalid_complete_manifest():
     assert b'not_observed_in_snapshot' in report and b'0 / 2' in report
     with pytest.raises(ValueError, match='inconsistent completeness'):
         render([manifest | {'published_catalog_complete':True}], journal, basket, baseline)
+
+
+def test_shareable_acceptance_keeps_unknown_counts_and_omits_raw_metadata():
+    manifest = dict(id='private-snapshot', source='magnit', store_id='private-branch',
+                    channel='magnit_in_store', start=STAMP, end=STAMP, source_revision='private-revision',
+                    reported_total=None, unique_skus=1, price_states={'priced':1}, pages=1,
+                    verified_priced_skus=1, availability_observed_skus=0, nutrition_observed_skus=0,
+                    missing_category_count=0, category_tree_observed=True, duplicate_rows=0,
+                    gaps=[dict(offset=40, expected=40, received=0, reason='not_requested')],
+                    categories=[dict(category='private-category', expected=None, observed_unique_skus=1)],
+                    address='private-address', coordinates=[55.77, 37.65], session='private-session',
+                    source_limited=False, reached_tail=False, published_catalog_complete=False,
+                    shelf_assortment_complete=False, shelf_reference='independent_reference_missing')
+    journal = [{'snapshot_id':'private-snapshot', 'query':'private-query', 'sku':'private-sku',
+                'state':'not_observed_in_snapshot', 'receipt_id':'private-receipt'}]
+    basket = {'cases':[{'query':'private-basket', 'matched_two_branches':[]}], 'with_two_branch_sample':0}
+    baseline = {'measured_at':STAMP, 'zones':{'private-zone':{'mandatory_branches':2,
+                                                            'branches_with_dated_price':1,
+                                                            'branches_with_price_last_24h':0}}}
+    report = render_shared([manifest], journal, basket, baseline)
+    assert 'private-' not in report and '55.77' not in report
+    assert 'филиал 1 · канал 1' in report and 'Категория 1: 1 / ?' in report
+    assert 'С сопоставимой ценой: 1 / ?' in report and '0 / 40 (страница не запрошена)' in report
+    assert 'Полнота опубликованного каталога подтверждена: нет' in report
+    assert '0 / 2' in report and '13:00:00 МСК' in report

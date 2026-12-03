@@ -20,6 +20,8 @@ jobs:
         with:
           python-version: '3.13'
           cache: pip
+      - name: Check catalog evidence in the Git index
+        run: python -m ops.check_catalog_evidence
       - run: python -m pip install -r requirements.txt pytest pytest-asyncio
       - name: Run queue and recovery regressions
         run: >-
