@@ -54,6 +54,17 @@ def selected_store(data, point, req):
     verify_selection(data,store)
     return store
 
+
+def retail_basis(md):
+    unit = md.get('unitName')
+    if unit == 'шт' and number(md.get('quantum')) == 1000:
+        return 'package'
+    ordering_fields = (md.get('quantum'), md.get('quantumStep'))
+    if unit == 'кг' and md.get('unit') == 2 and all(type(value) is int and value > 0 for value in ordering_fields):
+        return 'kg'
+    return None
+
+
 def retail_price(row, md):
     tag = row.get('priceTag')
     if not product_sku(row) or not md.get('slug') or not clean(row.get('title')):
@@ -70,37 +81,43 @@ def retail_price(row, md):
     if quantity is None or not 0 <= quantity <= 1:
         return None, 'quantity_terms_unconfirmed'
     gross = number(tag.get('grossPrice'))
-    if md.get('unitName') == 'шт' and number(md.get('quantum')) == 1000:
-        return ('package', price, gross), None
-    if md.get('unitName') != 'кг':
+    basis = retail_basis(md)
+    if basis is None:
         return None, 'sale_unit_unverified'
-    # The verified loose-goods feed marks the base unit as kg. Its quantum
-    # is the ordering step. A separate portion quote or condition needs its own contract.
-    ordering_fields = (md.get('quantum'), md.get('quantumStep'))
-    if (md.get('unit') != 2 or any(type(value) is not int or value <= 0 for value in ordering_fields)
-            or type(tag.get('price')) is not int
-            or quantity != 0 or tag.get('discountCondition')
-            or tag.get('pricePerQuantum') is not None or tag.get('grossPricePerQuantum') is not None):
+    # A separate portion quote or condition needs its own contract.
+    if basis == 'kg' and (type(tag.get('price')) is not int or quantity != 0 or tag.get('discountCondition')
+                         or tag.get('pricePerQuantum') is not None or tag.get('grossPricePerQuantum') is not None):
         return None, 'weighted_rate_unverified'
-    return ('kg', price, gross), None
+    return (basis, price, gross), None
 
 
-def parse_product(row,store,stamp,*,rejections=None):
-    md = row.get('masterData')
-    quote, reason = retail_price(row, md if isinstance(md, dict) else {})
+def parse_product(row,store,stamp,*,rejections=None,prior=None):
+    raw_master = row.get('masterData')
+    md = raw_master if isinstance(raw_master, dict) else {}
+    quote, reason = retail_price(row, md)
+    state = row.get('balanceState')
+    availability = 'confirmed' if state in ('many', 'few') else 'unavailable' if state == 'none' else 'unknown'
     if quote is None:
         if rejections is not None:
             rejections[reason] += 1
-        return None
-    # Native amounts are kopecks. medianPrice and conditional/card prices are never substituted.
-    basis, price, gross = quote
-    state=row.get('balanceState')
+        if (prior is None or availability != 'unavailable' or prior.catalog_product_id != product_sku(row)
+                or reason not in {'ordinary_price_missing', 'quantity_terms_unconfirmed', 'weighted_rate_unverified'}
+                or retail_basis(md) != prior.price_basis):
+            return None
+        # The price remains a dated reference. Only balanceState was observed now.
+        basis, price, regular = prior.price_basis, prior.price_rub, None
+        price_stamp = prior.observed_at
+    else:
+        basis, kopecks, gross = quote
+        price, regular = kopecks / 100, gross / 100 if gross and gross > kopecks else None
+        price_stamp = stamp
     offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
-        source='perekrestok',name=clean(row['title']),price_rub=price/100,price_basis=basis,
-        regular_price_rub=gross/100 if gross and gross>price else None,
+        source='perekrestok',name=clean(row['title']),price_rub=price,price_basis=basis,
+        regular_price_rub=regular,price_is_reference_only=quote is None,
         url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
-        store=store,store_context_verified=True,fulfillment='pickup',observed_at=stamp,
-        availability='confirmed' if state in {'many','few'} else 'unavailable' if state=='none' else 'unknown',
+        store=store,store_context_verified=True,fulfillment='pickup',observed_at=price_stamp,
+        availability=availability,stock_observed_at=stamp if availability!='unknown' else None,
+        stock_evidence='perekrestok_retail_feed_balance_state' if availability!='unknown' else None,
         evidence_urls=[API+'shop/'+store.id,API+'catalog/product/feed'],
         warnings=['Розничный каталог выбранного магазина; точный остаток и КБЖУ не сообщены этой выдачей.']))
     image=row.get('image') or {}
@@ -275,11 +292,13 @@ class Perekrestok(BackgroundX5):
                         or not isinstance(items,list) or not all(isinstance(item,dict) for item in items)):
                     results[index] = (None,'context_changed')
                     continue
-                matches = [item for item in items if str((item.get('masterData') or {}).get('plu'))==old.catalog_product_id]
-                if len(matches) != 1:
-                    results[index] = (None,'sku_not_in_results')
-                    continue
-                results[index] = (parse_product(matches[0],store,now()),'unconfirmed')
+                matches = [item for item in items if product_sku(item) == old.catalog_product_id]
+                if not matches:
+                    results[index] = (None, 'sku_not_in_results')
+                elif len(matches) != 1:
+                    results[index] = (None, 'unconfirmed')
+                else:
+                    results[index] = (parse_product(matches[0], store, now(), prior=old), 'unconfirmed')
 
     async def read_catalog(self,req):
         deadline=min(time.monotonic()+65,getattr(self,'search_deadline',float('inf')))
