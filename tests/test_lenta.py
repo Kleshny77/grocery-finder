@@ -25,6 +25,7 @@ def test_maps_all_distinct_local_points_and_rejects_another_nearest_hub():
     assert match_hub(groups[0], [dict(HUB, aliasId=1378)], REQ) is None
     assert match_hub(groups[0], [dict(HUB, distance=1500)], REQ) is None
     assert match_hub(groups[0], [dict(HUB, distance=None)], REQ) is None
+    assert match_hub(groups[0], [dict(HUB, address='Москва, 9-я Парковая, 68к6')], REQ) is None
 
 
 def test_price_context_units_and_loyalty_stay_explicit():
@@ -38,6 +39,16 @@ def test_price_context_units_and_loyalty_stay_explicit():
     assert offer.nutrition.basis == 'unknown'
     assert parse_product(dict(raw, storeId=326), store, now(), REQ.query) is None
     assert parse_product(dict(raw, features={'isWeight':True}), store, now(), REQ.query) is None
+    assert parse_product(dict(raw, saleLimit={'minSaleQuantity':2}), store, now(), REQ.query) is None
+    assert parse_product(dict(raw, prices={'price':10000, 'isQuantPrice':True}), store, now(), REQ.query) is None
+
+
+def test_pickup_hub_accepts_official_address_with_reordered_road_type():
+    directory = dict(DIRECTORY, address='пр-д Измайловский 3 стр.2')
+    hub = dict(HUB, address='Москва, Измайловский пр-д, 3, стр. 2')
+    assert match_hub([directory], [hub], REQ).id == '1515'
+    assert match_hub([directory], [dict(hub, address='Москва, Измайловский проезд, 3, стр. 1')], REQ) is None
+    assert match_hub([directory], [dict(hub, address='Москва, Измайловская улица, 3, стр. 2')], REQ) is None
 
 
 def test_empty_query_is_not_confused_with_unavailable_catalog():
@@ -50,7 +61,7 @@ def test_empty_query_is_not_confused_with_unavailable_catalog():
 
         async def json(self, url, params):
             if 'query' not in params and self.catalog_has_products:
-                return {'items': [{'id': 'unrelated'}], 'total': 1}
+                return {'items': [{'id': 'unrelated', 'storeId':1515}], 'total': 1}
             return {'items': [], 'total': 0}
 
     empty = asyncio.run(Lenta(Transport(False)).search(REQ))
@@ -100,6 +111,29 @@ def test_native_fallback_replaces_empty_message_and_preserves_partial_scope(monk
     assert branch['state'] == 'no_matches' and branch['integration_state'] == 'empty_catalog'
     assert branch['message'] == 'Нативный каталог: прочитана первая страница.'
     assert result.truncated
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_does_not_trigger_pickup_fallback(monkeypatch, tmp_path):
+    class Transport:
+        runtime = tmp_path
+
+        async def cached_json(self, url, **kwargs):
+            return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+        async def json(self, url, params):
+            request = httpx.Request('GET', url)
+            raise httpx.HTTPStatusError('Rate limited', request=request,
+                                        response=httpx.Response(429, request=request))
+
+    def unexpected_fallback(*args):
+        pytest.fail('A rate-limited branch must not start a fallback session')
+
+    monkeypatch.setattr('grocery.lenta_native.LentaNative', unexpected_fallback)
+    result = await Lenta(Transport()).search(REQ)
+    branch, = result.browser_evidence['branches']
+    assert branch['stop_reason'] == 'rate_limited' and branch['state'] == 'unavailable'
+    assert not result.browser_evidence['pagination']
 
 
 @pytest.mark.asyncio
@@ -185,3 +219,100 @@ async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(br
         assert current.price_context_method == 'lenta_exact_item_store_readback'
     else:
         assert current is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected_status', [
+    (None, None), ('after_snapshot_expired',None), ('short','pagination_unverified'), ('foreign','context_unverified'),
+    ('overlap','index_restarted'), ('reordered','index_restarted'), ('new_total','index_restarted'),
+])
+async def test_addressed_pickup_continuation_through_http(tmp_path, monkeypatch, fault, expected_status):
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    engine = Engine(tmp_path)
+    offsets = []
+
+    def item(sku):
+        return {'id':sku, 'storeId':1515, 'categoryId':10, 'name':f'Творог {sku} 200 г',
+                'prices':{'price':10000}, 'saleLimit':{'minSaleQuantity':2 if sku == 12 else 1}}
+
+    async def cached_json(url, **kwargs):
+        return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+    async def read_json(url, params):
+        assert params['stores'] == '1515' and params['channel'] == 'locc' and params['limit'] == 10
+        offset = params['offset']
+        offsets.append(offset)
+        if not offset:
+            ids = list(range(1,11))
+            if fault == 'reordered' and len(offsets) == 2:
+                ids.reverse()
+            return {'items':[item(sku) for sku in ids], 'total':12}
+        if fault == 'short':
+            return {'items':[item(11)], 'total':12}
+        if fault == 'foreign':
+            return {'items':[item(11), dict(item(12), storeId=99)], 'total':12}
+        if fault == 'overlap':
+            return {'items':[item(10), item(11)], 'total':12}
+        if fault == 'new_total':
+            return {'items':[item(11), item(12), item(13)], 'total':13}
+        return {'items':[item(11), item(12)], 'total':12}
+
+    monkeypatch.setattr(engine.transport, 'cached_json', cached_json)
+    monkeypatch.setattr(engine.transport, 'json', read_json)
+    app = FastAPI()
+    app.post('/api/search')(engine.search)
+    jobs = SearchJobs(engine.search)
+    install(app, engine, jobs)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = (await client.post('/api/search', json=REQ.model_dump() | {
+                'sources':['lenta'], 'per_source_limit':10,
+            })).json()
+            search_id = result['search_id']
+            if fault == 'after_snapshot_expired':
+                engine.search_snapshots.clear()
+                queued = (await client.get('/api/catalog-queue')).json()['cursors']
+                continuation = (await client.post('/api/catalog-queue/continue',
+                    json={'queue_id':queued[0]['id']})).json()
+                while continuation.get('status') == 'running':
+                    continuation = (await client.get(f"/api/catalog-queue/jobs/{continuation['job_id']}")).json()
+                search_id = continuation['search_id']
+            else:
+                continuation = (await client.post(f'/api/search/{search_id}/continue',
+                    json={'source':'lenta', 'store_id':'1515'})).json()
+            progress = (await client.get('/api/catalog-progress')).json()
+        queue, = engine.catalog_queue.rows()
+        catalog_pass, = progress['passes']
+        assert not queue['full_assortment_verified'] and not catalog_pass['full_assortment_verified']
+        assert catalog_pass['scope'] == 'search_results'
+        if expected_status:
+            assert continuation['status'] == expected_status
+            assert not catalog_pass['complete']
+            assert catalog_pass['unique_products_read'] == 10
+            if expected_status == 'index_restarted':
+                assert queue['state']['next_offset'] == 0 and not queue['seen_ids']
+            else:
+                assert queue['state']['next_offset'] == 10 and queue['last_error'] == expected_status
+        else:
+            assert continuation['continuation']['pages_read'] == 1
+            assert queue['status'] == 'complete' and queue['unique_products_read'] == 12
+            assert queue['unresolved_ids'] == ['12']
+            assert queue['unresolved_reasons'] == {'12':'price_terms_unverified'}
+            assert catalog_pass['complete']
+            assert catalog_pass['categories'] == [
+                {'category_id':'10','observed_unique_skus':12,'expected_skus':None},
+            ]
+            offers = engine._get_snapshot(search_id).results[0].offers
+            page_two = next(offer for offer in offers if offer.id == '11')
+            assert 'offset=10' in page_two.evidence_urls[0]
+            assert page_two.sales_channel == 'lenta_online_pickup' and page_two.stock is None
+            assert all(offer.id != '12' for offer in offers)
+        assert offsets == ([0,0] if fault == 'reordered' else [0,0,10])
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()

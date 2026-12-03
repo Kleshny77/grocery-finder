@@ -302,7 +302,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
@@ -407,9 +407,10 @@ class CatalogQueue:
             pass
         return row
 
-    def restart_dixy_index(self,request,state,total=None):
+    def restart_offset_index(self,request,state,total=None):
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
-               'unresolved_product_ids':[],'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
+               'unresolved_product_ids':[],'sku_categories':{},
+               'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 
