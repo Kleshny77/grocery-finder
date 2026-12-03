@@ -122,7 +122,7 @@ def nutrition_from_text(text: str, basis: str = "unknown") -> Nutrition:
 
 
 def finalize_offer(offer: Offer) -> Offer:
-    if offer.amount is None:
+    if offer.amount is None and offer.price_basis not in {"kg", "liter"}:
         offer.amount, offer.amount_unit = amount_from_name(offer.name)
     evidence = offer.name + ' ' + (offer.nutrition.evidence or '')
     explicit = re.search(_EDIBLE_AMOUNT, evidence, re.I)

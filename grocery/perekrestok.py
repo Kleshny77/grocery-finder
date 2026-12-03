@@ -1,5 +1,6 @@
 """Native branch-specific Perekrestok retail catalog, using an isolated HTTP worker."""
 import asyncio
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -53,16 +54,49 @@ def selected_store(data, point, req):
     verify_selection(data,store)
     return store
 
-def parse_product(row,store,stamp):
-    md=row.get('masterData') or {};tag=row.get('priceTag') or {};price=number(tag.get('price'))
-    if (not md.get('plu') or not md.get('slug') or not row.get('title') or md.get('unitName')!='шт' or
-        number(md.get('quantum'))!=1000 or (row.get('primaryCategory') or {}).get('isAdultContent') or
-        price is None or price<=0 or number(tag.get('discountMinimumAmount') or 0)>1):return None
+def retail_price(row, md):
+    tag = row.get('priceTag')
+    if not product_sku(row) or not md.get('slug') or not clean(row.get('title')):
+        return None, 'product_identity_missing'
+    if (row.get('primaryCategory') or {}).get('isAdultContent'):
+        return None, 'adult_excluded'
+    if not isinstance(tag, dict):
+        return None, 'ordinary_price_missing'
+    price = number(tag.get('price'))
+    if price is None or price <= 0:
+        return None, 'ordinary_price_missing'
+    minimum = tag.get('discountMinimumAmount')
+    quantity = number(minimum) if minimum is not None else 0
+    if quantity is None or not 0 <= quantity <= 1:
+        return None, 'quantity_terms_unconfirmed'
+    gross = number(tag.get('grossPrice'))
+    if md.get('unitName') == 'шт' and number(md.get('quantum')) == 1000:
+        return ('package', price, gross), None
+    if md.get('unitName') != 'кг':
+        return None, 'sale_unit_unverified'
+    # The verified loose-goods feed marks the base unit as kg. Its quantum
+    # is the ordering step. A separate portion quote or condition needs its own contract.
+    ordering_fields = (md.get('quantum'), md.get('quantumStep'))
+    if (md.get('unit') != 2 or any(type(value) is not int or value <= 0 for value in ordering_fields)
+            or type(tag.get('price')) is not int
+            or quantity != 0 or tag.get('discountCondition')
+            or tag.get('pricePerQuantum') is not None or tag.get('grossPricePerQuantum') is not None):
+        return None, 'weighted_rate_unverified'
+    return ('kg', price, gross), None
+
+
+def parse_product(row,store,stamp,*,rejections=None):
+    md = row.get('masterData')
+    quote, reason = retail_price(row, md if isinstance(md, dict) else {})
+    if quote is None:
+        if rejections is not None:
+            rejections[reason] += 1
+        return None
     # Native amounts are kopecks. medianPrice and conditional/card prices are never substituted.
-    gross=number(tag.get('grossPrice'))
+    basis, price, gross = quote
     state=row.get('balanceState')
     offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
-        source='perekrestok',name=clean(row['title']),price_rub=price/100,
+        source='perekrestok',name=clean(row['title']),price_rub=price/100,price_basis=basis,
         regular_price_rub=gross/100 if gross and gross>price else None,
         url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
         store=store,store_context_verified=True,fulfillment='pickup',observed_at=stamp,
@@ -262,7 +296,7 @@ class Perekrestok(BackgroundX5):
         nearby = prioritize_branches(nearby, req, journal)
         states=[{'point':point,'store':None,'sap':None,'found':{},'next_page':1,'feed_rows':[],'processed_rows':[],
                  'branch':{'store_id':str(point['id']),'state':'not_checked','reason':'Каталог ещё не прочитан',
-                    'rows_read':0,'excluded_unit_count':0,'truncated':True}} for point in nearby]
+                    'rows_read':0,'price_rejection_counts':Counter(),'truncated':True}} for point in nearby]
         requests=1;current=None
         # Read one page from every nearby branch before spending the remaining
         # request budget on further pages. Each feed must echo this branch's SAP.
@@ -298,9 +332,8 @@ class Perekrestok(BackgroundX5):
                     processed=[];taken=0
                     for product in items:
                         taken+=1;processed.append(str((product.get('masterData') or {}).get('plu')))
-                        offer=parse_product(product,state['store'],stamp)
+                        offer=parse_product(product,state['store'],stamp,rejections=branch['price_rejection_counts'])
                         if offer and relevance(offer,req):state['found'][offer.id]=offer
-                        if offer is None:branch['excluded_unit_count']+=1
                         if len(state['found'])>=req.per_source_limit:break
                     more=bool(pager.get('nextPageExists'))
                     rest=taken<len(items)
@@ -322,6 +355,9 @@ class Perekrestok(BackgroundX5):
             if not progressed or self.access_blocked:break
         branches=[s['branch'] for s in states]
         for state in states:
+            branch = state['branch']
+            branch['price_rejection_counts'] = dict(branch['price_rejection_counts'])
+            branch['excluded_unit_count'] = sum(branch['price_rejection_counts'].values())
             if state.get('cursor'):
                 state['branch']['initial_search_counts'] = search_result_counts(state['feed_rows'])
                 state['cursor']['sku_categories'] = product_categories(state['processed_rows'])
@@ -336,4 +372,4 @@ class Perekrestok(BackgroundX5):
                 'request_budget':MAX_CATALOG_REQUESTS},message=
                 f'Перекрёсток: прямой розничный каталог {checked} из {len(nearby)} филиалов в радиусе. '
                 'Сначала первая страница каждого магазина, затем дополнительные в пределах лимита. '
-                'Филиал подтверждён кодом магазина в каждом ответе с ценами. КБЖУ и весовые товары пока не подключены.')
+                'Филиал подтверждён кодом магазина в каждом ответе с ценами. Весовые товары показаны при подтверждённой цене за кг. КБЖУ не получено из этой выдачи.')
