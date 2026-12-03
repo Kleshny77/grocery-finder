@@ -141,6 +141,7 @@ async function load(){
   $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.query)+'</td><td>'
    +position(x.next_position)+'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
    +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error):x.status==='pending'?'Ожидает продолжения':'Остались неподтверждённые карточки')
+   +(x.status==='pending'&&x.last_stop_reason==='request_budget'?'<small>Часть прохода сохранена при достижении лимита задания.</small>':'')
    +'<small>Последняя попытка · '+time(x.last_attempt)+'</small>'
    +'<small>'+(x.last_price_at?'Последняя подтверждённая цена · '+time(Date.parse(x.last_price_at)/1000):'Цена филиала пока не подтверждена')+'</small>'
    +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')

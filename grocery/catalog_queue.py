@@ -37,6 +37,20 @@ def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
 
 
+def is_dixy_budget_checkpoint(state, error):
+    if (error != 'request_budget' or state.get('stop_reason') != error or state['source'] != 'dixy'
+            or cursor_channel(state) not in DIXY_STORE_CHANNELS
+            or state.get('scope') != 'network_index_then_store_article_prices'):
+        return False
+    position, following, total = cursor_position(state), cursor_position(state,following=True), state.get('total_index_hits')
+    ids = processed_ids(state)
+    return (all(type(value) is int for value in (position, following, total))
+            and 0 <= position < following < total
+            and following-position == len(ids)
+            and all(isinstance(sku,str) and sku for sku in ids)
+            and len(set(ids)) == len(ids))
+
+
 def unresolved_days(row):
     if 'unresolved_days' in row:
         return dict(row['unresolved_days'])
@@ -213,6 +227,8 @@ class CatalogQueue:
         processed=processed_ids(state)
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         error=error or state.get('stop_reason')
+        if pages_read and is_dixy_budget_checkpoint(state, error):
+            error = None
         position=cursor_position(state)
         batch_id=hashlib.sha256(json.dumps([key, observed_at, position, following, processed]).encode()).hexdigest()
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -250,7 +266,7 @@ class CatalogQueue:
                  'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'remaining_rows':remaining,
                  'pages_read':(old.get('pages_read',0) if same_day else 0)+pages_read,
                  'status':'paused' if error else 'pending' if following is not None else 'complete',
-                 'last_error':error,'retry_after':stamp+900 if error else 0,'last_attempt':stamp,
+                 'last_error':error,'retry_after':stamp+CURSOR_FAILURE_COOLDOWN if error else 0,'last_attempt':stamp,
                  'full_assortment_verified':False}
             if old_key and old_key!=key:
                 db.execute('DELETE FROM cursors WHERE id=?',(old_key,))
