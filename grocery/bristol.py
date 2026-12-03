@@ -18,6 +18,10 @@ SEARCH_PAGE_LIMIT = 5
 RANGE_PRICE_TYPES = {'one_price_yellow_to', 'one_price_white_to'}
 CATEGORY_SCOPE = 'published_product_category'
 FOOD_CATEGORY_IDS = frozenset(range(129, 139))
+CHILDREN_CATEGORY_ID = 364
+CHILDREN_CATEGORY_TITLE = 'Для детей'
+CHILD_FOOD_CATEGORIES = {367: 'Детское питание', 477: 'Кондитерские изделия'}
+TOY_SUBCATEGORY_ID = '368'
 
 
 class BristolReadError(NetworkBlocked):
@@ -50,6 +54,17 @@ def read_food_menu(rows):
         if not title or not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug):
             raise BristolReadError('category_context_unverified')
         food.append({'id':ident,'title':title,'slug':slug})
+    parents = [row for row in rows if type(row.get('id')) is int and row['id'] == CHILDREN_CATEGORY_ID]
+    if len(parents) > 1:
+        raise BristolReadError('category_context_unverified')
+    if parents:
+        parent = parents[0]
+        slug = parent.get('slug')
+        if (clean(parent.get('name')) == CHILDREN_CATEGORY_TITLE and isinstance(slug, str)
+                and re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug)):
+            food.extend({'id':ident,'title':title,'slug':slug,
+                         'parent_id':CHILDREN_CATEGORY_ID,'parent_title':CHILDREN_CATEGORY_TITLE}
+                        for ident,title in CHILD_FOOD_CATEGORIES.items())
     if len({item['id'] for item in food}) != len(food):
         raise BristolReadError('category_context_unverified')
     food.sort(key=lambda item:item['id'])
@@ -186,27 +201,45 @@ class Bristol(BackgroundCatalogWorker):
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise BristolReadError('category_context_unverified')
         menu = read_food_menu(rows)
-        matches = [row for row in menu['categories'] if selector in (str(row['id']), row['title'].casefold())]
+        matches = [row for row in menu['categories'] if selector in (str(row['id']),
+            (row['parent_title'] + ' / ' + row['title']).casefold() if row.get('parent_id') else row['title'].casefold())]
         if len(matches) != 1:
             raise BristolReadError('category_context_unverified')
         row = matches[0]
         selected = dict(bristol_category_id=row['id'], bristol_category_title=row['title'], bristol_category_slug=row['slug'])
+        parent_keys = ('bristol_category_parent_id','bristol_category_parent_title')
+        if row.get('parent_id'):
+            selected.update(bristol_category_parent_id=row['parent_id'], bristol_category_parent_title=row['parent_title'])
         if state and (state.get('scope') != CATEGORY_SCOPE
-                      or any(state.get(key) != value for key, value in selected.items())):
+                      or any(state.get(key) != value for key, value in selected.items())
+                      or not row.get('parent_id') and any(key in state for key in parent_keys)):
             raise BristolReadError('category_context_unverified')
         return selected, menu
 
-    async def category_page(self, store, raw, page, category):
+    async def category_page(self, store, raw, page, category, *, allow_empty_tail=False):
         ident, title = category['bristol_category_id'], category['bristol_category_title']
-        data = await self.api('/api/v3/products', shop_number=store.id, community_id=raw.get('community_id'),
-                              category_id=ident, page=page, count=PAGE_SIZE, products_without_shop=False)
+        parent = category.get('bristol_category_parent_id')
+        native_id, native_title = ident, title
+        params = dict(shop_number=store.id, community_id=raw.get('community_id'), page=page, count=PAGE_SIZE)
+        if parent is not None:
+            if (type(parent) is not int or parent != CHILDREN_CATEGORY_ID or ident not in CHILD_FOOD_CATEGORIES
+                    or title != CHILD_FOOD_CATEGORIES[ident]
+                    or category.get('bristol_category_parent_title') != CHILDREN_CATEGORY_TITLE):
+                raise BristolReadError('category_context_unverified')
+            native_id, native_title = parent, CHILDREN_CATEGORY_TITLE
+            params.update(category_id=parent, subcategory_list=ident)
+        else:
+            params.update(category_id=ident, products_without_shop=False)
+        data = await self.api('/api/v3/products', **params)
         if not isinstance(data, dict):
             raise BristolReadError('category_context_unverified')
         rows, breadcrumbs, filters = data.get('promo_products'), data.get('breadcrumbs'), data.get('filters')
-        if (data.get('category_name') != title or not isinstance(breadcrumbs, list) or not breadcrumbs
+        if parent is not None and allow_empty_tail and page > 1 and rows == [] and filters is None:
+            filters = []
+        if (data.get('category_name') != native_title or not isinstance(breadcrumbs, list) or not breadcrumbs
                 or not isinstance(breadcrumbs[-1], dict)
-                or breadcrumbs[-1].get('url') != '/category/' + str(ident)
-                or clean(breadcrumbs[-1].get('name')) != title
+                or breadcrumbs[-1].get('url') != '/category/' + str(native_id)
+                or clean(breadcrumbs[-1].get('name')) != native_title
                 or not isinstance(filters, list) or not all(isinstance(item, dict) for item in filters)):
             raise BristolReadError('category_context_unverified')
         if not isinstance(rows, list) or len(rows) > PAGE_SIZE or not all(isinstance(row, dict) for row in rows):
@@ -223,12 +256,21 @@ class Bristol(BackgroundCatalogWorker):
                     and type(item.get('id')) is int and item['id'] > 0 and clean(item.get('name')) for item in items)
                     or len({item['id'] for item in items}) != len(items)):
                 raise BristolReadError('category_context_unverified')
-            allowed.update(str(item['id']) for item in items)
+            if parent is not None:
+                selected_children = [item for item in items if item['id'] == ident]
+                if len(selected_children) != 1 or clean(selected_children[0]['name']) != title:
+                    raise BristolReadError('category_context_unverified')
+            else:
+                allowed.update(str(item['id']) for item in items)
+        elif parent is not None and not (allow_empty_tail and page > 1 and not rows):
+            raise BristolReadError('category_context_unverified')
         for row in rows:
             membership = row.get('categories')
             if (not isinstance(membership, list) or not all(type(value) in (str, int)
-                    and str(value).isascii() and str(value).isdecimal() for value in membership)
-                    or not allowed.intersection(map(str, membership))):
+                    and str(value).isascii() and str(value).isdecimal() for value in membership)):
+                raise BristolReadError('category_context_unverified')
+            tags = {str(value) for value in membership}
+            if not allowed.intersection(tags) or (parent is not None and TOY_SUBCATEGORY_ID in tags):
                 raise BristolReadError('category_context_unverified')
         ids = [str(row['id']) for row in rows if type(row.get('id')) in (str, int)
                and str(row['id']).isascii() and str(row['id']).isdecimal()]
@@ -260,7 +302,8 @@ class Bristol(BackgroundCatalogWorker):
 
         async def read_page(page):
             if category:
-                return await self.category_page(store, raw, page, category)
+                return await self.category_page(store, raw, page, category,
+                    allow_empty_tail=bool(category.get('bristol_category_parent_id') and head and page > 1))
             return await self.search_page(req, store, raw, page)
 
         try:
@@ -298,10 +341,15 @@ class Bristol(BackgroundCatalogWorker):
                     offer = product_offer(product,store,raw['id'],'products' if category else 'products/search')
                     if offer:
                         if category:
-                            offer.metrics['catalog_read'] = dict(scope='published_category',
-                                category_id=category['bristol_category_id'], category_title=category['bristol_category_title'],
-                                category_slug=category['bristol_category_slug'],
+                            category_id = category['bristol_category_id']
+                            parent_id = category.get('bristol_category_parent_id')
+                            offer.metrics['catalog_read'] = dict(scope='published_category', category_id=category_id,
+                                category_title=category['bristol_category_title'], category_slug=category['bristol_category_slug'],
                                 match_query=req.query.lower().replace('ё', 'е').strip())
+                            offer.evidence_urls[-1] += f'&category_id={parent_id or category_id}'
+                            if parent_id is not None:
+                                offer.metrics['catalog_read']['parent_category_id'] = parent_id
+                                offer.evidence_urls[-1] += f'&subcategory_list={category_id}'
                         priced.append(offer)
                         if relevance(offer,req) and len(visible)<req.per_source_limit:
                             visible.append(offer)

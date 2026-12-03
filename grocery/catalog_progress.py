@@ -344,6 +344,10 @@ class CatalogProgress:
         """Summarize the latest observed food menu and its category passes for one Bristol branch."""
         from .ranking import normalized_address
 
+        def category_identity(category, id_field='id'):
+            return (category[id_field],category['title'],category['slug'],
+                    category.get('parent_id'),category.get('parent_title'))
+
         stamp = time.time() if now is None else now
         today = observation_day(stamp)
         with closing(sqlite3.connect(self.path)) as db:
@@ -376,7 +380,7 @@ class CatalogProgress:
         latest = max(seen for seen, _, _, _ in observed)
         active = [(address, row, menu) for seen, address, row, menu in observed if seen == latest]
         identities = {(address, menu['fingerprint'], menu['retailer_menu_rows'],
-                       frozenset((item['id'], item['title'], item['slug']) for item in menu['categories']))
+                       frozenset(category_identity(item) for item in menu['categories']))
                       for address, _, menu in active}
         if len(identities)!=1:
             return None
@@ -390,7 +394,7 @@ class CatalogProgress:
             if observed_address != address:
                 continue
             category = row['published_category']
-            identity = (category['category_id'], category['title'], category['slug'])
+            identity = category_identity(category,'category_id')
             if identity not in categories:
                 continue
             previous = passes.get(identity)
@@ -402,7 +406,7 @@ class CatalogProgress:
         counts, memberships, priced = Counter(), Counter(), set()
         groups = []
         for item in menu['categories']:
-            row = passes.get((item['id'], item['title'], item['slug']), {})
+            row = passes.get(category_identity(item), {})
             ids = set(row.get('ids', ()))
             prices = ids & row.get('sku_prices', {}).keys()
             memberships.update(ids)

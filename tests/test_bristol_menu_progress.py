@@ -22,13 +22,16 @@ def menu(fingerprint='menu-a', *, seen=NOW - 90):
 
 def record_category(progress, category, ids, *, seen=NOW - 60, observed_menu=None, query=None, store=STORE,
                     offset=0, next_offset=None, reached_end=False, head_verified=False, total=None, priced=()):
+    descriptor = {'category_id':category['id'], 'title':category['title'], 'slug':category['slug'],
+                  'head_verified':head_verified, 'bristol_food_menu':observed_menu or menu()}
+    if 'parent_id' in category:
+        descriptor.update(parent_id=category['parent_id'], parent_title=category['parent_title'])
     progress.record(
         'bristol', store, 'direct', query or f'категория {category["id"]}', ids,
         scope='published_product_category', offset=offset, next_offset=next_offset,
         total=total, complete=reached_end, observed_at=seen,
         sku_prices={sku: {'price_rub': 75} for sku in priced},
-        published_category={'category_id': category['id'], 'title': category['title'], 'slug': category['slug'],
-                            'head_verified': head_verified, 'bristol_food_menu': observed_menu or menu()},
+        published_category=descriptor,
     )
 
 
@@ -120,3 +123,28 @@ def test_bristol_menu_does_not_restore_an_older_alias_after_reset(tmp_path):
     assert result['end_reached_category_count'] == 0
     assert result['categories'][0]['status'] == 'in_progress'
     assert result['listing_evidence']['unique_skus'] == 0
+
+
+def test_bristol_menu_joins_child_passes_only_under_the_published_parent(tmp_path):
+    progress = CatalogProgress(tmp_path)
+    ordinary_sweets = CATEGORIES[1]
+    baby_food = {'id':367, 'title':'Детское питание', 'slug':'dlq-detej',
+                 'parent_id':364, 'parent_title':'Для детей'}
+    child_sweets = {**baby_food, 'id':477, 'title':ordinary_sweets['title']}
+    observed_menu = {**menu(), 'categories':[ordinary_sweets,baby_food,child_sweets]}
+    record_category(progress, ordinary_sweets, ['101','102'], observed_menu=observed_menu,
+                    reached_end=True, head_verified=True, priced=['101','102'])
+    record_category(progress, baby_food, ['201','202'], observed_menu=observed_menu,
+                    reached_end=True, head_verified=True, priced=['201'])
+    record_category(progress, child_sweets, ['102'], observed_menu=observed_menu,
+                    reached_end=True, head_verified=True, priced=['102'])
+    record_category(progress, {**baby_food,'parent_id':999}, ['301'], query='wrong parent',
+                    seen=NOW-15, observed_menu=observed_menu, reached_end=True, head_verified=True, priced=['301'])
+
+    result = progress.bristol_menu_progress(STORE['id'], now=NOW)
+    assert result['observed_food_category_count'] == 3 and result['end_reached_category_count'] == 3
+    assert result['known_complete_category_count'] == 0 and result['full_assortment_verified'] is False
+    assert result['listing_evidence'] == {'rows_across_categories': 5, 'unique_skus': 4,
+                                          'skus_in_multiple_categories': 1, 'overlapping_memberships': 1,
+                                          'skus_with_saved_price_evidence': 3}
+    assert [category.get('parent_id') for category in result['categories']] == [None,364,364]
