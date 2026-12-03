@@ -1,13 +1,32 @@
 """Branch-scoped Bristol catalogs; hidden/range prices never become offers."""
 import math
+import re
 import time
 
-from .background_worker import BackgroundCatalogWorker
+from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
 from .budget import BudgetExceeded, current_budget
 from .models import Offer, SourceResult, Store, now
 from .normalize import clean, distance, finalize_offer, number
-from .ranking import relevance
+from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
+
+
+PAGE_SIZE = 24
+SEARCH_PAGE_LIMIT = 5
+RANGE_PRICE_TYPES = {'one_price_yellow_to', 'one_price_white_to'}
+
+
+class BristolReadError(NetworkBlocked):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def numeric_price(raw):
+    if isinstance(raw,str) and not re.fullmatch(r'\d+(?:[.,]\d+)?',raw.strip()):
+        return None
+    price = number(raw) if isinstance(raw,(str,int,float)) else None
+    return price if price and math.isfinite(price) and price>0 else None
 
 
 def exact_price(product):
@@ -15,23 +34,26 @@ def exact_price(product):
     if not isinstance(prices, dict):
         return None
     kind = prices.get('type')
-    # "ВАУ" / "до ..." is not a disclosed fixed shelf price.
-    if kind in {'one_price_yellow_to', 'one_price_white_to'}:
+    if kind is not None and not isinstance(kind,str):
         return None
-    regular = number(prices.get('regular_price'))
-    promo = number(prices.get('promo_price'))
-    if kind in {'promo_one_price_yellow', 'two_prices_yellow'} and promo and promo > 0:
+    # "ВАУ" / "до ..." is not a disclosed fixed shelf price.
+    if kind in RANGE_PRICE_TYPES:
+        return None
+    regular = numeric_price(prices.get('regular_price'))
+    promo = numeric_price(prices.get('promo_price'))
+    if kind in {'promo_one_price_yellow', 'two_prices_yellow'} and promo:
         return promo
-    return regular if regular and regular > 0 else None
+    return regular
 
 
 def product_offer(product, store, shop_id, endpoint='products/search'):
     price = exact_price(product)
-    if price is None or product.get('sale_permission') is False or product.get('id') is None:
+    name = clean(product.get('name'))
+    if price is None or product.get('sale_permission') is False or product.get('id') is None or not name:
         return None
     return finalize_offer(Offer(id=str(product['id']), catalog_product_id=str(product['id']), source='bristol',
-        name=clean(product.get('name')), price_rub=price,
-        regular_price_rub=number((product.get('prices') or {}).get('regular_price')),
+        name=name, price_rub=price,
+        regular_price_rub=numeric_price((product.get('prices') or {}).get('regular_price')),
         url='https://bristol.ru/product/' + str(product['id']), store=store,
         store_context_verified=True, fulfillment='pickup', observed_at=now(), availability='unknown', stock=None,
         evidence_urls=['https://api.mobile.bristol.ru/api/v2/shops/' + str(shop_id),
@@ -41,6 +63,12 @@ def product_offer(product, store, shop_id, endpoint='products/search'):
 
 class Bristol(BackgroundCatalogWorker):
     id, name, worker_name = 'bristol', 'Бристоль', 'bristol'
+
+    def __init__(self, transport):
+        super().__init__(transport)
+        self.continuation_state = None
+        self.verify_boundary = False
+        self.continuation_branch = None
 
     async def api(self, path, **params):
         return await self.read({'path':path, 'params':params})
@@ -52,100 +80,184 @@ class Bristol(BackgroundCatalogWorker):
         mapped = await self.api('/api/v3/shops/by_square', **{
             'bottom_left[lat]':lat-dy, 'bottom_left[lon]':lon-dx,
             'top_right[lat]':lat+dy, 'top_right[lon]':lon+dx, 'limit':20})
+        rows = mapped.get('shops')
+        if not isinstance(rows,list) or not all(isinstance(row,dict) for row in rows):
+            raise CatalogFormatError('Официальная карта «Бристоля» не вернула список.')
         selected = []
-        for raw in mapped.get('shops') or []:
+        for raw in rows:
             slat, slon = number(raw.get('lat')), number(raw.get('lon'))
             if slat is None or slon is None or raw.get('store_status') != 'opened':
                 continue
             meters = distance(lat, lon, slat, slon)
-            if meters > radius or not raw.get('number') or not raw.get('name'):
+            if meters > radius or not raw.get('id') or not raw.get('number') or not raw.get('name'):
                 continue
             store = Store(id=str(raw['number']), name=self.name, address=clean(raw['name']),
                 latitude=slat, longitude=slon, distance_m=meters)
             selected.append((store, raw))
         return sorted(selected, key=lambda pair: (pair[0].distance_m, pair[0].id))
 
-    async def read_catalog(self, req):
-        stores, offers, failed, hidden, branches = [], [], [], 0, []
-        observed = now()
-        budget_stopped = False
-        for store, raw in await self.nearby(req):
-            if budget_stopped:
-                branches.append(dict(store_id=store.id, address=store.address, state='not_checked',
-                                     stop_reason='request_budget'))
-                continue
-            seen, matched, total, pages = set(), [], None, 0
-            try:
-                card = await self.api('/api/v2/shops/' + str(raw['id']))
-                shop = card.get('shop') or {}
-                if str(shop.get('number')) != store.id:
-                    failed.append(store.id)
-                    branches.append(dict(store_id=store.id, address=store.address, state='unavailable'))
-                    continue
-                stores.append(store)
-                complete, stop = False, 'page_limit'
-                # Native page size; bounded even when most rows hide prices or
-                # do not match. One search must not walk an unlimited catalog.
-                for page in range(1, 6):
-                    data = await self.api('/api/v3/products/search', shop_number=store.id,
-                        community_id=raw.get('community_id'), query=req.query, page=page,
-                        count=24, products_without_shop=False)
-                    pages += 1
-                    rows = data.get('promo_products')
-                    if not isinstance(rows, list):
-                        raise NetworkBlocked('В ответе нет списка товаров.')
-                    reported = number(data.get('products_count'))
-                    if total is not None and reported != total:
-                        stop = 'changed_total'
-                        break
-                    total = reported
-                    ids = [str(p.get('id')) for p in rows if p.get('id') is not None]
-                    if len(ids) != len(rows) or len(set(ids)) != len(ids) or seen.intersection(ids):
-                        stop = 'overlapping_page'
-                        break
-                    seen.update(ids)
-                    for product in rows:
-                        price = exact_price(product)
-                        if price is None:
-                            hidden += 1
-                            continue
+    async def verify_shop(self, store, raw):
+        card = await self.api('/api/v2/shops/' + str(raw['id']))
+        shop = card.get('shop')
+        if not isinstance(shop,dict) or str(shop.get('number')) != store.id:
+            raise BristolReadError('store_context_unverified')
+        for field in ('id','community_id','store_status'):
+            if field in shop and str(shop[field]) != str(raw.get(field)):
+                raise BristolReadError('store_context_unverified')
+        if 'name' in shop and normalized_address(shop['name']) != normalized_address(store.address):
+            raise BristolReadError('store_context_unverified')
+        if 'lat' in shop or 'lon' in shop:
+            lat, lon = number(shop.get('lat')), number(shop.get('lon'))
+            if lat is None or lon is None or distance(lat,lon,store.latitude,store.longitude) > 30:
+                raise BristolReadError('store_context_unverified')
+
+    async def verified_saved_branch(self, req, state):
+        expected = Store.model_validate(state['store'])
+        if self.continuation_branch is None:
+            candidates = [(store,raw) for store,raw in await self.nearby(req) if store.id==expected.id]
+            if len(candidates)!=1:
+                raise BristolReadError('store_context_unverified')
+            store, raw = candidates[0]
+            if (str(raw['id']) != str(state['shop_id']) or raw.get('community_id') != state.get('community_id')
+                    or normalized_address(store.address) != normalized_address(expected.address)
+                    or distance(store.latitude,store.longitude,expected.latitude,expected.longitude)>30):
+                raise BristolReadError('store_context_unverified')
+            await self.verify_shop(store,raw)
+            self.continuation_branch = store, raw
+        return self.continuation_branch
+
+    async def search_page(self, req, store, raw, page):
+        data = await self.api('/api/v3/products/search', shop_number=store.id,
+            community_id=raw.get('community_id'), query=req.query, page=page,
+            count=PAGE_SIZE, products_without_shop=False)
+        rows = data.get('promo_products')
+        if not isinstance(rows,list) or len(rows)>PAGE_SIZE or not all(isinstance(row,dict) for row in rows):
+            raise BristolReadError('schema_changed')
+        if any('shop_number' in item and str(item['shop_number']) != store.id for item in (data,*rows)):
+            raise BristolReadError('store_context_unverified')
+        ids = [value for row in rows if (value:=str(row.get('id'))).isascii() and value.isdecimal()]
+        if len(ids)!=len(rows) or len(set(ids))!=len(ids):
+            raise BristolReadError('overlapping_page')
+        total = data.get('products_count')
+        if isinstance(total,str) and total.isascii() and total.isdecimal():
+            total = int(total)
+        if total is not None and (type(total) is not int or total<0):
+            raise BristolReadError('schema_changed')
+        return rows, ids, total
+
+    async def read_branch(self, req, store, raw, state=None):
+        offset = state['next_offset'] if state else 0
+        total = state.get('total_index_hits') if state else None
+        previous = state.get('boundary_ids',[]) if state else []
+        seen, ordered, visible, priced, gaps = set(previous), [], [], [], {}
+        ending, pages, stop = False, 0, None
+        first_page = offset//PAGE_SIZE + 1
+        page_limit = 1 if state else SEARCH_PAGE_LIMIT
+        try:
+            if offset%PAGE_SIZE:
+                raise BristolReadError('pagination_gap')
+            if offset and self.verify_boundary:
+                _, ids, reported = await self.search_page(req,store,raw,first_page-1)
+                if ids!=previous or reported!=total:
+                    raise BristolReadError('page_changed')
+            for page in range(first_page,first_page+page_limit):
+                rows, ids, reported = await self.search_page(req,store,raw,page)
+                if (offset or pages) and total!=reported:
+                    raise BristolReadError('page_changed' if state else 'changed_total')
+                total = reported
+                if seen.intersection(ids):
+                    raise BristolReadError('overlapping_page')
+                after = offset+len(ordered)+len(ids)
+                if total is not None and (after>total or (len(ids)<PAGE_SIZE and after<total)):
+                    raise BristolReadError('short_page')
+                for sku, product in zip(ids,rows):
+                    offer = product_offer(product,store,raw['id'])
+                    if offer:
+                        priced.append(offer)
+                        if relevance(offer,req) and len(visible)<req.per_source_limit:
+                            visible.append(offer)
+                    else:
+                        fields = product.get('prices')
                         if product.get('sale_permission') is False:
-                            continue
-                        offer = product_offer(product, store, raw['id'])
-                        if relevance(offer, req) and len(matched) < req.per_source_limit:
-                            matched.append(offer)
-                            offers.append(offer)
-                    if total is not None and len(seen) == total:
-                        complete, stop = True, 'end'
-                        break
-                    if len(rows) < 24:
-                        complete = total is None
-                        stop = 'end' if complete else 'short_page'
-                        break
-                    if len(matched) >= req.per_source_limit:
-                        stop = 'offer_limit'
-                        break
-                branches.append(dict(store_id=store.id, address=store.address,
-                    state='offers' if matched else 'no_matches', matched=len(matched),
-                    search_pages=pages, search_rows=len(seen), search_total=total,
-                    search_complete=complete, stop_reason=stop))
-            except BudgetExceeded:
-                budget_stopped = True
-                branches.append(dict(store_id=store.id, address=store.address,
-                    state='offers' if matched else 'not_checked', matched=len(matched),
-                    search_pages=pages, search_rows=len(seen), search_total=total,
-                    search_complete=False, stop_reason='request_budget'))
-            except NetworkBlocked:
-                failed.append(store.id)
-                branches.append(dict(store_id=store.id, address=store.address, state='unavailable'))
-        return SourceResult(source=self.id, status='error' if failed and not stores else 'partial' if failed or not offers or budget_stopped else 'ok',
-            error_code='request_budget' if budget_stopped else None,
-            offers=offers, stores=stores, observed_at=observed, read_method='native_browser', truncated=True,
-            browser_evidence={'transport':'headless_camoufox_api','failed_stores':failed,
-                'hidden_price_count':hidden, 'branches':branches},
-            message=f'Прямой каталог Бристоля: {len(stores)} точек в радиусе. До 5 страниц поиска каждого магазина, по 24 товара. '
-                    f'Цены «до» и скрытые цены исключены ({hidden}); КБЖУ и точный остаток неизвестны.'
-                    + (f' Не прочитано филиалов: {len(failed)}.' if failed else ''))
+                            gaps[sku] = 'sale_not_published'
+                        elif isinstance(fields,dict) and str(fields.get('type')) in RANGE_PRICE_TYPES:
+                            gaps[sku] = 'price_range_only'
+                        else:
+                            gaps[sku] = 'numeric_price_missing' if clean(product.get('name')) else 'variant_not_verified'
+                seen.update(ids)
+                ordered.extend(ids)
+                previous = ids
+                pages += 1
+                ending = after==total if total is not None else len(ids)<PAGE_SIZE
+                if ending or len(visible)>=req.per_source_limit:
+                    break
+        except BudgetExceeded:
+            stop = 'request_budget'
+        except NetworkBlocked as error:
+            stop = getattr(error,'code',None) or ('schema_changed' if isinstance(error,CatalogFormatError)
+                                                  else 'catalog_read_failed')
+        checkpoint = None
+        if pages:
+            checkpoint = dict(source=self.id,sales_channel='direct',scope='search_results',query=req.query,
+                store=store.model_dump(),shop_id=raw['id'],community_id=raw.get('community_id'),
+                offset=offset,next_offset=None if ending else offset+len(ordered),total_index_hits=total,
+                product_ids=ordered,boundary_ids=previous,pages_read=pages,unresolved_product_ids=list(gaps),
+                unresolved_reasons=gaps,stop_reason=None if stop=='request_budget' else stop)
+        branch = dict(store_id=store.id,address=store.address,
+            state='offers' if visible else 'no_matches' if pages else 'unavailable', matched=len(visible),
+            search_pages=pages,search_rows=len(ordered),search_total=total,search_complete=ending,
+            stop_reason=stop or ('end' if ending else 'offer_limit' if len(visible)>=req.per_source_limit else 'page_limit'),
+            numeric_prices=len(priced),unresolved_prices=len(gaps),
+            hidden_prices=sum(cause in {'price_range_only','numeric_price_missing'} for cause in gaps.values()))
+        return checkpoint, branch, visible, priced, stop
+
+    async def read_catalog(self, req):
+        state = self.continuation_state
+        if state is not None:
+            try:
+                candidates = [await self.verified_saved_branch(req,state)]
+            except BristolReadError as error:
+                return SourceResult(source=self.id,status='error',error_code=error.code,
+                    read_method='access_check',message='«Бристоль» не подтвердил сохранённый филиал.')
+        else:
+            candidates = await self.nearby(req)
+        stores, branches, pagination, offers, priced = [], [], [], [], []
+        stopped = None
+        for store,raw in candidates:
+            if not stopped:
+                try:
+                    if state is None:
+                        await self.verify_shop(store,raw)
+                    stores.append(store)
+                    checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state)
+                except BudgetExceeded:
+                    stopped = 'request_budget'
+                except CatalogAccessBlocked as error:
+                    stopped = error.code
+                except NetworkBlocked as error:
+                    branches.append(dict(store_id=store.id,address=store.address,state='unavailable',
+                        stop_reason=getattr(error,'code','catalog_read_failed')))
+                    continue
+                else:
+                    branches.append(branch)
+                    offers.extend(visible)
+                    priced.extend(evidence)
+                    if checkpoint:
+                        pagination.append(checkpoint)
+                    if state is not None or reason in {'request_budget','rate_limited','http_forbidden','needs_login'}:
+                        stopped = reason
+                    continue
+            branches.append(dict(store_id=store.id,address=store.address,state='not_checked',stop_reason=stopped))
+        evidence = dict(transport='headless_camoufox_api',branches=branches,pagination=pagination,
+            hidden_price_count=sum(branch.get('hidden_prices',0) for branch in branches))
+        if state is not None and stopped=='page_changed':
+            evidence['pagination_restart_store_id'] = state['store']['id']
+        if stopped in {'rate_limited','http_forbidden','needs_login'}:
+            evidence['failure_scope'] = 'source'
+        return SourceResult(source=self.id,status='partial' if stores else 'error',error_code=stopped,
+            offers=offers,catalog_price_evidence=priced,stores=stores,read_method='native_browser',truncated=True,
+            browser_evidence=evidence,message='Адресная выдача «Бристоля» по поисковому слову. '
+                'Цены сохранены по филиалам. КБЖУ, полный ассортимент и физические остатки неизвестны.')
 
 
 class BristolPromotions(Bristol):

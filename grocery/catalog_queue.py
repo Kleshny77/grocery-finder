@@ -10,6 +10,7 @@ from datetime import datetime
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
+from .normalize import distance
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
 DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
@@ -113,6 +114,41 @@ def dixy_price_evidence(state, result, verified):
     for offer in (*result.offers, *result.catalog_price_evidence):
         if (article := dixy_price_article(state, offer)) is not None and article in verified:
             evidence[article] = offer.model_dump(include=fields, mode='json', exclude_none=True)
+    return evidence
+
+
+def bristol_price_offers(state, result, skus):
+    if (result is None or result.source != 'bristol' or result.status not in {'ok','partial'}
+            or result.cache_hit or result.read_method == 'access_check' or cursor_channel(state) != 'direct'):
+        return []
+    store = state['store']
+    accepted = []
+    for offer in (*result.offers, *result.catalog_price_evidence):
+        actual = offer.store
+        if (offer.source != 'bristol' or offer.sales_channel != 'direct' or offer.catalog_product_id not in skus
+                or not actual or actual.id != store['id'] or not offer.store_context_verified
+                or normalized_address(actual.address) != normalized_address(store.get('address'))
+                or offer.fulfillment != 'pickup' or offer.cache_hit or offer.price_is_reference_only
+                or offer.price_audience == 'personal' or not math.isfinite(offer.price_rub) or offer.price_rub <= 0):
+            continue
+        coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
+        if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
+                or distance(*coords) > 30):
+            continue
+        accepted.append(offer)
+    return accepted
+
+
+def bristol_price_evidence(offers):
+    fields = {'id','catalog_product_id','source','name','amount','amount_unit','url','sales_channel','observed_at',
+              'price_rub','regular_price_rub','price_basis','unit_price','unit_price_unit','price_valid_until',
+              'price_context_method','price_is_reference_only','requires_loyalty','price_audience','price_condition',
+              'quantity_promotion','store','store_context_verified','fulfillment','evidence_urls'}
+    evidence = {}
+    for offer in offers:
+        sku = offer.catalog_product_id
+        if offer.observed_at >= (evidence.get(sku) or {}).get('observed_at',''):
+            evidence[sku] = offer.model_dump(include=fields, mode='json', exclude_none=True)
     return evidence
 
 
@@ -339,7 +375,7 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         key=self.key(state,request)
@@ -350,6 +386,26 @@ class CatalogQueue:
         processed=processed_ids(state)
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         error=error or state.get('stop_reason')
+        bristol_prices = None
+        if state['source'] == 'bristol':
+            state = {**state, 'scope': 'search_results'}
+            result = observation[1] if observation else catalog_result
+            if result is not None:
+                error = error or result.error_code or (result.status if result.status not in {'ok','partial'} else None)
+            accepted = bristol_price_offers(state, result, set(processed))
+            bristol_prices = bristol_price_evidence(accepted)
+            gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
+                    for sku in set(processed)-bristol_prices.keys()}
+            state.update(unresolved_product_ids=sorted(gaps),unresolved_reasons=gaps)
+            if error in {'request_budget','time_limit'}:
+                error = None
+            accepted_ids = {id(offer) for offer in accepted}
+            offers = [offer for offer in offers if id(offer) in accepted_ids]
+            if observation:
+                safe = result.model_copy(update={
+                    'offers': [offer for offer in result.offers if id(offer) in accepted_ids],
+                    'catalog_price_evidence': [offer for offer in result.catalog_price_evidence if id(offer) in accepted_ids]})
+                observation = observation[0], safe
         if pages_read and is_dixy_budget_checkpoint(state, error):
             error = None
         position=cursor_position(state)
@@ -419,13 +475,16 @@ class CatalogQueue:
                 result = observation[1] if observation else catalog_result
                 depth = kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
                 self._commit_batch(db,batch_id,stamp,depth=depth,offers=offers,observation=observation)
-            elif catalog_store and (pages_read or (restart_index and state['source']=='dixy')):
+            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol'})):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if pages_read and 'sku_categories' in state:
                     depth['sku_categories'] = state['sku_categories']
+                if bristol_prices is not None:
+                    depth['sku_prices'] = bristol_prices
+                    depth['sku_price_gaps'] = state['unresolved_reasons']
                 if (pages_read and state['source']=='dixy' and depth['channel'] in DIXY_STORE_CHANNELS
                         and 'unresolved_product_ids' in state):
                     result = observation[1] if observation else catalog_result
@@ -455,6 +514,10 @@ class CatalogQueue:
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
                'unresolved_product_ids':[],'sku_categories':{},
                'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
+        if state['source'] == 'bristol':
+            state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
+            for key in ('initial_processed_ids','processed_product_ids'):
+                state.pop(key,None)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 

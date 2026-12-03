@@ -10,6 +10,7 @@ from .dixy import Dixy
 from .dixy_native import DixyNative
 from .lenta import Lenta
 from .magnolia import Magnolia
+from .bristol import Bristol
 from .kb_mobile import KBMobile, CatalogError as KBError
 from .budget import BudgetExceeded
 from .perekrestok_continuation import PerekrestokContinuation
@@ -22,7 +23,7 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -151,7 +152,8 @@ async def more(engine,search_id,request):
         lenta=request.source=='lenta'
         magnolia=request.source=='magnolia'
         kb=request.source=='krasnoe_beloe'
-        kb_resumable = {'request_budget','time_limit'}
+        bristol=request.source=='bristol'
+        local_budget_stops = {'request_budget','time_limit'}
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
             if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
@@ -167,7 +169,7 @@ async def more(engine,search_id,request):
         if kb and state.get('kb_manifest_day') != observation_day(time.time()):
             return {'status':'manifest_expired','pages_read':0,'search_id':search_id,
                     'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
-        if ((dixy_addressed or lenta or magnolia) and cursor_position(state,following=True)
+        if ((dixy_addressed or lenta or magnolia or bristol) and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
                    engine.catalog_queue.restart_offset_index)(snapshot.request,state)
@@ -198,7 +200,7 @@ async def more(engine,search_id,request):
                     expected=Store.model_validate(state['store'])
                     reader=Lenta(engine.transport)
                     reader.continuation_state=state
-                elif magnolia:
+                elif magnolia or bristol:
                     expected=Store.model_validate(state['store'])
                     reader=active_worker
                     reader.continuation_state=state
@@ -207,7 +209,7 @@ async def more(engine,search_id,request):
                 else:
                     reader=active_worker or BackgroundOzon(engine.transport)
                     reader.continuation_state=state
-                if request.source in {'perekrestok','ozon_fresh'} or dixy_addressed or lenta or magnolia:
+                if request.source in {'perekrestok','ozon_fresh'} or dixy_addressed or lenta or magnolia or bristol:
                     reader.verify_boundary = not pages
                 remaining=deadline-asyncio.get_running_loop().time()
                 if remaining<=0:reason='time_limit';break
@@ -218,6 +220,11 @@ async def more(engine,search_id,request):
                     # Preserve the last saved position; release the worker before next tick.
                     reason='time_limit'
                     break
+                except BudgetExceeded:
+                    if not bristol:
+                        raise
+                    reason='request_budget'
+                    break
                 restart_branch = (request.source == 'perekrestok'
                         and result.browser_evidence.get('pagination_restart_sap_id') == state.get('sap_id')
                         and result.browser_evidence.get('pagination_restart_sap_id')
@@ -225,7 +232,7 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_offset = ((dixy_addressed or lenta) and len(result.stores) == 1
+                restart_offset = ((dixy_addressed or lenta or bristol) and len(result.stores) == 1
                     and same_branch(result.stores[0], expected)
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
                 restart_magnolia = (magnolia and len(result.stores) == 1 and same_branch(result.stores[0], expected)
@@ -239,6 +246,11 @@ async def more(engine,search_id,request):
                     reason = 'index_restarted'
                     restarted = True
                     continue
+                if bristol and (result.source != request.source or result.cache_hit
+                        or result.status not in {'ok','partial'} or result.read_method == 'access_check'):
+                    reason=result.error_code or result.status
+                    failure_scope=result.browser_evidence.get('failure_scope')
+                    break
                 next_state=next((p for p in result.browser_evidence.get('pagination',[]) if same_cursor(p,state)),None)
                 if next_state is None:
                     reason=result.error_code or (result.status if result.status in {'network_blocked','needs_login','disabled'} else 'context_unverified')
@@ -246,16 +258,22 @@ async def more(engine,search_id,request):
                     if details := result.browser_evidence.get('read_failure'):
                         state = state | {'read_failure':details}
                     break
-                if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia'}:
+                if bristol and result.error_code:
+                    next_state={**next_state,'stop_reason':next_state.get('stop_reason') or result.error_code}
+                if request.source in {'pyaterochka','dixy','perekrestok','lenta','magnolia','bristol'}:
                     actual=Store.model_validate(next_state['store'])
                     valid=same_branch(actual, expected)
+                    if bristol:
+                        valid = valid and state.get('shop_id') is not None and all(
+                            key in state and key in next_state and next_state[key] == state[key]
+                            for key in ('shop_id','community_id'))
                 else:
                     valid=normalized_address(next_state.get('selected_address'))==normalized_address(state.get('selected_address'))
                 if not valid:reason='context_unverified';break
                 position=cursor_position(state,following=True)
                 following=cursor_position(next_state,following=True)
                 if cursor_position(next_state)!=position or (following is not None and following<=position):
-                    reason=next_state.get('stop_reason') or (result.error_code if kb else None) or 'pagination_ignored'
+                    reason=next_state.get('stop_reason') or (result.error_code if kb or bristol else None) or 'pagination_ignored'
                     if cursor_position(next_state)==position and (details := next_state.get('read_failure')):
                         state = state | {'read_failure':details}
                         failure_scope = 'branch'
@@ -270,10 +288,15 @@ async def more(engine,search_id,request):
                     pages.clear()
                     reason='index_restarted'
                     break
+                if bristol and not same_day and position != 0:
+                    state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
+                    pages.clear()
+                    reason='index_restarted'
+                    break
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
-                if same_day and previous_total!=next_total and not ((dixy_addressed or lenta) and previous_total is None):
-                    if dixy_addressed and isinstance(next_total,int):
+                if same_day and previous_total!=next_total and not ((dixy_addressed or lenta or bristol) and previous_total is None):
+                    if (dixy_addressed or bristol) and isinstance(next_total,int):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -285,7 +308,7 @@ async def more(engine,search_id,request):
                     reason='pagination_gap'
                     break
                 if seen.intersection(observed) or len(set(observed))!=len(observed):
-                    if dixy_addressed and not restarted and len(set(observed))==len(observed):
+                    if (dixy_addressed or bristol) and not restarted and len(set(observed))==len(observed):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'
                         break
@@ -295,10 +318,10 @@ async def more(engine,search_id,request):
                     pages.clear()
                 next_state.update(seen_ids=sorted(seen|set(observed)),read_at=stamp)
                 state=next_state;pages.append(result)
-                reason=state.get('stop_reason') or (result.error_code if kb else None)
+                reason=state.get('stop_reason') or (result.error_code if kb or bristol else None)
                 saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,
                                                          pages_read=len(observed) if kb else 1,
-                                                         error=None if kb and reason in kb_resumable else reason,
+                                                         error=None if (kb or bristol) and reason in local_budget_stops else reason,
                                                          offers=result.offers,observation=(req,result))
                 failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
@@ -312,6 +335,8 @@ async def more(engine,search_id,request):
                         break
 
         worker=None
+        if bristol:
+            worker=Bristol(engine.transport)
         if request.max_pages>1:
             if native_dixy:
                 worker=DixyNative(engine.transport,target_ids=[state['store']['id']])
@@ -337,7 +362,13 @@ async def more(engine,search_id,request):
                 reason='mobile_catalog_unverified'
         elif worker:
             ready_limit=55 if native_dixy else 45
-            failure=await worker.with_worker(lambda: read_pages(worker),ready_timeout=min(ready_limit,request.budget_seconds))
+            try:
+                failure=await worker.with_worker(lambda: read_pages(worker),ready_timeout=min(ready_limit,request.budget_seconds))
+            except BudgetExceeded:
+                if not bristol:
+                    raise
+                failure=None
+                reason='request_budget'
             if isinstance(failure,SourceResult):
                 reason=failure.error_code or failure.status
                 failure_scope=failure.browser_evidence.get('failure_scope')
@@ -347,7 +378,7 @@ async def more(engine,search_id,request):
             return {'status':'index_restarted','pages_read':0,'search_id':search_id,
                     'next_position':cursor_position(state, following=True),
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
-        if reason and (not pages or reason!=state.get('stop_reason')) and not (kb and reason in kb_resumable):
+        if reason and (not pages or reason!=state.get('stop_reason')) and not ((kb or bristol) and reason in local_budget_stops):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
