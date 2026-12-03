@@ -1,6 +1,7 @@
-"""Continue proven X5/Fresh slices without treating page counts as coverage."""
+"""Continue verified catalog slices and saved lookup manifests."""
 import asyncio
 import time
+import httpx
 from pydantic import BaseModel,Field
 from .models import SearchRequest,SourceResult,Store
 from .background_x5 import BackgroundX5
@@ -9,6 +10,8 @@ from .dixy import Dixy
 from .dixy_native import DixyNative
 from .lenta import Lenta
 from .magnolia import Magnolia
+from .kb_mobile import KBMobile, CatalogError as KBError
+from .budget import BudgetExceeded
 from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
@@ -19,7 +22,7 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -38,7 +41,8 @@ def options(snapshot):
 def same_cursor(a,b):
     def identity(state):
         return (state['source'],(state.get('store') or {}).get('id'),state['query'],cursor_channel(state),
-                normalized_address(state.get('selected_address')))
+                normalized_address(state.get('selected_address')),state.get('kb_scope_key'),state.get('kb_manifest_day'),
+                state.get('kb_selection_key'))
     return identity(a)==identity(b)
 
 
@@ -146,6 +150,8 @@ async def more(engine,search_id,request):
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         lenta=request.source=='lenta'
         magnolia=request.source=='magnolia'
+        kb=request.source=='krasnoe_beloe'
+        kb_resumable = {'request_budget','time_limit'}
         previous_day=observation_day(state.get('read_at',time.time()))
         if saved:=engine.catalog_queue.current(snapshot.request,state):
             if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
@@ -158,6 +164,9 @@ async def more(engine,search_id,request):
                 return {'status':'no_next_page','pages_read':0,'search_id':search_id}
             if saved.get('read_day')==observation_day(time.time()):
                 state['seen_ids']=saved['seen_ids']
+        if kb and state.get('kb_manifest_day') != observation_day(time.time()):
+            return {'status':'manifest_expired','pages_read':0,'search_id':search_id,
+                    'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
         if ((dixy_addressed or lenta or magnolia) and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
@@ -193,6 +202,8 @@ async def more(engine,search_id,request):
                     expected=Store.model_validate(state['store'])
                     reader=active_worker
                     reader.continuation_state=state
+                elif kb:
+                    reader, native_client = active_worker
                 else:
                     reader=active_worker or BackgroundOzon(engine.transport)
                     reader.continuation_state=state
@@ -200,7 +211,8 @@ async def more(engine,search_id,request):
                     reader.verify_boundary = not pages
                 remaining=deadline-asyncio.get_running_loop().time()
                 if remaining<=0:reason='time_limit';break
-                operation=reader.read_catalog(req) if active_worker else reader.search(req)
+                operation = (reader.continue_catalog(native_client,req,state) if kb else
+                             reader.read_catalog(req) if active_worker else reader.search(req))
                 try:result=await asyncio.wait_for(operation,remaining)
                 except asyncio.TimeoutError:
                     # Preserve the last saved position; release the worker before next tick.
@@ -243,13 +255,16 @@ async def more(engine,search_id,request):
                 position=cursor_position(state,following=True)
                 following=cursor_position(next_state,following=True)
                 if cursor_position(next_state)!=position or (following is not None and following<=position):
-                    reason=next_state.get('stop_reason') or 'pagination_ignored'
+                    reason=next_state.get('stop_reason') or (result.error_code if kb else None) or 'pagination_ignored'
                     if cursor_position(next_state)==position and (details := next_state.get('read_failure')):
                         state = state | {'read_failure':details}
                         failure_scope = 'branch'
                     break
                 stamp=time.time()
                 same_day=observation_day(state.get('read_at',stamp))==observation_day(stamp)
+                if kb and state['kb_manifest_day'] != observation_day(stamp):
+                    reason='manifest_expired'
+                    break
                 if magnolia and not same_day and position != [0,0]:
                     state=engine.catalog_queue.restart_paged_index(snapshot.request,state)
                     pages.clear()
@@ -280,8 +295,10 @@ async def more(engine,search_id,request):
                     pages.clear()
                 next_state.update(seen_ids=sorted(seen|set(observed)),read_at=stamp)
                 state=next_state;pages.append(result)
-                reason=state.get('stop_reason')
-                saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=1,error=reason,
+                reason=state.get('stop_reason') or (result.error_code if kb else None)
+                saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,
+                                                         pages_read=len(observed) if kb else 1,
+                                                         error=None if kb and reason in kb_resumable else reason,
                                                          offers=result.offers,observation=(req,result))
                 failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
@@ -305,6 +322,19 @@ async def more(engine,search_id,request):
         if magnolia:
             async with Magnolia(engine.transport).client() as client:
                 await read_pages(Magnolia(engine.transport, continuation_client=client))
+        elif kb:
+            reader=KBMobile(engine.transport)
+            try:
+                async with reader.client() as client:
+                    await read_pages((reader,client))
+            except BudgetExceeded:
+                reason='request_budget'
+            except KBError as error:
+                reason=error.code
+                if error.retry_after:
+                    state={**state,'kb_retry_after':error.retry_after}
+            except (httpx.HTTPError,OSError,TypeError,ValueError):
+                reason='mobile_catalog_unverified'
         elif worker:
             ready_limit=55 if native_dixy else 45
             failure=await worker.with_worker(lambda: read_pages(worker),ready_timeout=min(ready_limit,request.budget_seconds))
@@ -317,12 +347,16 @@ async def more(engine,search_id,request):
             return {'status':'index_restarted','pages_read':0,'search_id':search_id,
                     'next_position':cursor_position(state, following=True),
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
-        if reason and (not pages or reason!=state.get('stop_reason')):
+        if reason and (not pages or reason!=state.get('stop_reason')) and not (kb and reason in kb_resumable):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
         original=next(r for r in snapshot.results if r.source==request.source)
+        if kb:
+            latest = pages[-1]
+            original.stores = latest.stores
+            original.browser_evidence.update(latest.browser_evidence)
         merged={reference_key(o):o for o in original.offers} if not restarted and observation_day(state['read_at'])==previous_day else {}
         for result in pages:
             for o in result.offers:merged[reference_key(o)]=o
