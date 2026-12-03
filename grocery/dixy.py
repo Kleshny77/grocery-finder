@@ -8,6 +8,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 from .budget import BudgetClient, BudgetExceeded
+from .diagnostics import failure
 from .market import canonical_text
 
 from .models import Offer, SearchRequest, SourceResult, Store, now
@@ -158,8 +159,21 @@ def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
 def article_read_error(error):
     if isinstance(error, httpx.HTTPStatusError):
         return {401:'access_check', 403:'http_forbidden', 429:'rate_limited'}.get(
-            error.response.status_code, 'article_read_failed')
-    return 'request_budget' if isinstance(error, BudgetExceeded) else 'article_read_failed'
+            error.response.status_code, 'temporary')
+    if isinstance(error, BudgetExceeded):
+        return 'request_budget'
+    if isinstance(error, ValueError):
+        return 'schema_changed'
+    if isinstance(error, (httpx.RequestError, asyncio.TimeoutError)):
+        return failure(error)[0]
+    return 'article_read_failed'
+
+
+def read_failure_details(error, stage):
+    details = {'stage':stage, 'code':article_read_error(error)}
+    if isinstance(error, httpx.HTTPStatusError):
+        details['http_status'] = error.response.status_code
+    return details
 
 
 def product_detail(text, product_id, article):
@@ -233,22 +247,25 @@ class Dixy:
             if not candidates:
                 return [], 0, 0, price_retry_evidence(discovery, [], [], {}, None), []
         async with self._client() as client:
-            (await client.get("/")).raise_for_status()
-            coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
-                      else f"{store.latitude},{store.longitude}")
-            response = await client.post("/ajax/ajax.php", data={
-                "action": "saveStore", "isDelivery": "true" if delivery else "false",
-                "store_id": store.id, "coords": coords,
-                "address": req.location.address if delivery else store.address,
-            })
-            response.raise_for_status()
-            # saveStore currently returns whitespace even when it succeeds.
-            # Product responses below, not this response, verify the context.
-            products, attempted, failures, failed = [], [], {}, None
+            products, attempted, failures = [], [], {}
+            read_failure = None
             note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
-            for candidate in candidates:
-                params = {"block": "quickSearch", "searchQuery": candidate['id'] if candidate else req.query}
-                try:
+            stage = 'store_session'
+            try:
+                (await client.get("/")).raise_for_status()
+                coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
+                          else f"{store.latitude},{store.longitude}")
+                stage = 'store_selection'
+                response = await client.post("/ajax/ajax.php", data={
+                    "action": "saveStore", "isDelivery": "true" if delivery else "false",
+                    "store_id": store.id, "coords": coords,
+                    "address": req.location.address if delivery else store.address,
+                })
+                response.raise_for_status()
+                # saveStore may return whitespace. The product response verifies the address.
+                stage = 'article'
+                for candidate in candidates:
+                    params = {"block": "quickSearch", "searchQuery": candidate['id'] if candidate else req.query}
                     if attempted:
                         await asyncio.sleep(.25)
                     response = await client.get("/ajax/json.php", params=params)
@@ -256,38 +273,38 @@ class Dixy:
                     data = response.json()
                     if not isinstance(data, dict):
                         raise ValueError('Дикси: неверный ответ артикула')
-                    # The official no-match shape omits products entirely but
-                    # echoes the article and retains the suggestion template.
+                    # The official no-match shape echoes the article and retains the template.
                     rows = data.get('products')
                     if (rows is None and 'products' not in data and data.get('query') == params['searchQuery']
                             and isinstance(data.get('hasCategories'), bool) and isinstance(data.get('template'), str)):
                         rows = []
-                    if not isinstance(rows, list):
+                    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                         raise ValueError('Дикси: неверный ответ артикула')
-                except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
-                    if discovery is None:
-                        raise
-                    failed = article_read_error(error)
-                    break
-                observed = now()
-                evidence = SUGGESTIONS + "?" + urlencode(params)
-                matched = [r for r in rows if isinstance(r, dict) and (candidate is None or matches_article(r, candidate))]
-                if candidate:
-                    failures[str(candidate['id'])] = article_failure(
-                        [row for row in rows if isinstance(row, dict)], matched, candidate, store)
-                    if len(matched) != 1:
-                        matched = []
-                products.extend(dict(r, _observed_at=observed, _evidence=evidence,
-                                     _network_article=str(candidate['id']) if candidate else None) for r in matched)
-                if candidate:
-                    attempted.append(str(candidate['id']))
+                    observed = now()
+                    evidence = SUGGESTIONS + "?" + urlencode(params)
+                    matched = [row for row in rows if candidate is None or matches_article(row, candidate)]
+                    if candidate:
+                        failures[str(candidate['id'])] = article_failure(rows, matched, candidate, store)
+                        if len(matched) != 1:
+                            matched = []
+                    products.extend(dict(row, _observed_at=observed, _evidence=evidence,
+                                         _network_article=str(candidate['id']) if candidate else None) for row in matched)
+                    if candidate:
+                        attempted.append(str(candidate['id']))
+            except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
+                if discovery is None:
+                    raise
+                read_failure = read_failure_details(error,stage)
+            failed = read_failure['code'] if read_failure else None
             state = None
             if discovery is not None:
                 offers, wrong, weighted, unresolved, categories, price_evidence = self.article_page_offers(
                     store, req, products, attempted, delivery=delivery, note=note, exact_retry=price_retry)
                 if price_retry:
-                    return ([offer for offer in offers if offer.store_context_verified], wrong, weighted,
-                            price_retry_evidence(discovery, attempted, unresolved, failures, failed), [])
+                    retry = price_retry_evidence(discovery, attempted, unresolved, failures, failed)
+                    if read_failure:
+                        retry['read_failure'] = read_failure
+                    return [offer for offer in offers if offer.store_context_verified], wrong, weighted, retry, []
                 end = discovery['offset'] + len(attempted)
                 more = bool(candidates) and (len(attempted) < len(candidates) or end < discovery['total'])
                 state = {'source': self.id, 'store': store.model_dump(), 'query': req.query,
@@ -299,6 +316,9 @@ class Dixy:
                     'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
+                if read_failure:
+                    state['read_failure'] = read_failure
+                    state['pages_read'] = int(bool(attempted))
                 return offers, wrong, weighted, state, price_evidence
             return (*self.parse_offers(store, req, products, delivery=delivery, note=note), state, [])
 
@@ -470,10 +490,18 @@ class Dixy:
                 return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
                     browser_evidence={'pagination_restart_store_id':stores[0].id,
                                       'pagination_restart_total':discovery['total']})
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
             if continuation:
-                return SourceResult(source=self.id, status='partial', error_code='index_unverified',
+                details = read_failure_details(error,'index')
+                code = details['code']
+                denied = code in {'access_check','http_forbidden','rate_limited'}
+                return SourceResult(source=self.id, status='partial',
+                                    error_code=code if denied or code=='request_budget' else 'index_unverified',
+                                    browser_evidence={'read_failure':details,
+                                                      'failure_scope':'source' if denied else 'branch'},
                                     message='Следующая страница индекса Дикси не прочитана; старые цены сохранены.')
+            if isinstance(error, BudgetExceeded):
+                raise
         semaphore = asyncio.Semaphore(3)
         async def read(store):
             async with semaphore:

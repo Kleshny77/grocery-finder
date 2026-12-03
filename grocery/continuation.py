@@ -92,6 +92,8 @@ async def retry_prices(engine, queue_id, budget_seconds):
             evidence=result.browser_evidence.get('price_retry')
             if evidence is None:
                 evidence={'stop_reason':result.error_code or 'context_or_index_unverified'}
+                if details := result.browser_evidence.get('read_failure'):
+                    evidence['read_failure'] = details
         summary = queue.finish_price_retry(row,{
             'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence,
         }, offers=result.offers if result else (),
@@ -131,6 +133,7 @@ async def more(engine,search_id,request):
         if (dixy_addressed and cursor_position(state,following=True)
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=engine.catalog_queue.restart_dixy_index(snapshot.request,state)
+        state = {key:value for key,value in state.items() if key != 'read_failure'}
         deadline=asyncio.get_running_loop().time()+request.budget_seconds
         restarted = False
         failure_scope = None
@@ -189,6 +192,8 @@ async def more(engine,search_id,request):
                 if next_state is None:
                     reason=result.error_code or (result.status if result.status in {'network_blocked','needs_login','disabled'} else 'context_unverified')
                     failure_scope=result.browser_evidence.get('failure_scope')
+                    if details := result.browser_evidence.get('read_failure'):
+                        state = state | {'read_failure':details}
                     break
                 if request.source in {'pyaterochka','dixy','perekrestok'}:
                     actual=Store.model_validate(next_state['store'])
@@ -200,6 +205,9 @@ async def more(engine,search_id,request):
                 following=cursor_position(next_state,following=True)
                 if cursor_position(next_state)!=position or (following is not None and following<=position):
                     reason=next_state.get('stop_reason') or 'pagination_ignored'
+                    if cursor_position(next_state)==position and (details := next_state.get('read_failure')):
+                        state = state | {'read_failure':details}
+                        failure_scope = 'branch'
                     break
                 stamp=time.time()
                 same_day=observation_day(state.get('read_at',stamp))==observation_day(stamp)
@@ -231,7 +239,7 @@ async def more(engine,search_id,request):
                 reason=state.get('stop_reason')
                 saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=1,error=reason,
                                                          offers=result.offers,observation=(req,result))
-                failure_scope = result.browser_evidence.get('failure_scope')
+                failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
                     failure_scope = None
                 if reason or following is None:break
@@ -264,7 +272,9 @@ async def more(engine,search_id,request):
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
         if reason and (not pages or reason!=state.get('stop_reason')):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
-        if not pages:return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope}
+        if not pages:
+            return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
+                    **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
         original=next(r for r in snapshot.results if r.source==request.source)
         merged={reference_key(o):o for o in original.offers} if not restarted and observation_day(state['read_at'])==previous_day else {}
         for result in pages:

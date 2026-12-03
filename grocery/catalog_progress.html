@@ -36,7 +36,9 @@ const stops={overlapping_pages:'На страницах повторяются �
 const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh'};
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
- schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы'});
+ schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы',
+ timeout:'Источник не ответил вовремя',connection:'Соединение с источником прервалось',
+ temporary:'Источник не вернул страницу или карточку',article_read_failed:'Карточка не прочитана'});
 const backgroundStates={running:'Читает следующие страницы',processed:'Завершил последнюю задачу',
  busy:'Ждёт окончания другого поиска',backoff:'Ждёт окончания паузы',empty:'Очередь пуста',
  fresh_access_probe:'Проверяет доступ к Ozon Fresh',fresh_access_checked:'Проверил доступ к Ozon Fresh',

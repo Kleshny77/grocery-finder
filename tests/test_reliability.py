@@ -86,6 +86,12 @@ def cursor(source, key):
 
 
 def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_path):
+    request = SearchRequest(query='творог')
+    store = Store(id='one', name='Дикси', address='Тестовая, 1', latitude=55.81, longitude=37.76)
+    queued = CatalogQueue(tmp_path).record(request, {
+        'source':'dixy','query':request.query,'store':store.model_dump(),'sales_channel':'dixy_http_store',
+        'fulfillment':'pickup','offset':0,'next_offset':1,'product_ids':['100'],'total_index_hits':2,
+    })
     attempts = []
     def handle(request):
         if request.method == 'POST':
@@ -93,8 +99,6 @@ def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_pat
             if len(attempts) == 1:
                 raise httpx.ReadTimeout('simulated lost response', request=request)
             return httpx.Response(200, json={'job_id':'saved','status':'running'})
-        if request.url.path.endswith('/catalog-queue'):
-            return httpx.Response(200, json={'cursors':[cursor('dixy','one')], 'pending':1})
         assert request.url.path.endswith('/jobs/saved')
         return httpx.Response(200, json={'status':'rate_limited','failure_scope':'branch'})
 
@@ -105,7 +109,7 @@ def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_pat
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     saved = read_status(tmp_path)
     assert saved['source_paused_until'] == {}
-    assert saved['cursor_paused_until']['one'] > time.time()
+    assert saved['cursor_paused_until'][queued['id']] > time.time()
     assert saved['branch_paused_until']['dixy:one'] > time.time()
     assert saved['recent_batches'][-1]['reason'] == 'rate_limited'
 
