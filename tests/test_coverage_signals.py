@@ -82,6 +82,25 @@ def test_price_staleness_is_per_channel_and_is_not_resolved_by_promotions(tmp_pa
     assert report(p, journal.data, clock=moment)['signals'] == []
 
 
+def test_old_excluded_incidents_stay_on_disk_without_entering_the_report(tmp_path):
+    import json
+    import sqlite3
+    from grocery.coverage_signals import tables
+
+    path=tmp_path/'catalog-progress.sqlite3'
+    common={'store_id':'123','opened_at':stamp(),'resolved_at':None}
+    rows=[dict(common,id='eda',source='pyaterochka',channel='yandex_eda'),
+          dict(common,id='all-metro',source='metro',channel='direct'),
+          dict(common,id='retail',source='pyaterochka',channel='direct')]
+    with sqlite3.connect(path) as db:
+        tables(db)
+        db.executemany('INSERT INTO coverage_signal_incidents VALUES(?,?,?)',
+                        [(row['id'],'reading_failed',json.dumps(row)) for row in rows])
+    assert [row['id'] for row in report(path,{},include_resolved=True)['signals']]==['retail']
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT count(*) FROM coverage_signal_incidents').fetchone()==(3,)
+
+
 @pytest.mark.asyncio
 async def test_quarantined_snapshot_is_visible_through_read_only_signals_endpoint(tmp_path):
     snapshots, generations = prepare(tmp_path)

@@ -14,7 +14,7 @@ from .models import Offer, SearchRequest, now
 from .market import identity, canonical_brand, canonical_text, fresh, price_row
 from .product_identity import listing_sku
 from .ranking import rank, access_group, relevance
-from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
+from .preferences import sales_scope_allowed
 from .discounts import checkout_prices
 from .normalize import finalize_offer
 from .walking import FOOT_ROUTER
@@ -76,7 +76,7 @@ def reference_key(o):
 
 
 def allowed(o):
-    return o.source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS
+    return sales_scope_allowed(o.source, o.sales_channel)
 
 
 def resolve(snapshot, reference):

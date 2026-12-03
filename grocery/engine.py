@@ -299,13 +299,18 @@ class Engine:
         return result
 
     def sources(self):
-        from .preferences import source_policy
-        return [{**source_entry(info, self.last_status.get(info["id"]), provider_present=info["id"] in self.providers),
-                 'policy':source_policy(info['id']),
-                 'historical_check': self.coverage_journal.data['networks'].get(info['id'])
-                     if not info.get('excluded_by_user') else None,
-                 'history_is_current_verification': False}
-                for info in self.catalog]
+        from .preferences import sales_scope_allowed, source_policy
+        history = self.coverage_journal.data['networks']
+        result = []
+        for info in self.catalog:
+            source = info['id']
+            check = history.get(source)
+            if check and (info.get('excluded_by_user') or not sales_scope_allowed(source, check.get('sales_channel'))):
+                check = None
+            result.append({**source_entry(info, self.last_status.get(source), provider_present=source in self.providers),
+                           'policy':source_policy(source, info), 'historical_check':check,
+                           'history_is_current_verification':False})
+        return result
 
     def _check_summary(self, result, request):
         info = next((item for item in self.catalog if item["id"] == result.source), {})

@@ -73,7 +73,8 @@ def install(app,engine,jobs):
     @router.get('/source-policies')
     async def policies():
         from .preferences import source_policy,EXCLUDED_SALES_CHANNELS
-        return {'sources':{s['id']:source_policy(s['id']) for s in engine.sources()},'excluded_sales_channels':sorted(EXCLUDED_SALES_CHANNELS)}
+        return {'sources':{s['id']:source_policy(s['id'], s) for s in engine.sources()},
+                'excluded_sales_channels':sorted(EXCLUDED_SALES_CHANNELS)}
     @router.get('/shopping-capabilities')
     async def capabilities():
         return {'saved_lists':True,'quantity_comparison':True,'basket_max_stores':3,'basket_max_candidates':12,
@@ -256,7 +257,7 @@ def install(app,engine,jobs):
                 return {'status':'price_retry_requires_cursor'}
             return await retry_prices(engine,request.queue_id,request.budget_seconds)
         from .wishlist import Wishlist
-        from .catalog_queue import cursor_position
+        from .catalog_queue import cursor_in_sales_scope, cursor_position
         from .background_maintenance import read_status
         from .progress import save_progress
         progress=current_progress.get()
@@ -283,6 +284,8 @@ def install(app,engine,jobs):
                     for x in Wishlist(engine.transport.runtime).selected()}
             row=queue.next(wanted,read_status(engine.transport.runtime))
         if not row:return {'status':'no_pending_pages'}
+        if not cursor_in_sales_scope(row):
+            return {'status':'excluded_channel', 'message':'Канал сохранён в истории и исключён из чтения.'}
         if row.get('retry_after',0)>time.time():return {'status':'backoff','retry_after':row['retry_after']}
         req=SearchRequest.model_validate(row['request']);state=row['state']
         if progress is not None and not origin:
@@ -308,8 +311,10 @@ def install(app,engine,jobs):
         from .background_maintenance import INTERVAL_SECONDS, read_status
         from .coverage_journal import load_journal
         from .catalog_progress import CatalogProgress
-        from .catalog_queue import can_retry_prices,cursor_channel,cursor_position,price_retry_backoff,queue_by_source,queue_status as count_queue,scheduled_at
-        rows=engine.catalog_queue.rows()
+        from .catalog_queue import can_retry_prices,cursor_channel,cursor_in_sales_scope,cursor_position,price_retry_backoff,queue_by_source,queue_status as count_queue,scheduled_at
+        from .preferences import sales_scope_allowed
+        saved_rows=engine.catalog_queue.rows()
+        rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
         runtime = engine.transport.runtime
         background = read_status(runtime)
         branches = load_journal(runtime / 'coverage-observations.json')['branches']
@@ -323,6 +328,8 @@ def install(app,engine,jobs):
                 retry={**retry,'retry_after':price_retry_backoff(retry)}
             store_id = (saved.get('store') or {}).get('id')
             price = branches.get(f"{row['source']}:{store_id}", {}).get('last_price_example') or {}
+            if not sales_scope_allowed(row['source'], price.get('sales_channel')):
+                price = {}
             next_attempt = scheduled_at(row, background, retry_prices=row['status']=='complete')
             pending.append({'source':row['source'],'store':saved.get('store'),
                 'selected_address':saved.get('selected_address'),'channel':cursor_channel(saved),
@@ -333,7 +340,10 @@ def install(app,engine,jobs):
                 'status':row['status'],'last_error':row.get('last_error'),'last_attempt':row['last_attempt'],
                 'last_price_at':price.get('observed_at'),'next_attempt_after':next_attempt or None})
         last_tick = background.get('last_tick_at')
-        return {'passes':CatalogProgress(runtime).rows(),'pending_reads':pending,
+        saved_passes=CatalogProgress(runtime).rows()
+        passes=[p for p in saved_passes if sales_scope_allowed(p['source'], p['channel'])]
+        return {'passes':passes,'pending_reads':pending,
+                'excluded_history':{'passes':len(saved_passes)-len(passes),'cursors':len(saved_rows)-len(rows)},
                 'sources':queue_by_source(rows),'target_age_hours':24,
                 'queue_counters':count_queue(rows,background,time.time()),
                 'background_maintenance':background,
@@ -344,10 +354,11 @@ def install(app,engine,jobs):
     async def queue_status(summary_only:bool=False):
         import time
         from .background_maintenance import read_status
-        from .catalog_queue import queue_by_source,queue_status as count_queue
-        rows=engine.catalog_queue.rows()
+        from .catalog_queue import cursor_in_sales_scope,queue_by_source,queue_status as count_queue
+        saved_rows=engine.catalog_queue.rows()
+        rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
         counts=count_queue(rows,read_status(engine.transport.runtime),time.time())
-        return {**counts,'full_assortment_verified':False,
+        return {**counts,'full_assortment_verified':False,'excluded_cursor_count':len(saved_rows)-len(rows),
                 **({} if summary_only else {'cursors':rows,'sources':queue_by_source(rows)}),
                 'note':'Страницы и артикулы считаются за текущий день по Москве. Позиции продолжения и неподтверждённые цены сохраняются между днями.'}
     @router.post('/catalog-queue/continue')

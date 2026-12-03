@@ -180,6 +180,17 @@ def test_queue_readiness_matches_scheduler_across_all_cooldowns():
     assert (ready['ready'],ready['ready_price_retries'])==(4,1)
 
 
+def test_excluded_channel_and_deferred_source_are_never_scheduled():
+    from grocery.catalog_queue import queue_status, scheduled_at
+
+    channel=cursor('pyaterochka','excluded-channel')
+    channel['state']['sales_channel']='yandex_eda'
+    deferred=cursor('dobryninsky','deferred-source')
+    active=cursor('pyaterochka','direct')
+    assert scheduled_at(channel,{}) is None and scheduled_at(deferred,{}) is None
+    assert queue_status([channel,deferred,active],{},time.time())['ready']==1
+
+
 def test_magnit_background_resume_uses_the_same_scan_request_and_limits(tmp_path):
     observed = []
     def handle(request):

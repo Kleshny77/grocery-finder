@@ -7,7 +7,8 @@ from html import escape
 from pathlib import Path
 from .coverage_journal import load_journal
 from .normalize import distance
-from .preferences import EXCLUDED_SOURCES,DEFERRED_CONNECTION_SOURCES,source_policy
+from .preferences import (EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES, DEFERRED_CONNECTION_SOURCES,
+                          sales_scope_allowed, source_policy)
 from .ranking import normalized_address
 
 
@@ -149,7 +150,9 @@ def has_price_example(row):
         return False
     example = row.get('last_price_example') or {}
     price = example.get('price_rub')
-    if (isinstance(price, bool) or not isinstance(price, (float, int)) or
+    if (not sales_scope_allowed(row.get('source'), example.get('sales_channel')) or
+            example.get('price_audience') == 'personal' or
+            isinstance(price, bool) or not isinstance(price, (float, int)) or
             not math.isfinite(price) or price <= 0 or not example.get('id') or
             not example.get('name') or example.get('price_is_reference_only') is not False):
         return False
@@ -161,8 +164,70 @@ def has_price_example(row):
         return False
 
 
+def channel_examples(entry):
+    examples = []
+    current = entry.get('last_price_example')
+    if isinstance(current, dict):
+        examples.append(current)
+    for channel, sample in (entry.get('last_prices_by_channel') or {}).items():
+        if isinstance(sample, dict) and sample.get('sales_channel', channel) == channel:
+            examples.append({**sample, 'sales_channel':channel})
+    return examples
+
+
+def project_excluded_channel_evidence(row, examples):
+    """Keep the branch and identify excluded observations without publishing their prices."""
+    excluded = set(row.get('excluded_sales_channels') or ())
+    excluded.update(sample['sales_channel'] for sample in examples
+                    if sample.get('sales_channel') in EXCLUDED_SALES_CHANNELS)
+    if history := row.get('last_prices_by_channel'):
+        row['last_prices_by_channel'] = {channel:sample for channel,sample in history.items()
+                                         if channel not in EXCLUDED_SALES_CHANNELS}
+    for key in ('last_attempt', 'last_catalog_read', 'last_promotion_scan', 'stock_sample'):
+        sample = row.get(key) or {}
+        if sample.get('sales_channel') in EXCLUDED_SALES_CHANNELS:
+            excluded.add(sample['sales_channel'])
+            row.pop(key, None)
+    price = row.get('last_price_example') or {}
+    if price.get('sales_channel') in EXCLUDED_SALES_CHANNELS:
+        row.pop('last_price_example', None)
+        if row.get('evidence') in PRICE_EVIDENCE:
+            row.update(evidence='queried', observed_at=None)
+            row.pop('catalog_scope', None)
+        if row.get('url') == price.get('url'):
+            row.pop('url', None)
+    if excluded:
+        row['excluded_sales_channels'] = sorted(excluded)
+
+
+def merge_price_examples(row, samples):
+    stamp = datetime.fromisoformat(row['observed_at']) if has_price_example(row) else None
+    best = None
+    for sample in samples:
+        candidate = {'source':row['source'], 'evidence':'sample_prices',
+                     'observed_at':sample.get('observed_at'), 'last_price_example':sample}
+        if not has_price_example(candidate):
+            continue
+        observed = datetime.fromisoformat(candidate['observed_at'])
+        if stamp is None or observed >= stamp:
+            stamp, best = observed, candidate
+    if not best:
+        return False
+    example = best['last_price_example']
+    channel = str(example.get('sales_channel','direct'))
+    scope = PRICE_SCOPE_LABELS.get(example.get('price_context_method')) or PRICE_SCOPE_LABELS.get(channel)
+    row.update(best, url=example.get('url') or '', catalog_scope=scope or 'Адресный каталог · '+channel)
+    return True
+
+
 def merge_observations(data,journal):
     """Overlay exact branch identities, without borrowing another branch's prices."""
+    for row in data['stores']:
+        samples = channel_examples(row)
+        had_excluded_price = (row.get('last_price_example') or {}).get('sales_channel') in EXCLUDED_SALES_CHANNELS
+        project_excluded_channel_evidence(row, samples)
+        if had_excluded_price:
+            merge_price_examples(row, samples)
     if data.get('latitude') is None or data.get('longitude') is None:return
     indexed={(r['source'],str(r['id'])):r for r in data['stores']}
     for entry in journal.get('branches',{}).values():
@@ -184,9 +249,6 @@ def merge_observations(data,journal):
             row.update(address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
                        distance_m=metres,evidence='queried',observed_at=None,
                        location_changed_at=entry['location_changed_at'])
-        example=entry.get('last_price_example') or {}
-        if example.get('price_is_reference_only') is not False:
-            example = {}
         if row is None:
             row=dict(source=source,id=str(code),address=store['address'],latitude=store['latitude'],
                 longitude=store['longitude'],distance_m=metres,evidence='queried',observed_at=None)
@@ -195,23 +257,23 @@ def merge_observations(data,journal):
         # the adapter's parent chain name. This does not create price evidence.
         if store.get('name'):
             row['name'] = store['name']
-        row['last_attempt']=entry.get('last_attempt')
-        if entry.get('last_catalog_read'):row['last_catalog_read']=entry['last_catalog_read']
-        if entry.get('last_promotion_scan'):row['last_promotion_scan']=entry['last_promotion_scan']
-        candidate={'evidence':'sample_prices','observed_at':example.get('observed_at'), 'last_price_example':example}
-        if has_price_example(candidate) and (not has_price_example(row) or
-                datetime.fromisoformat(example['observed_at'].replace('Z','+00:00'))>=
-                datetime.fromisoformat(row['observed_at'].replace('Z','+00:00'))):
-            channel = str(example.get('sales_channel','direct'))
-            scope = PRICE_SCOPE_LABELS.get(example.get('price_context_method')) or PRICE_SCOPE_LABELS.get(channel)
-            row.update(candidate,address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
-                distance_m=metres,url=example.get('url') or '',last_price_example=example,
-                catalog_scope=scope or 'Адресный каталог · '+channel)
+        examples = channel_examples(entry)
+        excluded_attempts = []
+        for key in ('last_attempt','last_catalog_read','last_promotion_scan'):
+            attempt = entry.get(key) or {}
+            if attempt.get('sales_channel') in EXCLUDED_SALES_CHANNELS:
+                excluded_attempts.append(attempt)
+            elif attempt:
+                row[key] = attempt
+        project_excluded_channel_evidence(row, examples + excluded_attempts)
+        if merge_price_examples(row, examples):
+            row.update(address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
+                       distance_m=metres)
     data['stores'].sort(key=lambda r:(r['source'],r['distance_m'],str(r['id'])))
 
 
 def saved_check(entry):
-    if not entry or not entry.get('observed_at'):return None
+    if not entry or not entry.get('observed_at') or entry.get('sales_channel') in EXCLUDED_SALES_CHANNELS:return None
     labels={'ok':'Каталог прочитан','partial':'Прочитана часть каталога','error':'Не удалось прочитать',
         'network_blocked':'Сайт отказал в доступе','needs_login':'Требуется вход',
         'unsupported_region':'Нет подключённого каталога в радиусе','disabled':'Не подключён'}
@@ -251,12 +313,16 @@ def coverage_inventory(sources=(), observations=None):
     alias_path = Path(__file__).with_name('verified-store-identities.json')
     aliases = json.loads(alias_path.read_text()) if alias_path.exists() else []
     apply_verified_map_identities(data['stores'], aliases)
+    if not sources:
+        from .providers import SOURCE_CATALOG
+        sources = SOURCE_CATALOG
     registry={s.get('id') or s.get('source'):s for s in sources}
+    policies={source:source_policy(source, info) for source,info in registry.items()}
     hint_path = Path(__file__).with_name('unverified-store-hints.json')
     hints = {(r['source'], r['id']): r for r in json.loads(hint_path.read_text())} if hint_path.exists() else {}
     for row in data['stores']:
         if (row['source'],row['id']) in hints:row['unverified_location_hint']=hints[(row['source'],row['id'])]
-        row['policy']=source_policy(row['source'])
+        row['policy']=policies.get(row['source']) or source_policy(row['source'])
         row['has_dated_price_example'] = has_price_example(row) and not row.get('identity_conflict', False)
         row['price_gap'] = not row['has_dated_price_example']
         scope = str(row.get('catalog_scope') or '').lower()
@@ -267,14 +333,15 @@ def coverage_inventory(sources=(), observations=None):
     chains=[]
     for source in sorted({s['source'] for s in data['stores']}):
         rows=[s for s in data['stores'] if s['source']==source];info=registry.get(source,{})
+        policy = rows[0]['policy']
         chains.append({'source':source,'name':info.get('name',source),'known_points':len(rows),
             'point_evidence':dict(Counter(s['evidence'] for s in rows)),
             'catalog_implemented':bool(info.get('catalog_implemented')),
             'readiness':info.get('readiness','not_checked'),'reason':info.get('reason','Каталог не подключён.'),
             'price_samples_are_historical':True, 'audit_history':data.get('coverage_issues',{}).get(source),
-            'audit':{'issue':source_policy(source)['catalog_scope'],
+            'audit':{'issue':policy['catalog_scope'],
                 'next_step':'Свежие проверки и непрочитанные страницы указаны отдельно; полнота ассортимента не подтверждена.'},
-            'policy':source_policy(source),
+            'policy':policy,
             'price_example_points':sum(s['has_dated_price_example'] for s in rows),
             'without_price_example_points':sum(s['price_gap'] for s in rows),
             'full_assortment_verified':False,
@@ -334,6 +401,7 @@ def coverage_inventory(sources=(), observations=None):
     stats['oldest_unique_price_example_at'] = min(price_stamps).isoformat() if price_stamps else None
     stats['latest_unique_price_example_at'] = max(price_stamps).isoformat() if price_stamps else None
     deferred = DEFERRED_CONNECTION_SOURCES
+    data.setdefault('coverage_goal', {})['deferred_sources'] = deferred
     excluded_closed = {}
     if data.get('coverage_goal', {}).get('exclude_reported_closed') is True:
         for key, group in groups.items():
@@ -342,7 +410,15 @@ def coverage_inventory(sources=(), observations=None):
                 excluded_closed[key] = closure
                 for row in group:
                     row['goal_excluded_closed'] = True
-    mandatory = {key: group for key, group in groups.items() if key[0] not in deferred and key not in excluded_closed}
+    inactive_sources = {source:policy['coverage_scope'] for source,policy in policies.items()
+                        if policy['coverage_scope'] in {'closed','redirected'}}
+    eligible = {key:group for key,group in groups.items() if key[0] not in deferred and key[0] not in inactive_sources}
+    mandatory = {key:group for key,group in eligible.items() if key not in excluded_closed}
+    data['scope_exclusions'] = {
+        'sales_channels':sorted(EXCLUDED_SALES_CHANNELS), 'inactive_sources':inactive_sources,
+        'branches_with_excluded_channel_evidence':sum(
+            any(row.get('excluded_sales_channels') for row in group) for group in groups.values()),
+    }
     mandatory_priced = sum(any(r['has_dated_price_example'] for r in group) for group in mandatory.values())
     mandatory_recent = sum(key in recent_branches for key in mandatory)
     data['mandatory_progress'] = {
@@ -351,13 +427,14 @@ def coverage_inventory(sources=(), observations=None):
         'without_price_examples': len(mandatory) - mandatory_priced,
         'price_example_percent': round(mandatory_priced * 100 / len(mandatory), 1) if mandatory else None,
         'deferred_sources': deferred, 'deferred_branches': sum(key[0] in deferred for key in groups),
-        'closed_branches_excluded': sum(key[0] not in deferred for key in excluded_closed),
+        'closed_or_redirected_channel_branches':sum(key[0] in inactive_sources for key in groups),
+        'closed_branches_excluded': sum(key in eligible for key in excluded_closed),
         'closed_exclusions': [{'source':key[0], 'store_id':key[1], 'observation':value}
-                              for key,value in excluded_closed.items() if key[0] not in deferred],
+                              for key,value in excluded_closed.items() if key in eligible],
         'full_assortment_verified': False, 'scope_change_is_new_connection': False}
     for chain in chains:
         own = [group for key, group in groups.items() if key[0] == chain['source']]
-        chain['mandatory'] = chain['source'] not in deferred
+        chain['mandatory'] = chain['source'] not in deferred and chain['source'] not in inactive_sources
         chain['unique_branches'] = len(own)
         chain['unique_branches_with_prices'] = sum(any(r['has_dated_price_example'] for r in group) for group in own)
         chain['unique_branches_without_prices'] = len(own) - chain['unique_branches_with_prices']
@@ -389,7 +466,9 @@ def coverage_html(sources=()):
             'inventory_only':'Остаток проверен; цена филиала не подтверждена'}
     for c in d['chains']:
         examples=c['unique_branches_with_prices'];gap=c['unique_branches_without_prices']
-        priority_label = 'Обязательная сеть' if c['mandatory'] else 'Отложено по твоему выбору'
+        priority_label = ('Обязательная сеть' if c['mandatory'] else
+                          {'closed':'Канал закрыт', 'redirected':'Канал перенаправлен'}.get(
+                              c['policy']['coverage_scope'], 'Отложено по твоему выбору'))
         if c['closed_branches_excluded']:
             priority_label += '. В задаче не учитываются закрытые по данным карты: '+str(c['closed_branches_excluded'])
         if c['mandatory']:
@@ -437,6 +516,8 @@ def coverage_html(sources=()):
                     'Точка находится в здании с этим адресом; совпадает единственный филиал сети. '
                     if row['identity_status']=='verified_map_alias' else 'Два канала одного филиала: адрес и координаты сопоставлены; цены каналов не подменяют друг друга. ')
                 source_link += ('У филиала есть пример цены от '+escape(row.get('canonical_observed_at') or '') if row.get('canonical_has_dated_price_example') else 'Цена филиала пока не получена.')+'</small>'
+            if row.get('excluded_sales_channels'):
+                source_link += '<small>Исключённые каналы в истории: '+escape(', '.join(row['excluded_sales_channels']))+'</small>'
             gap_attr='true' if row['price_gap'] and not row.get('goal_excluded_closed') else 'false';map_attr='true' if row['evidence']=='map_candidate' else 'false'
             attempt=row.get('last_attempt') or {}
             states={'offers':'получены цены','no_matches':'нет совпадений в прочитанной части каталога','unavailable':'каталог не прочитан','not_checked':'не прочитан в этом поиске','unmapped':'нет привязки каталога','prices_hidden':'цены не показаны','empty_catalog':'источник вернул пустой каталог; это не подтверждает отсутствие товаров','context_mismatch':'источник выбрал другой каталог; его цены не засчитаны','prices_unpublished':'в прочитанном источнике цены не опубликованы'}
@@ -452,6 +533,10 @@ def coverage_html(sources=()):
         parts.append('</tbody></table></details>')
     stats=d['audit_progress']
     mandatory=d['mandatory_progress']
+    if d['scope_exclusions']['sales_channels']:
+        channels = ', '.join('Яндекс Еда' if channel == 'yandex_eda' else channel
+                             for channel in d['scope_exclusions']['sales_channels'])
+        parts.append('<p class="note">Исключённые каналы: '+escape(channels)+'. История сохранена отдельно от расчёта покрытия.</p>')
     if mandatory['closed_branches_excluded']:
         parts.insert(0, '<div class="note">По твоему выбору не учитываются '+str(mandatory['closed_branches_excluded'])+' закрытых по данным карты точек обязательных сетей. Исходные записи сохранены. Противоречащие друг другу статусы остаются на проверке; новые цены после сообщения о закрытии возвращают точку в расчёт.</div>')
     if mandatory['deferred_sources']:

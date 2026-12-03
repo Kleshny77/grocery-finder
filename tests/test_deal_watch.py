@@ -23,6 +23,17 @@ def test_new_50_percent_deal_alerts_once_even_in_other_branch(tmp_path):
     assert Ledger(tmp_path).compare([another], {'items': []})['event_count'] == 0
 
 
+def test_saved_excluded_channel_prices_do_not_trigger_wishlist_or_deal_alerts(tmp_path):
+    from grocery.deal_watch import wish_state
+
+    old=offer(source='pyaterochka',sales_channel='yandex_eda')
+    direct={**old,'sales_channel':'direct'}
+    assert Ledger(tmp_path).compare([old],{'items':[]})['event_count']==0
+    row={'original':direct,'current':old,'check_status':'refreshed'}
+    assert wish_state(row) is None
+    assert wish_state({**row,'current':direct})=='available'
+
+
 def test_conditional_alerts_keep_the_single_price_and_minimum(tmp_path):
     row=offer(price_rub=100,regular_price_rub=None,quantity_promotion={
         'price_rub':49.99,'minimum_quantity':4,'condition':'от 4 шт','requires_loyalty':True})
@@ -153,7 +164,8 @@ def test_plans_obey_existing_budgets_and_rotate_additional_networks():
             request = DealsRequest.model_validate(b)
             assert request.refresh and request.verified_only and request.location.radius_m == 3000
         sources.update(batches[1]['sources'])
-    assert len(sources) == 14 and {'azbuka', 'auchan', 'vkusvill'} <= sources
+    assert len(sources) == 13 and {'azbuka', 'auchan', 'vkusvill'} <= sources
+    assert 'dobryninsky' not in sources
     assert not {'avoska','coolclever','lavka','metro'} & sources
 
 

@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import closing
 from .catalog_progress import CatalogProgress, observation_day
-from .preferences import source_policy
+from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
@@ -17,6 +17,11 @@ def cursor_channel(state):
         'delivery_catalog' if state.get('selected_address') else
         'dixy_delivery_index' if state.get('fulfillment')=='delivery_candidate' else
         'dixy_web_store' if state['source']=='dixy' and state.get('fulfillment')=='pickup' else 'direct')
+
+
+def cursor_in_sales_scope(row):
+    source = row['source']
+    return sales_scope_allowed(source, cursor_channel({'source':source, **(row.get('state') or {})}))
 
 
 def cursor_position(state, *, following=False):
@@ -51,9 +56,10 @@ def price_retry_backoff(retry):
 
 def scheduled_at(row, state, *, retry_prices=False):
     source = row['source']
-    if not source_policy(source)['scheduled_discovery']:
+    if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
         return None
-    store = (row.get('state') or {}).get('store') or {}
+    cursor = row.get('state') or {}
+    store = cursor.get('store') or {}
     branch = f"{source}:{store.get('id')}"
     pause = max(state.get('source_paused_until', {}).get(source, 0),
                 state.get('branch_paused_until', {}).get(branch, 0),
@@ -196,6 +202,8 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,offers=(),observation=None):
         if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok'}:return
+        if not sales_scope_allowed(state['source'], cursor_channel(state)):
+            return
         key=self.key(state,request)
         stamp=time.time()
         observed_at=state.get('read_at',stamp)

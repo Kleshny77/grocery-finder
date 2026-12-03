@@ -18,7 +18,7 @@ from .market import identity
 from .models import Offer, now
 from .selected_refresh import context_equal, same_variant
 from .product_identity import product_keys
-from .preferences import include_in_new_deals, source_policy
+from .preferences import include_in_new_deals, sales_scope_allowed, source_policy
 from .discounts import checkout_prices
 from .offer_state import fresh_observation, observation
 
@@ -80,7 +80,7 @@ def local_price(o):
             and store.get('distance_m') is not None and store['distance_m'] <= 3000
             and o.get('price_rub', 0) > 0 and not o.get('price_is_reference_only')
             and o.get('price_audience') != 'personal'
-            and o.get('source') not in {'lavka', 'metro'} and o.get('sales_channel') != 'yandex_eda'
+            and sales_scope_allowed(o.get('source'), o.get('sales_channel'))
             and o.get('availability') != 'unavailable' and o.get('stock') != 0
             and not ((o.get('metrics') or {}).get('field_feedback') or {}).get('blocks_recommendation')
             and not o.get('applied_min_quantity'))
@@ -107,12 +107,14 @@ def wish_state(row, as_of=None):
     current = row.get('current')
     if not current or row['check_status'] not in {'refreshed', 'unavailable'}:
         return None
+    original = row.get('selected_offer') or row['original']
+    if any(not sales_scope_allowed(o.get('source'), o.get('sales_channel')) for o in (current, original)):
+        return None
     evidence=observation(current, row['check_status'], as_of=as_of)
     if evidence['state'] == 'unavailable':
         return 'unavailable'
     if not evidence['price_fresh']:
         return None
-    original = row.get('selected_offer') or row['original']
     was_sale = observed_discount(original) is not None
     sale_now = discount(current, at=as_of) is not None
     if was_sale and not sale_now:

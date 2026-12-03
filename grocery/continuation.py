@@ -11,8 +11,9 @@ from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
 from .shopping import reference_key
-from .catalog_queue import can_retry_prices,cursor_channel,cursor_position,price_retry_backoff,processed_ids
+from .catalog_queue import can_retry_prices,cursor_channel,cursor_in_sales_scope,cursor_position,price_retry_backoff,processed_ids
 from .catalog_progress import observation_day
+from .preferences import sales_scope_allowed
 
 SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok')
 
@@ -27,7 +28,7 @@ class ContinueRequest(BaseModel):
 
 def options(snapshot):
     return [row for r in snapshot.results if not r.cache_hit for row in r.browser_evidence.get('pagination',[])
-            if cursor_position(row,following=True) is not None]
+            if sales_scope_allowed(row['source'], cursor_channel(row)) and cursor_position(row,following=True) is not None]
 
 
 def same_cursor(a,b):
@@ -53,6 +54,8 @@ async def retry_prices(engine, queue_id, budget_seconds):
             row=queue.get(queue_id)
         except ValueError:
             return {'status':'cursor_expired'}
+        if not cursor_in_sales_scope(row):
+            return {'status':'excluded_channel', 'message':'Канал сохранён в истории и исключён из чтения.'}
         progress=current_progress.get()
         previous=(progress or {}).get('price_retry_origin')
         last_retry=row.get('price_retry') or {}

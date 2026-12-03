@@ -18,7 +18,7 @@ from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
 from .normalize import distance
-from .preferences import source_policy
+from .preferences import sales_scope_allowed, source_policy
 from .proxy import CatalogStartupError, ensure_server
 from .zones import location_for
 
@@ -145,7 +145,8 @@ def oldest_branch(observations, attempted, paused_sources, *, now):
         lat, lon = store.get('latitude'), store.get('longitude')
         if (not sample.get('observed_at') or not sample.get('name') or not store.get('address')
                 or lat is None or lon is None or source in paused_sources
-                or source == 'dobryninsky' or not source_policy(source)['scheduled_discovery']
+                or not source_policy(source)['scheduled_discovery']
+                or not sales_scope_allowed(source, sample.get('sales_channel'))
                 or distance(home.latitude, home.longitude, lat, lon) > home.radius_m
                 or now-attempted.get(key, 0) < BRANCH_PROBE_COOLDOWN):
             continue
