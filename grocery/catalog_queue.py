@@ -37,6 +37,25 @@ def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
 
 
+def dixy_window_price_evidence(state, result):
+    store = state['store']
+    channel = 'direct' if cursor_channel(state)=='dixy_http_store' else 'dixy_web_store'
+    verified = set(processed_ids(state)) - set(state.get('unresolved_product_ids', []))
+    fields = {'id','catalog_product_id','name','amount','amount_unit','url','sales_channel','observed_at',
+              'price_rub','regular_price_rub','price_basis','price_valid_until','price_context_method',
+              'requires_loyalty','price_audience','quantity_promotion'}
+    evidence = {}
+    for offer in (*result.offers, *result.catalog_price_evidence):
+        article = offer.metrics.get('catalog_read', {}).get('network_index_article')
+        if (article not in verified or offer.source!='dixy' or offer.sales_channel!=channel
+                or offer.fulfillment!='pickup' or not offer.store_context_verified or not offer.store
+                or offer.store.id!=store['id'] or normalized_address(offer.store.address)!=normalized_address(store['address'])
+                or offer.price_is_reference_only or offer.cache_hit or offer.price_rub<=0):
+            continue
+        evidence[article] = offer.model_dump(include=fields, mode='json', exclude_none=True)
+    return evidence
+
+
 def is_dixy_budget_checkpoint(state, error):
     if (error != 'request_budget' or state.get('stop_reason') != error or state['source'] != 'dixy'
             or cursor_channel(state) not in DIXY_STORE_CHANNELS
@@ -227,7 +246,8 @@ class CatalogQueue:
             with closing(sqlite3.connect(self.path)) as db,db:
                 db.execute('DELETE FROM catalog_observations WHERE batch_id=?', (batch_id,))
 
-    def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,offers=(),observation=None):
+    def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
+               offers=(),observation=None,catalog_result=None):
         if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
@@ -303,6 +323,11 @@ class CatalogQueue:
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if pages_read and 'sku_categories' in state:
                     depth['sku_categories'] = state['sku_categories']
+                if (pages_read and state['source']=='dixy' and depth['channel'] in DIXY_STORE_CHANNELS
+                        and 'unresolved_product_ids' in state):
+                    result = observation[1] if observation else catalog_result
+                    if result is not None and not result.cache_hit and result.source=='dixy':
+                        depth['sku_prices'] = dixy_window_price_evidence(state,result)
                 self._commit_batch(db, batch_id, stamp, depth=depth, offers=offers, observation=observation)
             # Keep all unfinished work, including completed indexes whose exact prices need another check.
             db.execute("""

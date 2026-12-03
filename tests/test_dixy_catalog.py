@@ -162,7 +162,20 @@ async def test_addressed_prices_outside_query_are_kept_in_history_but_not_in_res
         assert {'10108','10118'}.isdisjoint(o.id for o in engine._get_snapshot(sid).results[0].offers)
         with engine.price_history.connect() as db:
             assert db.execute('SELECT COUNT(DISTINCT identity) FROM prices WHERE price=55.49').fetchone()[0] == 2
-        event_offers = [offer for batch in engine.catalog_queue.batches() for offer in batch['offers']]
+        batches = engine.catalog_queue.batches()
+        initial, following = [batch['depth']['sku_prices'] for batch in batches]
+        first_proof = initial['108']
+        assert first_proof['id'] == '10108' and first_proof['price_rub'] == 55.49
+        assert first_proof['observed_at'] == first.catalog_price_evidence[0].observed_at
+        assert following['118']['id'] == '10118' and following['118']['price_rub'] == 55.49
+        assert len(initial) == len(following) == 10
+        assert 'sku_prices' not in result['continuation']['cursor']
+        progress, = CatalogProgress(tmp_path).rows()
+        assert progress['sku_price_observations'] == {
+            'with_saved_price_evidence':20, 'without_saved_price_evidence':0,
+        }
+        assert 'sku_prices' not in progress and not progress['full_assortment_verified']
+        event_offers = [offer for batch in batches for offer in batch['offers']]
         assert event_offers and {'10108','10118'}.isdisjoint(offer['id'] for offer in event_offers)
     finally:
         await engine.transport.close()
@@ -203,11 +216,28 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
             'skus_with_category':18,'skus_without_category_in_feed':1,
             'skus_without_category_record':1,'skus_in_multiple_categories':0,'category_tree_verified':False,
         }
+        assert progress['sku_price_observations'] == {
+            'with_saved_price_evidence':18, 'without_saved_price_evidence':2,
+        }
         assert not progress['full_assortment_verified']
     finally:
         await app.state.cursor_jobs.close()
         await jobs.close()
         await engine.transport.close()
+
+
+def test_dixy_depth_distinguishes_legacy_rows_from_numeric_price_evidence(tmp_path):
+    progress = CatalogProgress(tmp_path)
+    scope = {'source':'dixy','store':{'id':'1','address':ADDRESS},'channel':'dixy_http_store',
+             'query':'творог','total':2,'scope':'network_index_then_store_article_prices'}
+    progress.record(**scope,ids=['100'],offset=0,next_offset=1)
+    progress.record(**scope,ids=['101'],offset=1,complete=True,
+                    sku_prices={'101':{'price_rub':79.99,'price_basis':'package'}})
+    row, = progress.rows()
+    assert row['complete'] and not row['full_assortment_verified']
+    assert row['sku_price_observations'] == {
+        'with_saved_price_evidence':1,'without_saved_price_evidence':1,
+    }
 
 
 @pytest.mark.asyncio

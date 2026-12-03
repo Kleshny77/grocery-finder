@@ -142,6 +142,8 @@ async function load(){
    +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
    +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
+   +(x.sku_price_observations?'<small>Сохранены адресные цены для '
+     +x.sku_price_observations.with_saved_price_evidence+' из '+x.unique_products_read+' прочитанных артикулов</small>':'')
    +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
