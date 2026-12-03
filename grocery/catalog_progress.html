@@ -48,15 +48,18 @@ const backgroundStates={running:'Читает следующие страниц�
 const startupErrors={catalog_startup_timeout:'Локальный сервер не успел запуститься',startup_lock_timeout:'Другой процесс ещё запускает локальный сервер',
  catalog_process_exited:'Локальный сервер завершился при запуске',unexpected_local_service:'Порт занят другим локальным сервисом'};
 const priceFailures={article_not_in_store_response:'Нет точной карточки в ответе',variant_mismatch:'Артикул есть, название или фасовка расходятся',
- ambiguous_card:'Несколько совпавших карточек',store_context_unverified:'Филиал не подтвердился',
+ article_identity_conflict:'Артикул в карточке расходится со ссылкой',ambiguous_card:'Несколько совпавших карточек',
+ store_context_unverified:'Филиал не подтвердился',reason_not_recorded:'Историческая причина не сохранена',
  price_hidden:'Цена скрыта',numeric_price_missing:'Нет числовой цены',weighted_price_unverified:'Единица цены не подтверждена',
  card_unverified:'Карточка не подтвердилась'};
 const store=x=>esc(x.store?.name||x.source)+'<small>'+esc(x.store?.address||x.selected_address)+'</small><small>'+esc(x.channel)+'</small>';
 const unresolved=x=>x.unresolved_products+'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>';
+const priceReasonLabels=counts=>Object.entries(counts||{}).map(([reason,n])=>
+ esc(priceFailures[reason]||'Карточка не подтвердилась')+' · '+esc(n));
 function retryControl(x){
  if(!x.can_retry_prices)return '';
  const retry=x.price_retry, paused=retry?.retry_after>Date.now()/1000;
- const reasons=Object.entries(retry?.reasons||{}).map(([reason,n])=>esc(priceFailures[reason]||'Карточка не подтвердилась')+' · '+esc(n));
+ const reasons=priceReasonLabels(retry?.reasons);
  const result=retry?'<small>Последняя попытка · '+time(retry.checked_at)+' · прочитано '+retry.checked+', подтверждено '+retry.confirmed+
   (retry.stop_reason?' · '+esc(stops[retry.stop_reason]||'Проверка приостановлена'):'')+'</small>'+
   (reasons.length?'<small>'+reasons.join(' · ')+'</small>':''):'';
@@ -146,7 +149,8 @@ async function load(){
    +'<small>Последняя попытка · '+time(x.last_attempt)+'</small>'
    +'<small>'+(x.last_price_at?'Последняя подтверждённая цена · '+time(Date.parse(x.last_price_at)/1000):'Цена филиала пока не подтверждена')+'</small>'
    +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')
-   +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>':'')
+   +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>'
+     +priceReasonLabels(x.unresolved_price_reasons).map(label=>'<small>'+label+'</small>').join(''):'')
    +(x.unresolved_products_from_prior_days?'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>':'')
    +retryControl(x)+'</td></tr>').join('');
   $('pending').querySelectorAll('[data-retry]').forEach(button=>button.onclick=()=>retryPrices(button));

@@ -110,7 +110,8 @@ class DixyNative(BackgroundCatalogWorker):
                         if len(found) != 1:
                             found = []
                     evidence = SUGGESTIONS + '?' + urlencode({'block': 'quickSearch', 'searchQuery': query})
-                    products.extend(dict(r, _observed_at=stamp, _evidence=evidence) for r in found)
+                    products.extend(dict(r, _observed_at=stamp, _evidence=evidence,
+                                         _network_article=query if candidate else None) for r in found)
                     await asyncio.sleep(.15)
             except (NetworkBlocked, BudgetExceeded, asyncio.TimeoutError) as error:
                 stop = (error.code if isinstance(error, CatalogAccessBlocked) else

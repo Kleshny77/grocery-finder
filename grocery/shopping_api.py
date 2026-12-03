@@ -307,6 +307,7 @@ def install(app,engine,jobs):
 
     @router.get('/catalog-progress')
     async def catalog_progress():
+        from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
         from .coverage_journal import load_journal
@@ -344,6 +345,8 @@ def install(app,engine,jobs):
                 'query':saved['query'],'next_position':cursor_position(saved,following=True),
                 'remaining_rows':row.get('remaining_rows'),'unresolved_products':len(row.get('unresolved_ids',[])),
                 'unresolved_products_from_prior_days':row['unresolved_products_from_prior_days'],
+                'unresolved_price_reasons':dict(Counter(row['unresolved_reasons'].get(sku,'reason_not_recorded')
+                                                        for sku in row.get('unresolved_ids',[]))),
                 'queue_id':row['id'],'can_retry_prices':can_retry_prices(row),'price_retry':retry,
                 'status':row['status'],'last_error':row.get('last_error'),'last_attempt':row['last_attempt'],
                 'last_stop_reason':row.get('last_error') or saved.get('stop_reason'),

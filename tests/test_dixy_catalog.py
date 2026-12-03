@@ -54,6 +54,8 @@ def connect(monkeypatch,mode=None):
                       'Другой адрес' if mode=='wrong_store' else ADDRESS)
         if mode=='hidden_price' and i==102:
             product['hidePrice'] = True
+        if mode=='conflicting_article' and i==102:
+            product['xml_id'] = '999'
         products = [product, dict(product, priceSimple='199.99')] if mode=='conflicting_prices' and i==102 else [product]
         return httpx.Response(200,json={'products':products})
     monkeypatch.setattr(Dixy,'_client',lambda self:httpx.AsyncClient(base_url='https://dixy.ru',transport=httpx.MockTransport(handler)))
@@ -69,10 +71,11 @@ async def test_all_index_articles_are_read_with_real_prices_and_pagination(monke
     assert p['next_offset']==10 and p['total_index_hits']==30 and p['unresolved_product_ids']==[]
     assert not any('listing-json' in str(c.url) for c in calls)
     assert all(o.stock is None for o in r.offers)
+    assert {o.metrics['catalog_read']['network_index_article'] for o in r.offers} == set(p['product_ids'])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices'])
+@pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices','conflicting_article'])
 async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,mode):
     connect(monkeypatch,mode);r=await Dixy(None).search(SearchRequest(query='творог',per_source_limit=10))
     p=r.browser_evidence['pagination'][0]
@@ -80,12 +83,13 @@ async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,
     if mode=='wrong_store':
         assert not any(o.store_context_verified for o in r.offers)
         assert p['unresolved_product_ids']==[str(i) for i in range(100,110)]
-    if mode in {'missing','hidden_price','conflicting_prices'}:
+    if mode in {'missing','hidden_price','conflicting_prices','conflicting_article'}:
         assert len(r.offers)==9 and p['unresolved_product_ids']==['102'] and p['stop_reason'] is None
     if mode=='budget':assert len(r.offers)==2 and p['next_offset']==2 and p['stop_reason']=='request_budget'
     expected = {
         'wrong_article':'article_not_in_store_response', 'wrong_store':'store_context_unverified',
         'missing':'article_not_in_store_response', 'hidden_price':'price_hidden', 'conflicting_prices':'ambiguous_card',
+        'conflicting_article':'article_identity_conflict',
     }
     assert set(p['unresolved_reasons']) == set(p['unresolved_product_ids'])
     assert set(p['unresolved_reasons'].values()) == ({expected[mode]} if mode in expected else set())
@@ -189,9 +193,16 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
     req = SearchRequest(query='творог',per_source_limit=10)
     store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     state = {'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_http_store',
-             'query':req.query,'offset':0,'next_offset':None,'limit':10,'total_index_hits':3,
-             'product_ids':['100','102','110'],'unresolved_product_ids':['100','102','110']}
-    row = engine.catalog_queue.record(req,state)
+             'query':req.query,'offset':0,'next_offset':2,'limit':10,'total_index_hits':3,
+             'product_ids':['100','102'],'unresolved_product_ids':['100','102'],
+             'unresolved_reasons':{'100':'numeric_price_missing','102':'variant_mismatch'}}
+    engine.catalog_queue.record(req,state)
+    row = engine.catalog_queue.record(req,{**state,'offset':2,'next_offset':None,
+        'product_ids':['110'],'unresolved_product_ids':['110'],
+        'unresolved_reasons':{'110':'price_hidden'}},advance=True)
+    assert row['unresolved_reasons'] == {
+        '100':'numeric_price_missing','102':'variant_mismatch','110':'price_hidden',
+    }
     try:
         result = await retry_prices(engine,row['id'],45)
         searched = [call.url.params['searchQuery'] for call in calls if call.url.path=='/ajax/json.php']
@@ -201,7 +212,24 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
         assert result['new_index_position'] == 10
         saved = engine.catalog_queue.get(row['id'])
         assert saved['state']['next_offset'] is None and saved['unresolved_ids'] == ['102','110']
+        assert saved['unresolved_reasons'] == {'102':'article_not_in_store_response','110':'price_hidden'}
         assert saved['pages_read'] == row['pages_read'] and saved['last_attempt'] == row['last_attempt']
+        from fastapi import FastAPI
+        from grocery.jobs import SearchJobs
+        from grocery.shopping_api import install
+
+        app = FastAPI()
+        jobs = SearchJobs(engine.search)
+        install(app,engine,jobs)
+        try:
+            async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+                response = await client.get('/api/catalog-progress')
+            pending, = response.json()['pending_reads']
+            assert pending['unresolved_price_reasons'] == {'article_not_in_store_response':1,'price_hidden':1}
+        finally:
+            await app.state.cursor_jobs.close()
+            await jobs.close()
+
     finally:
         await engine.transport.close()
 
@@ -209,6 +237,9 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
 def test_article_and_package_must_both_match_and_index_shape_is_bounded():
     c={'id':'ЦТ00123','name':'Творог 200г'}
     assert matches_article({'title':'Творог 200г','url':'/product/tvorog-tst00123/'},c)
+    assert matches_article({'title':'Творог 200г','url':'/product/tvorog-tst00123/','xml_id':'ЦТ00123'},c)
+    assert not matches_article({'title':'Творог 200г','url':'https://example.com/product/tvorog-tst00123/'},c)
+    assert not matches_article({'title':'Творог 200г','url':'/product/tvorog-tst00123/','xml_id':'00200'},c)
     assert not matches_article({'title':'Творог 400г','url':'/product/tvorog-tst00123/'},c)
     with pytest.raises(ValueError):index_page({'totalHits':2,'products':[c,c]},0,20)
     with pytest.raises(ValueError):index_page({'totalHits':30,'products':candidates()},0,4)
