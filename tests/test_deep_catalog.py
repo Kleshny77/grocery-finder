@@ -102,3 +102,32 @@ async def test_existing_promotion_collector_resumes_after_interruption_without_d
     assert second['snapshot']['unique_skus']==41 and second['snapshot']['reached_tail']
     assert not second['snapshot']['published_catalog_complete']
     assert source.calls == [0,40,40]
+
+
+@pytest.mark.asyncio
+async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
+    class Source:
+        def __init__(self):
+            self.sorts = []
+
+        async def post(self, path, body):
+            i = body['pagination']['offset']
+            self.sorts.append(body['sort'])
+            return {'pagination':{'offset':i,'limit':40,'hasMore':i==0,'nextOffset':40,'totalCount':41},
+                'items':[{'id':str(j),'name':f'Творог {j} 200 г','price':12000,
+                          'storeCode':'500','catalogType':'1'} for j in range(i+1,min(41,i+40)+1)]}
+    depth = CatalogProgress(tmp_path)
+    source = Source()
+    req = PromotionScanRequest(source='magnit',store_ids=['500'],record_snapshot=True,
+                               max_pages=1,snapshot_sort='popularity')
+    first = await scan_snapshot(source,depth,req,[(STORE,'1')],time.monotonic()+3)
+    snapshot = first['snapshot']
+    assert snapshot['sort'] == {'order':'desc','type':'popularity'}
+    resume = req.model_copy(update={'snapshot_id':snapshot['id'],'page_offset':40})
+    rejected = await scan_snapshot(source,depth,resume.model_copy(update={'snapshot_sort':'price'}),
+                                   [(STORE,'1')],time.monotonic()+3)
+    assert rejected['stop_reason'] == 'snapshot_context_changed' and source.sorts == [snapshot['sort']]
+    finished = await scan_snapshot(source,depth,resume,[(STORE,'1')],time.monotonic()+3)
+    assert finished['snapshot']['unique_skus'] == 41
+    assert finished['snapshot']['snapshot_decision']['reason'] == 'source_revision_missing'
+    assert source.sorts == [snapshot['sort'], snapshot['sort']]
