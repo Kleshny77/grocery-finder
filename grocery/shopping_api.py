@@ -95,7 +95,7 @@ def install(app,engine,jobs):
             'review_texts_when_published':['pyaterochka'],
             'catalog_scopes':{'dixy':'Страницы поискового индекса сети, затем свежие цены точных артикулов выбранного магазина. Неподтверждённые артикулы видны отдельно; полнота ассортимента филиала не гарантируется.',
                 'fixprice':'Запрос «категория Кондитерские изделия» выбирает раздел по названию из проверенного меню филиала. Путь раздела также подходит. /api/catalog-progress?fixprice_store_id=… показывает дочитанные разделы текущего меню. Цены, КБЖУ и наличие по данным продавца учитываются отдельно.',
-                'bristol':'Запрос «категория 135» или точное название выбирает продовольственный раздел из меню филиала. Цены хранятся по адресу. Если размер выдачи не опубликован, достижение её конца не даёт процента покрытия.',
+                'bristol':'Запрос «категория 135» или точное название выбирает продовольственный раздел из меню филиала. Сводка по меню доступна в /api/catalog-progress?bristol_store_id=…. Если размер выдачи не опубликован, достижение её конца не даёт процента покрытия.',
                 'amwine':'Запрос «категория шоколада» читает официальный раздел выбранных филиалов. Очередь дочитывает список и отдельно сохраняет числовую цену и статус наличия, опубликованный в карточке. Физический остаток неизвестен.'},
             'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
                 'dixy_store_assortment':'Прямой listing-json.php отвечает 403. Постраничный поиск работает через индекс сети и адресные цены; часть индексных артикулов не разрешается в карточку магазина.',
@@ -321,7 +321,7 @@ def install(app,engine,jobs):
         return HTMLResponse(Path(__file__).with_name('catalog_progress.html').read_text(),headers={'Cache-Control':'no-store'})
 
     @router.get('/catalog-progress')
-    async def catalog_progress(fixprice_store_id: str | None = None):
+    async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -380,6 +380,8 @@ def install(app,engine,jobs):
                 'note':'Процент показывает глубину прочитанной выдачи. Неподтверждённые цены сохраняются в очереди после смены дня.'}
         if fixprice_store_id is not None:
             result['fixprice_menu']=progress.fixprice_menu_progress(fixprice_store_id) if sales_scope_allowed('fixprice','direct') else None
+        if bristol_store_id is not None:
+            result['bristol_menu']=progress.bristol_menu_progress(bristol_store_id) if sales_scope_allowed('bristol','direct') else None
         return result
 
     @router.get('/catalog-queue')

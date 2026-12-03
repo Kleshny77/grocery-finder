@@ -1,4 +1,6 @@
 """Branch-scoped Bristol catalogs; hidden/range prices never become offers."""
+import hashlib
+import json
 import math
 import re
 import time
@@ -31,6 +33,28 @@ def category_selector(query):
     if len(words) != 2 or not words[1]:
         raise BristolReadError('category_context_unverified')
     return words[1]
+
+
+def food_menu_fingerprint(categories, retailer_menu_rows):
+    payload = json.dumps([retailer_menu_rows, categories], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def read_food_menu(rows):
+    food = []
+    for row in rows:
+        ident = row.get('id')
+        if type(ident) is not int or ident not in FOOD_CATEGORY_IDS:
+            continue
+        title, slug = clean(row.get('name')), row.get('slug')
+        if not title or not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug):
+            raise BristolReadError('category_context_unverified')
+        food.append({'id':ident,'title':title,'slug':slug})
+    if len({item['id'] for item in food}) != len(food):
+        raise BristolReadError('category_context_unverified')
+    food.sort(key=lambda item:item['id'])
+    return {'categories':food, 'retailer_menu_rows':len(rows), 'observed_at':now(),
+            'fingerprint':food_menu_fingerprint(food, len(rows))}
 
 
 def numeric_price(raw):
@@ -161,19 +185,16 @@ class Bristol(BackgroundCatalogWorker):
         rows = data.get('regular_categories') if isinstance(data, dict) else None
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise BristolReadError('category_context_unverified')
-        matches = [row for row in rows if selector in (str(row.get('id')), clean(row.get('name')).casefold())]
+        menu = read_food_menu(rows)
+        matches = [row for row in menu['categories'] if selector in (str(row['id']), row['title'].casefold())]
         if len(matches) != 1:
             raise BristolReadError('category_context_unverified')
         row = matches[0]
-        ident, title, slug = row.get('id'), clean(row.get('name')), row.get('slug')
-        if (type(ident) is not int or ident not in FOOD_CATEGORY_IDS or not title
-                or not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug)):
-            raise BristolReadError('category_context_unverified')
-        selected = dict(bristol_category_id=ident, bristol_category_title=title, bristol_category_slug=slug)
+        selected = dict(bristol_category_id=row['id'], bristol_category_title=row['title'], bristol_category_slug=row['slug'])
         if state and (state.get('scope') != CATEGORY_SCOPE
                       or any(state.get(key) != value for key, value in selected.items())):
             raise BristolReadError('category_context_unverified')
-        return selected
+        return selected, menu
 
     async def category_page(self, store, raw, page, category):
         ident, title = category['bristol_category_id'], category['bristol_category_title']
@@ -352,14 +373,26 @@ class Bristol(BackgroundCatalogWorker):
                 try:
                     if state is None or selector is not None and saved_branch_cached:
                         await self.verify_shop(store,raw)
-                    category = await self.selected_category(selector,store,state) if selector is not None else None
+                    category, menu = (await self.selected_category(selector,store,state)
+                                      if selector is not None else (None,None))
+                    previous_menu = (state or {}).get('bristol_food_menu') or {}
+                    menu_changed = bool(menu and state and state['next_offset']
+                                        and menu['fingerprint'] != previous_menu.get('fingerprint'))
                     if category is None:
                         stores.append(store)
-                    checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state,category)
+                    if menu_changed:
+                        # Pages from two different menus cannot certify the same category pass.
+                        checkpoint, visible, evidence, reason = None, [], [], 'page_changed'
+                        branch = dict(store_id=store.id,address=store.address,state='unavailable',
+                                      stop_reason=reason,scope=CATEGORY_SCOPE)
+                    else:
+                        checkpoint, branch, visible, evidence, reason = await self.read_branch(req,store,raw,state,category)
                     if category is not None:
                         if reason in {'rate_limited','http_forbidden','needs_login'}:
                             raise CatalogAccessBlocked({'rate_limited':429,'http_forbidden':403,'needs_login':401}[reason])
                         await self.verify_shop(store,raw)
+                        if checkpoint:
+                            checkpoint['bristol_food_menu'] = menu
                         if checkpoint or reason == 'page_changed':
                             stores.append(store)
                 except BudgetExceeded:
