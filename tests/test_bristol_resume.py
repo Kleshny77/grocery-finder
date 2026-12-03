@@ -14,7 +14,7 @@ from grocery.price_history import key
 from grocery.shopping_api import install
 
 
-async def continue_bristol(engine, saved):
+async def continue_bristol(engine, saved, *, max_pages=2):
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app, engine, jobs)
@@ -22,7 +22,7 @@ async def continue_bristol(engine, saved):
         async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
             async def submit():
                 body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
-                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
+                        'max_pages': max_pages, 'max_requests': 12, 'budget_seconds': 25}
                 state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
                 job_id = state['job_id']
                 while state.get('status') == 'running':
@@ -157,8 +157,8 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory'],
-                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory'])
+@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory', 'menu_changed'],
+                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory', 'menu-restart'])
 async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp_path, monkeypatch, bad_tail):
     scope = 'published_product_category'
     category = {'id': 135, 'name': 'Молочные продукты, сыр, яйца', 'slug': 'molochnye-produkty-syr-qjca-135'}
@@ -187,7 +187,10 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
             return {'shop': shop}
         if path == '/api/v2/regular/catalog/categories':
             assert params == {'consumer': 'website', 'shop_number': shop['number']}
-            return {'regular_categories': [category]}
+            menu = [category]
+            if resumed and bad_tail == 'menu_changed':
+                menu.append({'id': 137, 'name': 'Кондитерские изделия', 'slug': 'konditerskie-137'})
+            return {'regular_categories': menu}
         assert path == '/api/v3/products'
         page = params['page']
         assert params == {
@@ -237,6 +240,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert state['bristol_category_title'] == category['name']
         assert state['bristol_category_slug'] == category['slug']
         assert state['bristol_category_head'] == head and state['bristol_category_head_verified'] is False
+        assert state['bristol_food_menu']['retailer_menu_rows'] == 1
+        original_menu = state['bristol_food_menu']['fingerprint']
     finally:
         await initial.transport.close()
 
@@ -244,10 +249,24 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
     calls.clear()
     reopened = Engine(tmp_path)
     try:
-        result = await continue_bristol(reopened, saved)
+        result = await continue_bristol(reopened, saved, max_pages=1 if bad_tail == 'menu_changed' else 2)
         updated = reopened.catalog_queue.get(saved['id'])
         depth, = CatalogProgress(tmp_path).rows()
         assert depth['store']['id'] == shop['number'] and depth['scope'] == scope
+        if bad_tail == 'menu_changed':
+            assert result['status'] == 'index_restarted' and calls == []
+            assert updated['state']['next_offset'] == 0 and not updated['seen_ids']
+            assert depth['unique_products_read'] == 0 and not depth['end_reached']
+
+            result = await continue_bristol(reopened, updated, max_pages=1)
+            updated = reopened.catalog_queue.get(saved['id'])
+            depth, = CatalogProgress(tmp_path).rows()
+            assert calls == [1] and result['continuation']['pages_read'] == 1
+            assert updated['state']['bristol_food_menu']['fingerprint'] != original_menu
+            assert updated['state']['next_offset'] == 24 and updated['seen_ids'] == head
+            assert depth['unique_products_read'] == 24 and not depth['end_reached']
+            assert depth['pages'] == 1
+            return
         assert depth['total'] is None and depth['complete'] is False and depth['full_assortment_verified'] is False
         published = depth['published_category']
         assert published['category_id'] == category['id']

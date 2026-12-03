@@ -171,6 +171,10 @@ class CatalogProgress:
             previous_menu = previous_category.get('menu') or {}
             menu = (published_category or {}).get('menu') or {}
             menu_changed = bool(previous_menu and previous_menu['fingerprint'] != menu.get('fingerprint'))
+            if source == 'bristol' and old and published_category is not None:
+                previous_bristol_menu = previous_category.get('bristol_food_menu') or {}
+                bristol_menu = published_category.get('bristol_food_menu') or {}
+                menu_changed = (previous_bristol_menu.get('fingerprint') != bristol_menu.get('fingerprint'))
             reset=(not old or old['day']!=day or starts_at_zero or context_changed
                    or menu_changed or old.get('scope')!=scope or old.get('accounting_version')!=2)
             r={'key':k,'source':source,'store':store,'channel':channel,'query':query,'day':day,'started_at':stamp,
@@ -336,6 +340,98 @@ class CatalogProgress:
                 'parent':fixprice_parent_progress(parent,complete,len(leaves)),
                 'full_assortment_verified':False}
 
+    def bristol_menu_progress(self, store_id, *, now=None):
+        """Summarize the latest observed food menu and its category passes for one Bristol branch."""
+        from .ranking import normalized_address
+
+        stamp = time.time() if now is None else now
+        today = observation_day(stamp)
+        with closing(sqlite3.connect(self.path)) as db:
+            records = db.execute("""SELECT data FROM passes
+                WHERE json_extract(data, '$.source')='bristol'
+                  AND json_extract(data, '$.channel')='direct'
+                  AND json_extract(data, '$.scope')='published_product_category'
+                  AND json_extract(data, '$.accounting_version')=2
+                  AND json_extract(data, '$.day')=?
+                  AND CAST(json_extract(data, '$.store.id') AS TEXT)=?""", (today, str(store_id))).fetchall()
+
+        observed, restarts = [], []
+        for data, in records:
+            row = json.loads(data)
+            category = row.get('published_category') or {}
+            menu = category.get('bristol_food_menu')
+            address = normalized_address(row['store'].get('address'))
+            if not menu:
+                if (address and category and row['pages']==0 and row['next_offset']==0
+                        and row['last_attempt_at'] <= stamp):
+                    restarts.append((address,row))
+                continue
+            seen = card_observed_time(menu['observed_at'])
+            if (address and seen is not None and 0 <= stamp-seen <= 86400 and observation_day(seen)==today
+                    and seen <= row['last_attempt_at'] <= stamp):
+                observed.append((seen, address, row, menu))
+        if not observed:
+            return None
+
+        latest = max(seen for seen, _, _, _ in observed)
+        active = [(address, row, menu) for seen, address, row, menu in observed if seen == latest]
+        identities = {(address, menu['fingerprint'], menu['retailer_menu_rows'],
+                       frozenset((item['id'], item['title'], item['slug']) for item in menu['categories']))
+                      for address, _, menu in active}
+        if len(identities)!=1:
+            return None
+        address, fingerprint, _, categories = identities.pop()
+        _, menu_row, menu = active[0]
+
+        passes = {}
+        eligible = [(seen_address,row) for _,seen_address,row,seen_menu in observed
+                    if seen_menu['fingerprint']==fingerprint]
+        for observed_address, row in (*eligible, *restarts):
+            if observed_address != address:
+                continue
+            category = row['published_category']
+            identity = (category['category_id'], category['title'], category['slug'])
+            if identity not in categories:
+                continue
+            previous = passes.get(identity)
+            recency = row['started_at'], row['last_attempt_at']
+            if previous and (previous['started_at'], previous['last_attempt_at']) >= recency:
+                continue
+            passes[identity] = row
+
+        counts, memberships, priced = Counter(), Counter(), set()
+        groups = []
+        for item in menu['categories']:
+            row = passes.get((item['id'], item['title'], item['slug']), {})
+            ids = set(row.get('ids', ()))
+            prices = ids & row.get('sku_prices', {}).keys()
+            memberships.update(ids)
+            priced.update(prices)
+            end_reached = (row.get('end_reached') and row['starts_at_zero'] and not row.get('total_changed')
+                           and not row.get('duplicate_or_invalid_ids')
+                           and row['published_category']['head_verified'] is True)
+            if end_reached:
+                status = 'known_complete' if row['complete'] else 'end_reached'
+            else:
+                status = 'in_progress' if row else 'missing'
+            counts[status] += 1
+            groups.append({**item, 'status':status, 'unique_products_read':len(ids),
+                           'with_saved_price_evidence':len(prices),
+                           'declared_sku_total':None if row.get('total_changed') else row.get('total')})
+
+        return {'store':menu_row['store'], 'observed_at':menu['observed_at'], 'fingerprint':fingerprint,
+                'retailer_menu_rows':menu['retailer_menu_rows'], 'observed_food_category_count':len(groups),
+                'categories':groups, 'missing_category_count':counts['missing'],
+                'started_category_count':len(groups)-counts['missing'],
+                'end_reached_category_count':counts['end_reached']+counts['known_complete'],
+                'known_complete_category_count':counts['known_complete'],
+                'listing_evidence':{
+                    'rows_across_categories':sum(memberships.values()), 'unique_skus':len(memberships),
+                    'skus_in_multiple_categories':sum(count > 1 for count in memberships.values()),
+                    'overlapping_memberships':sum(memberships.values())-len(memberships),
+                    'skus_with_saved_price_evidence':len(priced),
+                }, 'full_assortment_verified':False}
+
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         with closing(sqlite3.connect(self.path)) as db:rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
@@ -345,6 +441,8 @@ class CatalogProgress:
             if category := r.get('published_category'):
                 category.pop('pfm',None)
                 if menu := category.get('menu'):
+                    menu.pop('categories',None)
+                if menu := category.get('bristol_food_menu'):
                     menu.pop('categories',None)
             if (memberships := r.pop('sku_categories',None)) is not None:
                 counts = Counter(category for categories in memberships.values() for category in categories)

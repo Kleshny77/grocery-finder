@@ -8,7 +8,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime
-from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE
+from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAGE_SIZE as KB_PAGE_SIZE, usable_category_manifest
@@ -179,6 +179,20 @@ def bristol_cursor_scope(state):
     if state['source'] == 'bristol' and state.get('scope') == BRISTOL_CATEGORY_SCOPE:
         return (BRISTOL_CATEGORY_SCOPE, state.get('bristol_category_id'), state.get('bristol_category_slug'))
     return ()
+
+
+def bristol_published_menu(state, category, observed_at):
+    menu = state.get('bristol_food_menu')
+    if not isinstance(menu,dict):
+        return None
+    categories, count = menu.get('categories'), menu.get('retailer_menu_rows')
+    stamp = card_observed_time(menu.get('observed_at'))
+    selected = {'id':category['category_id'],'title':category['title'],'slug':category['slug']}
+    if (not isinstance(categories,list) or type(count) is not int or len(categories)>count
+            or selected not in categories or stamp is None or not 0 <= observed_at-stamp <= 300
+            or menu.get('fingerprint') != food_menu_fingerprint(categories,count)):
+        return None
+    return menu
 
 
 def fixprice_published_category(state):
@@ -818,6 +832,8 @@ class CatalogQueue:
                 raise ValueError('bristol_category_context_unverified')
             published_category = {'category_id':category_id,'title':title,'slug':slug,
                                   'head_verified':state.get('bristol_category_head_verified') is True}
+            if menu := bristol_published_menu(state,published_category,observed_at):
+                published_category['bristol_food_menu'] = menu
             if following is None and not published_category['head_verified']:
                 error = error or 'bristol_category_head_unverified'
         error=error or state.get('stop_reason')
@@ -902,6 +918,10 @@ class CatalogQueue:
                 new_menu_pass = bool(menu and position==0 and pages_read
                                      and menu['fingerprint'] !=
                                      (fixprice_published_category(old['state']).get('menu') or {}).get('fingerprint'))
+                bristol_menu = (published_category or {}).get('bristol_food_menu')
+                if bristol_menu and position==0 and pages_read:
+                    previous_menu = old['state'].get('bristol_food_menu') or {}
+                    new_menu_pass = bristol_menu['fingerprint'] != previous_menu.get('fingerprint')
                 old_city = old['state'].get('kb_city_category') or {}
                 new_city_pass = bool(city_depth and city_depth['complete'] and
                                      (not old_city.get('complete') or old_city.get('ids') != city_depth['ids']))
@@ -1048,6 +1068,7 @@ class CatalogQueue:
                 state.pop(key,None)
             if bristol_cursor_scope(state):
                 state.update(bristol_category_head=[],bristol_category_head_verified=False)
+                state.pop('bristol_food_menu',None)
             elif state['source'] == 'winelab':
                 state['winelab_next_page'] = 0
             elif state['source'] == 'amwine':
