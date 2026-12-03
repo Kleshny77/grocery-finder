@@ -1,8 +1,10 @@
 import asyncio
 import time
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from grocery.dixy import Dixy,index_page,matches_article,article_failure
@@ -316,6 +318,10 @@ async def test_dixy_queue_pauses_at_unread_article_and_persists_safe_cause(tmp_p
     from grocery.jobs import SearchJobs
     from grocery.shopping_api import install
 
+    # This test resumes within a day. A separate test checks the midnight restart.
+    moscow_noon = datetime.now(ZoneInfo('Europe/Moscow')).replace(hour=12,minute=0,second=0,microsecond=0).timestamp()
+    started = time.monotonic()
+    monkeypatch.setattr(time,'time',lambda:moscow_noon+(time.monotonic()-started))
     connect(monkeypatch)
     engine = Engine(tmp_path)
     app = FastAPI()
