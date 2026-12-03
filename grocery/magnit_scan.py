@@ -287,7 +287,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                 except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as exc:
                     error = type(exc).__name__
             if (not error and not checked_prefix_transition and prior_page and prior_page.get('empty_prefix_probe')
-                    and prior_page['next_offset'] == offset and len(rows) >= prior_page['empty_prefix_probe']['positions']
+                    and prior_page['next_offset'] == offset and len(rows) == min(PAGE_SIZE,total-offset)
                     and offset + prior_page['empty_prefix_probe']['positions'] < total
                     and (not budget or budget.remaining()) and deadline - time.monotonic() >= 1):
                 checked_prefix_transition = True

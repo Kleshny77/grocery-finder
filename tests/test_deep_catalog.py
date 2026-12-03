@@ -189,7 +189,7 @@ async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case',['confirmed','reordered','budget'])
+@pytest.mark.parametrize('case',['confirmed','reordered','budget','short_neighbor'])
 async def test_magnit_checks_the_transition_across_the_probed_prefix(tmp_path,case):
     from grocery.budget import Budget, consume, current_budget
 
@@ -201,7 +201,8 @@ async def test_magnit_checks_the_transition_across_the_probed_prefix(tmp_path,ca
             page = body['pagination']
             offset, limit = page['offset'], page['limit']
             calls.append((offset,limit))
-            ids = [str(position-8) for position in range(offset,offset+limit) if position>=9]
+            ids = [str(position-8) for position in range(offset,offset+limit)
+                   if position>=9 and (case!='short_neighbor' or position!=40)]
             if (offset,limit)==(9,40) and case=='reordered':
                 ids[0], ids[1] = ids[1], ids[0]
             return {'pagination':{'offset':offset,'limit':limit,'totalCount':115 if ids else 0,'hasMore':bool(ids),
@@ -217,11 +218,13 @@ async def test_magnit_checks_the_transition_across_the_probed_prefix(tmp_path,ca
     finally:
         current_budget.reset(token)
     snapshot = result['snapshot']
-    assert snapshot['unique_skus'] == 71 and not snapshot['published_catalog_complete']
+    assert snapshot['unique_skus'] == (70 if case=='short_neighbor' else 71)
+    assert not snapshot['published_catalog_complete']
     assert snapshot['gaps'][0]['empty_prefix_probe']['positions'] == 9
     expected_calls = [(0,40),(0,9),(9,31),(40,40)]
-    if case=='budget':
+    if case in {'budget','short_neighbor'}:
         assert calls == expected_calls and not snapshot['prefix_transition_checks']
+        assert result['stop_reason'] is None
         return
     assert calls == expected_calls + [(9,40)]
     transition, = snapshot['prefix_transition_checks']
