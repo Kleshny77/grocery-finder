@@ -131,6 +131,7 @@ def count_header(response):
 def category_stock(row, key, checkpoint, observed):
     published = row.get("inStock")
     variants = row.get("variantCount")
+    age_marker = row.get("adult")
     known = (type(published) is int and published>=0 and ":" in key and row.get("active") is True
              and row.get("forbidden") is not True)
     return dict(retailer_article=key,category_id=checkpoint["fp_category_id"],store_id=checkpoint["store"]["id"],
@@ -138,6 +139,7 @@ def category_stock(row, key, checkpoint, observed):
                 # Zero on a listing row can coexist with selectable variants.
                 published_availability="in_stock" if known and published>0 else "unknown",
                 declared_variant_count=variants if type(variants) is int and variants>=0 else None,
+                publisher_age_marker=age_marker if type(age_marker) is bool else None,
                 native_category_id=row["category"]["id"],
                 nutrition_status="not_read",physical_stock_verified=False)
 
@@ -152,12 +154,23 @@ def product_nutrition(data):
         if item.get("alias") == "nutritionalValueSeparated" and isinstance(value, dict):
             label = clean(value.get("description"))
             basis = "100ml" if re.search(r"100\s*(?:мл|ml)", label, re.I) else "100g" if re.search(r"100\s*(?:г|g)", label, re.I) else "unknown"
-            fields = {key: number(value.get(source)) for key, source in
-                      (("kcal", "energyValue"), ("protein", "protein"), ("fat", "fats"),
-                       ("carbs", "carbohydrates"), ("fiber", "fiber"))}
             # The structured energy field has no unit; require the text label.
-            fields["kcal"] = labelled.kcal if labelled.basis==basis else None
-            return Nutrition(basis=basis, evidence=label, **{k: v for k, v in fields.items() if v is not None and v >= 0})
+            fields = {"kcal": None}
+            fields.update({key: number(value.get(source)) for key, source in
+                           (("protein", "protein"), ("fat", "fats"), ("carbs", "carbohydrates"), ("fiber", "fiber"))})
+            compatible = basis in {"100g", "100ml"} and labelled.basis == basis
+            conflict = any(v is not None and (v < 0 or
+                (getattr(labelled, key) is not None and not math.isclose(v, getattr(labelled, key))))
+                for key, v in fields.items())
+            supplemented = {}
+            if compatible and not conflict:
+                supplemented = {key: getattr(labelled, key) for key, v in fields.items()
+                                if v is None and getattr(labelled, key) is not None}
+                fields.update(supplemented)
+            evidence = clean(" ".join((label, labelled.evidence or ""))) if supplemented else label
+            return Nutrition(basis=basis, evidence=evidence,
+                ranges={key: bounds for key, bounds in labelled.ranges.items() if key in supplemented},
+                **{k: v for k, v in fields.items() if v is not None and v >= 0})
     return labelled
 
 

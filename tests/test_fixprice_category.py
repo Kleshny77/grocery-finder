@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 
 from grocery.budget import BudgetClient
-from grocery.catalog_progress import CatalogProgress
+from grocery.catalog_progress import CatalogProgress, fixprice_listing_evidence
 from grocery.catalog_queue import cursor_position
 from grocery.engine import Engine
 from grocery.fixprice import FixPriceNative
@@ -47,6 +47,8 @@ class FixPriceCategoryAPI(FixPriceAPI):
             row.update(category={'id': 2528, 'parentCategory': None}, url='spets-tsena-po-karte/p-4-test',
                        specialPrice={'price': '50'})
         row['inStock'] = 0 if ident == 3 else None if ident == 12 else 100
+        if ident != 3:
+            row['adult'] = ident == 1
         return row
 
     def client(self):
@@ -176,6 +178,12 @@ async def test_fixprice_category_reopens_exact_branch_pages_without_keyword_fall
             assert observed['with_catalog_quantity'] == 3 and observed['zero_catalog_quantity'] == 1
             assert observed['other_card_categories'] == 2
             assert observed['physical_stock_verified'] is False
+            listing = CatalogProgress(tmp_path).fixprice_menu_progress('736')['listing_evidence']
+            assert listing['unique_listing_keys'] == 13 and listing['products'] == 12
+            assert listing['keys_with_price'] == 12 and listing['keys_with_pickup_quantity'] == 3
+            assert listing['products_with_unread_listed_variants'] == 2
+            assert listing['products_with_unknown_variant_count'] == 10
+            assert listing['keys_with_age_marker_reported'] == 12 and listing['keys_marked_age_restricted'] == 2
     finally:
         await reopened.transport.close()
 
@@ -338,11 +346,39 @@ async def test_fixprice_menu_counts_an_empty_category_once_across_query_aliases(
         assert menu['declared_leaf_count']==2 and menu['completed_leaf_count']==1
         assert menu['completed_leaf_ids']==[2020] and not menu['full_assortment_verified']
         assert [leaf['id'] for leaf in menu['remaining_leaves']]==[2014]
+        assert menu['listing_evidence']['unique_listing_keys']==0
     finally:
         await app.state.cursor_jobs.close()
         await app.state.shopping_refresh_jobs.close()
         await jobs.close()
         await engine.transport.close()
+
+
+def test_fixprice_listing_evidence_counts_shared_keys_once_and_reports_conflicts():
+    first = {
+        'ids': ['1:10', '2:20'],
+        'sku_card_observations': {
+            '1:10': {'declared_variant_count': 2, 'catalog_quantity': 5, 'publisher_age_marker': True},
+            '2:20': {'declared_variant_count': 1},
+        },
+        'sku_prices': {'1:10': {}},
+    }
+    second = {
+        'ids': ['1:10', '1:11', '2:21'],
+        'sku_card_observations': {
+            '1:10': {'declared_variant_count': 2, 'catalog_quantity': 5, 'publisher_age_marker': False},
+            '1:11': {'declared_variant_count': 2},
+            '2:21': {'declared_variant_count': 2},
+        },
+        'sku_prices': {'1:10': {}},
+    }
+    result = fixprice_listing_evidence([first, second])
+    assert result['rows_across_completed_leaves'] == 5 and result['unique_listing_keys'] == 4
+    assert result['keys_with_price'] == result['keys_with_pickup_quantity'] == 1
+    assert result['products_matching_listed_variant_count'] == 1
+    assert result['products_with_inconsistent_variant_count'] == 1
+    assert result['keys_with_age_marker_reported'] == result['keys_with_conflicting_age_markers'] == 1
+    assert result['keys_marked_age_restricted'] == 0
 
 
 @pytest.mark.asyncio

@@ -407,6 +407,7 @@ def fixprice_category_stock(state, result, skus, stamp):
         sku = record.get('retailer_article')
         quantity = record.get('catalog_quantity')
         variants = record.get('declared_variant_count')
+        age_marker = record.get('publisher_age_marker')
         native_category = record.get('native_category_id')
         observed = card_observed_time(record.get('observed_at'))
         if (not isinstance(sku,str) or sku not in skus or sku in conflicts
@@ -414,6 +415,7 @@ def fixprice_category_stock(state, result, skus, stamp):
                 or record.get('store_id')!=store_id or record.get('fp_pfm')!=state['fp_pfm']
                 or 'catalog_quantity' not in record or quantity is not None and (':' not in sku or type(quantity) is not int or quantity<0)
                 or variants is not None and (type(variants) is not int or variants<0)
+                or age_marker is not None and type(age_marker) is not bool
                 or type(native_category) is not int or native_category<=0
                 or record.get('nutrition_status')!='not_read' or record.get('physical_stock_verified') is not False
                 or observed is None or not 0 <= stamp-observed <= 300):
@@ -423,6 +425,8 @@ def fixprice_category_stock(state, result, skus, stamp):
             continue
         stock = {key:record[key] for key in fields}
         stock['native_category_id'] = native_category
+        if age_marker is not None:
+            stock['publisher_age_marker'] = age_marker
         if variants is not None:
             stock['declared_variant_count'] = variants
         if sku in accepted and accepted[sku]!=stock:

@@ -29,6 +29,61 @@ def card_observed_time(value):
         return None
 
 
+def fixprice_listing_evidence(passes):
+    memberships = Counter()
+    exact_variants, declared_variants = {}, {}
+    prices, quantities, macros = set(), set(), set()
+    age_markers = {}
+    for row in passes:
+        memberships.update(row['ids'])
+        for key in row['ids']:
+            product, _, variant = key.partition(':')
+            variants = exact_variants.setdefault(product, set())
+            if variant:
+                variants.add(variant)
+        for key, card in row.get('sku_card_observations', {}).items():
+            product = key.partition(':')[0]
+            count = card.get('declared_variant_count')
+            if type(count) is int and count > 0:
+                declared_variants.setdefault(product, set()).add(count)
+            if card.get('catalog_quantity') is not None:
+                quantities.add(key)
+            if type(card.get('publisher_age_marker')) is bool:
+                age_markers.setdefault(key, set()).add(card['publisher_age_marker'])
+        for key, price in row.get('sku_prices', {}).items():
+            prices.add(key)
+            if price.get('nutrition_observed_at') and all(price['nutrition'].get(field) is not None
+                                                          for field in ('kcal','protein','fat','carbs')):
+                macros.add(key)
+
+    variant_status = Counter()
+    for product, variants in exact_variants.items():
+        counts = declared_variants.get(product, set())
+        if not counts:
+            variant_status['unknown'] += 1
+        else:
+            expected = next(iter(counts))
+            if len(counts) != 1 or len(variants) > expected:
+                variant_status['inconsistent'] += 1
+            elif len(variants) < expected:
+                variant_status['unread'] += 1
+            else:
+                variant_status['matched'] += 1
+    return {
+        'rows_across_completed_leaves': sum(memberships.values()),
+        'unique_listing_keys': len(memberships),
+        'products': len(exact_variants),
+        'products_matching_listed_variant_count': variant_status['matched'],
+        'products_with_unread_listed_variants': variant_status['unread'],
+        'products_with_unknown_variant_count': variant_status['unknown'],
+        'products_with_inconsistent_variant_count': variant_status['inconsistent'],
+        'keys_with_price': len(prices), 'keys_with_pickup_quantity': len(quantities), 'keys_with_complete_kbju': len(macros),
+        'keys_with_age_marker_reported': len(age_markers),
+        'keys_marked_age_restricted': sum(markers == {True} for markers in age_markers.values()),
+        'keys_with_conflicting_age_markers': sum(len(markers) > 1 for markers in age_markers.values()),
+    }
+
+
 class CatalogProgress:
     def __init__(self,runtime):
         self.path=runtime/'catalog-progress.sqlite3'
@@ -222,7 +277,7 @@ class CatalogProgress:
             return None
         menu = active[0][1]
         leaves = {(leaf['id'],leaf['path']) for leaf in menu['categories']}
-        complete = set()
+        complete = {}
         for _, row, compared_menu in observed:
             category = row['published_category']
             leaf = category['category_id'],category['path']
@@ -231,10 +286,13 @@ class CatalogProgress:
                     and normalized_address(row['store'].get('address'))==address and leaf in leaves
                     and row['complete'] and category.get('menu_verified_from_start')
                     and 0 <= stamp-row['last_observed_at'] <= 86400):
-                complete.add(leaf)
+                previous = complete.get(leaf)
+                if previous is None or row['last_observed_at'] > previous['last_observed_at']:
+                    complete[leaf] = row
         return {'observed_at':menu['observed_at'], 'fingerprint':fingerprint, 'declared_leaf_count':len(leaves),
                 'completed_leaf_count':len(complete), 'completed_leaf_ids':sorted(ident for ident,_ in complete),
                 'remaining_leaves':[leaf for leaf in menu['categories'] if (leaf['id'],leaf['path']) not in complete],
+                'listing_evidence':fixprice_listing_evidence(complete.values()),
                 'full_assortment_verified':False}
 
     def rows(self):
