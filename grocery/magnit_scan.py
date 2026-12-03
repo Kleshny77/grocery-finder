@@ -122,8 +122,12 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
     labels = [label.model_dump(exclude_none=True,exclude={'evidence'}) for label in labels
               if label.basis in {'100g','100ml'} and any(getattr(label,field) is not None
                   for field in ('kcal','protein','fat','carbs','fiber'))]
-    return {'state':'verified','category_ids':ids,
-            'nutrition':labels[0] if labels and all(label == labels[0] for label in labels) else None}
+    evidence = {'state':'verified','category_ids':ids,'nutrition':None}
+    if labels and all(label == labels[0] for label in labels):
+        evidence['nutrition'] = labels[0]
+    elif labels:
+        evidence['nutrition_blocks_conflict'] = True
+    return evidence
 
 
 async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):

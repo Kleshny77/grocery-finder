@@ -222,6 +222,9 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             assert observations['category_missing_after_enrichment_skus'] == 1
             updated = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
             assert updated['category_ids'] == ['10','20']
+            assert updated['last_conflicts']['categories'] == {
+                'category_ids':['99'],'observed_at':updated['observed_at'],
+            }
             assert updated['nutrition']['carbs'] == 20.2
             assert updated['category_observed_at'] == good['detail_observation']['category_observed_at']
             assert updated['nutrition_observed_at'] > good['detail_observation']['nutrition_observed_at']
