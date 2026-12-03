@@ -33,11 +33,15 @@ const $=id=>document.getElementById(id);
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const time=x=>new Date(x*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
 const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки',suggestions_then_branch_cards:'Карточки филиала из подсказок',published_product_category:'Опубликованный список категории',category_then_branch_cards:'Прочитанные карточки категории'};
+Object.assign(scopes,{published_city_category:'Категория в городском каталоге',
+ city_category_then_mobile_store_prices:'Цены филиала по городскому списку'});
 const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
 const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
  category_context_unverified:'Раздел каталога не подтвердился',
+ category_count_changed:'Изменился размер категории',category_head_changed:'Изменился порядок товаров в начале категории',
+ overlapping_category_pages:'На страницах категории повторяются товары',short_category_page:'Источник вернул короткую страницу категории',
  schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы',
  timeout:'Источник не ответил вовремя',connection:'Соединение с источником прервалось',
  temporary:'Источник не вернул страницу или карточку',article_read_failed:'Карточка не прочитана'});
@@ -165,6 +169,7 @@ async function load(){
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
   $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
    +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
+     x.scope==='published_city_category'&&x.published_category?.title?scopes[x.scope]+' · '+x.published_category.title:
      x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
    +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
    +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '

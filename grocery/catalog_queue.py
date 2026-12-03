@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import datetime
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
+from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAGE_SIZE as KB_PAGE_SIZE, usable_category_manifest
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
@@ -44,6 +45,37 @@ def cursor_position(state, *, following=False):
 
 def processed_ids(state):
     return state.get('initial_processed_ids',state.get('processed_product_ids',state.get('product_ids',[])))
+
+
+def kb_city_category_depth(state, result, stamp):
+    """Keep the published city count out of the verified branch price passes."""
+    meta = state.get('kb_city_category')
+    if (state.get('scope') != KB_CATEGORY_SCOPE or not isinstance(meta,dict) or result is None
+            or result.source != 'krasnoe_beloe' or result.cache_hit or cursor_channel(state) != 'direct'
+            or result.browser_evidence.get('city_category') != {k:v for k,v in meta.items() if k != 'ids'}):
+        return None
+    category, title = meta.get('category_id'), meta.get('title')
+    ids, total, pages = meta.get('ids'), meta.get('total'), meta.get('pages_read')
+    candidates = state.get('kb_products')
+    observed = card_observed_time(meta.get('observed_at'))
+    complete = meta.get('complete')
+    if (type(category) is not int or category <= 0 or not isinstance(title,str) or not title.strip()
+            or type(meta.get('city_id')) is not int or meta['city_id'] != KB_CITY
+            or observed is None or not 0 <= stamp-observed <= 300 or observation_day(observed) != state.get('kb_manifest_day')
+            or type(total) is not int or not isinstance(ids,list) or not 0 <= len(ids) <= total
+            or not all(isinstance(sku,str) and re.fullmatch(r'[0-9]+',sku) for sku in ids)
+            or len(ids) != len(set(ids)) or not isinstance(candidates,list)
+            or ids != [product.get('product_id') if isinstance(product,dict) else None for product in candidates]
+            or type(pages) is not int or pages != max(1,math.ceil(len(ids)/KB_PAGE_SIZE))
+            or type(complete) is not bool or complete != (meta.get('head_verified') is True)
+            or complete and len(ids) != total):
+        return None
+    return dict(source=state['source'],store={'id':f'kb-city:{KB_CITY}','name':'Красное & Белое · Москва','address':'Москва'},
+        channel='direct',query=state['query'],scope='published_city_category',ids=ids,offset=0,
+        next_offset=None if complete else len(ids),total=total,complete=complete,
+        error=meta.get('stop_reason') if not complete else None,pages_read=pages,observed_at=observed,
+        pass_context=str(category),published_category={'category_id':category,'title':title,'city_id':KB_CITY,
+                                                       'head_verified':complete})
 
 
 def kb_lookup_depths(state, row, processed, position, following, stamp, pages_read, result):
@@ -525,6 +557,8 @@ def scheduled_at(row, state, *, retry_prices=False):
     cursor = row.get('state') or {}
     if source=='krasnoe_beloe' and cursor.get('kb_manifest_day')!=observation_day(time.time()):
         return None
+    if source=='krasnoe_beloe' and cursor.get('scope')==KB_CATEGORY_SCOPE and not usable_category_manifest(cursor.get('kb_city_category')):
+        return None
     store = cursor.get('store') or {}
     branch = f"{source}:{store.get('id')}"
     pause = max(state.get('source_paused_until', {}).get(source, 0),
@@ -708,6 +742,9 @@ class CatalogQueue:
         branch_prices = None
         branch_cards = None
         listing_batch = None
+        city_depth = None
+        if state['source']=='krasnoe_beloe' and not advance:
+            city_depth = kb_city_category_depth(state, catalog_result, observed_at)
         if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             if state['source']=='amwine':
                 state = {**state, 'scope': 'category_then_branch_cards' if state.get('am_category') else
@@ -754,6 +791,8 @@ class CatalogQueue:
         identity = [key, observed_at, position, following, processed]
         if listing_batch is not None:
             identity.append(listing_batch)
+        if city_depth is not None:
+            identity.append([city_depth['pass_context'],city_depth['observed_at'],city_depth['ids']])
         menu = (published_category or {}).get('menu')
         if menu:
             identity.append(menu['fingerprint'])
@@ -766,7 +805,7 @@ class CatalogQueue:
                 # This also protects zero-page failures and explicit restart
                 # checkpoints from delayed responses of the preceding read.
                 return old
-            if (pages_read or listing_batch) and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
+            if (pages_read or listing_batch or city_depth) and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
                 return old
             old_key=old.get('id')
             old_store=old.get('state',{}).get('store') or {}
@@ -779,7 +818,10 @@ class CatalogQueue:
                 new_menu_pass = bool(menu and position==0 and pages_read
                                      and menu['fingerprint'] !=
                                      (fixprice_published_category(old['state']).get('menu') or {}).get('fingerprint'))
-                if not new_menu_pass and (old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400):
+                old_city = old['state'].get('kb_city_category') or {}
+                new_city_pass = bool(city_depth and city_depth['complete'] and
+                                     (not old_city.get('complete') or old_city.get('ids') != city_depth['ids']))
+                if not (new_menu_pass or new_city_pass) and (old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400):
                     return
                 old={}
             if state['source']=='fixprice' and pages_read and not restart_index:
@@ -829,9 +871,13 @@ class CatalogQueue:
             if not catalog_store and (address:=state.get('selected_address')):
                 catalog_store={'id':'delivery:'+normalized_address(address),'address':address,'name':'Ozon Fresh · доставка'}
                 scope='delivery_search'
-            if state['source']=='krasnoe_beloe' and pages_read:
+            if state['source']=='krasnoe_beloe' and (pages_read or city_depth):
                 result = observation[1] if observation else catalog_result
-                depth = kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
+                depth = (kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
+                         if pages_read else {'pages_read':0,'branch_depths':[]})
+                if city_depth is not None:
+                    depth['branch_depths'].insert(0,city_depth)
+                    depth['separate_scopes'] = True
                 self._commit_batch(db,batch_id,stamp,depth=depth,offers=offers,observation=observation)
             elif catalog_store and state['source']=='amwine' and state.get('am_category') and (listing_batch or pages_read or restart_index):
                 context = [state['am_internal_id'],state['am_category']]

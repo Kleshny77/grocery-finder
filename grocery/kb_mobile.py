@@ -10,10 +10,11 @@ import time
 from contextlib import asynccontextmanager
 from collections import Counter, defaultdict
 from email.utils import parsedate_to_datetime
+from datetime import datetime
 from urllib.parse import quote
 
 import httpx
-from .budget import BudgetClient, BudgetExceeded
+from .budget import BudgetClient, BudgetExceeded, source_deadline
 from .catalog_progress import observation_day
 
 from .models import Offer, SourceResult, Store, now
@@ -29,6 +30,18 @@ MAX_STORES = 64
 CONTINUATION_BATCH = 6
 RATE_LIMIT_BACKOFF = 900
 CURSOR_SCOPE = 'city_search_then_mobile_store_prices'
+CATEGORY_SCOPE = 'city_category_then_mobile_store_prices'
+CATEGORY_INTERRUPTION_STOPS = frozenset({'request_budget','time_limit','rate_limited'})
+# First-party Moscow menu, checked independently of keyword results. Mixed
+# alcohol/cocktail collections and non-food sections are outside this reader.
+FOOD_CATEGORIES = {
+    100095: 'Вода, соки, напитки', 100099: 'Готовая еда',
+    101101: 'Спортпит, полезный перекус', 101025: 'Мясо, рыба, икра',
+    100004: 'Заморозка, мороженое', 101078: 'Молоко, сыры, яйцо',
+    100006: 'Чай, кофе', 101014: 'Бакалея, консервы',
+    101024: 'Фрукты, овощи', 100101: 'Шоколад, конфеты',
+    101043: 'Хлеб, печенье', 101060: 'Снеки',
+}
 
 
 class CatalogError(Exception):
@@ -38,6 +51,36 @@ class CatalogError(Exception):
         super().__init__(message)
         self.code = code
         self.retry_after = retry_after
+
+
+def food_category_selection(query):
+    words = clean(query).casefold().split(maxsplit=1)
+    if not words or words[0] != 'категория':
+        return None
+    name = words[1] if len(words) == 2 else ''
+    matches = [(ident, title) for ident, title in FOOD_CATEGORIES.items()
+               if name == str(ident) or name == title.casefold()]
+    if len(matches) != 1:
+        raise CatalogError('К&Б: укажите точное название или ID проверенной продовольственной категории.',
+                           'category_context_unverified')
+    return matches[0]
+
+
+def category_product_candidate(row):
+    if not isinstance(row, dict) or row.get('type') != 'product':
+        return None
+    ident = row.get('product_id')
+    code = str(ident) if type(ident) in (str, int) else ''
+    name = clean(row.get('name'))
+    if not code.isascii() or not code.isdecimal() or int(code) <= 0 or not name:
+        return None
+    return {'product_id': code, 'name': name, 'measure': clean(row.get('measure'))}
+
+
+def usable_category_manifest(category):
+    return isinstance(category,dict) and (
+        category.get('complete') is True and category.get('head_verified') is True
+        or category.get('stop_reason') in CATEGORY_INTERRUPTION_STOPS)
 
 
 def retry_at(header, stamp):
@@ -321,19 +364,110 @@ class KBMobile:
                 return products, False, error.code if isinstance(error,CatalogError) else 'discovery_unverified'
         return products, False, None
 
+    async def discover_category(self, client, selection):
+        ident, title = selection
+        products, seen, first_ids = [], set(), None
+        day = observation_day(time.time())
+        deadline = getattr(self, 'category_deadline', time.monotonic() + 65)
+        category = dict(category_id=ident, title=title, city_id=CITY, total=None, ids=[],
+                        pages_read=0, complete=False, head_verified=False, observed_at=now())
+
+        def check_day():
+            if observation_day(time.time()) != day:
+                raise CatalogError('К&Б: сменился день московского каталога.', 'day_changed')
+
+        def before_read():
+            check_day()
+            if time.monotonic() >= deadline:
+                raise CatalogError('К&Б: истёк срок чтения категории.', 'time_limit')
+
+        async def page(offset):
+            before_read()
+            if category['pages_read']:
+                await asyncio.sleep(.15)
+                before_read()
+            data = await self.get(client, '/v1/products/', city_id=CITY, category_id=ident,
+                                  limit=PAGE_SIZE, offset=offset)
+            check_day()
+            if (not isinstance(data, dict) or type(data.get('count')) is not int or data['count'] < 0
+                    or not isinstance(data.get('products'), list) or len(data['products']) > PAGE_SIZE):
+                raise CatalogError('К&Б не подтвердил структуру страницы категории.', 'category_page_unverified')
+            candidates = [category_product_candidate(row) for row in data['products']]
+            if any(candidate is None for candidate in candidates):
+                raise CatalogError('К&Б не подтвердил товары продовольственной категории.', 'category_page_unverified')
+            keys = [candidate['product_id'] for candidate in candidates]
+            if len(keys) != len(set(keys)):
+                raise CatalogError('К&Б повторил артикул на странице категории.', 'overlapping_category_pages')
+            return candidates, keys, data['count']
+
+        reason = None
+        try:
+            before_read()
+            menu = await self.get(client, '/v1/products/categories/', city_id=CITY)
+            check_day()
+            rows = menu.get('categories') if isinstance(menu, dict) else None
+            if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)):
+                raise CatalogError('К&Б не подтвердил меню категорий.', 'category_context_unverified')
+            selected = [row for row in rows if row.get('category_id') == ident]
+            named = [row for row in rows if clean(row.get('name')).casefold() == title.casefold()]
+            if (len(selected) != 1 or len(named) != 1 or named[0] is not selected[0]
+                    or type(selected[0].get('category_id')) is not int
+                    or type(selected[0].get('parent_id')) is not int or selected[0]['parent_id'] != 0):
+                raise CatalogError('К&Б не подтвердил выбранную продовольственную категорию.', 'category_context_unverified')
+            while True:
+                candidates, keys, total = await page(len(products))
+                if category['total'] is not None and total != category['total']:
+                    raise CatalogError('К&Б изменил счётчик категории.', 'category_count_changed')
+                if seen.intersection(keys):
+                    raise CatalogError('К&Б повторил артикулы между страницами категории.', 'overlapping_category_pages')
+                if len(products) + len(keys) > total:
+                    raise CatalogError('К&Б вернул больше товаров, чем заявлено.', 'category_page_unverified')
+                category['total'] = total
+                if first_ids is None:
+                    first_ids = keys
+                products.extend(candidates)
+                seen.update(keys)
+                category['ids'].extend(keys)
+                category.update(pages_read=category['pages_read'] + 1, observed_at=now())
+                if len(products) == total:
+                    _, head, head_total = await page(0)
+                    if head_total != total:
+                        raise CatalogError('К&Б изменил счётчик при повторной сверке начала.', 'category_count_changed')
+                    if head != first_ids:
+                        raise CatalogError('К&Б изменил порядок начала категории.', 'category_head_changed')
+                    category.update(complete=True, head_verified=True, observed_at=now())
+                    break
+                if len(keys) < PAGE_SIZE:
+                    raise CatalogError('К&Б вернул короткую страницу до конца категории.', 'short_category_page')
+        except BudgetExceeded:
+            reason = 'request_budget'
+        except (CatalogError, httpx.HTTPError, ValueError) as error:
+            reason = error.code if isinstance(error, CatalogError) else 'category_read_failed'
+        if reason:
+            category['stop_reason'] = reason
+        return products, category['complete'], reason, category
+
     @staticmethod
-    def manifest(req, targets, products, discovery_complete):
+    def manifest(req, targets, products, discovery_complete, city_category=None):
         selection = [sorted(set(req.exclude)), sorted(set(req.match_queries))]
         selection_key = hashlib.sha256(json.dumps(selection,ensure_ascii=False).encode()).hexdigest()[:16]
-        return {'source':'krasnoe_beloe','sales_channel':'direct','scope':CURSOR_SCOPE,'query':req.query,
+        state = {'source':'krasnoe_beloe','sales_channel':'direct','scope':CATEGORY_SCOPE if city_category else CURSOR_SCOPE,'query':req.query,
                 'kb_scope_key':scope_key(targets),'kb_manifest_day':observation_day(time.time()),
                 'kb_selection_key':selection_key,
                 'kb_targets':{code:store.model_dump() for code,store in targets.items()},
                 'kb_products':products, 'discovery_complete':discovery_complete,
                 'total_index_hits':len(products),'offset':0,'next_offset':0}
+        if city_category is not None:
+            state['kb_city_category'] = city_category
+            state['kb_manifest_day'] = observation_day(datetime.fromisoformat(city_category['observed_at']).timestamp())
+        return state
 
     async def lookup_batch(self, client, req, state, stores, batch_limit, discovery_stop=None):
         deadline = time.monotonic()+65
+        category = state.get('kb_city_category') if state.get('scope') == CATEGORY_SCOPE else None
+        if category is not None:
+            deadline = min(deadline, getattr(self, 'category_deadline', float('inf')),
+                           source_deadline.get() or float('inf'))
         targets = {code:stores[code] for code in state['kb_targets']}
         shop_params = {f'shop_ids[{i}]':code for i,code in enumerate(targets)}
         start = state['next_offset']
@@ -345,6 +479,9 @@ class KBMobile:
         for product in products[start:start+batch_limit]:
             if stop_reason:
                 break
+            if category is not None and state['kb_manifest_day'] != observation_day(time.time()):
+                stop_reason = 'day_changed'
+                break
             if time.monotonic()+4 >= deadline:
                 stop_reason = 'time_limit'
                 break
@@ -352,6 +489,8 @@ class KBMobile:
             try:
                 await asyncio.sleep(.15)
                 data = await self.get(client, '/v1/products/'+code+'/where_buy/'+str(CITY), **shop_params)
+                if category is not None and state['kb_manifest_day'] != observation_day(time.time()):
+                    raise CatalogError('К&Б: сменился день московского каталога.', 'day_changed')
                 stamp = now()
                 readings = store_results(data, product, targets, stamp)
             except BudgetExceeded:
@@ -366,6 +505,12 @@ class KBMobile:
             for mobile_id, offer, gap in readings:
                 outcomes[mobile_id][code] = gap
                 if offer is not None:
+                    if category is not None:
+                        offer.metrics['catalog_read'] = dict(scope='published_category',
+                            category_id=category['category_id'], title=category['title'], city_id=CITY,
+                            match_query=req.query.lower().replace('ё', 'е').strip())
+                        offer.evidence_urls.extend([API+'/v1/products/categories/?city_id='+str(CITY),
+                            API+'/v1/products/?city_id='+str(CITY)+'&category_id='+str(category['category_id'])])
                     offers.append(offer)
                 elif gap in {'hidden_price','price_missing'}:
                     hidden_here.append(targets[mobile_id].id)
@@ -405,7 +550,7 @@ class KBMobile:
         checkpoint['kb_retry_after'] = getattr(self,'session',{}).get('retry_after',0) if stop_reason=='rate_limited' else 0
         # A saved candidate prefix can be continued even when this job's request budget is exhausted.
         checkpoint['stop_reason'] = stop_reason if stop_reason not in {'request_budget','time_limit'} else None
-        evidence = {'transport':'mobile_http','catalog_channel':'direct','scope':CURSOR_SCOPE,'branches':contexts,
+        evidence = {'transport':'mobile_http','catalog_channel':'direct','scope':state['scope'],'branches':contexts,
             'unpriced_products':unpriced, 'hidden_price_count':sum(b['hidden_price_count'] for b in contexts),
             'missing_price_count':sum(b['missing_price_count'] for b in contexts),
             'failed_products':['search'] if discovery_stop and discovery_stop != 'request_budget' else [failure] if failure else [],
@@ -415,26 +560,46 @@ class KBMobile:
             'discovery_complete':state['discovery_complete'],'locator_nearby':len(stores),
             'stop_reason':stop_reason,
             'hidden_price_policy_url':'https://krasnoeibeloe.ru/about/backstage/tsena-ogon/'}
-        if products:
+        if category is not None:
+            evidence['city_category'] = {name:value for name,value in category.items() if name != 'ids'}
+        if products or category is not None and category['complete']:
             evidence['pagination'] = [checkpoint]
         return SourceResult(source='krasnoe_beloe',status='partial' if processed or not failure else 'error',
             error_code=stop_reason, offers=offers, stores=list(stores.values()),
-            read_method='api' if processed or state['discovery_complete'] else 'access_check',truncated=True,
+            catalog_price_evidence=offers if category is not None else [],
+            read_method='api' if processed or state['discovery_complete'] or category is not None and category['pages_read'] else 'access_check',truncated=True,
             browser_evidence=evidence,
             message=f'К&Б: {end} из {len(products)} кандидатов сохранённой выдачи проверены по филиалам. '
                     'Числовые цены отмечены отдельно; скрытые цены и остаток неизвестны.')
 
     async def read_catalog(self, client, req):
+        selection = food_category_selection(req.query)
+        if selection is not None:
+            self.category_deadline = min(time.monotonic()+65, source_deadline.get() or float('inf'))
         stores = await self.local_targets(client, req)
         if not stores:
             return SourceResult(source='krasnoe_beloe',status='unsupported_region',
                 message='В мобильном справочнике Москвы нет К&Б в указанном радиусе.')
-        products, complete, reason = await self.discover(client,req)
+        category = None
+        if selection is not None:
+            products, complete, reason, category = await self.discover_category(client, selection)
+        else:
+            products, complete, reason = await self.discover(client,req)
         targets = dict(list(stores.items())[:MAX_STORES])
-        state = self.manifest(req,targets,products,complete)
-        return await self.lookup_batch(client,req,state,stores,min(MAX_PRODUCTS,req.per_source_limit),reason)
+        state = self.manifest(req,targets,products,complete,category)
+        limit = CONTINUATION_BATCH if category is not None else MAX_PRODUCTS
+        return await self.lookup_batch(client,req,state,stores,min(limit,req.per_source_limit),reason)
 
     async def continue_catalog(self, client, req, state):
+        if state.get('scope') == CATEGORY_SCOPE:
+            category = state.get('kb_city_category')
+            selection = food_category_selection(req.query)
+            if (not usable_category_manifest(category) or selection is None
+                    or (category.get('category_id'), category.get('title')) != selection
+                    or category.get('city_id') != CITY
+                    or category.get('ids') != [product.get('product_id') for product in state['kb_products']]
+                    or state['kb_manifest_day'] != observation_day(time.time())):
+                raise CatalogError('К&Б: сохранённая категория требует нового чтения.', 'category_context_unverified')
         if self.continuation_scope is None:
             current = defaultdict(list)
             for raw in await self.directory(client):
