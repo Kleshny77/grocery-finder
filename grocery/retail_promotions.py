@@ -49,9 +49,14 @@ class BranchPromotions(EdadealStoreReader):
 
         results = await asyncio.gather(*(read(*pair) for pair in selected))
         good = [result for result, _ in results if result is not None]
-        branches = [dict(store_id=store.id, address=store.address, distance_m=store.distance_m,
-                         state=state, sales_channel='edadeal')
-                    for (store, _), (_, state) in zip(selected, results)]
+        branches = []
+        for (store, _), (result, state) in zip(selected, results):
+            branch = dict(store_id=store.id, address=store.address, distance_m=store.distance_m,
+                          state=state, sales_channel='edadeal')
+            if result is not None:
+                branch.update(published_search_total=result.browser_evidence.get('catalog_search_total'),
+                              offers_count=len(result.offers), observed_at=result.observed_at)
+            branches.append(branch)
         return SourceResult(source=self.id, status='partial' if good else 'error' if selected else 'unsupported_region',
             read_method='api' if good else 'access_check', observed_at=now(),
             offers=[offer for result in good for offer in result.offers],

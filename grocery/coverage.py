@@ -12,6 +12,11 @@ from .ranking import normalized_address
 
 
 PRICE_EVIDENCE = {'sample_prices', 'historical_sample'}
+PRICE_SCOPE_LABELS = {
+    'vkusvill_base_basket': '«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле',
+    'edadeal': 'Опубликованные акции Едадила',
+    'fasol_promotions': 'Опубликованные акции ценового региона',
+}
 
 
 def branch_groups(rows):
@@ -196,11 +201,10 @@ def merge_observations(data,journal):
         if has_price_example(candidate) and (not has_price_example(row) or
                 datetime.fromisoformat(example['observed_at'].replace('Z','+00:00'))>=
                 datetime.fromisoformat(row['observed_at'].replace('Z','+00:00'))):
+            channel = str(example.get('sales_channel','direct'))
             row.update(candidate,address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
                 distance_m=metres,url=example.get('url') or '',last_price_example=example,
-                catalog_scope=('«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле'
-                    if example.get('sales_channel') == 'vkusvill_base_basket' else
-                    'Опубликованные акции Едадила' if example.get('sales_channel')=='edadeal' else 'Адресный каталог · '+str(example.get('sales_channel','direct'))))
+                catalog_scope=PRICE_SCOPE_LABELS.get(channel, 'Адресный каталог · '+channel))
     data['stores'].sort(key=lambda r:(r['source'],r['distance_m'],str(r['id'])))
 
 

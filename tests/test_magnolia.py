@@ -71,6 +71,36 @@ def test_native_magnolia_photo_and_nutrition_are_bound_to_product_and_label_basi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('next_query,pages,stop_reason', [('молоко',2,'repeated_page'), ('сыр',1,'pagination_context_changed')])
+async def test_search_keeps_verified_magnolia_page_when_later_window_is_invalid(monkeypatch, next_query, pages, stop_reason):
+    store = dict(ID=9, ACTIVE='Y', ADDRESS='Тестовая, 9', POINT=[55.8,37.7])
+    context = '<script id="mgnl-state">{"hasStore":true,"pickup":true,"regionId":0,"store":{"id":9}}</script>'
+    card = ('<article data-m-product="1" data-price="91" data-measure="шт">'
+            '<a class="m-card__title" href="/catalog/milk/">Молоко 900 г</a></article>')
+    requests = []
+
+    def handle(request):
+        if request.url.path.endswith('delivery.php'):
+            return httpx.Response(200, text='"STORES":'+json.dumps([store]))
+        if request.url.path.endswith('regionality.php'):
+            return httpx.Response(200, text="$.cookie('current_region', 99,")
+        requests.append(request.url.params.get('PAGEN_2', '1'))
+        return httpx.Response(200, text=context+card+
+            f'<link rel="next" href="/catalog/?q={next_query}&amp;PAGEN_2=2">')
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(handle)))
+    req = SearchRequest(query='молоко', location={'latitude':55.8,'longitude':37.7,'radius_m':100})
+    result = await Magnolia(None).search(req)
+    assert [offer.catalog_product_id for offer in result.offers] == ['1']
+    branch, = result.browser_evidence['branches']
+    assert len(requests) == branch['pages_read'] == pages
+    assert branch['stop_reason'] == stop_reason and result.truncated
+    assert branch['unique_skus_returned'] == 1 and branch['duplicate_sku_rows'] == pages - 1
+    assert branch['selector_region_id'] == '99' and not branch['region_confirmed_on_pages']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('listing_sku,page_title,expected', [
     ('99999','Пирожное А1 62 г','product_page_missing'),
     ('164637','Пирожное А1 62 г','refreshed'),
