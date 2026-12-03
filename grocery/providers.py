@@ -265,7 +265,7 @@ def extract_nutrition(data) -> Nutrition:
             if re.search(r"100\s*(?:г|гр|g|мл|ml)", label, re.I):
                 chunks.append(label)
             if label and v is not None and re.search(r"белк|жир|углевод|клетчат|волокн|энергет|калор|ценност|ккал", label, re.I):
-                text = clean(v)
+                text = "0" if type(v) in (int, float) and v == 0 else clean(v)
                 if re.fullmatch(r"ккал", label, re.I):
                     chunks.append(text + " ккал")
                     continue_children = False

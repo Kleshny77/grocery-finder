@@ -1,16 +1,18 @@
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
 from grocery import coverage as coverage_module
 from grocery.deep_catalog import CatalogSnapshots
-from grocery.magnit_scan import SORT
+from grocery.magnit_scan import SORT, enrich_snapshot
 from grocery.models import Offer, QuantityPromotion, SearchRequest, SourceResult, Store, now
-from grocery.promotion_scan import install as install_scans
+from grocery.promotion_scan import PromotionScanRequest, install as install_scans
 from grocery.providers import Magnit
 from grocery.ranking import rank, relevance
 from grocery.shopping import Need, Reference, package_cost
@@ -137,7 +139,6 @@ async def test_snapshot_api_exposes_age_limits_and_keeps_unknown_skus_out_of_sto
 @pytest.mark.asyncio
 async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_snapshot(tmp_path, monkeypatch):
     import asyncio
-    from grocery.catalog_generations import CatalogGenerations
 
     snapshots, sid = add_snapshot(tmp_path, CLOCK.isoformat())
     generations = CatalogGenerations(snapshots)
@@ -152,7 +153,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
 
     label = {'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах','parameters':[
         {'name':'Ккал','value':'86'}, {'name':'Белки','value':'1.6'},
-        {'name':'Жиры','value':'0.1'}, {'name':'Углеводы','value':'20.2'}]}
+        {'name':'Жиры','value':0}, {'name':'Углеводы','value':'20.2'}]}
 
     async def native(url, *, params):
         assert params == {'storetype':'1','catalogtype':'1'}
@@ -208,6 +209,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             assert good['observed_at'] == CLOCK.isoformat() and good['listing_category_ids'] == []
             assert good['detail_observation']['nutrition']['basis'] == '100g'
             assert good['detail_observation']['nutrition']['protein'] == 1.6
+            assert good['detail_observation']['nutrition']['fat'] == 0
             assert 'fiber' not in good['detail_observation']['nutrition']
             assert good['detail_observation']['observed_at'] != good['observed_at']
             assert rejected_mode['detail_observation']['state'] == 'context_unverified'
@@ -224,6 +226,53 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
         assert calls == ['1000','1001','1002','1000','1001']
     finally:
         await jobs.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('failure', 'source_stop'), [(500, False), ('timeout', False), (429, True), (503, True)])
+async def test_magnit_card_failure_is_retryable_without_blocking_untouched_skus(tmp_path, failure, source_stop):
+    snapshots, sid = add_snapshot(tmp_path, CLOCK.isoformat())
+    generations = CatalogGenerations(snapshots)
+    initial_page = snapshots.page(sid, 0)
+    calls = []
+
+    async def native(url, *, params):
+        sku = url.split('/')[-3]
+        calls.append(sku)
+        if len(calls) == 1:
+            request = httpx.Request('GET', url)
+            if failure == 'timeout':
+                raise httpx.ReadTimeout('Timed out', request=request)
+            httpx.Response(failure, request=request).raise_for_status()
+        return {'id':sku, 'name':{'1000':'Батат','1001':'Рис'}[sku], 'storeCode':STORE.id,
+                'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1',
+                'categories':[10], 'price':1, 'isMissing':True}
+
+    reader = SimpleNamespace(t=SimpleNamespace(json=native))
+    request = PromotionScanRequest(source='magnit', store_ids=[STORE.id], record_snapshot=True,
+                                   snapshot_id=sid, snapshot_detail_limit=2)
+    result = await enrich_snapshot(reader, snapshots, generations, sid, STORE, '1', request, monotonic()+5)
+    reason = 'ReadTimeout' if failure == 'timeout' else f'HTTP {failure}'
+    assert result['stop_reason'] == reason and calls == ['1000']
+    assert result['snapshot']['detail_observations']['verified_cards'] == 0
+    if source_stop:
+        assert result['details_attempted'] == 0 and not snapshots.details(sid)
+        assert next(iter(snapshots.detail_candidates(sid))) == '1000'
+        return
+
+    assert result['details_attempted'] == 1
+    trace = snapshots.trace(sid, '1000', clock=CLOCK)
+    assert trace['detail_observation']['state'] == 'card_read_failed'
+    assert trace['detail_observation']['last_failure_reason'] == reason
+    assert trace['freshness']['stock']['availability'] == 'available'
+    one_card = request.model_copy(update={'snapshot_detail_limit':1})
+    await enrich_snapshot(reader, snapshots, generations, sid, STORE, '1', one_card, monotonic()+5)
+    assert calls == ['1000','1001']
+    retry = one_card.model_copy(update={'snapshot_retry_details':True})
+    await enrich_snapshot(reader, snapshots, generations, sid, STORE, '1', retry, monotonic()+5)
+    assert calls == ['1000','1001','1000']
+    assert snapshots.trace(sid, '1000')['detail_observation']['state'] == 'verified'
+    assert snapshots.page(sid, 0) == initial_page
 
 
 @pytest.mark.asyncio
