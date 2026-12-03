@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
 
 from .normalize import radius_bounds
-from .models import Nutrition, Offer, SearchRequest, SourceResult, Store
+from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
 from .transport import NeedsLogin, Transport
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
@@ -133,36 +133,91 @@ class Vkusvill(Provider):
 
     @staticmethod
     def parse(p):
-        price = number((p.get("price") or {}).get("current"))
-        if not price or price <= 0:
+        prices = p.get("price") or {}
+        price = number(prices.get("current"))
+        sku = str(p.get("id") or "")
+        name = clean(p.get("name"))
+        basis = {"": "package", "шт": "package", "кг": "kg", "л": "liter"}.get(clean(p.get("unit")).lower().rstrip("."))
+        if (not price or price <= 0 or prices.get("currency") not in (None, "RUB")
+                or not sku.isascii() or not sku.isdigit() or not name or basis is None):
             return None
         weight = p.get("weight") or {}
         amount, unit = convert_amount(weight.get("value"), weight.get("unit", ""))
-        props = p.get("properties") or []
-        text = " ".join(f"{x.get('name', '')}: {x.get('value', '')}" for x in props if "ценност" in x.get("name", "").lower() or "клетчат" in x.get("name", "").lower())
-        n = nutrition_from_text(text)
-        return finalize_offer(Offer(id=str(p["id"]), source="vkusvill", name=clean(p.get("name")), url=p.get("url"),
-                            price_rub=price, regular_price_rub=number((p.get("price") or {}).get("old")), amount=amount, amount_unit=unit,
-                            price_basis="kg" if p.get("unit") == "кг" else "package", nutrition=n))
+        nutrition_labels = {}
+        ingredients = []
+        for prop in p.get("properties") or []:
+            if not isinstance(prop, dict):
+                continue
+            label, value = clean(prop.get("name")).lower(), clean(prop.get("value"))
+            if not value:
+                continue
+            if label in {"состав", "состав продукта"}:
+                ingredients.append(value)
+            if "ценност" in label or "клетчат" in label:
+                text = f"{label}: {value}"
+                parsed_basis = nutrition_from_text(text).basis
+                if parsed_basis != "unknown":
+                    nutrition_labels.setdefault(parsed_basis, []).append(text)
+        preferred_basis = {"kg": "100g", "liter": "100ml"}.get(basis) or {"g": "100g", "ml": "100ml"}.get(unit)
+        labels = (next(iter(nutrition_labels.values())) if len(nutrition_labels) == 1
+                  else nutrition_labels.get(preferred_basis, []))
+        nutrition = nutrition_from_text(" ".join(labels))
+        categories = [{"id": str(row["id"]), "name": clean(row.get("name"))}
+                      for row in p.get("category") or [] if isinstance(row, dict) and row.get("id")]
+        brand = clean(p["brand"]) if isinstance(p.get("brand"), str) else None
+        stamp = now()
+        return finalize_offer(Offer(
+            id=sku, catalog_product_id=sku, source="vkusvill", name=name, url=p.get("url"),
+            brand=brand or None, price_rub=price, regular_price_rub=number(prices.get("old")),
+            amount=amount, amount_unit=unit, price_basis=basis, nutrition=nutrition,
+            ingredients=" ".join(dict.fromkeys(ingredients)) or None,
+            ingredients_observed_at=stamp if ingredients else None, observed_at=stamp,
+            evidence_urls=["https://mcp.vkusvill.ru/mcp"],
+            metrics={"catalog_read": {"category_path": categories}} if categories else {},
+        ))
 
     async def search(self, req):
-        pages = math.ceil(req.per_source_limit / 10)
-        found = []
+        identifier = identifier_query(req.query)
+        sku = identifier[1] if identifier and identifier[0] != "gtin" else None
+        reported_totals = set()
+        category_filters = {}
         truncated = False
-        for page in range(1, pages + 1):
-            data = await self.call("vkusvill_products_search", {"q": req.query, "page": page, "limit": 10, "mode": "full", "sort": "price_asc", "vvonly": 0})
-            found.extend(data.get("items", []))
-            truncated = data.get("meta", {}).get("has_more", False)
-            if not truncated:
-                break
-        stores = await self.local_stores(req)
+        if sku:
+            data = await self.call("vkusvill_product_details", {"id": int(sku)})
+            if str(data.get("id")) != sku:
+                return SourceResult(source=self.id, status="partial", read_method="access_check", error_code="sku_context",
+                                    message="Карточка ВкусВилла не подтвердила запрошенный артикул.")
+            found = [data]
+        else:
+            found = []
+            for page in range(1, math.ceil(req.per_source_limit / 10) + 1):
+                data = await self.call("vkusvill_products_search", {"q": req.query, "page": page, "limit": 10, "mode": "full", "sort": "price_asc", "vvonly": 0})
+                found.extend(data.get("items", []))
+                meta = data.get("meta") or {}
+                total = meta.get("total")
+                if type(total) is int and total >= 0:
+                    reported_totals.add(total)
+                for facet in (data.get("facets") or {}).get("categories") or []:
+                    facet_id = facet.get("category_id") if isinstance(facet, dict) else None
+                    if type(facet_id) is int and facet_id > 0:
+                        category_filters[facet_id] = clean(facet.get("category_name"))
+                truncated = meta.get("has_more", False)
+                if not truncated:
+                    break
+        authenticated = sku is None and getattr(self, "catalog_authenticated", False)
+        try:
+            stores = await self.local_stores(req)
+            locator_error = False
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            stores = []
+            locator_error = True
         nearest = stores[0] if stores else None
         offers = []
         for p in found:
             o = self.parse(p)
             if not o:
                 continue
-            if getattr(self, "catalog_authenticated", False):
+            if authenticated:
                 o.fulfillment = "delivery_candidate"
                 o.warnings.append("Каталог получен с личной авторизацией. Адрес в аккаунте ещё не сверён с домом; остаток физического магазина не подтверждён.")
             elif nearest and nearest.distance_m <= req.location.radius_m:
@@ -174,9 +229,15 @@ class Vkusvill(Provider):
             if o.nutrition.ranges:
                 o.warnings.append("КБЖУ различается у производителей: для оценки взяты больше калорий и меньше белка/клетчатки.")
             offers.append(o)
-        message = "Личный каталог доставки; выбранный в аккаунте дом ещё не сверён с запросом. Наличие физической точки не проверяется." if getattr(self, "catalog_authenticated", False) else "Общий каталог. OAuth нужен для ассортимента доставки по адресу аккаунта; наличие в физическом магазине через MCP не проверяется."
+        message = "Личный каталог доставки; выбранный в аккаунте дом ещё не сверён с запросом. Наличие физической точки не проверяется." if authenticated else "Общий каталог. OAuth нужен для ассортимента доставки по адресу аккаунта; наличие в физическом магазине через MCP не проверяется."
+        if locator_error:
+            message += " Официальный справочник магазинов не ответил."
+        search_window = {"scope": "exact_sku" if sku else "search_results",
+                         "source_reported_count": next(iter(reported_totals)) if len(reported_totals) == 1 else None,
+                         "rows_received": len(found), "unique_priced_skus": len({o.catalog_product_id for o in offers}),
+                         "category_filters": [{"id": key, "name": label} for key, label in category_filters.items()]}
         evidence = {}
-        if not getattr(self, "catalog_authenticated", False):
+        if not authenticated:
             try:
                 retail, evidence = await vkusvill_retail_offers(self.t.http, req, offers, stores)
                 if retail:
@@ -188,7 +249,8 @@ class Vkusvill(Provider):
             except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError):
                 evidence = {'scope': 'uniform_price_policy_subset', 'state': 'not_verified'}
         return SourceResult(source=self.id, status="partial", offers=offers, stores=stores,
-                            truncated=truncated, message=message, browser_evidence=evidence)
+                            truncated=truncated, message=message,
+                            browser_evidence={**evidence, "search_window": search_window})
 
 
 
