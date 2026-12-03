@@ -135,6 +135,98 @@ async def test_snapshot_api_exposes_age_limits_and_keeps_unknown_skus_out_of_sto
 
 
 @pytest.mark.asyncio
+async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_snapshot(tmp_path, monkeypatch):
+    import asyncio
+    from grocery.catalog_generations import CatalogGenerations
+
+    snapshots, sid = add_snapshot(tmp_path, CLOCK.isoformat())
+    generations = CatalogGenerations(snapshots)
+    decision = generations.finish_snapshot(sid)
+    initial_page = snapshots.page(sid,0)
+    calls = []
+    retrying = False
+
+    async def directory(self, request):
+        return [{'externalId':{'storeCode':STORE.id},'storeTypeV2':'MM','address':STORE.address,
+                 'coordinates':{'latitude':STORE.latitude,'longitude':STORE.longitude}}], False
+
+    label = {'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах','parameters':[
+        {'name':'Ккал','value':'86'}, {'name':'Белки','value':'1.6'},
+        {'name':'Жиры','value':'0.1'}, {'name':'Углеводы','value':'20.2'}]}
+
+    async def native(url, *, params):
+        assert params == {'storetype':'1','catalogtype':'1'}
+        sku = url.split('/')[-3]
+        calls.append(sku)
+        names = {'1000':'Батат','1001':'Рис','1002':'Сладкий картофель с другой фасовкой 250 г'}
+        catalog_type = '3' if sku == '1001' and not retrying else '1'
+        categories = [99] if retrying else [10,20,10,True,0]
+        observed_label = label if retrying else {**label,'parameters':label['parameters'][:-1]}
+        return {'id':sku,'name':names[sku],'storeCode':STORE.id,
+                'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType={catalog_type}',
+                'categories':categories, 'details':[observed_label], 'price':1,
+                'isMissing':True}
+
+    monkeypatch.setattr(Magnit,'store_payload',directory)
+    engine = SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path,json=native),search_lock=asyncio.Lock())
+    app = FastAPI()
+    jobs = install_scans(app,engine)
+    request = {'source':'magnit','store_ids':[STORE.id],'record_snapshot':True,'snapshot_id':sid,
+        'snapshot_detail_limit':2,
+        'location':{'latitude':STORE.latitude,'longitude':STORE.longitude,'radius_m':100}}
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+            async def submit(body):
+                response = await client.post('/api/promotion-scan-jobs/start',json=body)
+                assert response.status_code == 200
+                value = response.json()
+                while value['status'] == 'running':
+                    value = (await client.get('/api/promotion-scan-jobs/'+value['job_id'])).json()
+                assert value['stop_reason'] is None
+                return value
+
+            await submit(request)
+            await submit(request)
+            response = await client.get(f'/api/catalog-snapshots/{sid}')
+            manifest = response.json()
+            assert manifest['detail_observations'] == {
+                'attempted_skus':3,'verified_cards':1,'category_observed_skus':1,
+                'nutrition_observed_skus':1,'full_kbju_skus':0,
+            }
+            assert manifest['detail_categories'] == [
+                {'category':'10','expected':None,'observed_unique_skus':1},
+                {'category':'20','expected':None,'observed_unique_skus':1},
+            ]
+            assert manifest['categories'] == [] and manifest['overlapping_category_memberships'] == 0
+            assert manifest['missing_category_count'] == 3 and not manifest['category_tree_observed']
+            assert manifest['nutrition_observed_skus'] == 0
+            assert manifest['snapshot_decision'] == decision
+            good = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()
+            rejected_mode = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1001'})).json()
+            rejected_variant = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1002'})).json()
+            assert good['observed_at'] == CLOCK.isoformat() and good['listing_category_ids'] == []
+            assert good['detail_observation']['nutrition']['basis'] == '100g'
+            assert good['detail_observation']['nutrition']['protein'] == 1.6
+            assert 'fiber' not in good['detail_observation']['nutrition']
+            assert good['detail_observation']['observed_at'] != good['observed_at']
+            assert rejected_mode['detail_observation']['state'] == 'context_unverified'
+            assert rejected_variant['detail_observation']['state'] == 'variant_unverified'
+            retrying = True
+            recovered = await submit({**request,'snapshot_retry_details':True})
+            assert recovered['snapshot']['detail_observations']['full_kbju_skus'] == 2
+            updated = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
+            assert updated['category_ids'] == ['10','20']
+            assert updated['nutrition']['carbs'] == 20.2
+            assert updated['category_observed_at'] == good['detail_observation']['category_observed_at']
+            assert updated['nutrition_observed_at'] > good['detail_observation']['nutrition_observed_at']
+        assert snapshots.page(sid,0) == initial_page
+        assert calls == ['1000','1001','1002','1000','1001']
+    finally:
+        await jobs.close()
+
+
+@pytest.mark.asyncio
 async def test_quantity_route_uses_whole_packages_and_keeps_other_flavours_and_units_out(tmp_path, monkeypatch):
     stamp = now()
     offers = [local_offer('1', 'Творог Простоквашино 5% 180 г', price_rub=50, observed_at=stamp),

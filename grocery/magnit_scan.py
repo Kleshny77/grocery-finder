@@ -2,12 +2,17 @@
 import asyncio
 import time
 from collections import Counter
+from itertools import islice
+import re
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from .models import SourceResult,Offer,now
-from .providers import Magnit,store_model,magnit_regular_price,magnit_multibuy_badge
+from .providers import Magnit,extract_nutrition,store_model,magnit_regular_price,magnit_multibuy_badge
 from .discounts import checkout_prices
 from .live_product import parse_branch
+from .market import canonical_text
+from .normalize import clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
@@ -88,6 +93,72 @@ def snapshot_row(raw, store, store_type, observed_at=None):
             'category_ids':[str(category)] if isinstance(category,(int,str)) and str(category) else []}
 
 
+def magnit_detail_observation(data, sku, listing_name, store, store_type):
+    if not isinstance(data,dict):
+        raise ValueError('catalog_schema_invalid')
+    if (str(data.get('id')) != sku or str(data.get('storeCode')) != store.id
+            or str(data.get('catalogType', '1')) != '1'):
+        return {'state':'context_unverified'}
+    page_url = data.get('pageUrl')
+    if not isinstance(page_url,str):
+        return {'state':'context_unverified'}
+    page = urlsplit(page_url)
+    query = parse_qs(page.query, keep_blank_values=True)
+    if (page.scheme != 'https' or page.netloc != 'magnit.ru'
+            or not re.fullmatch(r'/product/' + re.escape(sku) + r'(?:-[^/]+)?/?', page.path)
+            or any(query.get(key) != [value] for key, value in
+                   {'shopCode':store.id,'shopType':store_type,'catalogType':'1'}.items())):
+        return {'state':'context_unverified'}
+    if data.get('isForAdults') is True:
+        return {'state':'excluded_adult'}
+    if canonical_text(clean(data.get('name'))) != canonical_text(clean(listing_name)):
+        return {'state':'variant_unverified'}
+
+    categories = data.get('categories')
+    ids = sorted({str(value) for value in categories if type(value) is int and value > 0}) if isinstance(categories,list) else []
+    details = data.get('details')
+    labels = [extract_nutrition(block) for block in (details if isinstance(details,list) else [])
+              if isinstance(block,dict) and block.get('type') == 'nutritionFactsType']
+    labels = [label.model_dump(exclude_none=True,exclude={'evidence'}) for label in labels
+              if label.basis in {'100g','100ml'} and any(getattr(label,field) is not None
+                  for field in ('kcal','protein','fat','carbs','fiber'))]
+    return {'state':'verified','category_ids':ids,
+            'nutrition':labels[0] if labels and all(label == labels[0] for label in labels) else None}
+
+
+async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):
+    attempted = 0
+    stop = None
+    candidates = snapshots.detail_candidates(ident,retry=request.snapshot_retry_details)
+    eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
+    for sku, name in islice(eligible,request.snapshot_detail_limit):
+        budget = current_budget.get()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (budget and not budget.remaining()):
+            stop = 'budget'
+            break
+        endpoint = f'https://magnit.ru/webgate/v2/goods/{sku}/stores/{store.id}'
+        params = {'storetype':store_type,'catalogtype':'1'}
+        try:
+            data = await asyncio.wait_for(reader.t.json(endpoint,params=params),remaining)
+            evidence = magnit_detail_observation(data,sku,name,store,store_type)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code not in {404,410}:
+                stop = 'HTTP ' + str(error.response.status_code)
+                break
+            evidence = {'state':'card_not_found'}
+        except ValueError:
+            evidence = {'state':'card_schema_unverified'}
+        except (httpx.TransportError, NetworkBlocked, asyncio.TimeoutError, BudgetExceeded) as error:
+            stop = type(error).__name__
+            break
+        snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),now())
+        attempted += 1
+    return {'status':'complete','source':'magnit','scope':'published_catalog_detail_evidence',
+            'snapshot':snapshots.manifest(ident) | generations.status(ident),
+            'details_attempted':attempted,'stop_reason':stop}
+
+
 async def scan_snapshot(reader, depth, request, candidates, deadline):
     if len(candidates) != 1:
         return {'status':'error','stop_reason':'branch_context_unverified','source':'magnit'}
@@ -106,6 +177,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             context = snapshots.context(ident)
             if not branch_matches(context['store'],selected) or context['channel']!=CHANNEL or context['sort']!=sort:
                 raise ValueError('snapshot_context_changed')
+            if request.snapshot_detail_limit:
+                return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)
             publication = generations.status(ident)
             decision = publication['snapshot_decision']
