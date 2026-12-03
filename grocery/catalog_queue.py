@@ -320,6 +320,11 @@ class CatalogQueue:
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
             old=self._find(db,state,request)
+            previous_read = (old.get('state') or {}).get('read_at', old.get('last_attempt'))
+            if previous_read is not None and observed_at < previous_read:
+                # This also protects zero-page failures and explicit restart
+                # checkpoints from delayed responses of the preceding read.
+                return old
             if pages_read and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
                 return old
             old_key=old.get('id')

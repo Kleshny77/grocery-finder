@@ -13,7 +13,7 @@ from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
 from .background_x5 import BackgroundX5
 from .x5 import ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,package_title
 from .background_ozon import BackgroundOzon,selected_address,fresh_page
-from .ozon_fresh import parse_product
+from .ozon_fresh import BASE as OZON_BASE,parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
 from .offer_state import observation
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
@@ -205,16 +205,33 @@ class OzonSelected(BackgroundOzon):
         found=[]
         for old in items:
             if not old.id.isascii() or not old.id.isdigit():found.append(None);continue
-            data=await self.page('/product/'+old.id+'/?miniapp=supermarket')
-            if not fresh_page(data,sku=old.id) or not selected_address(data,old.catalog_verified_address or ''):found.append(None);continue
+            path='/product/'+old.id+'/?miniapp=supermarket'
+            data=await self.page(path)
+            address=selected_address(data,old.catalog_verified_address or '')
+            if not fresh_page(data,sku=old.id) or not address:found.append(None);continue
             detail=parse_product(data,old.id)
             if not detail:found.append(None);continue
-            found.append(finalize_offer(old.model_copy(update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+            stamp=now()
+            # The exact Fresh card proves this home's catalog, not a warehouse,
+            # stock observation or checkout terms inherited from the saved offer.
+            found.append(finalize_offer(old.model_copy(deep=True,update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+                'edible_amount_g':None,'edible_amount_evidence':None,'price_basis':'package',
+                'catalog_product_id':old.id,'catalog_context_verified':True,'catalog_verified_address':address,
+                'store':None,'store_context_verified':False,'price_context_method':None,
+                'url':OZON_BASE+path,'evidence_urls':list(dict.fromkeys([OZON_BASE+path,*old.evidence_urls])),
                 'price_rub':detail['price'],'regular_price_rub':detail['regular_price'],'requires_loyalty':detail['requires_loyalty'],
-                'bank_price_rub':detail.get('bank_price_rub'),'nutrition':detail['nutrition'],'ingredients':detail.get('ingredients'),
-                'ingredients_observed_at':now() if detail.get('ingredients') else None,
-                'observed_at':now(),'cache_hit':False,'metrics':{},'quantity_promotion':None,'applied_min_quantity':None,
-                'availability':'unavailable' if detail.get('available') is False else 'unknown','stock':None})))
+                'bank_price_rub':detail.get('bank_price_rub'),
+                'bank_price_condition':'Оплата картой Ozon Банка' if detail.get('bank_price_rub') else None,
+                'price_is_reference_only':False,'price_audience':'public','price_condition':None,'price_valid_until':None,
+                'nutrition':detail['nutrition'],'ingredients':detail.get('ingredients'),
+                'ingredients_observed_at':stamp if detail.get('ingredients') else None,
+                'observed_at':stamp,'cache_hit':False,'metrics':{},'quantity_promotion':None,'applied_min_quantity':None,
+                'single_price_rub':None,'single_requires_loyalty':None,
+                'availability':'unavailable' if detail.get('available') is False else 'unknown',
+                'stock':None,'stock_observed_at':None,'stock_evidence':None,'fulfillment':'delivery_candidate',
+                'delivery_address_verified':False,'delivery_verified_address':None,'delivery_fee_rub':None,
+                'minimum_order_rub':None,'delivery_quote':None,
+                'warnings':['Каталог Fresh для выбранного дома. Точный остаток и условия оформления не проверялись.']})))
         return found
 
 

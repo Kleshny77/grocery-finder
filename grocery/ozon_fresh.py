@@ -211,14 +211,23 @@ def parse_product(data: dict, expected_id: str) -> dict | None:
                     declared.add(match[1])
     if declared != {str(expected_id)}:
         return None
-    price_state = next(widgets(data, "webPrice"), {})
-    ordinary = money(price_state.get("price"))
-    card = money(price_state.get("cardPrice"))
+    prices = set()
+    for state in widgets(data, "webPrice"):
+        ordinary = money(state.get("price"))
+        card = money(state.get("cardPrice"))
+        if ordinary is not None or card is not None:
+            availability = state.get("isAvailable")
+            prices.add((ordinary, card, money(state.get("originalPrice")),
+                        availability if isinstance(availability, bool) else None))
+    if len(prices) != 1:
+        return None
+    ordinary, card, regular, availability = prices.pop()
     # No fallback to the highlighted tile price: it may be a bank-card offer.
     price = ordinary or card
-    if price is None:
+    titles = {title.casefold(): title for heading in widgets(data, "webProductHeading")
+              if isinstance(raw_title := heading.get("title"), str) and (title := clean(raw_title))}
+    if len(titles) > 1:
         return None
-    heading = next(widgets(data, "webProductHeading"), {})
     characteristics = []
     for state in widgets(data, "webShortCharacteristics"):
         for characteristic in state.get("characteristics") or []:
@@ -228,15 +237,15 @@ def parse_product(data: dict, expected_id: str) -> dict | None:
             values = ", ".join(atom_text(value) for value in characteristic.get("values") or [])
             if title and values:
                 characteristics.append((title, values))
-    name = clean(heading.get("title"))
+    name = next(iter(titles.values()), "")
     _, unit = amount_from_name(name)
     nutrition = widget_nutrition(data)
     if nutrition.basis == "unknown":
         nutrition = label_nutrition(characteristics, unit)
     return {"id": str(expected_id), "name": name, "price": price,
             "bank_price_rub": card, 'ingredients': next((v for k,v in characteristics if k.lower().strip() == 'состав'), None),
-            "regular_price": money(price_state.get("originalPrice")), "requires_loyalty": ordinary is None,
-            "available": price_state.get("isAvailable") if isinstance(price_state.get("isAvailable"), bool) else None,
+            "regular_price": regular, "requires_loyalty": ordinary is None,
+            "available": availability,
             "nutrition": nutrition}
 
 

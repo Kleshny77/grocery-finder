@@ -92,6 +92,132 @@ async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_pa
         await engine.transport.close()
 
 
+def checkpoint_state(source, stamp, page, sku):
+    state = {'source': source, 'query': 'кола', 'read_at': stamp,
+             'product_ids': [sku], 'processed_product_ids': [sku], 'unresolved_product_ids': []}
+    if source == 'ozon_fresh':
+        state['selected_address'] = 'Москва, Тестовая улица, 11 корпус 3'
+    else:
+        state['store'] = {'id': 'branch', 'address': 'Москва, Тестовая улица, 11 корпус 3'}
+    if source in {'ozon_fresh', 'perekrestok'}:
+        state.update(page=page, next_page=page + 1, detail_offset=0, next_detail_offset=0)
+    else:
+        state.update(offset=page - 1, next_offset=page, total_index_hits=10)
+    return state
+
+
+def checkpoint_tables(queue):
+    import sqlite3
+    with sqlite3.connect(queue.path) as db:
+        return {name: db.execute('SELECT * FROM ' + name + ' ORDER BY rowid').fetchall()
+                for name in ('cursors', 'catalog_batches', 'catalog_observations')}
+
+
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy'])
+@pytest.mark.parametrize('pages_read,error,restart', [(1, None, False), (0, 'rate_limited', False), (0, None, True)])
+def test_stale_checkpoint_cannot_rewind_queue_status_or_append_price_projections(
+        tmp_path, monkeypatch, source, pages_read, error, restart):
+    from grocery.catalog_queue import CatalogQueue
+    from grocery.models import Offer, SourceResult, Store
+
+    clock = [1800000200.0]
+    monkeypatch.setattr('grocery.catalog_queue.time.time', lambda: clock[0])
+    queue = CatalogQueue(tmp_path)
+    monkeypatch.setattr(queue, 'project_depth', lambda: None)
+    monkeypatch.setattr(queue, 'project_observations', lambda: None)
+    request = SearchRequest(query='кола')
+    current = checkpoint_state(source, clock[0] - 10, 2, 'current')
+    fresh_offer = Offer(id='current', source=source, name='Напиток 1 л', price_rub=90,
+        fulfillment='delivery_candidate' if source == 'ozon_fresh' else 'pickup',
+        catalog_context_verified=source == 'ozon_fresh', catalog_verified_address=current.get('selected_address'),
+        store=Store(**current['store'], name=source) if 'store' in current else None,
+        store_context_verified='store' in current)
+    saved = queue.record(request, current, advance=True, offers=[fresh_offer],
+                         observation=(request, SourceResult(source=source, status='ok', offers=[fresh_offer])))
+    before = checkpoint_tables(queue)
+    if source != 'ozon_fresh':
+        assert queue.batches()[0]['offers'][0]['price_rub'] == 90
+    clock[0] += 10
+    stale = checkpoint_state(source, current['read_at'] - 60, 1, 'stale')
+    stale['unresolved_product_ids'] = ['stale']
+    if restart:
+        stale.update(next_page=1) if 'page' in stale else stale.update(next_offset=0)
+    elif not error:
+        stale.update(next_page=None) if 'page' in stale else stale.update(next_offset=None)
+    old_offer = fresh_offer.model_copy(update={'id': 'stale', 'price_rub': 1})
+    result = queue.record(request, stale, advance=True, pages_read=pages_read, error=error, restart_index=restart,
+        offers=[old_offer], observation=(request, SourceResult(source=source, status='ok', offers=[old_offer])))
+    assert result == saved
+    assert checkpoint_tables(queue) == before
+    assert queue.get(saved['id'])['state'] == saved['state']
+
+
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'pyaterochka', 'dixy'])
+def test_current_zero_page_failure_can_pause_cursor_then_new_read_can_advance(tmp_path, monkeypatch, source):
+    from grocery.catalog_queue import CatalogQueue
+
+    clock = [1800000200.0]
+    monkeypatch.setattr('grocery.catalog_queue.time.time', lambda: clock[0])
+    queue = CatalogQueue(tmp_path)
+    request = SearchRequest(query='кола')
+    current = checkpoint_state(source, clock[0] - 10, 2, 'current')
+    saved = queue.record(request, current, advance=True)
+    batches = queue.batches()
+    clock[0] += 10
+    paused = queue.record(request, current, advance=True, pages_read=0, error='time_limit')
+    assert paused['status'] == 'paused' and paused['last_error'] == 'time_limit'
+    assert paused['state'] == saved['state'] and paused['seen_ids'] == saved['seen_ids']
+    assert queue.batches() == batches
+    fresh = checkpoint_state(source, clock[0], 3, 'next')
+    resumed = queue.record(request, fresh, advance=True)
+    assert resumed['status'] == 'pending' and resumed['last_error'] is None
+    assert resumed['state']['read_at'] == clock[0] and resumed['seen_ids'] == ['current', 'next']
+
+
+@pytest.mark.parametrize('source', ['ozon_fresh', 'perekrestok', 'dixy'])
+def test_explicit_restart_establishes_new_read_boundary_for_late_pre_restart_reply(tmp_path, monkeypatch, source):
+    from grocery.catalog_queue import CatalogQueue
+
+    clock = [1800000200.0]
+    monkeypatch.setattr('grocery.catalog_queue.time.time', lambda: clock[0])
+    queue = CatalogQueue(tmp_path)
+    request = SearchRequest(query='кола')
+    previous = checkpoint_state(source, clock[0], 2, 'previous')
+    saved = queue.record(request, previous, advance=True)
+    clock[0] += 10
+    restart = (queue.restart_dixy_index if source == 'dixy' else queue.restart_paged_index)(request, saved['state'])
+    current = queue.get(saved['id'])
+    assert restart['read_at'] == clock[0] and current['seen_ids'] == []
+    before = checkpoint_tables(queue)
+    clock[0] += 10
+    late = checkpoint_state(source, previous['read_at'], 3, 'late')
+    queue.record(request, late, advance=True)
+    assert checkpoint_tables(queue) == before
+    first = checkpoint_state(source, clock[0], 1, 'first')
+    resumed = queue.record(request, first, advance=True)
+    assert resumed['state']['read_at'] == clock[0] and resumed['seen_ids'] == ['first']
+
+
+def test_legacy_cursor_without_read_at_uses_its_saved_attempt_time(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from grocery.catalog_queue import CatalogQueue
+
+    clock = [1800000200.0]
+    monkeypatch.setattr('grocery.catalog_queue.time.time', lambda: clock[0])
+    queue = CatalogQueue(tmp_path)
+    request = SearchRequest(query='кола')
+    current = checkpoint_state('ozon_fresh', clock[0], 2, 'current')
+    saved = queue.record(request, current, advance=True)
+    del saved['state']['read_at']
+    with sqlite3.connect(queue.path) as db:
+        db.execute('UPDATE cursors SET data=? WHERE id=?', (json.dumps(saved), saved['id']))
+    before = checkpoint_tables(queue)
+    stale = checkpoint_state('ozon_fresh', clock[0] - 60, 1, 'stale')
+    queue.record(request, stale, advance=True, pages_read=0, error='time_limit')
+    assert checkpoint_tables(queue) == before
+
+
 @pytest.mark.asyncio
 async def test_excluded_channel_history_is_separate_in_queue_routes(tmp_path):
     import json
