@@ -216,6 +216,16 @@ class Spar:
             note="Во время поиска изменился адресный контекст SPAR; подтверждение дома снято. "+note
         if stores[0].distance_m>req.location.radius_m:
             note+=" По официальному списку физических SPAR в заданном радиусе нет."
-        return SourceResult(source=self.id,status="partial",offers=[o for o in found if o],
-            stores=list({s.id:s for s in [chosen,*stores[:3]]}.values()),message=note,
-            read_method="native_browser" if recipient else "api",truncated=int(data.get("total") or 0)>len(rows))
+        offers=[o for o in found if o]
+        displayed=list({s.id:s for s in [chosen,*stores[:3]]}.values())
+        total=number(data.get("total"))
+        total=int(total) if total is not None and total >= 0 and total.is_integer() else None
+        return SourceResult(source=self.id,status="partial",offers=offers,stores=displayed,message=note,
+            read_method="native_browser" if recipient else "api",truncated=total is None or total>len(rows),
+            browser_evidence={"locator_count":len(stores),
+                "nearby_count":sum(s.distance_m<=req.location.radius_m for s in stores),
+                "search_scope":"selected_recipient" if recipient else "shop_reference",
+                "branches":[dict(store_id=s.id,address=s.address,
+                    state=("offers" if offers else "no_matches") if s.id==chosen.id else "not_checked",
+                    returned_rows=len(rows) if s.id==chosen.id else None,
+                    reported_total=total if s.id==chosen.id else None) for s in displayed]})

@@ -9,6 +9,7 @@ import httpx
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
 
+from .budget import BudgetExceeded, current_budget
 from .normalize import radius_bounds
 from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
@@ -679,71 +680,129 @@ class Globus(Provider):
             return False
         return any(n.get("code")=="not_delivery_zone" for n in zone.get("notifications",[]) if isinstance(n,dict))
 
+    async def guest_context(self, headers, *, allow_new=False):
+        try:
+            response = await self.t.json(self.base + "context", headers=headers)
+        except httpx.HTTPStatusError as error:
+            if allow_new and error.response.status_code == 404:
+                return {}
+            raise
+        context = (response.get("data") or {}).get("context")
+        if not isinstance(context, dict) or "user_uuid" not in context:
+            raise ValueError("Глобус не подтвердил гостевой контекст")
+        if context["user_uuid"] is not None:
+            raise PermissionError("Глобус вернул авторизованный контекст")
+        return context
+
     async def check_home_delivery(self,req,headers,store_ids):
-        import httpx
         address=self.anonymous_address(req)
         if not address:
             return False
         try:
-            # X-App-Id is newly generated for this search. Never update an
-            # authenticated device, saved address, product basket or order.
-            try:
-                initial=await self.t.json(self.base+"context",headers=headers)
-                initial_context=(initial.get("data") or {}).get("context")
-                if isinstance(initial_context,dict) and initial_context.get("user_uuid") is not None:
-                    return "authenticated_context"
-                if not isinstance(initial_context,dict):
-                    return False
-            except httpx.HTTPStatusError as error:
-                if error.response.status_code!=404:
-                    return False
             await self.t.json(self.base+"context",method="PATCH",headers=headers,
                 json={"context":{"purchase_method":2,"is_default":False,"address":address}})
-            context=await self.t.json(self.base+"context",headers=headers)
+            context=await self.guest_context(headers)
             zone=await self.t.json(self.base+"directories/map-polygons",headers=headers)
-            return self.rejected_home(context,zone,req,store_ids)
-        except Exception:
+            return self.rejected_home({"data":{"context":context}},zone,req,store_ids)
+        except (httpx.HTTPError, ValueError, TypeError, BudgetExceeded):
             # An inaccessible checker, a missing address or an accepted input
             # alone cannot establish either delivery availability or rejection.
             return False
 
-    async def search(self, req):
-        headers = {"X-App-Id": str(uuid.uuid4())}
-        d = await self.t.json(self.base + "directories/stores", headers=headers)
-        raw = (d.get("data") or {}).get("stores", [])
-        pairs = [(store_model(s["id"], s.get("name", self.name), s.get("full_addr"), (s.get("location") or {}).get("latitude"), (s.get("location") or {}).get("longitude"), req), s) for s in raw]
-        pairs = sorted([x for x in pairs if x[0].distance_m is not None], key=lambda x: x[0].distance_m)
-        if not pairs:
-            raise RuntimeError("Не удалось получить координаты гипермаркетов")
-        store, raw_store = next((pair for pair in pairs if "лавка" not in pair[0].name.lower()), pairs[0])
-        near = store.distance_m <= req.location.radius_m
-        delivery_state=await self.check_home_delivery(req,headers,{s.id for s,_ in pairs})
-        if delivery_state=="authenticated_context":
-            return SourceResult(source=self.id,status="error",message="Глобус неожиданно вернул авторизованный контекст вместо изолированного гостевого. Адрес, магазин и корзина не изменялись; каталог не прочитан.")
-        rejected=delivery_state is True
+    async def read_store(self, req, headers, store, rejected):
         # Context mutation is limited to an anonymous device; it never changes an account/cart.
         await self.t.json(self.base + "context", method="PATCH", headers=headers, json={"context": {"purchase_method": 1, "store_id": int(store.id)}})
+        before = await self.guest_context(headers)
+        if before.get("purchase_method") != 1 or str(before.get("store_id")) != store.id:
+            raise ValueError("Глобус выбрал другой каталог")
         d = await self.t.json(self.base + "catalog/search:result", method="POST", headers=headers, json={"query": req.query, "sort": "price_asc", "include": ["products"], "pagination": {"per_page": req.per_source_limit, "page": 1}})
-        data = d.get("data") or {}
-        if d.get("errors"):
-            raise RuntimeError("Глобус вернул ошибку поиска")
+        observed = now()
+        after = await self.guest_context(headers)
+        if after.get("purchase_method") != 1 or str(after.get("store_id")) != store.id:
+            raise ValueError("Контекст каталога Глобус сменился во время чтения")
+        products = (d.get("data") or {}).get("products") or {}
+        rows = products.get("items")
+        if d.get("errors") or not isinstance(rows, list):
+            raise ValueError("Глобус не вернул страницу товаров")
+        page = products.get("pagination") or {}
+        if page.get("page") not in (None, 1) or page.get("per_page") not in (None, req.per_source_limit):
+            raise ValueError("Ответ Глобуса относится к другой странице")
+        near = store.distance_m <= req.location.radius_m
         offers = []
-        for p in (data.get("products") or {}).get("items", []):
+        seen = set()
+        for p in rows:
             price = number(p.get("price"))
-            if not price or price <= 0:
+            if not price or price <= 0 or p.get("id") is None or p["id"] in seen:
                 continue
+            seen.add(p["id"])
             name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
             unit_text = clean(p.get("unit_price_text"))
-            o = Offer(id=str(p["id"]), source=self.id, name=name, price_rub=price / 100, store=store,
+            o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price / 100, store=store,
+                      store_context_verified=True, price_context_method="globus_guest_store_readback",
+                      observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
+                                                           self.base + "catalog/search:result"],
                       price_basis="kg" if "кг" in unit_text.lower() and "100" not in unit_text else "package",
                       fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
                       url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
             o.nutrition = extract_nutrition(p)
             if not near:
-                o.warnings.append("Гипермаркет за пределами радиуса; собственная доставка Глобуса на дом недоступна по ответу сервиса. Только справочный каталог." if rejected else "Гипермаркет за пределами радиуса; доставка по адресу не подтверждена. Только справочный каталог.")
+                o.warnings.append("Магазин за пределами радиуса. Собственная доставка Глобуса на дом недоступна по ответу сервиса." if rejected else "Магазин за пределами радиуса. Доставка по адресу не подтверждена.")
             offers.append(finalize_offer(o))
-        return SourceResult(source=self.id, status="partial", offers=offers, stores=[x[0] for x in pairs[:4]], truncated=True,
-                            message="Собственный сервис Глобуса сообщил: «Адрес не входит в зону доставки». Дом и координаты проверены в анонимном контексте; справочный каталог не подтверждает доставку другими сервисами." if rejected else "Наличие доставки по домашнему адресу не подтверждено." if not near else "Наличие товара нужно проверить.")
+        return offers, {"search_rows":len(rows), "search_total":page.get("total"), "search_pages":1,
+                        "verified_store_id":store.id, "observed_at":observed}
+
+    async def search(self, req):
+        headers = {"X-App-Id": str(uuid.uuid4())}
+        d = await self.t.json(self.base + "directories/stores", headers=headers)
+        raw = (d.get("data") or {}).get("stores", [])
+        stores = [store_model(s["id"], s.get("name", self.name), s.get("full_addr"),
+            (s.get("location") or {}).get("latitude"), (s.get("location") or {}).get("longitude"), req) for s in raw]
+        stores = sorted((s for s in stores if s.distance_m is not None and s.id.isdigit()), key=lambda s:s.distance_m)
+        if not stores:
+            raise ValueError("Не удалось получить координаты магазинов Глобус")
+        try:
+            await self.guest_context(headers, allow_new=True)
+            budget = current_budget.get()
+            rejected = (not budget or budget.remaining() >= 7) and await self.check_home_delivery(
+                req, headers, {s.id for s in stores})
+        except (PermissionError, ValueError):
+            return SourceResult(source=self.id, status="error", read_method="access_check", error_code="guest_context_unverified",
+                                message="Глобус не подтвердил гостевой контекст. Цены не получены.")
+
+        nearby = [s for s in stores if s.distance_m <= req.location.radius_m]
+        targets = nearby or [next((s for s in stores if "лавка" not in s.name.lower()), stores[0])]
+        offers, branches = [], []
+        stop_reason = None
+        for store in targets:
+            branch = {"store_id":store.id, "address":store.address, "distance_m":store.distance_m,
+                      "format":"globus_lavka" if "лавка" in store.name.lower() else "hypermarket"}
+            branches.append(branch)
+            if not stop_reason and budget and budget.remaining() < 4:
+                stop_reason = "request_budget"
+            if stop_reason:
+                branch.update(state="not_checked", reason=stop_reason)
+                continue
+            try:
+                found, evidence = await self.read_store(req, headers, store, rejected)
+                offers.extend(found)
+                branch.update(evidence, state="offers" if found else "no_matches")
+            except BudgetExceeded:
+                stop_reason = "request_budget"
+                branch.update(state="not_checked", reason=stop_reason)
+            except (PermissionError, ValueError, TypeError, httpx.HTTPError):
+                # All targets in this job share one guest context. A failed
+                # readback must stop further selection in this session.
+                stop_reason = "store_catalog_unverified"
+                branch.update(state="unavailable", reason=stop_reason)
+        read_count = sum("verified_store_id" in branch for branch in branches)
+        note = ("Собственный сервис Глобуса сообщил: «Адрес не входит в зону доставки». "
+                if rejected else "Наличие доставки по домашнему адресу не подтверждено. ")
+        return SourceResult(source=self.id, status="partial" if read_count or stop_reason == "request_budget" else "error",
+                            read_method="api" if read_count else "access_check", error_code=stop_reason,
+                            offers=offers, stores=nearby or stores[:4], truncated=True,
+                            message=note + f"Подтверждена первая страница для {read_count} из {len(targets)} выбранных магазинов.",
+                            browser_evidence={"locator_count":len(stores), "nearby_count":len(nearby),
+                                              "branches":branches, "stop_reason":stop_reason})
 
 
 class Winelab(Provider):

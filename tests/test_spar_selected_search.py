@@ -9,8 +9,12 @@ from grocery.spar import Spar
 from grocery.spar_session import READ_PRODUCT_STATE, READ_SELECTED_RECIPIENT
 
 
-HOME='Москва, Амурская улица, 1Ак3'
+HOME='Москва, Тестовая улица, 1Ак3'
 URL='https://myspar.ru/catalog/tvorog/tvorog-test/'
+
+
+def request():
+    return SearchRequest(query='творог', location={'address':HOME,'latitude':55.808306,'longitude':37.760054})
 
 
 def context(shop='1554',address=HOME,observed='2026-11-13T12:00:00Z'):
@@ -57,21 +61,22 @@ class Transport:
 
 @pytest.mark.asyncio
 async def test_spar_reads_native_recipient_before_after_and_does_not_infer_stock_from_button():
-    req=SearchRequest(query='творог')
+    req=request()
     page=Page(after=context(observed='2026-11-13T12:00:02Z'))
     r=await Spar(Transport(page)).search(req);o=r.offers[0]
     assert page.context_reads==2 and page.product_reads==1
     assert o.delivery_address_verified and o.delivery_verified_address==HOME
     assert o.price_rub==90 and o.store.id=='1554' and o.store_context_verified
     assert o.fulfillment=='delivery_candidate' and o.availability=='unknown' and o.stock is None
-    assert rank(r.offers,req)['preferred_group'] is None
+    assert rank(r.offers,req)['preferred_group'] == 'address_catalog'
+    assert rank(r.offers,req.model_copy(update={'catalog_only':False}))['preferred_group'] is None
     assert r.read_method=='native_browser' and r.status=='partial'
 
 
 @pytest.mark.asyncio
 async def test_spar_changed_recipient_clears_home_and_price_context():
-    page=Page(after=context(address='Москва, Амурская улица, 1Ак2'))
-    req=SearchRequest(query='творог')
+    page=Page(after=context(address='Москва, Тестовая улица, 1Ак2'))
+    req=request()
     r=await Spar(Transport(page)).search(req);o=r.offers[0]
     assert not o.delivery_address_verified and o.delivery_verified_address is None and not o.store_context_verified
     assert 'изменился' in r.message and rank(r.offers,req)['preferred_group'] is None
@@ -80,7 +85,7 @@ async def test_spar_changed_recipient_clears_home_and_price_context():
 @pytest.mark.asyncio
 async def test_spar_delivery_warehouse_absent_from_map_never_becomes_nearest_store():
     page=Page(shop='9999')
-    r=await Spar(Transport(page)).search(SearchRequest(query='творог'));o=r.offers[0]
+    r=await Spar(Transport(page)).search(request());o=r.offers[0]
     assert o.store.id=='9999' and o.store.address is None and o.store.distance_m is None
     assert o.delivery_address_verified and o.availability=='unknown'
 
@@ -88,6 +93,6 @@ async def test_spar_delivery_warehouse_absent_from_map_never_becomes_nearest_sto
 @pytest.mark.asyncio
 async def test_spar_incomplete_native_price_retains_scoped_catalog_candidate():
     page=Page(price=None)
-    r=await Spar(Transport(page)).search(SearchRequest(query='творог'));o=r.offers[0]
+    r=await Spar(Transport(page)).search(request());o=r.offers[0]
     assert o.price_rub==100 and not o.store_context_verified and o.availability=='unknown'
     assert any('поискового индекса' in warning for warning in o.warnings)

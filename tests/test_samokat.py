@@ -3,13 +3,14 @@ from grocery.samokat import selected_context, parse_product
 
 
 def test_address_must_match_current_showcase_coordinates_and_building():
+    address = 'Москва, Тестовая улица, 1А корпус 3'
     c={'coordinates':{'lat':'55.808538','lon':'37.759939'},
-       'addresses':[{'city':'Москва','street':'Амурская улица','house':'1а к3','lat':55.808538,'lon':37.759939}],
+       'addresses':[{'city':'Москва','street':'Тестовая улица','house':'1а к3','lat':55.808538,'lon':37.759939}],
        'showcases':[{'type':'MINIMARKET','showcaseId':'a','storeId':'s'}]}
-    assert selected_context(c,Location().address)==('Москва, Амурская улица, 1а к3','a','s')
-    assert selected_context(c,'Москва, Амурская улица, 1А корпус 1') is None
-    assert selected_context({**c,'coordinates':{'lat':55.9,'lon':37.8}},Location().address) is None
-    assert selected_context({**c,'showcases':c['showcases']*2},Location().address) is None
+    assert selected_context(c,address)==('Москва, Тестовая улица, 1а к3','a','s')
+    assert selected_context(c,'Москва, Тестовая улица, 1А корпус 1') is None
+    assert selected_context({**c,'coordinates':{'lat':55.9,'lon':37.8}},address) is None
+    assert selected_context({**c,'showcases':c['showcases']*2},address) is None
 
 
 def test_kopeks_zero_and_mass_basis_are_not_silently_changed():
