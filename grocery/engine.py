@@ -488,7 +488,7 @@ class Engine:
                 continue
             for state in result.browser_evidence.get('pagination',[]):
                 if state.get('source') and state.get('query'):
-                    self.catalog_queue.record(request,state)
+                    self.catalog_queue.record(request,state,catalog_result=result)
         return search_id
 
     def _get_snapshot(self, search_id):

@@ -45,7 +45,7 @@ class CatalogProgress:
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
-               page_gaps=None,sku_categories=None):
+               page_gaps=None,sku_categories=None,sku_prices=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -81,6 +81,9 @@ class CatalogProgress:
                 memberships = r.setdefault('sku_categories', {})
                 for sku in ids & sku_categories.keys():
                     memberships[sku] = sorted(set(memberships.get(sku, ())) | set(sku_categories[sku]))
+            if sku_prices is not None:
+                saved_prices = r.setdefault('sku_prices', {})
+                saved_prices.update({sku:sku_prices[sku] for sku in ids & sku_prices.keys()})
             r['pages']+=pages_read
             if page_gaps:
                 gaps = {page['offset']: page for page in r.get('page_gaps', [])}
@@ -117,6 +120,11 @@ class CatalogProgress:
                     'skus_without_category_record':r['unique_products_read']-len(memberships),
                     'skus_in_multiple_categories':sum(len(categories)>1 for categories in memberships.values()),
                     'category_tree_verified':False,
+                }
+            if (saved_prices := r.pop('sku_prices',None)) is not None:
+                r['sku_price_observations'] = {
+                    'with_saved_price_evidence':len(saved_prices),
+                    'without_saved_price_evidence':r['unique_products_read']-len(saved_prices),
                 }
             r['fresh']=bool(r.get('last_observed_at')) and 0<=r['age_seconds']<=86400 and now-r['started_at']<=86400
             r['window_limited'] = r['channel']=='edadeal' and (r.get('total') or 0)>=PUBLISHED_WINDOW_LIMIT
