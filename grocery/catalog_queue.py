@@ -122,7 +122,7 @@ def price_sku(offer):
         read = offer.metrics.get('catalog_read') or {}
         if not isinstance(read,dict):
             return None
-        article = read.get('retailer_article') if read.get('scope') == 'branch_product_card' else None
+        article = read.get('retailer_article') if read.get('scope') in {'branch_product_card','published_category'} else None
         return article if isinstance(article,str) and article else None
     return offer.catalog_product_id
 
@@ -173,7 +173,42 @@ def exact_branch_price_evidence(offers):
             evidence[sku] = offer.model_dump(include=fields, mode='json', exclude_none=True)
             if offer.source == 'amwine':
                 evidence[sku]['retailer_article'] = sku
+                read = offer.metrics.get('catalog_read') or {}
+                for key in ('category_path','match_query'):
+                    if isinstance(read.get(key),str):
+                        evidence[sku][key] = read[key]
     return evidence
+
+
+def am_listing_progress(state, previous=None):
+    """Validate the fresh category suffix, independently from the card cursor."""
+    batch = state.get('am_listing_batch')
+    if batch is None:
+        return None
+    previous = previous or {}
+    rows, old = state.get('am_listing_rows'), previous.get('am_listing_rows', [])
+    if (not state.get('am_category') or not isinstance(batch,dict)
+            or not {'offset','next_offset','total','complete','ids','pages_read','observed_at'} <= batch.keys()
+            or not isinstance(rows,list)
+            or not isinstance(old,list) or rows[:len(old)] != old
+            or not all(isinstance(row,dict) and isinstance(row.get('article'),str) and row['article'] for row in rows)):
+        raise ValueError('am_listing_context_unverified')
+    ids, total = batch.get('ids'), batch.get('total')
+    if (type(batch.get('offset')) is not int or batch['offset'] != len(old)
+            or not isinstance(ids,list) or ids != [row['article'] for row in rows[len(old):]]
+            or len({row['article'] for row in rows}) != len(rows)
+            or type(total) is not int or total < len(rows) or state.get('am_listing_total') != total
+            or old and previous.get('am_listing_total') != total
+            or type(batch.get('complete')) is not bool
+            or type(batch.get('pages_read')) is not int or batch['pages_read'] < 1
+            or type(batch.get('observed_at')) not in {int,float} or not math.isfinite(batch['observed_at'])):
+        raise ValueError('am_listing_window_unverified')
+    if batch['complete']:
+        if batch.get('next_offset') is not None or len(rows) != total or state.get('am_candidates') != rows:
+            raise ValueError('am_listing_tail_unverified')
+    elif type(batch.get('next_offset')) is not int or batch['next_offset'] != len(rows) or not ids:
+        raise ValueError('am_listing_window_unverified')
+    return {key:batch[key] for key in ('offset','next_offset','total','complete','ids','pages_read','observed_at')}
 
 
 def is_dixy_budget_checkpoint(state, error):
@@ -311,6 +346,8 @@ class CatalogQueue:
             context+= (state.get('kb_scope_key'),state.get('kb_manifest_day'),state.get('kb_selection_key'))
         if state['source']=='amwine':
             context+= (state.get('am_internal_id'),)
+            if state.get('am_category'):
+                context+= (state['am_category'],)
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -372,7 +409,10 @@ class CatalogQueue:
                 depth = batch['depth']
                 if 'branch_depths' in depth:
                     for entry in depth['branch_depths']:
-                        progress.record(**entry,batch_id=batch['id']+':'+entry['store']['id'])
+                        receipt = batch['id']+':'+entry['store']['id']
+                        if depth.get('separate_scopes'):
+                            receipt += ':'+entry['scope']
+                        progress.record(**entry,batch_id=receipt)
                 elif depth.pop('price_evidence_only',False):
                     progress.record_price_evidence(**depth,batch_id=batch['id'])
                 else:
@@ -413,9 +453,20 @@ class CatalogQueue:
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         error=error or state.get('stop_reason')
         branch_prices = None
+        listing_batch = None
         if state['source'] in {'bristol','winelab','amwine'}:
-            state = {**state, 'scope': 'suggestions_then_branch_cards' if state['source']=='amwine' else 'search_results'}
+            state = {**state, 'scope': ('category_then_branch_cards' if state.get('am_category') else
+                      'suggestions_then_branch_cards') if state['source']=='amwine' else 'search_results'}
             result = observation[1] if observation else catalog_result
+            if (state['source']=='amwine' and state.get('am_category') and state.get('am_listing_batch')
+                    and result is not None and result.source=='amwine' and not result.cache_hit
+                    and result.status in {'ok','partial'} and result.read_method!='access_check'
+                    and any(row.get('am_listing_batch') == state['am_listing_batch']
+                            and row.get('am_internal_id') == state.get('am_internal_id')
+                            and row.get('am_category') == state['am_category']
+                            and (row.get('store') or {}).get('id') == state['store']['id']
+                            for row in result.browser_evidence.get('pagination',[]) if isinstance(row,dict))):
+                listing_batch = state['am_listing_batch']
             if result is not None and state['source'] == 'bristol':
                 error = error or result.error_code or (result.status if result.status not in {'ok','partial'} else None)
             accepted = exact_branch_price_offers(state, result, set(processed))
@@ -436,7 +487,10 @@ class CatalogQueue:
         if pages_read and is_dixy_budget_checkpoint(state, error):
             error = None
         position=cursor_position(state)
-        batch_id=hashlib.sha256(json.dumps([key, observed_at, position, following, processed]).encode()).hexdigest()
+        identity = [key, observed_at, position, following, processed]
+        if listing_batch is not None:
+            identity.append(listing_batch)
+        batch_id=hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
             old=self._find(db,state,request)
@@ -445,7 +499,7 @@ class CatalogQueue:
                 # This also protects zero-page failures and explicit restart
                 # checkpoints from delayed responses of the preceding read.
                 return old
-            if pages_read and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
+            if (pages_read or listing_batch) and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
                 return old
             old_key=old.get('id')
             old_store=old.get('state',{}).get('store') or {}
@@ -457,6 +511,10 @@ class CatalogQueue:
             if old and not advance:
                 if old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400:return
                 old={}
+            if listing_batch is not None:
+                listing_batch = am_listing_progress(state, None if restart_index else old.get('state'))
+            if state['source']=='amwine' and state.get('am_category'):
+                state.pop('am_listing_batch',None)
             same_day=old.get('read_day')==day and same_address and not restart_index
             ids=set(old.get('seen_ids',[])) if same_day else set()
             if pages_read:
@@ -502,6 +560,27 @@ class CatalogQueue:
                 result = observation[1] if observation else catalog_result
                 depth = kb_lookup_depths(state,row,processed,position,following,observed_at,pages_read,result)
                 self._commit_batch(db,batch_id,stamp,depth=depth,offers=offers,observation=observation)
+            elif catalog_store and state['source']=='amwine' and state.get('am_category') and (listing_batch or pages_read or restart_index):
+                context = [state['am_internal_id'],state['am_category']]
+                common = dict(source='amwine',store=catalog_store,channel=cursor_channel(state),query=state['query'],error=error)
+                depths = []
+                if listing_batch or restart_index:
+                    event = listing_batch or dict(offset=0,next_offset=0,total=None,complete=False,ids=[],pages_read=0,observed_at=observed_at)
+                    depths.append(dict(**common,**event,scope='published_product_category',
+                        sku_categories={sku:[state['am_category']] for sku in event['ids']},
+                        pass_context=json.dumps(context+['published_product_category'])))
+                if pages_read or restart_index:
+                    listed = state.get('am_listing_rows')
+                    card_total = (len(listed) if isinstance(listed,list) and state.get('am_candidates') == listed
+                                  and type(state.get('am_listing_total')) is int and state['am_listing_total'] == len(listed)
+                                  and state.get('am_listing_next_page') is None else None)
+                    depths.append(dict(**common,scope='category_then_branch_cards',ids=processed,offset=position,
+                        next_offset=following,total=card_total,complete=row['status']=='complete',pages_read=pages_read,
+                        observed_at=observed_at,sku_prices=branch_prices or {},sku_price_gaps=state.get('unresolved_reasons',{}),
+                        sku_categories={sku:[state['am_category']] for sku in processed},
+                        pass_context=json.dumps(context+['category_then_branch_cards'])))
+                self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
+                                   offers=offers,observation=observation)
             elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab','amwine'})):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
@@ -551,6 +630,9 @@ class CatalogQueue:
                 state['winelab_next_page'] = 0
             elif state['source'] == 'amwine':
                 state.update(am_candidates=None,am_manifest_day=None,total_index_hits=None)
+                if state.get('am_category'):
+                    state.update(am_listing_rows=[],am_listing_total=None,am_listing_next_page=1,am_listing_boundary=[])
+                    state.pop('am_listing_batch',None)
         self.record(request,state,advance=True,pages_read=0,restart_index=True)
         return state
 
