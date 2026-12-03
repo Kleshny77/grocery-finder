@@ -789,6 +789,7 @@ def test_category_records_stock_and_raw_terms_when_a_price_is_unconfirmed():
     assert offers == [] and rejections == {"quantity_terms_unconfirmed": 1}
     assert observations == [{
         "sku": "4274867", "availability": "unavailable", "stock_observed_at": stamp,
+        "name": catalog.clean(row["title"]),
         "stock_evidence": "perekrestok_retail_feed_balance_state", "catalog_primary_category_id": "117",
         "price_rejection": "quantity_terms_unconfirmed",
         "source_price_fields": {"price": 14499, "grossPrice": 19499, "discountMinimumAmount": 2,
@@ -995,3 +996,128 @@ def test_e06_detail_permission_only_accepts_exact_bodyless_official_plu_route():
 async def test_e06_invalid_diagnostic_request_does_not_start_worker(parameters):
     with pytest.raises(ValueError):
         await catalog.inspect_catalog(SimpleNamespace(), "410", **parameters)
+
+
+LABEL_SKUS = {
+    "4216657": DETAIL_TITLE,
+    "4274201": "Творог Простоквашино Нежный мягкий 5%, 170г",
+    "4331301": "Творог обезжиренный 0.5% Молочный Знак, 180г",
+}
+
+
+def label_queue_seed():
+    return {
+        "source": "perekrestok", "sales_channel": "direct", "status": "observed",
+        "source_url": catalog.API + "catalog/product/feed",
+        "scope": "selected_store_category_feed", "selected_store_verified": True,
+        "selected_store": {"id": "410", "address": CATALOG_TREE_ADDRESS}, "selected_sap_id": "2017",
+        "request_filter": {"category": 117},
+        "pages": [{
+            "observed_at": "2026-12-03T15:22:30Z",
+            "sku_rows": [*LABEL_SKUS, "1234"],
+            "offers": [{"catalog_product_id": "4216657", "name": DETAIL_TITLE, "price_rub": 47.99}],
+            "product_observations": [
+                {"sku": sku, "name": title, "price_rejection": "quantity_terms_unconfirmed"}
+                for sku, title in list(LABEL_SKUS.items())[1:]
+            ],
+        }],
+    }
+
+
+class LabelQueueWorker(ProductDetailReader):
+    def __init__(self, transport=None):
+        super().__init__()
+        self.failures = {}
+        self.access_http_status = None
+
+    async def with_worker(self, operation, **kwargs):
+        return await operation()
+
+    async def close(self):
+        pass
+
+    async def rpc(self, route, method="GET", body=None):
+        if not route.startswith("catalog/product/plu"):
+            return await super().rpc(route, method, body)
+        consume()
+        self.calls.append((route, method, body))
+        sku = route.removeprefix("catalog/product/plu")
+        self.access_http_status = self.failures.get(sku)
+        if self.access_http_status:
+            raise catalog.NetworkBlocked()
+        return self.detail | {"plu": sku, "title": LABEL_SKUS[sku], "masterData": {"plu": sku}}
+
+
+@pytest.mark.asyncio
+async def test_e06_category_label_queue_reuses_context_and_resumes_without_repeating(tmp_path, monkeypatch):
+    workers = []
+
+    def worker(transport):
+        instance = LabelQueueWorker(transport)
+        workers.append(instance)
+        return instance
+
+    monkeypatch.setattr(catalog, "Perekrestok", worker)
+    seed = label_queue_seed()
+    transport = SimpleNamespace(runtime=tmp_path)
+    first = await catalog.inspect_catalog(transport, "410", labels_from=seed)
+    assert first["request_budget"] == {"used": 6, "limit": 6}
+    assert first["pending_skus"] == 1 and first["missing_exact_variant"] == 1
+    assert first["nutrition_verified_skus"] == 2 and first["complete_kbju_skus"] == 0
+    assert all(not row["detail_branch_verified"] and "price_rub" not in row for row in first["attempts"])
+    assert [route for route, _, _ in workers[-1].calls] == [
+        "shop/points", "delivery/mode/pickup/410", "user/current", "catalog/product/plu4216657",
+        "catalog/product/plu4274201", "user/current",
+    ]
+    bad_resume = deepcopy(first)
+    bad_resume["attempts"][0]["selected_sap_id"] = "OTHER"
+    with pytest.raises(ValueError, match="label_resume_unverified"):
+        await catalog.inspect_catalog(transport, "410", labels_from=seed, labels_previous=bad_resume)
+    bad_resume["attempts"][0]["selected_sap_id"] = "2017"
+    bad_resume["attempts"][0]["product_identity_verified"] = False
+    with pytest.raises(ValueError, match="label_resume_unverified"):
+        await catalog.inspect_catalog(transport, "410", labels_from=seed, labels_previous=bad_resume)
+    first["attempts"][0]["unrelated_private_payload"] = "private-fixture-sentinel"
+    second = await catalog.inspect_catalog(transport, "410", labels_from=seed, labels_previous=first)
+    del first["attempts"][0]["unrelated_private_payload"]
+    assert second["request_budget"] == {"used": 5, "limit": 6}
+    assert second["attempts"][:2] == first["attempts"]
+    assert second["pending_skus"] == 0 and second["nutrition_verified_skus"] == 3
+    assert [route for route, _, _ in workers[-1].calls if route.startswith("catalog/product")] == [
+        "catalog/product/plu4331301",
+    ]
+    done = await catalog.inspect_catalog(transport, "410", labels_from=seed, labels_previous=second)
+    assert done["request_budget"]["used"] == 0 and len(workers) == 2
+    seed["pages"][0]["sku_rows"][-1] = "1235"
+    with pytest.raises(ValueError, match="label_resume_unverified"):
+        await catalog.inspect_catalog(transport, "410", labels_from=seed, labels_previous=second)
+    assert len(workers) == 2
+
+
+@pytest.mark.asyncio
+async def test_e06_category_label_404_preserves_other_labels_but_denial_stops_reads():
+    queue = catalog.category_label_queue(label_queue_seed(), "410")
+    reader = LabelQueueWorker()
+    reader.failures["4216657"] = 404
+    report = await catalog.read_category_labels(reader, queue, [], 2)
+    assert report["attempts"][0]["error_code"] == "label_detail_not_found"
+    assert "availability" not in report["attempts"][0]
+    assert report["attempts"][1]["nutrition_verified"] and report["pending_skus"] == 1
+
+    reader = LabelQueueWorker()
+    reader.failures["4216657"] = 403
+    with pytest.raises(catalog.NetworkBlocked):
+        await catalog.read_category_labels(reader, queue, [], 2)
+    assert reader.calls[-1][0] == "catalog/product/plu4216657"
+    assert len(reader.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_e06_category_labels_do_not_checkpoint_after_branch_changed():
+    queue = catalog.category_label_queue(label_queue_seed(), "410")
+    reader = LabelQueueWorker()
+    reader.after["shop"]["sapId"] = "OTHER"
+    attempts = []
+    with pytest.raises(ValueError):
+        await catalog.read_category_labels(reader, queue, attempts, 2)
+    assert len(reader.calls) == 6 and not attempts
