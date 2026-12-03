@@ -1,7 +1,65 @@
 import json
+from datetime import datetime, timedelta, timezone
 import pytest
 from grocery.edadeal import Edadeal, RETAILER, SHOPS
 from grocery.models import SearchRequest
+
+
+def dated_offer_row(**period):
+    return {'uuid':'00000000-0000-0000-0000-000000000001','itemType':'offer','onlineRetailer':False,
+            'partner':{'uuid':RETAILER},'title':'Творог 180г','quantity':180,'quantityUnit':'г',
+            'priceData':{'new':{'type':'value','value':8999},'meta':{'currencyCode':'RUB'}},**period}
+
+
+def test_promotion_expiry_preserves_the_inclusive_last_instant():
+    from grocery.discounts import checkout_prices, price_is_current
+    from grocery.edadeal import parse_offer
+    from grocery.models import Store
+
+    end=datetime(2026,12,3,20,59,59,999000,tzinfo=timezone.utc)
+    row=dated_offer_row(dateStart=(end-timedelta(days=2)).timestamp()*1000,dateEnd=end.timestamp()*1000)
+    store=Store(id='37PB',name='Пятёрочка',distance_m=5)
+    offer=parse_offer(row,store,end.isoformat())
+    assert offer is not None
+    assert datetime.fromisoformat(offer.price_valid_until)==end+timedelta(microseconds=1)
+    assert price_is_current(offer.price_valid_until,end)
+    assert checkout_prices(offer.model_dump(),1,at=end)['unit_rub']==89.99
+    after=end+timedelta(microseconds=1)
+    assert not price_is_current(offer.price_valid_until,after)
+    assert checkout_prices(offer.model_dump(),1,at=after)['unit_rub'] is None
+    assert parse_offer(row,store,after.isoformat()) is None
+
+
+@pytest.mark.parametrize('period',[{}, {'dateEnd':None}, {'dateEnd':0},
+                                  {'dateStart':datetime(2026,12,1,tzinfo=timezone.utc).timestamp()*1000}])
+def test_missing_promotion_end_never_becomes_a_synthetic_deadline(period):
+    from grocery.edadeal import parse_offer
+    from grocery.models import Store
+
+    stamp='2026-12-03T12:00:00+00:00'
+    offer=parse_offer(dated_offer_row(**period),Store(id='37PB',name='Пятёрочка'),stamp)
+    assert offer is not None and offer.price_valid_until is None
+    assert offer.price_rub==89.99 and offer.observed_at==stamp
+
+
+def test_valid_promotion_keeps_all_other_offer_fields():
+    from grocery.edadeal import parse_offer
+    from grocery.models import Store
+
+    stamp='2026-12-03T12:00:00+00:00'
+    store=Store(id='37PB',name='Пятёрочка')
+    previous=parse_offer(dated_offer_row(),store,stamp)
+    current=parse_offer(dated_offer_row(dateEnd=datetime(2026,12,4,tzinfo=timezone.utc).timestamp()*1000),store,stamp)
+    assert previous.model_dump(exclude={'price_valid_until'})==current.model_dump(exclude={'price_valid_until'})
+
+
+@pytest.mark.parametrize('end',['2026-12-03',True,float('nan'),float('inf')])
+def test_invalid_promotion_end_is_still_rejected(end):
+    from grocery.edadeal import parse_offer
+    from grocery.models import Store
+
+    assert parse_offer(dated_offer_row(dateEnd=end),Store(id='37PB',name='Пятёрочка'),
+                       '2026-12-03T12:00:00+00:00') is None
 
 
 def test_crossed_out_price_with_unknown_promotion_is_never_current_price():

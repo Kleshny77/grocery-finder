@@ -309,12 +309,14 @@ async def review_product(search_id: str, source: str, offer_id: str):
 
 @app.get("/api/coverage")
 def coverage():
-    return coverage_inventory(engine.sources())
+    return coverage_inventory(engine.sources(), observations=engine.coverage_journal.data, runtime=engine.transport.runtime)
 
 
 @app.get("/coverage", response_class=HTMLResponse)
 def coverage_page():
-    return HTMLResponse(coverage_html(engine.sources()), headers={"Cache-Control":"no-store"})
+    return HTMLResponse(coverage_html(engine.sources(), observations=engine.coverage_journal.data,
+                                      runtime=engine.transport.runtime),
+                        headers={"Cache-Control":"no-store"})
 
 
 @app.get("/nearby", response_class=HTMLResponse)

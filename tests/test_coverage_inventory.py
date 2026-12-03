@@ -66,6 +66,67 @@ def test_real_inventory_counts_reconcile_without_claiming_full_assortment():
     assert not any(c['full_assortment_verified'] for c in data['chains'])
 
 
+def test_price_scopes_keep_promo_pickup_and_direct_history_separate(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    clock = datetime.now(timezone.utc)
+    historical = (clock - timedelta(days=2)).isoformat()
+    recent = (clock - timedelta(minutes=45)).isoformat()
+    expired = (clock - timedelta(minutes=15)).isoformat()
+    future = (clock + timedelta(minutes=20)).isoformat()
+    base = dict(address='Тестовая улица, 4', distance_m=0, latitude=55.8, longitude=37.76,
+                evidence='official_locator', observed_at=None)
+    rows = [dict(base,source='pyaterochka',id='A'),dict(base,source='chizhik',id='B'),
+            dict(base,source='lenta',id='C'),dict(base,source='vkusvill',id='D'),
+            dict(base,source='yarche',id='E'),
+            dict(base,source='magnit',id='F',last_price_example={**example(recent),'sales_channel':'magnit_in_store'})]
+    data = dict(stores=rows, address='Домашняя зона', latitude=55.8, longitude=37.76,
+                radius_m=1000, note='', generated_at=recent)
+    (tmp_path/'coverage-home-3km.json').write_text(json.dumps(data))
+    monkeypatch.setattr(coverage, 'Path', lambda _:tmp_path/'coverage.py')
+
+    direct = {**example(historical),'sales_channel':'direct'}
+    promo = {**example(recent),'sales_channel':'edadeal','price_valid_until':expired}
+    pickup = {**example(recent),'sales_channel':'lenta_online_pickup'}
+    program = {**example(recent),'sales_channel':'vkusvill_base_basket'}
+    native_promo = {**example(recent),'sales_channel':'direct','price_context_method':'retailer_branch_promotion_feed'}
+    journal = {'branches': {row['id']: {
+        'source':row['source'], 'store_id':row['id'], 'store':row, 'last_price_example':sample}
+        for row, sample in zip(rows, (promo, promo, pickup, program, native_promo))}}
+    journal['branches']['A']['last_prices_by_channel'] = {
+        'direct':direct, 'edadeal':promo,
+        'yandex_eda':{**example(recent),'sales_channel':'yandex_eda'},
+    }
+    journal['branches']['B']['last_promotion_read'] = {
+        'state':'no_matches', 'observed_at':recent, 'price_scope':'promotions', 'sales_channel':'edadeal',
+    }
+    sources=[dict(id='pyaterochka',name='Пятёрочка',observed_at=future,checked_query='молоко',
+                  checked_address='Другая зона',checked_radius_m=2000,
+                  branch_checks=[dict(store_id='A'),dict(store_id='outside')])]
+    result=coverage.coverage_inventory(sources, observations=journal)
+
+    found = {row['id']:row for row in result['stores']}
+    assert found['A']['last_price_example']['sales_channel']=='edadeal'
+    assert found['A']['price_evidence_by_scope']['branch_catalog']['observed_at']==historical
+    assert found['A']['price_evidence_by_scope']['promotions']['validity']=='expired'
+    assert found['A']['price_evidence_by_scope']['promotions']['within_24h']
+    assert found['A']['assortment_scope']=='not_proven_complete'
+    assert found['B']['assortment_scope']=='promotions'
+    assert found['F']['price_evidence_by_scope']=={}
+    chain = next(chain for chain in result['chains'] if chain['source']=='pyaterochka')
+    assert chain['current_branch_checks']==[dict(store_id='A')]
+    assert chain['last_check']['matches_inventory_zone'] is False
+    counts=result['mandatory_progress']
+    assert counts['with_dated_prices_by_scope']=={
+        'promotions':3,'branch_catalog':1,'online_pickup':1,'limited_program':1,'store_scanner':0,'unknown':0}
+    assert counts['with_promotion_read']==1
+    assert counts['with_promotions_only']==2
+    assert counts['with_branch_catalog_price_within_24h']==0
+    assert counts['without_branch_catalog_prices']==5
+    assert result['coverage_percent'] is None and not result['catalog_complete']
+    assert 'Последний поиск сети в другой зоне' in coverage.coverage_html(sources,observations=journal)
+
+
 def test_locator_alias_requires_same_official_id_address_and_coordinates():
     base = dict(source='avoska', id='map:36', address='Щелковское шоссе, д.57, корп.1',
                 latitude=55.810547, longitude=37.791028, evidence='official_locator', url='locator')
