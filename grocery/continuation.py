@@ -21,7 +21,7 @@ from .normalize import distance
 from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
-                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids)
+                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
@@ -43,9 +43,12 @@ def options(snapshot):
 
 def same_cursor(a,b):
     def identity(state):
-        return (state['source'],(state.get('store') or {}).get('id'),state['query'],cursor_channel(state),
+        value = (state['source'],(state.get('store') or {}).get('id'),state['query'],cursor_channel(state),
                 normalized_address(state.get('selected_address')),state.get('kb_scope_key'),state.get('kb_manifest_day'),
                 state.get('kb_selection_key'),state.get('am_internal_id') if state['source']=='amwine' else None)
+        if state['source']=='amwine' and state.get('am_category'):
+            value += (state['am_category'],)
+        return value
     return identity(a)==identity(b)
 
 
@@ -156,6 +159,7 @@ async def more(engine,search_id,request):
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
         if len(states)>1:raise ValueError('Выберите также запрос query: в подборке несколько категорий.')
         state=dict(states[0]);pages=[];reason=None
+        listing_pages_read = 0
         dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         lenta=request.source=='lenta'
@@ -193,7 +197,7 @@ async def more(engine,search_id,request):
         failure_scope = None
         yielded = False
         async def read_pages(active_worker=None):
-            nonlocal state, reason, restarted, failure_scope, yielded
+            nonlocal state, reason, restarted, failure_scope, yielded, listing_pages_read
             for _ in range(1 if packet_reader else request.max_pages):
                 req=snapshot.request.model_copy(update={'sources':[request.source],'query':state['query'],
                     'match_queries':[],'refresh':True,'pyaterochka_store':None,'catalog_offset':0})
@@ -253,7 +257,7 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_offset = ((dixy_addressed or lenta or bristol or winelab) and len(result.stores) == 1
+                restart_offset = ((dixy_addressed or lenta or bristol or winelab or amwine) and len(result.stores) == 1
                     and (same_winelab_branch(result.stores[0], expected,state.get('winelab_locator_only',False))
                          if winelab else same_branch(result.stores[0], expected))
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
@@ -305,7 +309,33 @@ async def more(engine,search_id,request):
                     if type(cards) is not int or not 0 <= cards <= 6 * request.max_pages:
                         reason='pagination_unverified'
                         break
+                    listing = None
+                    if next_state.get('am_category') and next_state.get('am_listing_batch') is not None:
+                        try:
+                            listing = am_listing_progress(next_state,state)
+                            if listing['pages_read'] > request.max_pages:
+                                raise ValueError('am_listing_budget_unverified')
+                        except ValueError:
+                            reason='listing_context_unverified'
+                            break
                     stop = next_state.get('stop_reason') or result.error_code
+                    if (listing is not None and cards == 0 and not processed_ids(next_state)
+                            and cursor_position(next_state) == position and following == position):
+                        if next_state.get('am_manifest_day') != observation_day(time.time()):
+                            state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
+                            reason='index_restarted'
+                            break
+                        next_state.update(seen_ids=state.get('seen_ids',[]),
+                                          read_at=next_state.get('read_at',time.time()))
+                        state=next_state
+                        pages.append(result)
+                        reason=stop
+                        engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,
+                            error=None if stop in local_budget_stops else stop,
+                            offers=result.offers,observation=(req,result))
+                        listing_pages_read = listing['pages_read']
+                        failure_scope = result.browser_evidence.get('failure_scope')
+                        break
                     if (cards == 0 and not processed_ids(next_state) and cursor_position(next_state) == position
                             and following == position and stop in local_budget_stops):
                         state = {**next_state,'read_at':next_state.get('read_at',time.time())}
@@ -369,6 +399,8 @@ async def more(engine,search_id,request):
                                                          pages_read=state.get('pages_read',0) if packet_reader else len(observed) if kb else 1,
                                                          error=None if (kb or bristol or packet_reader) and reason in local_budget_stops else reason,
                                                          offers=result.offers,observation=(req,result))
+                if amwine and listing is not None:
+                    listing_pages_read = listing['pages_read']
                 failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
                     failure_scope = None
@@ -422,6 +454,7 @@ async def more(engine,search_id,request):
             await read_pages()
         if reason=='index_restarted':
             return {'status':'index_restarted','pages_read':0,'search_id':search_id,
+                    **({'listing_pages_read':0} if amwine and state.get('am_category') else {}),
                     'next_position':cursor_position(state, following=True),
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {}),
                     'message':'Выдача изменилась. Следующий проход начнётся с первой страницы.'}
@@ -429,6 +462,7 @@ async def more(engine,search_id,request):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
+                    **({'listing_pages_read':listing_pages_read} if amwine and state.get('am_category') else {}),
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
         original=next(r for r in snapshot.results if r.source==request.source)
         if kb:
@@ -455,4 +489,6 @@ async def more(engine,search_id,request):
             'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
             'yielded_after_page':yielded,
             'note':'Добавлены выбранные страницы/карточки. У прежних цен остаётся своё время; для непрочитанных карточек страница повторяется с проверкой порядка SKU.'}
+        if amwine and state.get('am_category'):
+            response['continuation']['listing_pages_read'] = listing_pages_read
         return response

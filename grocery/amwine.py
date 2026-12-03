@@ -6,7 +6,8 @@ import json
 import math
 import re
 import time
-from urllib.parse import unquote, urljoin, urlparse
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from .budget import BudgetClient, BudgetExceeded, current_budget
@@ -20,7 +21,11 @@ BASE = "https://amwine.ru"
 SELECTOR = BASE + "/local/components/adinadin/shop.select/ajax_call.php?show_all=Y"
 AUTOCOMPLETE = "https://autocomplete.diginetica.net/autocomplete"
 CARDS_PER_BATCH = 6
+LISTING_PAGES_PER_SEARCH = 4
 SCOPE = "suggestions_then_branch_cards"
+CATEGORY_SCOPE = "category_then_branch_cards"
+CHOCOLATE_QUERY = "категория шоколада"
+CHOCOLATE_PATH = "/catalog/product/konditerskie_izdeliya/shokolad/"
 ACCESS_STOPS = {"needs_login","http_forbidden","rate_limited"}
 
 
@@ -122,7 +127,60 @@ def manifest_rows(raw):
     return [candidate for article,candidate in candidates.items() if article not in conflicts]
 
 
-def native_offer(product, candidate, store, url):
+class ListingPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.cards = []
+        self.card = None
+        self.article_depth = 0
+        self.metadata = []
+        self.read_metadata = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag=="script" and attrs.get("id")=="catalog-listing-initial-data":
+            self.read_metadata = True
+        if tag=="article":
+            self.article_depth += 1
+            article,index_id = attrs.get("data-article"),attrs.get("data-id")
+            if article is not None:
+                if not article.strip() or not index_id or self.card is not None:
+                    raise AmwineReadError("schema_changed")
+                self.card = (self.article_depth,article.strip(),index_id.strip(),set())
+        if tag=="a" and self.card is not None and (path := card_path(attrs.get("href"))):
+            self.card[3].add(path)
+
+    def handle_endtag(self, tag):
+        if tag=="script":
+            self.read_metadata = False
+        if tag=="article":
+            if self.card is not None and self.card[0]==self.article_depth:
+                _,article,index_id,paths = self.card
+                if not index_id or len(paths)!=1:
+                    raise AmwineReadError("schema_changed")
+                self.cards.append(dict(id=index_id,article=article,path=next(iter(paths))))
+                self.card = None
+            self.article_depth -= 1
+
+    def handle_data(self, data):
+        if self.read_metadata:
+            self.metadata.append(data)
+
+
+def listing_rows(html):
+    page = ListingPage()
+    page.feed(html)
+    if page.card is not None or not page.metadata:
+        raise AmwineReadError("schema_changed")
+    meta = json.loads("".join(page.metadata))
+    listing = meta.get("listing") if isinstance(meta,dict) else None
+    total = listing.get("productsTotalCount") if isinstance(listing,dict) else None
+    if type(total) is not int or total<0 or (not page.cards and total):
+        raise AmwineReadError("schema_changed")
+    return page.cards,total
+
+
+def native_offer(product, candidate, store, url, *, category=None, query=None):
     article = candidate["article"]
     if str(product.get("sku"))!=article:
         raise AmwineReadError("product_context_unverified")
@@ -140,11 +198,14 @@ def native_offer(product, candidate, store, url):
         return None
     amount,unit = amount_from_name(name)
     unavailable = str(terms.get("availability","")).endswith("OutOfStock")
+    read = {"scope":"branch_product_card","retailer_article":article}
+    if category:
+        read.update(scope="published_category",category_path=category,match_query=query.casefold().strip())
     return finalize_offer(Offer(id=f"{store.id}:{candidate['id']}",catalog_product_id=candidate["id"],
         source="amwine",name=name,url=url,price_rub=value,amount=amount,amount_unit=unit,store=store,
         store_context_verified=True,catalog_context_verified=True,fulfillment="pickup",observed_at=now(),
         availability="unavailable" if unavailable else "unknown",
-        metrics={"catalog_read":{"scope":"branch_product_card","retailer_article":article}},
+        metrics={"catalog_read":read},
         evidence_urls=[SELECTOR,url],warnings=["Цена карточки выбранного магазина. Физический остаток неизвестен."]))
 
 
@@ -174,9 +235,13 @@ class Amwine:
         return sorted(stores,key=lambda pair:(pair[0].distance_m,pair[0].id))
 
     def checkpoint(self, req, store, internal_id):
-        return dict(source=self.id,query=req.query,sales_channel="direct",scope=SCOPE,store=store.model_dump(),
+        checkpoint = dict(source=self.id,query=req.query,sales_channel="direct",scope=SCOPE,store=store.model_dump(),
             am_internal_id=internal_id,am_candidates=None,am_manifest_day=None,offset=0,next_offset=0,
             total_index_hits=None,pages_read=0,product_ids=[],unresolved_product_ids=[],unresolved_reasons={})
+        if req.query.casefold().strip()==CHOCOLATE_QUERY:
+            checkpoint.update(scope=CATEGORY_SCOPE,am_category=CHOCOLATE_PATH,am_listing_rows=[],
+                              am_listing_next_page=1,am_listing_total=None,am_listing_boundary=[])
+        return checkpoint
 
     async def candidates(self, client, html, store, req):
         # This key is provided by the public storefront to its search client.
@@ -194,8 +259,59 @@ class Amwine:
             raise AmwineReadError("schema_changed")
         return manifest_rows(raw),len(raw)
 
-    async def read_branch(self, req, store, internal_id, state, limit):
+    async def listing_page(self, client, store, internal_id, category, number):
+        if category!=CHOCOLATE_PATH:
+            raise AmwineReadError("category_context_unverified")
+        response = await client.get(BASE+category,params={"page":number} if number>1 else None)
+        response.raise_for_status()
+        published = urlparse(str(response.url))
+        page = parse_qs(published.query).get("page",["1"])
+        if card_path(str(response.url))!=category or page!=[str(number)]:
+            raise AmwineReadError("category_context_unverified")
+        require_selected(response.text,store,internal_id)
+        return listing_rows(response.text)
+
+    async def read_listing(self, client, store, internal_id, checkpoint, max_pages):
+        category = checkpoint["am_category"]
+        rows = list(checkpoint["am_listing_rows"])
+        total = checkpoint["am_listing_total"]
+        first_page = checkpoint["am_listing_next_page"]
+        offset = len(rows)
+        seen_articles = {r["article"] for r in rows}
+        seen_ids = {r["id"] for r in rows}
+        if first_page>1:
+            boundary,count = await self.listing_page(client,store,internal_id,category,first_page-1)
+            if boundary!=checkpoint["am_listing_boundary"] or count!=total:
+                raise AmwineReadError("page_changed")
+        for number in range(first_page,first_page+max_pages):
+            page,count = await self.listing_page(client,store,internal_id,category,number)
+            articles = {r["article"] for r in page}
+            ids = {r["id"] for r in page}
+            if ((total is not None and count!=total) or seen_articles.intersection(articles)
+                    or seen_ids.intersection(ids) or len(articles)!=len(page) or len(ids)!=len(page)
+                    or len(rows)+len(page)>count):
+                raise AmwineReadError("page_changed" if rows else "schema_changed")
+            total = count
+            rows.extend(page)
+            seen_articles.update(articles)
+            seen_ids.update(ids)
+            stamp = time.time()
+            complete = len(rows)==total
+            checkpoint.update(am_listing_rows=rows,am_listing_total=total,am_listing_boundary=page,
+                am_listing_next_page=None if complete else number+1,
+                am_manifest_day=checkpoint["am_manifest_day"] or observation_day(stamp),
+                am_listing_batch=dict(offset=offset,next_offset=None if complete else len(rows),
+                    total=total,complete=complete,ids=[r["article"] for r in rows[offset:]],
+                    pages_read=number-first_page+1,observed_at=stamp))
+            if complete:
+                checkpoint.update(am_candidates=rows,total_index_hits=total,am_returned_candidates=total)
+                return rows
+        return None
+
+    async def read_branch(self, req, store, internal_id, state, limit, listing_pages):
         checkpoint = self.checkpoint(req,store,internal_id) if state is None else dict(state)
+        checkpoint.pop("am_listing_batch",None)
+        category = checkpoint.get("am_category")
         offset = checkpoint["next_offset"]
         candidates = checkpoint["am_candidates"]
         processed,priced,gaps = [],[],{}
@@ -212,10 +328,13 @@ class Amwine:
                 home.raise_for_status()
                 require_selected(home.text,store,internal_id)
                 if candidates is None:
-                    candidates,count = await self.candidates(client,home.text,store,req)
-                    checkpoint.update(am_candidates=candidates,total_index_hits=len(candidates),
-                                      am_manifest_day=observation_day(time.time()),am_returned_candidates=count)
-                for candidate in candidates[offset:offset+limit]:
+                    if category:
+                        candidates = await self.read_listing(client,store,internal_id,checkpoint,listing_pages)
+                    else:
+                        candidates,count = await self.candidates(client,home.text,store,req)
+                        checkpoint.update(am_candidates=candidates,total_index_hits=len(candidates),
+                                          am_manifest_day=observation_day(time.time()),am_returned_candidates=count)
+                for candidate in (candidates or [])[offset:offset+limit]:
                     path = candidate["path"]
                     if card_path(path)!=path:
                         raise AmwineReadError("product_context_unverified")
@@ -229,7 +348,8 @@ class Amwine:
                         if card_path(str(page.url)) is None:
                             raise AmwineReadError("product_context_unverified")
                         require_selected(page.text,store,internal_id)
-                        offer = native_offer(product_from_html(page.text),candidate,store,url)
+                        offer = native_offer(product_from_html(page.text),candidate,store,url,
+                                             category=category,query=req.query)
                         if offer is None:
                             gaps[article] = "numeric_price_missing"
                         else:
@@ -251,13 +371,17 @@ class Amwine:
         branch = dict(store_id=store.id,address=store.address,offers=len(visible),checked_cards=len(processed),
             stale_cards=stale,verified_product_cards=verified_cards,reason=stop,
             candidate_rows=checkpoint.get("am_returned_candidates"),saved_candidates=checkpoint["total_index_hits"],
+            listed_skus=len(checkpoint.get("am_listing_rows",[])) if category else None,
+            declared_category_skus=checkpoint.get("am_listing_total"),
             state="offers" if visible else "unavailable" if (stop and stop!="request_budget" or gaps) else
                   "no_matches" if finished else "not_checked")
+        evidence = dict(branches=[branch],pagination=[checkpoint],stop_reason=stop,
+                        verified_branch_count=int(verified_cards>0),
+                        failure_scope="source" if stop in ACCESS_STOPS else "branch" if stop else None)
+        if category and stop=="page_changed":
+            evidence["pagination_restart_store_id"] = store.id
         return SourceResult(source=self.id,status="partial",error_code=stop,offers=visible,
-            catalog_price_evidence=priced,stores=[store],truncated=True,read_method="api",
-            browser_evidence=dict(branches=[branch],pagination=[checkpoint],stop_reason=stop,
-                verified_branch_count=int(verified_cards>0),
-                failure_scope="source" if stop in ACCESS_STOPS else "branch" if stop else None))
+            catalog_price_evidence=priced,stores=[store],truncated=True,read_method="api",browser_evidence=evidence)
 
     async def continue_catalog(self, req, state, max_pages):
         expected = Store.model_validate(state["store"])
@@ -274,7 +398,7 @@ class Amwine:
         except (ValueError,KeyError,TypeError,httpx.HTTPError) as error:
             stop = failure_code(error)
         else:
-            return await self.read_branch(req,store,internal_id,state,CARDS_PER_BATCH*max_pages)
+            return await self.read_branch(req,store,internal_id,state,CARDS_PER_BATCH*max_pages,max_pages)
         return SourceResult(source=self.id,status="error",error_code=stop,read_method="access_check",
             browser_evidence={"failure_scope":"source" if stop in ACCESS_STOPS else "branch"})
 
@@ -296,7 +420,8 @@ class Amwine:
                 pagination.append(checkpoint)
                 branches.append(dict(store_id=store.id,address=store.address,state="not_checked",reason=stop))
                 continue
-            result = await self.read_branch(req,store,internal_id,None,min(req.per_source_limit,CARDS_PER_BATCH))
+            result = await self.read_branch(req,store,internal_id,None,min(req.per_source_limit,CARDS_PER_BATCH),
+                                            LISTING_PAGES_PER_SEARCH)
             offers.extend(result.offers)
             priced.extend(result.catalog_price_evidence)
             branches.extend(result.browser_evidence["branches"])
