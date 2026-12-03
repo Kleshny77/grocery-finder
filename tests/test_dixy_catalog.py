@@ -30,6 +30,7 @@ def connect(monkeypatch,mode=None):
             start=int(req.url.params['offset'])
             return httpx.Response(200,json={'products':candidates(start),'totalHits':30})
         if req.url.path=='/':return httpx.Response(200)
+        if req.url.path=='/ajax/stores-json.php':return httpx.Response(200,json=[])
         if req.method=='POST':
             q=parse_qs(req.content.decode())
             if q['action']==['getSelfPoints']:

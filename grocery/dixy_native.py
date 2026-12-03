@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 import httpx
 from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError
 from .budget import BudgetExceeded
-from .dixy import Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, same_address
+from .dixy import Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, same_address, split_store_contexts
 from .models import SourceResult, Store, now
 from .normalize import distance
 from .transport import NetworkBlocked
@@ -39,23 +39,20 @@ class DixyNative(BackgroundCatalogWorker):
         rows = directory.get('items')
         if not isinstance(rows, list):
             raise NetworkBlocked('Нет официального списка магазинов')
-        stores = sorted((s for r in rows if isinstance(r, dict)
-                         if (s := Dixy._store(r, req)) and s.distance_m <= req.location.radius_m),
-                        key=lambda s: s.distance_m)
-        nearby_count = len(stores)
+        all_stores = sorted((s for r in rows if isinstance(r, dict) if (s := Dixy._store(r, req))),
+                            key=lambda s: s.distance_m)
+        nearby_count = sum(s.distance_m <= req.location.radius_m for s in all_stores)
         target_ids = self.target_ids
-        # Product replies echo only the address. Multiple native IDs at the same
-        # address cannot establish which physical branch supplied a price.
-        from .ranking import normalized_address
-        counts = Counter(normalized_address(s.address) for s in stores)
-        ambiguous = [s for s in stores if counts[normalized_address(s.address)] > 1]
-        stores = [s for s in stores if counts[normalized_address(s.address)] == 1]
+        stores, ambiguous = split_store_contexts(all_stores)
+        stores = [s for s in stores if s.distance_m <= req.location.radius_m]
+        ambiguous = [s for s in ambiguous if s.distance_m <= req.location.radius_m]
         if target_ids is not None:
             stores = [s for s in stores if s.id in target_ids]
             ambiguous = [s for s in ambiguous if s.id in target_ids]
         continuation = self.continuation_state
         if continuation:
             old = Store.model_validate(continuation['store'])
+            ambiguous = [s for s in ambiguous if s.id == old.id]
             stores = [s for s in stores if s.id == old.id and same_address(s.address, old.address)
                       and old.latitude is not None and old.longitude is not None
                       and distance(s.latitude, s.longitude, old.latitude, old.longitude) <= 30]
@@ -63,6 +60,12 @@ class DixyNative(BackgroundCatalogWorker):
                 return SourceResult(source=self.id,status='partial',truncated=True,
                                     error_code='store_context_unverified',
                                     message='Сохранённый адрес или координаты филиала не подтвердились.')
+        if not stores and ambiguous:
+            return SourceResult(source=self.id, status='partial', stores=ambiguous, truncated=True,
+                error_code='store_context_unverified',
+                browser_evidence={'branches': [dict(store_id=s.id, address=s.address, state='context_mismatch',
+                                                   sales_channel='dixy_web_store') for s in ambiguous]},
+                message='Адрес карточки не различает записи филиалов в официальном локаторе.')
         discovery = None
         try:
             index = Dixy(self.t)
@@ -129,8 +132,6 @@ class DixyNative(BackgroundCatalogWorker):
                 offer.sales_channel = 'dixy_web_store'
                 offer.price_context_method = 'native_store_directory_and_product_address'
                 offer.evidence_urls.append(BASE + '/ajax/stores-json.php')
-                # canBuy is an online cart switch, not physical inventory.
-                offer.availability = 'unknown'
                 offer.warnings.append('Покупка/самовывоз не проверяются; это цены адресного каталога сайта.')
             offers.extend(found)
             if products or not stop:

@@ -63,6 +63,30 @@ def test_malformed_empty_catalog_is_not_no_matches():
         product_rows({'query':'another','hasCategories':False,'template':'native'},'123')
 
 
+@pytest.mark.asyncio
+async def test_native_ambiguous_store_stops_before_reading_prices(monkeypatch):
+    reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
+    req = SearchRequest(query='молоко', location={'latitude':55.797912,'longitude':37.728153,'radius_m':100})
+
+    async def read(command):
+        assert command == {'action':'stores'}
+        return {'items':[
+            dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
+                 properties={'balloonContentBody':ADDRESS}),
+            dict(id='1524', geometry={'coordinates':[55.85,37.728153]},
+                 properties={'balloonContentBody':ADDRESS}),
+        ]}
+
+    async def index(*args, **kwargs):
+        pytest.fail('A selected store must be unambiguous before reading the index')
+
+    monkeypatch.setattr(reader, 'read', read)
+    monkeypatch.setattr(Dixy, '_index', index)
+    result = await reader.read_catalog(req)
+    assert result.error_code == 'store_context_unverified' and not result.offers
+    assert result.browser_evidence['branches'][0]['state'] == 'context_mismatch'
+
+
 def test_dixy_retry_diagnostics_keep_missing_article_hidden_price_and_wrong_store_separate():
     candidate = {'id':RAW['xml_id'],'name':RAW['title']}
     store = SimpleNamespace(address=ADDRESS)

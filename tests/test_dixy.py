@@ -19,13 +19,18 @@ def product(address, **changes):
             "canBuy": True, "store": {"storeAddress": address}, "url": "/product/tvorog/", **changes}
 
 
-def connect(monkeypatch, handler):
+def connect(monkeypatch, handler, *, map_rows=()):
     # Legacy fixtures exercise the explicit suggestions fallback.
     async def unavailable_index(*args, **kwargs):
         raise ValueError('Index unavailable')
     monkeypatch.setattr(Dixy, '_index', unavailable_index)
+    def transport(request):
+        if request.url.path == '/ajax/stores-json.php':
+            return httpx.Response(200, json=list(map_rows))
+        return handler(request)
+
     monkeypatch.setattr(Dixy, "_client", lambda _: httpx.AsyncClient(
-        base_url="https://dixy.ru", transport=httpx.MockTransport(handler)))
+        base_url="https://dixy.ru", transport=httpx.MockTransport(transport)))
     return Dixy(None)
 
 
@@ -53,11 +58,12 @@ async def test_every_nearby_store_has_isolated_context_and_readback(monkeypatch)
     assert sorted(selected) == ["1", "2"] and sorted(id for id, _ in seen) == ["1", "2"]
     assert len(result.offers) == 2 and all(o.store_context_verified for o in result.offers)
     assert all(access_group(o, SearchRequest(query="творог")) == "nearby_catalog" for o in result.offers)
-    assert all(access_group(o, SearchRequest(query="творог", catalog_only=False)) == "nearby_confirmed" for o in result.offers)
+    assert all(access_group(o, SearchRequest(query="творог", catalog_only=False)) == "nearby_unconfirmed" for o in result.offers)
     assert result.status == "partial" and result.truncated and "4 товаров" in result.message
     offer = result.offers[0]
     assert offer.amount == 200 and offer.unit_price == 624.95
     assert offer.stock is None and offer.nutrition.fiber is None
+    assert offer.metrics['catalog_read']['website_buyable'] is True
     assert offer.evidence_urls and any("weight" in w for w in offer.warnings)
 
 
@@ -72,14 +78,58 @@ async def test_wrong_store_and_nonboolean_can_buy_cannot_confirm_stock(monkeypat
             return httpx.Response(200, json=[point("1", address)]) if body["action"] == ["getSelfPoints"] else httpx.Response(200, text=" ")
         return httpx.Response(200, json={"products": [
             product("Москва, Тестовая, 99"), product(address, id="string", canBuy="true"),
-            product(address, id="out", canBuy=False), product(address, id="dessert", title="Сырок творожный 40 г")
+            product(address, id="out", canBuy=False, section_id='11', section='Творог'),
+            product(address, id="dessert", title="Сырок творожный 40 г")
         ]})
     result = await connect(monkeypatch, handler).search(SearchRequest(query="творог"))
     assert len(result.offers) == 3
     assert not result.offers[0].store_context_verified and result.offers[0].availability == "unknown"
     assert result.offers[1].availability == "unknown"
-    assert result.offers[2].availability == "unavailable"
+    assert result.offers[2].availability == "unknown"
+    assert result.offers[2].metrics['catalog_read'] == {
+        'website_buyable':False, 'category_id':'11', 'category_name':'Творог', 'category_scope':'addressed_product_card'}
+    assert not result.offers[0].metrics and not result.offers[1].metrics
     assert all(o.stock is None for o in result.offers)
+
+
+@pytest.mark.asyncio
+async def test_locator_alias_outside_radius_cannot_prove_dixy_branch_price(monkeypatch):
+    address = 'Москва, Тестовая, д. 1'
+    def handler(request):
+        if request.url.path == '/':
+            return httpx.Response(200)
+        assert parse_qs(request.content.decode())['action'] == ['getSelfPoints']
+        return httpx.Response(200, json=[point('1', address)])
+    result = await connect(monkeypatch, handler, map_rows=[point('2','Москва, ул. Тестовая, 1',lat=55.85)]).search(
+        SearchRequest(query='творог'))
+    assert not result.offers and [s.id for s in result.stores] == ['1']
+    assert result.error_code == 'store_context_unverified'
+    assert result.browser_evidence['branches'][0]['state'] == 'context_mismatch'
+
+
+@pytest.mark.asyncio
+async def test_official_map_branch_is_checked_before_using_delivery_candidate(monkeypatch):
+    address = 'Москва, Тестовая, д. 1'
+    def handler(request):
+        if request.url.path == '/':
+            return httpx.Response(200)
+        if request.method == 'POST':
+            values = parse_qs(request.content.decode())
+            if values['action'] == ['getSelfPoints']:
+                return httpx.Response(200, json=[])
+            assert values['action'] == ['saveStore'] and values['store_id'] == ['1']
+            assert values['isDelivery'] == ['false']
+            return httpx.Response(200)
+        return httpx.Response(200, json={'products':[product(address)]})
+
+    req = SearchRequest(query='творог')
+    result = await connect(monkeypatch, handler, map_rows=[point('1', address)]).search(req)
+    offer, = result.offers
+    assert offer.store.id == '1' and offer.store_context_verified
+    assert offer.metrics['catalog_read']['directory'] == 'official_store_map'
+    assert offer.availability == 'unknown'
+    assert access_group(offer, req) == 'nearby_catalog'
+    assert result.browser_evidence['store_map_status'] == 'read'
 
 
 @pytest.mark.asyncio

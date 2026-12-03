@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import json
 import re
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -11,13 +12,14 @@ from .market import canonical_text
 
 from .models import Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
-from .ranking import relevance
+from .ranking import normalized_address, relevance
 from .store_hours import dixy_hours
 
 
 BASE = "https://dixy.ru"
 AJAX = BASE + "/ajax/ajax.php"
 SUGGESTIONS = BASE + "/ajax/json.php"
+STORE_MAP = BASE + "/ajax/stores-json.php"
 FALLBACK_NOTE = "Доступны только поисковые подсказки сайта (до 4 товаров на магазин), не полный каталог; постраничный каталог сейчас отвечает 403."
 
 INDEX = "https://sort.diginetica.net/search"
@@ -64,6 +66,25 @@ def same_address(first: str | None, second: str | None) -> bool:
     def key(value):
         return re.sub(r"\s+", " ", clean(value).lower().replace("ё", "е")).strip()
     return bool(first and second and key(first) == key(second))
+
+
+def split_store_contexts(stores):
+    """Keep only locator entries that an address-only card can identify."""
+    ids_by_address = defaultdict(set)
+    points_by_id = defaultdict(list)
+    for store in stores:
+        ids_by_address[normalized_address(store.address)].add(store.id)
+        points_by_id[store.id].append(store)
+    unique, ambiguous = [], []
+    for points in points_by_id.values():
+        first = points[0]
+        address = normalized_address(first.address)
+        conflict = (not address or len(ids_by_address[address]) != 1
+                    or any(normalized_address(p.address) != address
+                           or distance(first.latitude, first.longitude, p.latitude, p.longitude) > 30
+                           for p in points[1:]))
+        (ambiguous if conflict else unique).append(first)
+    return unique, ambiguous
 
 
 def article_failure(rows, exact, candidate, store):
@@ -237,9 +258,15 @@ class Dixy:
             selected_address = (raw.get("store") or {}).get("storeAddress")
             verified = same_address(selected_address, store.address)
             can_buy = raw.get("canBuy")
-            # canBuy is the exact site's disabled-card switch for the
-            # selected store. amount is a cart cap, not an inventory count.
-            available = ("confirmed" if can_buy is True else "unavailable" if can_buy is False else "unknown") if verified else "unknown"
+            evidence = {}
+            if verified and type(can_buy) is bool:
+                evidence['website_buyable'] = can_buy
+            category = raw.get('section_id')
+            if verified and type(category) in {int, str} and re.fullmatch(r'[0-9]{1,16}', str(category)):
+                evidence['category_id'] = str(category)
+                evidence['category_scope'] = 'addressed_product_card'
+                if isinstance(raw.get('section'), str) and (label := clean(raw['section'])):
+                    evidence['category_name'] = label
             amount, unit = amount_from_name(name)
             warnings = [note, "Точный остаток неизвестен; canBuy отражает доступность покупки на сайте выбранного магазина."]
             if not verified:
@@ -260,7 +287,8 @@ class Dixy:
                 regular_price_rub=number(raw.get("oldPriceSimple")) if raw.get("crossPrice") is not False else None,
                 requires_loyalty="карт" in badges, amount=amount, amount_unit=unit,
                 url=urljoin(BASE, raw.get("url") or "/catalog/"), store=store,
-                store_context_verified=verified, availability=available, stock=None,
+                store_context_verified=verified, availability='unknown', stock=None,
+                metrics={'catalog_read': evidence} if evidence else {},
                 fulfillment="delivery_candidate" if delivery else "pickup",
                 observed_at=raw["_observed_at"], evidence_urls=[raw["_evidence"], AJAX], warnings=warnings,
             ))
@@ -292,10 +320,30 @@ class Dixy:
             raw_stores = response.json()
             if not isinstance(raw_stores, list):
                 raise ValueError("Дикси: неверный формат магазинов")
-            all_stores = sorted((store for raw in raw_stores if isinstance(raw, dict)
-                                 if (store := self._store(raw, req)) is not None), key=lambda s: s.distance_m)
-            stores = [s for s in all_stores if s.distance_m <= req.location.radius_m]
-            delivery = not stores
+            all_stores = [store for raw in raw_stores if isinstance(raw, dict) and (store := self._store(raw, req))]
+            pickup_ids = {store.id for store in all_stores}
+            map_status = 'not_checked'
+            if req.catalog_only:
+                try:
+                    listing = await client.get(STORE_MAP)
+                    listing.raise_for_status()
+                    map_stores = listing.json()
+                    if not isinstance(map_stores, list):
+                        raise ValueError('Дикси: неверный формат карты магазинов')
+                    all_stores.extend(store for raw in map_stores
+                                      if isinstance(raw, dict) and (store := self._store(raw, req)))
+                    map_status = 'read'
+                except (httpx.HTTPError, ValueError, BudgetExceeded):
+                    map_status = 'unconfirmed'
+            all_stores.sort(key=lambda s: s.distance_m)
+            scoped_stores, ambiguous = split_store_contexts(all_stores)
+            stores = [s for s in scoped_stores if s.distance_m <= req.location.radius_m]
+            ambiguous = [s for s in ambiguous if s.distance_m <= req.location.radius_m]
+            if continuation:
+                ambiguous = [s for s in ambiguous if s.id == str(continuation['store']['id'])]
+            context_checks = [dict(store_id=s.id, address=s.address, state='context_mismatch',
+                                   sales_channel='direct', observed_at=now()) for s in ambiguous]
+            delivery = not stores and not ambiguous
             if delivery:
                 response = await client.post("/ajax/ajax.php", data={
                     "action": "getNearestStore", "lat": str(req.location.latitude),
@@ -304,18 +352,30 @@ class Dixy:
                 response.raise_for_status()
                 raw = response.json()
                 if isinstance(raw, dict) and raw.get("ID") and raw.get("ADDRESS"):
-                    stores = [next((s for s in all_stores if s.id == str(raw["ID"])),
-                                   Store(id=str(raw["ID"]), name=self.name, address=clean(raw["ADDRESS"])))]
+                    store_id = str(raw["ID"])
+                    selected_store = next((s for s in scoped_stores if s.id == store_id), None)
+                    if selected_store:
+                        stores = [selected_store]
+                    elif not any(s.id == store_id for s in all_stores):
+                        stores = [Store(id=store_id, name=self.name, address=clean(raw["ADDRESS"]))]
         if not stores:
+            if ambiguous:
+                return SourceResult(source=self.id, status='partial', stores=ambiguous, truncated=True,
+                                    error_code='store_context_unverified',
+                                    browser_evidence={'branches':context_checks, 'store_map_status':map_status},
+                                    message='Адрес карточки не различает записи филиалов в официальном локаторе.')
             return SourceResult(source=self.id, status="partial", stores=all_stores[:3],
-                                truncated=True, message=LIMIT_NOTE + " Магазины рядом и доставка не подтверждены.")
+                                truncated=True, browser_evidence={'store_map_status':map_status},
+                                message=LIMIT_NOTE + " Магазины рядом и доставка не подтверждены.")
         if continuation:
             previous = Store.model_validate(continuation['store'])
             stores = [s for s in stores if s.id == previous.id and same_address(s.address, previous.address)
                       and all(v is not None for v in (s.latitude, s.longitude, previous.latitude, previous.longitude))
                       and distance(s.latitude, s.longitude, previous.latitude, previous.longitude) <= 30]
             if not stores:
-                return SourceResult(source=self.id, status='partial', message='Контекст филиала Дикси изменился; продолжение остановлено.')
+                return SourceResult(source=self.id, status='partial', stores=ambiguous, error_code='store_context_unverified',
+                                    browser_evidence={'branches':context_checks},
+                                    message='Контекст филиала Дикси изменился; продолжение остановлено.')
         discovery = None
         try:
             discovery = await self._index(req, continuation['next_offset'] if continuation else 0,
@@ -326,7 +386,15 @@ class Dixy:
         semaphore = asyncio.Semaphore(3)
         async def read(store):
             async with semaphore:
-                return await self._offers(store, req, delivery=delivery, discovery=discovery)
+                found, wrong, skipped, state = await self._offers(store, req, delivery=delivery, discovery=discovery)
+                if not delivery and store.id not in pickup_ids:
+                    for offer in found:
+                        if offer.store_context_verified:
+                            offer.evidence_urls.append(STORE_MAP)
+                            offer.price_context_method = 'native_store_directory_and_product_address'
+                            offer.metrics.setdefault('catalog_read', {})['directory'] = 'official_store_map'
+                            offer.warnings.append('Филиал из официальной карты. Оформление самовывоза не подтверждено.')
+                return found, wrong, skipped, state
         results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
         offers, failures, mismatches, weighted = [], 0, 0, 0
         pagination = []
@@ -354,5 +422,6 @@ class Dixy:
         if weighted:
             message += f" Весовые товары с непроверенной базой цены пропущены: {weighted}."
         return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",
-                            offers=offers, stores=stores, truncated=True, message=message,
-                            browser_evidence={"pagination": pagination, "catalog_scope": "network_index_with_store_prices" if discovery is not None else "suggestions"})
+                            offers=offers, stores=stores + ambiguous, truncated=True, message=message,
+                            browser_evidence={"pagination": pagination, 'branches':context_checks, 'store_map_status':map_status,
+                                              "catalog_scope": "network_index_with_store_prices" if discovery is not None else "suggestions"})
