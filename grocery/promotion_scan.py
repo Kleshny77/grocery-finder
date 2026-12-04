@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 from .budget import current_budget
+from .catalog_category_audit import CatalogCategoryAuditRequest, reconcile_category
 from .edadeal import EdadealStoreReader, BRANCHES, RETAILER
 from .jobs import AttemptKey, SearchJobs
 from .models import SearchRequest, SourceResult, Store, now
@@ -218,7 +219,7 @@ def install(app, engine):
 
     from .catalog_generations import CatalogGenerations
     from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS
-    from fastapi import Query
+    from fastapi import HTTPException, Query
 
     @app.get('/api/coverage-signals')
     def coverage_signals(include_resolved: bool = False):
@@ -232,7 +233,6 @@ def install(app, engine):
     async def snapshot(snapshot_id: str, sku: str | None = None, query: str | None = None,
                        price_max_age_seconds: int = Query(PRICE_MAX_AGE_SECONDS, ge=1, le=604800),
                        stock_max_age_seconds: int = Query(STOCK_MAX_AGE_SECONDS, ge=1, le=604800)):
-        from fastapi import HTTPException
         from .catalog_progress import CatalogProgress
         if query is not None and not 2 <= len(query) <= 150:
             raise HTTPException(422, 'Некорректный запрос для трассировки')
@@ -244,5 +244,14 @@ def install(app, engine):
         options = dict(price_max_age_seconds=price_max_age_seconds, stock_max_age_seconds=stock_max_age_seconds)
         reading = snapshots.trace(snapshot_id, sku, query, **options) if sku else snapshots.manifest(snapshot_id, **options)
         return reading | CatalogGenerations(snapshots).status(snapshot_id, sku)
+
+    @app.post('/api/catalog-category-audits')
+    def category_audit(request: CatalogCategoryAuditRequest):
+        snapshots = CatalogSnapshots(engine.transport.runtime/'catalog-progress.sqlite3', read_only=True)
+        try:
+            return reconcile_category(snapshots, request)
+        except ValueError as error:
+            status = 404 if str(error)=='snapshot_unknown' else 422
+            raise HTTPException(status, str(error)) from None
 
     return jobs

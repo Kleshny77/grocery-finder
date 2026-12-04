@@ -30,7 +30,8 @@ jobs:
           tests/test_backlog_jobs.py tests/test_background_maintenance.py tests/test_reliability.py
       - name: Run deep catalog regressions
         run: >-
-          python -m pytest -q tests/test_deep_catalog.py tests/test_catalog_generations.py tests/test_magnit_category_snapshot.py
+          python -m pytest -q tests/test_deep_catalog.py tests/test_catalog_generations.py
+          tests/test_magnit_category_snapshot.py tests/test_catalog_category_audit.py
           tests/test_coverage_signals.py tests/test_deep_offer_contract.py tests/test_deep_search_contract.py
           tests/test_perekrestok_native.py tests/test_perekrestok_labels.py
           tests/test_perekrestok_labels_engine.py tests/test_perekrestok_label_lists.py

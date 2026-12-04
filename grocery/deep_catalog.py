@@ -44,8 +44,17 @@ def checked_category(category):
             or len({node['id'] for node in path})!=len(path)
             or path[-1]['id']!=category['id'] or path[-1]['title']!=category['title']):
         raise ValueError('snapshot_category_context_invalid')
-    return {'id':category['id'],'title':category['title'],
-            'path':[{'id':node['id'],'title':node['title']} for node in path]}
+    selected = {'id':category['id'],'title':category['title'],
+                'path':[{'id':node['id'],'title':node['title']} for node in path]}
+    if 'child_ids' in category:
+        children = category['child_ids']
+        path_ids = {node['id'] for node in path}
+        if (not isinstance(children,list) or any(type(child) is not int or child<=0 or child in path_ids
+                                                 for child in children)
+                or len(set(children))!=len(children)):
+            raise ValueError('snapshot_category_context_invalid')
+        selected['child_ids'] = sorted(children)
+    return selected
 
 
 def published_evidence(*, scope, revision, full_positions, consistency, source_limited, shelf_reference=False):
