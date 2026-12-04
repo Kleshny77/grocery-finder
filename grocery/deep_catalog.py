@@ -112,6 +112,32 @@ def price_matches_snapshot(row, context):
             and branch_matches(context['store'], offer.get('store') or {}))
 
 
+def snapshot_conditional_price(row, context, detail, clock, maximum_age):
+    quote = detail.get('conditional_price_observation')
+    stamp = detail.get('conditional_price_checked_at')
+    name = detail.get('verified_name')
+    if (context['source'] != 'magnit' or context['channel'] != 'magnit_in_store'
+            or row.get('price_state') != 'quantity_required' or not isinstance(quote, dict)
+            or detail.get('last_attempt_state') != 'verified'
+            or not stamp or stamp != detail.get('name_observed_at')
+            or not detail_field_matches_variant(detail, stamp)
+            or not isinstance(name, str) or not row.get('name')
+            or canonical_text(name) != canonical_text(row['name'])):
+        return None
+    valid_until = quote.get('valid_until')
+    if (evidence_age(valid_until, as_of=clock) is None
+            or type(quote.get('minimum_quantity')) is not int or quote['minimum_quantity'] < 2
+            or quote.get('requires_loyalty') is not True
+            or not isinstance(quote.get('condition'), str) or not quote['condition']
+            or any(type(value) not in (int, float) or not isfinite(value) or value <= 0
+                   for value in (quote.get('advertised_price_rub'), quote.get('minimum_total_rub')))):
+        return None
+    freshness = field_freshness(stamp, maximum_age, clock, valid_until=valid_until)
+    if freshness['state'] == 'unknown':
+        return None
+    return {**quote, 'source': 'magnit_exact_pdp', 'freshness': freshness}
+
+
 def row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds, *, detail=None):
     offer = row.get('offer') or {}
     price_stamp = (offer.get('observed_at') or page['observed_at']) if price_matches_snapshot(row, context) else None
@@ -335,21 +361,24 @@ class CatalogSnapshots:
                 WHERE snapshot_id=? AND (? IS NULL OR sku=?)""",(ident,sku,sku)).fetchall()
         return {key: dict(json.loads(raw), observed_at=stamp) for key, stamp, raw in details}
 
-    def detail_candidates(self, ident, *, retry=False, verify_photos=False):
+    def detail_candidates(self, ident, *, retry=False, verify_photos=False, quantity_skus=()):
         checked = self.details(ident)
         observed = {row['sku']:row['name'] for page in self.pages(ident) for row in page['rows']
                     if row['price_state'] != 'excluded_adult' and row.get('name')}
+        quantity_pending = {sku for sku in quantity_skus
+                            if sku in checked and not checked[sku].get('conditional_price_checked_at')}
         if not retry:
             return {sku:name for sku,name in observed.items()
-                    if sku not in checked or (verify_photos and 'photo_observation' not in checked[sku]
-                        and not detail_excluded_adult(checked[sku]))}
+                    if sku not in checked or (not detail_excluded_adult(checked[sku])
+                        and (sku in quantity_pending or verify_photos and 'photo_observation' not in checked[sku]))}
         source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and not detail_excluded_adult(detail)
-                      and (detail_needs_card_retry(detail)
+                      and (sku in quantity_pending or detail_needs_card_retry(detail)
                            or verify_photos and not (snapshot_photo_working(source,detail.get('photo_observation'))
                                and detail_field_matches_variant(detail,detail['photo_observation'].get('checked_at')))))
-        return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
+        return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:(
+            checked[sku]['state'] == 'verified', checked[sku]['observed_at']))}
 
     def record_detail(self, ident, sku, evidence, stamp):
         with closing(self.connect()) as db, db:
@@ -362,6 +391,7 @@ class CatalogSnapshots:
             state = evidence['state']
             payload = dict(evidence, last_attempt_state=state)
             observation = payload.pop('stock_observation',None)
+            conditional_price = payload.pop('conditional_price_observation', None)
             conflicts = dict(previous.get('last_conflicts') or {})
             if found and previous.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
                 conflicts.setdefault('identity', {'observed_at':found[0], 'state':previous['last_attempt_state']})
@@ -407,6 +437,12 @@ class CatalogSnapshots:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+                if 'conditional_price_observation' in evidence:
+                    payload['conditional_price_checked_at'] = stamp
+                    if conditional_price is None:
+                        payload.pop('conditional_price_observation', None)
+                    else:
+                        payload['conditional_price_observation'] = conditional_price
                 if (isinstance(observation,dict) and observation.get('evidence')=='magnit_exact_pdp'
                         and observation.get('availability') in {'available','unavailable'}):
                     payload['stock_observation'] = observation | {'observed_at':stamp}
@@ -505,6 +541,7 @@ class CatalogSnapshots:
         counts = Counter(row['price_state'] for _, row in newest.values())
         fresh = {'price': Counter(), 'stock': Counter()}
         catalog_availability = Counter()
+        conditional_prices = Counter()
         priced, stock, exact_names, photos = set(), set(), set(), set()
         nutrition_bases = {}
         for sku, (page, row) in newest.items():
@@ -513,6 +550,8 @@ class CatalogSnapshots:
             if row.get('availability') in {'available','unavailable'}:
                 stock.add(sku)
             detail = details.get(sku) or {}
+            if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
+                conditional_prices[quote['freshness']['state']] += 1
             name = detail.get('verified_name')
             if (isinstance(name,str) and name and row.get('name')
                     and detail_field_matches_variant(detail,detail.get('name_observed_at'))
@@ -551,6 +590,8 @@ class CatalogSnapshots:
                           for c in category_ids],
             'overlapping_category_memberships':sum(map(len,by_category.values()))-len(categorized),
             'price_states':dict(counts), 'verified_priced_skus':len(priced),
+            'conditional_price_coverage':{'confirmed':conditional_prices['fresh'], 'total':counts['quantity_required'],
+                                          'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
@@ -587,6 +628,7 @@ class CatalogSnapshots:
         page,row=record
         detail = self.details(ident,sku).get(sku)
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
+        conditional = snapshot_conditional_price(row, context, detail or {}, clock, price_max_age_seconds)
         verified_price = price_matches_snapshot(row, context)
         search_match = None
         if query and verified_price:
@@ -606,6 +648,7 @@ class CatalogSnapshots:
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
+                **({'verified_quantity_price':conditional} if conditional else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
