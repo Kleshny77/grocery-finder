@@ -23,6 +23,7 @@ PHOTO_HOSTS = {
     'magnolia': {'shop.mgnl.ru'},
     'globus': {'image.globus.ru'},
     'ozon_fresh': {'ir.ozone.ru'},
+    'amwine': {'amwine.ru'},
 }
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000
@@ -102,6 +103,9 @@ def image_url(source, url):
         if source == 'magnolia' and not p.path.startswith(('/upload/iblock/', '/upload/resize_cache/iblock/')):
             return None
         if source == 'globus' and not p.path.startswith('/mobile/'):
+            return None
+        if source == 'amwine' and (p.query or p.fragment or not re.fullmatch(
+                r'/upload/iblock/[a-f0-9]{3}/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)', p.path, re.I)):
             return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):

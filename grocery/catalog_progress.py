@@ -53,6 +53,9 @@ def amwine_card_fields(row):
     reported_total = row.get('total') if (
         row['scope'] == 'category_then_branch_cards' and row.get('starts_at_zero')
         and not row.get('total_changed') and not row.get('duplicate_or_invalid_ids')) else None
+    photo_urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
+    photos = {sku:card['photo'] for sku,card in cards.items() if card.get('photo')}
+    digests = Counter(photo['sha256'] for photo in photos.values())
     names = set()
     for sku, card in cards.items():
         name = card.get('name')
@@ -65,7 +68,9 @@ def amwine_card_fields(row):
             names.add(sku)
     return catalog_field_coverage(row['ids'], reported_total=reported_total, price=prices, exact_name=names,
         availability=(sku for sku, card in cards.items() if card.get('published_availability') in
-                      ('in_stock', 'out_of_stock', 'limited')))
+                      ('in_stock', 'out_of_stock', 'limited')),
+        working_photo=(sku for sku, photo in photos.items() if sku in names and
+                       photo_urls[photo['url']] == 1 and digests[photo['sha256']] == 1))
 
 
 def fixprice_listing_evidence(passes):

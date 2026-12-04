@@ -649,6 +649,8 @@ def am_listing_progress(state, previous=None):
 
 def am_card_observations(state, result, skus, stamp):
     """Keep exact seller statements even when the card withholds a numeric price."""
+    from .product_media import image_url, verified_photo
+
     if (state.get('source')!='amwine' or cursor_channel(state)!='direct'
             or state.get('scope') not in {'suggestions_then_branch_cards','category_then_branch_cards'}
             or result is None or result.source!='amwine' or result.status not in {'ok','partial'}
@@ -692,6 +694,13 @@ def am_card_observations(state, result, skus, stamp):
                 'observed_at','published_availability','nutrition_basis','nutrition_status','physical_stock_verified')}
         if isinstance(record.get('name'),str) and (name := clean(record['name'])):
             card['name'] = name
+        if url := image_url('amwine',record.get('photo_candidate')):
+            card['photo_candidate'] = url
+            photo = verified_photo('amwine',record.get('photo'))
+            if photo and photo['url'] == url:
+                checked = card_observed_time(photo['checked_at'])
+                if checked is not None and observed <= checked <= stamp:
+                    card['photo'] = photo
         if sku in accepted and accepted[sku]!=card:
             accepted.pop(sku)
             conflicts.add(sku)
