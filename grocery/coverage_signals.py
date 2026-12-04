@@ -44,7 +44,7 @@ def update_incident(db, key, kind, context, observed_at, reason, details=None):
 
 
 def observe(db, *, source, store_id, channel, scope, series, observed_at, count=None, unknown=None,
-            sample_count=None, error=None, previous_count=None, category_id=None):
+            sample_count=None, error=None, previous_count=None, category_id=None, failure_details=None):
     """Call within the transaction that stored a terminal result or structural failure."""
     observed = stamp(observed_at)
     if not observed or not sales_scope_allowed(source, channel):
@@ -62,7 +62,7 @@ def observe(db, *, source, store_id, channel, scope, series, observed_at, count=
         update_incident(db, key, 'depth_drop', context, observed_at, error,
                         {'previous_unique_skus':previous_count,'unique_skus':count})
     elif error:
-        update_incident(db, key, 'reading_failed', context, observed_at, error)
+        update_incident(db, key, 'reading_failed', context, observed_at, error, failure_details)
     elif count is not None:
         update_incident(db, key, 'reading_failed', context, observed_at, None)
         before = history.get('count')

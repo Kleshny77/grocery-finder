@@ -208,7 +208,7 @@ def install(app,engine,jobs):
                 'magnolia':'Запрос «категория Молоко» или путь раздела выбирает опубликованную категорию. Очередь читает страницы самовывоза выбранного филиала. Конец списка фиксируется отдельно. Процент рассчитывается только при опубликованном числе товаров.',
                 'globus':'Очередь читает опубликованные разделы выбранного филиала. Сводка меню доступна в /api/catalog-progress?globus_store_id=…. Онлайн-статусы и физическое наличие учитываются отдельно.'},
             'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
-                'dixy_store_assortment':'Прямой listing-json.php отвечает 403. Постраничный поиск работает через индекс сети и адресные цены; часть индексных артикулов не разрешается в карточку магазина.',
+                'dixy_store_assortment':'В контрольном проходе раздела чтение списка товаров получило HTTP 403. Постраничный поиск сверяет индекс сети с адресными карточками.',
                 'other_selected_refresh':'Точечное обновление остальных источников пока не подключено'},
             'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
@@ -656,6 +656,9 @@ def install(app,engine,jobs):
             result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
                                       if sales_scope_allowed('perekrestok','direct') else None)
         if dixy_store_id is not None:
+            from .dixy_category_access import CHANNEL, category_denials
+            result['dixy_category_access'] = (category_denials(progress.path,dixy_store_id)
+                                             if sales_scope_allowed('dixy',CHANNEL) else [])
             result['dixy_branch_coverage'] = [row for row in progress.dixy_branch_coverage(dixy_store_id)
                                               if sales_scope_allowed('dixy',row['channel'])]
             result['dixy_price_retries'] = [row for row in progress.dixy_price_retries(dixy_store_id)

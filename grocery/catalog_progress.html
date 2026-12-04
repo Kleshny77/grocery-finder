@@ -15,6 +15,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <p id="last-checks"></p>
 <p id="fixprice-parent" hidden></p>
 <section id="globus-menu" hidden></section>
+<section id="dixy-progress" hidden></section>
 <h2>Очередь по сетям</h2>
 <p>Один артикул может встречаться в нескольких запросах и филиалах.</p>
 <div class="scroll"><table>
@@ -212,6 +213,29 @@ function globusFields(x){
   +esc(x.field_audit.reused_from_other_category)+' SKU.</small>';
  return result;
 }
+function dixyProgress(coverage, access){
+ const observed=coverage.filter(branch=>branch.published_categories.length).map(branch=>{
+  const rows=branch.published_categories.map(category=>{
+   const counts=category.catalog_field_coverage;
+   const cell=field=>esc(counts[field]?.confirmed??'—');
+   return '<tr><td>'+esc(category.category_name??'Раздел №'+category.category_id)+'</td><td>'
+    +cell('assortment')+'</td><td>'+cell('price')+'</td><td>'+cell('working_photo')+'</td><td>'+cell('nutrition')+'</td></tr>';
+  }).join('');
+  return '<p>'+esc(branch.address)+'</p><div class="scroll"><table><thead><tr>'
+   +'<th>Раздел</th><th>Точных товаров</th><th>С ценой</th><th>С фото</th><th>С КБЖУ</th>'
+   +'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+ }).join('');
+ const attempts=access.map(signal=>{
+  const details=signal.details;
+  return '<li><a href="'+esc(details.category_url)+'">Страница раздела</a> · '+esc(details.store_address)
+   +' · '+esc(time(Date.parse(signal.last_observed_at)/1000))
+   +'<small>Страница открылась (HTTP '+esc(details.category_page_http_status)
+   +'). Чтение списка остановилось (HTTP '+esc(details.list_http_status)+'). Размер раздела неизвестен.</small></li>';
+ }).join('');
+ if(!observed&&!attempts)return '';
+ return (observed?'<h2>Разделы по карточкам «Дикси»</h2><p>Размер разделов неизвестен.</p>'+observed:'')
+  +(attempts?'<h2>Проверки списков товаров «Дикси»</h2><ul>'+attempts+'</ul>':'');
+}
 async function load(){
  try{
   const parameters=new URLSearchParams(location.search),fixpriceStore=parameters.get('fixprice_store_id');
@@ -219,6 +243,8 @@ async function load(){
   if(fixpriceStore)selected.set('fixprice_store_id',fixpriceStore);
   const globusStore=parameters.get('globus_store_id');
   if(globusStore)selected.set('globus_store_id',globusStore);
+  const dixyStore=parameters.get('dixy_store_id');
+  if(dixyStore)selected.set('dixy_store_id',dixyStore);
   const query=selected.toString()?'?'+selected:'';
   const response=await fetch('/api/catalog-progress'+query,{cache:'no-store'});
   if(!response.ok)throw Error(response.status);
@@ -234,6 +260,10 @@ async function load(){
   const globusStatus=$('globus-menu');
   globusStatus.hidden=!data.globus_menu;
   globusStatus.innerHTML=globusMenu(data.globus_menu);
+  const dixyStatus=$('dixy-progress');
+  const dixyContent=dixyProgress(data.dixy_branch_coverage||[],data.dixy_category_access||[]);
+  dixyStatus.hidden=!dixyContent;
+  dixyStatus.innerHTML=dixyContent;
   const counts=data.queue_counters;
   $('status').textContent=counts?'Готовы к чтению · '+counts.ready+' запросов. Готовы к перепроверке цен · '+counts.ready_price_retries+
    (counts.next_attempt_after?' · Ближайшее окончание паузы '+time(counts.next_attempt_after):'')+'. '+data.note:data.note;
