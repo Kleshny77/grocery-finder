@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from grocery.models import Nutrition, Offer, Store
 from grocery.perekrestok import API
-from grocery.perekrestok_labels import PerekrestokLabels
+from grocery.perekrestok_labels import PerekrestokLabels, branch_key, exact_identity, verified_label
 
 
 TITLE = "Творог 5% Молочный знак, 180г"
@@ -71,6 +71,18 @@ def test_branch_specific_label_does_not_spread_and_old_replay_is_idempotent(tmp_
     results = labels.apply_offers([selected, other, changed, unverified])
     assert [row.nutrition.protein for row in results] == [18, 16, 16, 16]
     assert results[0].metrics["nutrition_observation"]["scope"] == "selected_store_product_detail"
+
+
+def test_full_general_label_cannot_override_conflicting_branch_values(tmp_path):
+    labels = PerekrestokLabels(tmp_path)
+    generic = detail() | {"nutrition": {"basis": "100g", "protein": 16, "fat": 2, "carbs": 0, "kcal": 82}}
+    addressed = detail(selected=True, protein=18)
+    assert labels.publish([generic, addressed]) == 2
+    read_at = datetime.now(timezone.utc)
+    identity = exact_identity(SKU, TITLE)
+    found = labels.lookup([identity], read_at)
+    assert verified_label(found, identity, branch_key("410", ADDRESS), read_at, require_complete=True) is None
+    assert verified_label(found, identity, branch_key("998", ADDRESS), read_at, require_complete=True)[0].protein == 16
 
 
 def test_labels_with_unverified_or_expired_evidence_do_not_enrich_prices(tmp_path):

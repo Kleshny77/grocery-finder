@@ -432,7 +432,6 @@ def category_variant_identity(row,sku,variant):
 
 
 def category_field_coverage(runtime, rows, read_at):
-    from .deep_catalog import kbju_complete
     from .perekrestok_labels import PerekrestokLabels, branch_key, verified_label
     from .perekrestok_photos import PerekrestokPhotos
 
@@ -451,8 +450,8 @@ def category_field_coverage(runtime, rows, read_at):
         branch = branch_key(row['store']['id'],row['store']['address'])
         nutrition, matched_photos = {}, {}
         for sku,key in identities[row['key']].items():
-            saved = verified_label(labels,key,branch,as_of)
-            if saved and kbju_complete(saved[0].model_dump(exclude_none=True)):
+            saved = verified_label(labels,key,branch,as_of,require_complete=True)
+            if saved:
                 nutrition[sku] = saved[0].basis
             url = variants[sku].get('photo_url')
             photo = next((photo for _,photo in photos.get(key,()) if photo['url']==url),None)

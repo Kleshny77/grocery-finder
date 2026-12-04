@@ -98,6 +98,8 @@ class QueueRequest(BaseModel):
     globus_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
     x5_field_limit:int|None=Field(default=None,ge=1,le=4)
     x5_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
+    perekrestok_label_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
+    perekrestok_label_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{64}$')
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -109,7 +111,7 @@ class QueueRequest(BaseModel):
     @model_validator(mode='after')
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
-                       self.x5_field_limit is not None)
+                       self.x5_field_limit is not None, self.perekrestok_label_limit is not None)
         if (self.perekrestok_category or self.perekrestok_menu) and (
                 self.perekrestok_category and self.perekrestok_menu
                 or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -134,6 +136,8 @@ class QueueRequest(BaseModel):
             raise ValueError('Поколение каталога указывается при проверке полей «Глобуса».')
         if (self.x5_field_limit is None) != (self.x5_field_generation is None):
             raise ValueError('Для проверки полей «Пятёрочки» укажите лимит и поколение адресной выдачи.')
+        if (self.perekrestok_label_limit is None) != (self.perekrestok_label_generation is None):
+            raise ValueError('Для проверки КБЖУ «Перекрёстка» укажите лимит и поколение адресной выдачи.')
         return self
 
     @model_serializer(mode='wrap')
@@ -161,6 +165,9 @@ class QueueRequest(BaseModel):
         if self.x5_field_limit is None:
             payload.pop('x5_field_limit',None)
             payload.pop('x5_field_generation',None)
+        if self.perekrestok_label_limit is None:
+            payload.pop('perekrestok_label_limit',None)
+            payload.pop('perekrestok_label_generation',None)
         return payload
 
 
@@ -196,7 +203,9 @@ def install(app,engine,jobs):
                                                      'field_generation':'x5_field_generation'},
                                       'perekrestok':{'endpoint':'/api/catalog-queue/continue',
                                                      'request_field':'perekrestok_category',
-                                                     'menu_field':'perekrestok_menu'},
+                                                     'menu_field':'perekrestok_menu',
+                                                     'field_audit_limit':'perekrestok_label_limit',
+                                                     'field_generation':'perekrestok_label_generation'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
@@ -457,6 +466,11 @@ def install(app,engine,jobs):
             return await audit_fields(engine,request.queue_id,request.x5_field_limit,
                 expected_last_attempt=request.expected_last_attempt,expected_generation=request.x5_field_generation,
                 budget_seconds=request.budget_seconds,idle_only=request.idle_only)
+        if request.perekrestok_label_limit is not None:
+            from .perekrestok_field_audit import audit_labels
+            return await audit_labels(engine,request.queue_id,request.perekrestok_label_limit,request.budget_seconds,
+                expected_last_attempt=request.expected_last_attempt,expected_generation=request.perekrestok_label_generation,
+                idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)
