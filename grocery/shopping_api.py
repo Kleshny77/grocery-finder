@@ -73,6 +73,7 @@ class MagnoliaCategoryPlan(BaseModel):
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
+    magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -84,8 +85,11 @@ class QueueRequest(BaseModel):
     @model_validator(mode='after')
     def validate_category_mode(self):
         if self.magnolia_categories and (self.queue_id is not None or self.retry_prices
-                                         or self.repair_price_evidence or self.expected_last_attempt is not None):
+                                         or self.repair_price_evidence or self.expected_last_attempt is not None
+                                         or self.magnolia_field_limit is not None):
             raise ValueError('Укажите либо категории «Магнолии», либо продолжение или проверку цен.')
+        if self.magnolia_field_limit is not None and (not self.queue_id or self.retry_prices or self.repair_price_evidence):
+            raise ValueError('Для проверки полей «Магнолии» укажите только позицию очереди.')
         return self
 
     @model_serializer(mode='wrap')
@@ -96,6 +100,8 @@ class QueueRequest(BaseModel):
             payload.pop('repair_price_evidence',None)
         if self.magnolia_categories is None:
             payload.pop('magnolia_categories',None)
+        if self.magnolia_field_limit is None:
+            payload.pop('magnolia_field_limit',None)
         return payload
 
 
@@ -126,7 +132,7 @@ def install(app,engine,jobs):
             'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
             'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
-                                                   'max_selectors':12}},
+                                                   'max_selectors':12,'field_audit_limit':'magnolia_field_limit'}},
             'background_only':True,'model_calls_on_search':False}
 
     async def checked(call):
@@ -323,6 +329,9 @@ def install(app,engine,jobs):
                 return {'status':'cursor_expired'}
             if expected['last_attempt'] != request.expected_last_attempt:
                 return {'status':'cursor_already_advanced'}
+        if request.magnolia_field_limit is not None:
+            from .magnolia_fields import audit_fields
+            return await audit_fields(engine,request.queue_id,request.magnolia_field_limit)
         if request.retry_prices and request.repair_price_evidence:
             return {'status':'price_check_modes_conflict'}
         if request.retry_prices or request.repair_price_evidence:

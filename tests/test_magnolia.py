@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import httpx
 
 from grocery.models import Offer, SearchRequest, Store, now
-from grocery.magnolia import BASE,Magnolia,native_shops,validate_context,Cards,parse_card,parse_selected_product
+from grocery.magnolia import (BASE, Cards, Magnolia, native_shops, parse_card, parse_category_card_fields,
+                              parse_selected_product, read_catalog_page, validate_context)
 from grocery.selected_refresh import refresh
 from grocery.budget import BudgetExceeded
 
@@ -92,6 +93,81 @@ def test_native_magnolia_photo_and_nutrition_are_bound_to_product_and_label_basi
     for implausible in ('2 180', '2180'):
         inconsistent = parse_selected_product(page.replace('340,8', implausible), old, now())
         assert inconsistent.nutrition.kcal is None and inconsistent.nutrition.protein == 8.6
+
+
+@pytest.fixture
+def magnolia_unpriced_card():
+    store = Store(id='9', name='Магнолия', address='Москва, Тестовая улица, 9', latitude=55.8, longitude=37.7)
+    anchor = {'sku': '11249', 'name': 'молоко  900 мл', 'path': '/catalog/milk/', 'measure': 'шт'}
+    page = '''
+    <script id="mgnl-state">{"hasStore":true,"pickup":true,"store":{"id":9},"regionId":99}</script>
+    <h1>Молоко 900 мл</h1>
+    <img class="m-pgal__img" src="/upload/iblock/test/milk.webp" alt="Молоко 900 мл">
+    <img class="m-pgal__img" src="/upload/iblock/test/milk.webp" alt="Молоко 900 мл">
+    <img class="m-pgal__img" src="https://other.example/upload/iblock/milk.webp" alt="Молоко 900 мл">
+    <img class="m-pgal__img" src="/upload/iblock/test/other.webp" alt="Молоко 2 л">
+    <section data-m-pdp-buy data-m-product="11249" data-measure="шт" data-max="0" class="is-out"></section>
+    <section class="m-pdp-facts__nutri"><h2>Пищевая ценность на 100&nbsp;мл</h2>
+      <span class="m-nutri__value">52</span><span class="m-nutri__label">ккал</span>
+      <span class="m-nutri__value">3,2</span><span class="m-nutri__label">белки</span>
+      <span class="m-nutri__value">0</span><span class="m-nutri__label">жиры</span>
+      <span class="m-nutri__value">4,8</span><span class="m-nutri__label">углеводы</span>
+    </section>
+    '''
+    return store, anchor, page
+
+
+def test_magnolia_category_card_records_exact_fields_without_price(magnolia_unpriced_card):
+    store, anchor, page = magnolia_unpriced_card
+    stamp = now()
+    fields = parse_category_card_fields(page, store, '99', anchor, stamp)
+    assert fields['exact_name'] == 'Молоко 900 мл' and fields['observed_at'] == stamp
+    assert fields['published_availability'] == 'out_of_stock'
+    assert fields['photo_urls'] == [BASE + '/upload/iblock/test/milk.webp']
+    nutrition = fields['nutrition']
+    assert nutrition['basis'] == '100ml' and nutrition['evidence'] == BASE + anchor['path']
+    assert [nutrition[key] for key in ('kcal', 'protein', 'fat', 'carbs')] == [52, 3.2, 0, 4.8]
+    assert 'price_rub' not in fields
+
+    available = page.replace('data-max="0" class="is-out"', 'data-max="3"')
+    assert parse_category_card_fields(available, store, '99', anchor, stamp)['published_availability'] == 'unknown'
+    with pytest.raises(ValueError, match='Wrong selected branch or mode'):
+        parse_category_card_fields(page.replace('"id":9', '"id":21'), store, '99', anchor, stamp)
+
+
+@pytest.mark.parametrize(('old', 'new'), [
+    ('data-m-product="11249"', 'data-m-product="11250"'),
+    ('<h1>Молоко 900 мл</h1>', '<h1>Молоко 930 мл</h1>'),
+    ('data-measure="шт"', 'data-measure="кг"'),
+    ('<h1>Молоко 900 мл</h1>', '<h1>Молоко 900 мл</h1><h1>Другая карточка</h1>'),
+])
+def test_magnolia_category_card_rejects_mismatched_variant(magnolia_unpriced_card, old, new):
+    store, anchor, page = magnolia_unpriced_card
+    assert parse_category_card_fields(page.replace(old, new), store, '99', anchor, now()) is None
+
+
+@pytest.mark.asyncio
+async def test_magnolia_category_cursor_retains_exact_listing_photos_for_unpriced_sku(magnolia_unpriced_card):
+    store, _, _ = magnolia_unpriced_card
+    category = {'path': '/catalog/moloko/', 'title': 'Молоко'}
+    image_paths = [f'/upload/iblock/test/milk_{index}.webp' for index in range(4)]
+    images = ''.join(f'<img class="m-card__img" alt="Молоко 900 мл" src="{path}">' for path in image_paths)
+    text = f'''
+    <script id="mgnl-state">{{"hasStore":true,"pickup":true,"store":{{"id":9}},"regionId":99}}</script>
+    <div class="m-page-head"><h1>Молоко</h1><span class="m-page-head__count">1 товар</span></div>
+    <article data-m-product="11249" data-measure="шт">
+      <img class="m-card__img" alt="Молоко 2 л" src="/upload/iblock/test/other.webp">
+      <img class="m-card__img" alt="Молоко 900 мл" src="https://other.example/upload/iblock/milk.webp">
+      {images}<a class="m-card__title" href="/catalog/milk/">Молоко 900 мл</a>
+    </article>
+    '''
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=text))) as client:
+        page = await read_catalog_page(client, store, 'категория Молоко', '99', 1,
+                                       BASE + category['path'], category=category)
+    assert not page.stop and page.prices == []
+    cursor = page.cursor(store, 'категория Молоко', '99', category=category)
+    assert cursor['unresolved_product_ids'] == ['11249']
+    assert cursor['magnolia_category_photo_urls'] == {'11249': [BASE + path for path in image_paths[:3]]}
 
 
 def test_catalog_keeps_only_the_thumbnail_of_the_exact_magnolia_package():

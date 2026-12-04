@@ -1,0 +1,205 @@
+"""Verify exact variants from one saved Magnolia category pass."""
+import asyncio
+from collections import Counter
+import re
+import time
+
+import httpx
+
+from .budget import BudgetExceeded
+from .catalog_fields import catalog_field_coverage
+from .magnolia_categories import BASE, CATEGORY_SCOPE
+from .models import SearchRequest, Store, now
+from .product_media import image_url, verify_photo
+
+
+MEASURE_BY_BASIS = {'package':'шт', 'kg':'кг', 'liter':'л'}
+MAX_PHOTO_CANDIDATES = 5
+REQUEST_INTERVAL = 1
+
+
+def _anchor(sku, name, path, measure, photos=()):
+    if (isinstance(sku,str) and sku.isascii() and sku.isdecimal() and isinstance(name,str) and name.strip()
+            and isinstance(path,str) and re.fullmatch(r'/catalog/[A-Za-z0-9_-]+/',path)
+            and measure in MEASURE_BY_BASIS.values()):
+        urls = list(dict.fromkeys(url for value in photos if (url := image_url('magnolia',value))))
+        return {'sku':sku,'name':name,'path':path,'measure':measure,'photo_urls':urls[:MAX_PHOTO_CANDIDATES]}
+    return None
+
+
+def category_anchors(boundary, photos=None):
+    photos = photos or {}
+    return {sku:anchor for sku,name,path,measure in boundary
+            if (anchor := _anchor(sku,name,path,measure,photos.get(sku,()))) is not None}
+
+
+def field_anchors(row):
+    variants = row.get('variant_anchors',{})
+    if len(variants)==len(row['ids']):
+        return variants
+    # Older category passes retained only the cards with proven prices.
+    result = {}
+    for sku, price in row.get('sku_prices', {}).items():
+        url = price.get('url') or ''
+        if (sku not in variants and price.get('catalog_product_id') == sku
+                and price.get('price_context_method') == 'magnolia_published_category_pickup'
+                and url.startswith(BASE + '/catalog/')):
+            if anchor := _anchor(sku, price.get('name'),url[len(BASE):],MEASURE_BY_BASIS.get(price.get('price_basis'))):
+                result[sku] = anchor
+    return result | variants
+
+
+def field_summary(row):
+    anchors = field_anchors(row)
+    fields = row.get('sku_fields',{})
+    checked = {sku:entry for sku,entry in fields.items() if sku in anchors and entry.get('detail_status')=='verified'}
+    failures = Counter(entry['detail_status'] for sku,entry in fields.items()
+                       if sku in anchors and entry['detail_status']!='verified')
+    nutrition = {}
+    for sku, entry in checked.items():
+        label = entry['nutrition']
+        ranges = label.get('ranges') or {}
+        if all(label.get(name) is not None or name in ranges for name in ('kcal','protein','fat','carbs')):
+            nutrition[sku] = label.get('basis')
+    total = row.get('total') if (row['starts_at_zero'] and not row.get('total_changed')
+                                 and not row.get('duplicate_or_invalid_ids')) else None
+    return {
+        'field_coverage':catalog_field_coverage(row['ids'], reported_total=total, price=row.get('sku_prices',{}),
+            availability=(sku for sku,entry in checked.items() if entry['published_availability']!='unknown'),
+            nutrition=nutrition, exact_name=anchors,
+            working_photo=(sku for sku,entry in checked.items() if entry['photo']['state']=='working')),
+        'field_audit':{
+            'eligible':len(anchors), 'without_variant_anchor':len(row['ids'])-len(anchors),
+            'details_verified':len(checked), 'pending':sum(_pending(fields.get(sku)) for sku in anchors),
+            'detail_failures':dict(sorted(failures.items())),
+            'physical_stock_verified':False,
+        },
+    }
+
+
+def _pending(fields):
+    return fields is None or fields.get('photo',{}).get('state')=='pending'
+
+
+class GenerationChanged(Exception):
+    pass
+
+
+def _save(progress, target, sku, anchor, fields):
+    from .progress import save_progress
+
+    fields = dict(fields,variant_anchor=anchor)
+    if not progress.record_magnolia_fields(target,sku,anchor,fields):
+        raise GenerationChanged
+    target.setdefault('sku_fields',{})[sku] = fields
+    if save := save_progress.get():
+        save()
+
+
+async def _detail(client, anchor, store, region):
+    from .magnolia import check_response, parse_category_card_fields
+
+    url = BASE + anchor['path']
+    response = await client.get(url, follow_redirects=False)
+    if str(response.url) != url:
+        raise ValueError('category_detail_context_unverified')
+    if response.status_code in (404,410) and 'retry-after' not in response.headers:
+        return {'detail_status':'not_found','observed_at':now(),'source_url':url}
+    check_response(response)
+    fields = parse_category_card_fields(response.text,store,region,anchor,now())
+    if fields is None:
+        return {'detail_status':'identity_changed','observed_at':now(),'source_url':url}
+    candidates = list(dict.fromkeys(fields.pop('photo_urls') + anchor['photo_urls']))[:MAX_PHOTO_CANDIDATES]
+    return dict(fields, detail_status='verified', source_url=url, photo_candidates=candidates,
+                photo={'state':'pending','position':0} if candidates else {'state':'not_published'})
+
+
+async def audit_fields(engine, queue_id, limit):
+    from .catalog_progress import CatalogProgress
+    from .catalog_queue import CURSOR_FAILURE_COOLDOWN, magnolia_cursor_scope
+    from .continuation import same_branch
+    from .magnolia import Magnolia, access_reason, category_http_failure, read_directory, select_pickup
+    from .preferences import sales_scope_allowed
+    from .progress import current_progress, save_progress
+
+    if not sales_scope_allowed('magnolia','direct'):
+        return {'status':'excluded_channel'}
+    queue = engine.catalog_queue
+    async with engine.search_lock:
+        try:
+            row = queue.get(queue_id)
+        except ValueError:
+            return {'status':'cursor_expired'}
+        state = row['state']
+        if not (category := magnolia_cursor_scope(state)):
+            return {'status':'magnolia_category_required'}
+        store = Store.model_validate(state['store'])
+        progress = CatalogProgress(engine.transport.runtime)
+        target = progress.saved_magnolia_category(store.id,state['query'],category[1])
+        if not target or target['scope'] != CATEGORY_SCOPE or not same_branch(Store.model_validate(target['store']), store):
+            return {'status':'magnolia_category_pass_required'}
+        if (job := current_progress.get()) is not None:
+            generation = [target['key'],target['started_at']]
+            if job.setdefault('magnolia_field_generation',generation) != generation:
+                return {'status':'catalog_generation_changed'}
+            if save := save_progress.get():
+                save()
+        anchors = field_anchors(target)
+        pending = [sku for sku in anchors if _pending(target.get('sku_fields',{}).get(sku))]
+        status = 'field_audit_complete' if anchors else 'field_audit_unavailable'
+        if not pending:
+            return {'status':status,**field_summary(target)}
+        pause = queue.source_retry_after('magnolia')
+        if pause > time.time():
+            return {'status':'backoff','retry_after':pause,**field_summary(target)}
+
+        loop = asyncio.get_running_loop()
+        next_request = 0
+
+        async def pace(_):
+            nonlocal next_request
+            await asyncio.sleep(max(0,next_request-loop.time()))
+            next_request = loop.time()+REQUEST_INTERVAL
+
+        extra = {}
+        try:
+            request = SearchRequest.model_validate(row['request'])
+            async with Magnolia(engine.transport).client() as client:
+                client.event_hooks['request'].insert(0,pace)
+                matches = [item for item in await read_directory(client,request) if same_branch(item,store)]
+                if len(matches) != 1:
+                    return {'status':'context_unverified',**field_summary(target)}
+                region = await select_pickup(client,matches[0])
+                for sku in pending[:limit]:
+                    anchor = anchors[sku]
+                    fields = target.get('sku_fields',{}).get(sku)
+                    if fields is None:
+                        fields = await _detail(client,anchor,store,region)
+                        _save(progress,target,sku,anchor,fields)
+                    while _pending(fields):
+                        position = fields['photo']['position']
+                        urls = fields['photo_candidates']
+                        photo = await verify_photo(client,'magnolia',urls[position])
+                        if photo['state']=='unverified':
+                            return {'status':'field_audit_pending','stop_reason':'photo_read_unverified',**field_summary(target)}
+                        if photo['state']!='working' and position+1<len(urls):
+                            photo = {'state':'pending','position':position+1}
+                        fields = dict(fields,photo=photo)
+                        _save(progress,target,sku,anchor,fields)
+            if field_summary(target)['field_audit']['pending']:
+                status = 'field_audit_pending'
+        except BudgetExceeded:
+            status, extra = 'field_audit_pending', {'stop_reason':'request_budget'}
+        except GenerationChanged:
+            return {'status':'catalog_generation_changed'}
+        except httpx.HTTPStatusError as error:
+            status, extra = category_http_failure(error,'category_detail_unavailable')
+            if access_reason(error,'') in {'needs_login','http_forbidden','rate_limited'}:
+                pause = max(time.time()+CURSOR_FAILURE_COOLDOWN,extra['read_failure'].get('retry_after',0))
+                queue.pause_source('magnolia',pause)
+                extra['retry_after'] = pause
+        except httpx.RequestError:
+            status = 'category_detail_unavailable'
+        except ValueError:
+            status = 'context_unverified'
+        return {'status':status,**extra,**field_summary(target)}

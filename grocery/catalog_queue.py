@@ -1154,9 +1154,12 @@ class CatalogQueue:
                                  sku_categories={sku:[str(bristol_category[1])] for sku in processed},
                                  published_category=published_category)
                 if magnolia_category:
+                    from .magnolia_fields import category_anchors
                     depth.update(pass_context=magnolia_category[1],
                                  sku_categories={sku:[magnolia_category[1]] for sku in processed},
-                                 published_category=published_category)
+                                 published_category=published_category,
+                                 variant_anchors=category_anchors(state.get('magnolia_category_boundary', []),
+                                                                 state.get('magnolia_category_photo_urls')))
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -1217,7 +1220,7 @@ class CatalogQueue:
         state = {**state, 'page': 1, 'next_page': 1, 'detail_offset': 0, 'next_detail_offset': 0,
                  'product_ids': [], 'processed_product_ids': [], 'seen_ids': [],
                  'read_at': time.time(), 'stop_reason': None}
-        for key in ('initial_processed_ids', 'pages_read', 'magnolia_category_boundary'):
+        for key in ('initial_processed_ids', 'pages_read', 'magnolia_category_boundary', 'magnolia_category_photo_urls'):
             state.pop(key, None)
         if category := magnolia_cursor_scope(state):
             first_url = MAGNOLIA_BASE + category[1]

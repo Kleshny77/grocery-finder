@@ -123,6 +123,9 @@ class CatalogProgress:
             signal_tables(db)
             db.execute('CREATE TABLE IF NOT EXISTS passes(key TEXT PRIMARY KEY,data TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS page_receipts(id TEXT PRIMARY KEY, applied REAL NOT NULL)')
+            db.execute('''CREATE TABLE IF NOT EXISTS magnolia_field_observations (
+                pass_key TEXT NOT NULL, generation REAL NOT NULL, sku TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(pass_key, generation, sku))''')
         self.path.chmod(0o600)
 
     def saved_boundary(self, source, store, channel, query, offset):
@@ -147,7 +150,7 @@ class CatalogProgress:
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
-               sku_card_observations=None,published_category=None):
+               sku_card_observations=None,published_category=None,variant_anchors=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -202,6 +205,9 @@ class CatalogProgress:
             if sku_prices is not None:
                 saved_prices = r.setdefault('sku_prices', {})
                 saved_prices.update({sku:sku_prices[sku] for sku in ids & sku_prices.keys()})
+            if variant_anchors:
+                variants = r.setdefault('variant_anchors', {})
+                variants.update({sku:anchor for sku,anchor in variant_anchors.items() if sku in ids})
             if sku_card_observations is not None:
                 saved_cards = r.setdefault('sku_card_observations', {})
                 prior_cards = old.get('sku_card_observations', {})
@@ -281,6 +287,40 @@ class CatalogProgress:
                 if current_age is not None and current_age>=0 and (previous_age is None or current_age<previous_age):
                     prices[sku] = sku_prices[sku]
             db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
+
+    def saved_magnolia_category(self, store_id, query, path):
+        key = pass_key('magnolia',store_id,'direct',query,path)
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+            if not found:
+                return None
+            row = json.loads(found[0])
+            row['sku_fields'] = {sku:json.loads(data) for sku,data in db.execute('''
+                SELECT sku,data FROM magnolia_field_observations WHERE pass_key=? AND generation=?
+            ''',(key,row['started_at']))}
+            return row
+
+    def record_magnolia_fields(self, target, sku, anchor, fields):
+        from .magnolia_fields import field_anchors
+
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM passes WHERE key=?',(target['key'],)).fetchone()
+            if not found:
+                return False
+            row = json.loads(found[0])
+            if (row['started_at'] != target['started_at'] or row['store'] != target['store']
+                    or row.get('published_category') != target.get('published_category')
+                    or field_anchors(row).get(sku) != anchor):
+                return False
+            identity = (target['key'],target['started_at'],sku)
+            saved = db.execute('''SELECT data FROM magnolia_field_observations
+                WHERE pass_key=? AND generation=? AND sku=?''',identity).fetchone()
+            if (json.loads(saved[0]) if saved else None) != target.get('sku_fields',{}).get(sku):
+                return False
+            db.execute('INSERT OR REPLACE INTO magnolia_field_observations VALUES(?,?,?,?)',
+                       (*identity,json.dumps(fields,ensure_ascii=False)))
+            return True
 
     def fixprice_menu_progress(self, store_id, pfm=None, *, now=None):
         """Count completed leaves of the latest verified pickup menu for this branch."""
@@ -438,9 +478,22 @@ class CatalogProgress:
 
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
-        with closing(sqlite3.connect(self.path)) as db:rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
+        from .magnolia_fields import field_summary
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('BEGIN')
+            rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
+            fields = {}
+            for key, sku, data in db.execute('''SELECT p.key,f.sku,f.data FROM passes p
+                JOIN magnolia_field_observations f ON f.pass_key=p.key
+                AND f.generation=json_extract(p.data,'$.started_at')'''):
+                fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         for r in rows:
+            if r['source']=='magnolia' and r.get('scope')=='published_product_category':
+                r['sku_fields'] = fields.get(r['key'],{})
+                r.update(field_summary(r))
+                r.pop('variant_anchors',None)
+                r.pop('sku_fields',None)
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
             if category := r.get('published_category'):
                 category.pop('pfm',None)
