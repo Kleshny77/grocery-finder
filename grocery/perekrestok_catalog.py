@@ -14,6 +14,7 @@ import math
 import re
 
 from .budget import Budget, BudgetExceeded, current_budget
+from .catalog_fields import catalog_field_coverage
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
 from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_sku, retail_availability,
@@ -270,6 +271,8 @@ def category_label_queue(report, store_id):
         raise ValueError("label_category_report_unverified")
     candidates = {}
     seen = set()
+    priced = set()
+    availability = set()
     excluded = set()
     windows = []
     for page in pages:
@@ -294,6 +297,15 @@ def category_label_queue(report, store_id):
                 if entry.get("price_rejection") == "adult_excluded":
                     excluded.add(sku)
                     continue
+                if (field == "offers" and type(price := entry.get("price_rub")) in (int, float)
+                        and math.isfinite(price) and price > 0
+                        and entry.get("price_basis") in ("package", "kg")):
+                    priced.add(sku)
+                if (entry.get("availability") in ("confirmed", "unavailable")
+                        and entry.get("stock_evidence") == "perekrestok_retail_feed_balance_state"
+                        and entry.get("stock_observed_at")
+                        and entry.get("stock_observed_at") == page["observed_at"]):
+                    availability.add(sku)
                 name = entry.get("name")
                 if isinstance(name, str) and 1 <= len(name) <= 500 and amount_from_name(clean(name))[0] is not None:
                     title = clean(name)
@@ -306,7 +318,8 @@ def category_label_queue(report, store_id):
     fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     return {"store_id": str(store_id), "store_address": store["address"], "sap_id": sap, "category_id": category,
             "seed_fingerprint": fingerprint, "seed_observed_skus": len(seen), "excluded_skus": len(excluded),
-            "candidates": candidates}
+            "candidates": candidates, "observed_skus": seen, "price_skus": priced - excluded,
+            "availability_skus": availability - excluded}
 
 
 def label_checkpoint(attempt, queue, sku, name):
@@ -369,6 +382,22 @@ def category_label_resume(previous, queue):
 
 
 def label_queue_result(queue, attempts, new_requests=0):
+    exact_names = set()
+    nutrition = {}
+    for row in attempts:
+        if (row.get("status") != "observed" or row.get("product_identity_verified") is not True
+                or row.get("variant_verified") is not True):
+            continue
+        sku = row.get("sku")
+        exact_names.add(sku)
+        if row.get("nutrition_verified") is True and row.get("nutrition_complete") is True:
+            try:
+                label = observed_nutrition(row.get("nutrition"))
+            except (TypeError, ValueError):
+                continue
+            if (label.basis == row.get("nutrition_basis") and label.basis in ("100g", "100ml")
+                    and all(getattr(label, name) is not None for name in ("kcal", "protein", "fat", "carbs"))):
+                nutrition[sku] = label.basis
     return {
         "source": "perekrestok", "sales_channel": "direct", "scope": "category_product_labels",
         "store_id": queue["store_id"], "category_id": queue["category_id"], "seed_fingerprint": queue["seed_fingerprint"],
@@ -379,6 +408,9 @@ def label_queue_result(queue, attempts, new_requests=0):
         "pending_skus": len(queue["candidates"]) - len(attempts), "new_detail_requests": new_requests,
         "nutrition_verified_skus": sum(row.get("nutrition_verified") is True for row in attempts),
         "complete_kbju_skus": sum(row.get("nutrition_complete") is True for row in attempts),
+        "field_coverage": catalog_field_coverage(queue["observed_skus"], reported_total=None,
+            price=queue["price_skus"], availability=queue["availability_skus"], nutrition=nutrition,
+            exact_name=exact_names, working_photo=()),
         "attempts": attempts, "full_assortment_verified": False,
     }
 
