@@ -852,6 +852,7 @@ class CatalogProgress:
                 }, 'full_assortment_verified':False}
 
     def rows(self):
+        from .deep_catalog import branch_card_freshness
         from .dixy_progress import addressed_pass, pass_field_coverage as dixy_field_coverage
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         from .globus_fields import field_summary as globus_field_summary
@@ -895,6 +896,7 @@ class CatalogProgress:
                 WHERE json_extract(p.data,'$.source')='globus' '''):
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
+        clock = datetime.fromtimestamp(now, timezone.utc)
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
         globus_packages = read_package_labels(self.path.parent) if any(r['source']=='globus' for r in rows) else {}
         category_rows = [r for r in rows if r['source']=='perekrestok' and r.get('scope')=='selected_store_category_feed']
@@ -903,6 +905,7 @@ class CatalogProgress:
             from .perekrestok_progress import category_field_coverage
             perekrestok_fields = category_field_coverage(self.path.parent,category_rows,now)
         for r in rows:
+            branch_cards = r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards')
             if addressed_pass(r) and (previous := previous_dixy.get(r['key'])):
                 address, summary = previous
                 if address == normalized_address(r['store'].get('address')):
@@ -922,9 +925,12 @@ class CatalogProgress:
                 r['catalog_field_coverage'] = bristol_category_fields(r)
                 r.pop('sku_card_observations',None)
                 r['physical_shelf_verified'] = False
-            if r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards'):
+            if branch_cards:
                 r['catalog_field_coverage'] = amwine_card_fields(r)
                 r['physical_shelf_verified'] = False
+            if branch_cards or r['key'] in perekrestok_fields:
+                r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),
+                    r.get('sku_card_observations',{}),clock)
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
                 r.update(field_summary(r))
