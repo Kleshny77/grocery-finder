@@ -86,3 +86,135 @@ def test_amwine_field_slot_uses_only_photo_mode_and_backs_off_on_unavailable_sto
     assert state['field_attempts'][work]['retry_after'] == deadline
     assert maintenance.select_field_audit(maintenance.CatalogProgress(tmp_path), [row], state,
                                           now=time.time()) == (None, True)
+
+
+def recovery_fields():
+    return {'queue_id': 'photos', 'amwine_photo_limit': 4, 'amwine_photo_recover': True,
+            'expected_last_attempt': 1_790_000_000.125}
+
+
+@pytest.mark.parametrize('changed', [
+    {'amwine_photo_limit': None},
+    {'amwine_photo_recover': 1},
+    {'expected_last_attempt': None},
+    {'retry_prices': True},
+    {'max_requests': 0},
+])
+def test_amwine_photo_recovery_requires_exact_photo_job(changed):
+    with pytest.raises(ValidationError):
+        QueueRequest.model_validate(recovery_fields() | changed)
+
+
+def test_amwine_photo_recovery_adds_only_two_requests_and_keeps_old_job_fingerprint():
+    fields = recovery_fields()
+    photo = QueueRequest.model_validate(fields | {'amwine_photo_recover': False})
+    assert photo.max_requests == 4 and 'amwine_photo_recover' not in photo.model_dump()
+    recovery = QueueRequest.model_validate(fields | {'max_requests': 100})
+    assert recovery.max_requests == 6 and recovery.model_dump()['amwine_photo_recover'] is True
+    assert QueueRequest.model_validate(fields | {'max_requests': 3}).max_requests == 3
+
+
+@pytest.mark.asyncio
+async def test_amwine_photo_recovery_dispatches_to_normal_queue_job(tmp_path, monkeypatch):
+    from grocery import amwine_photo_audit
+    from grocery.engine import Engine
+    from tests.test_magnolia_category import category_api
+    from tests.test_perekrestok_category_head import queue_request
+
+    engine = Engine(tmp_path)
+    observed = []
+
+    async def audit_photos(actual_engine, queue_id, limit, seconds, **options):
+        assert actual_engine is engine
+        observed.append((queue_id, limit, seconds, options))
+        return {'status': 'fixture_done'}
+
+    monkeypatch.setattr(amwine_photo_audit, 'audit_photos', audit_photos)
+    try:
+        async with category_api(engine) as client:
+            capabilities = (await client.get('/api/shopping-capabilities')).json()
+            assert capabilities['catalog_category_queue']['amwine']['field_audit_recover'] == 'amwine_photo_recover'
+            fields = recovery_fields() | {'budget_seconds': 25}
+            assert (await queue_request(client, 'photo-recovery-wiring', fields))['status'] == 'fixture_done'
+            assert (await queue_request(client, 'photo-only-wiring', fields | {
+                'amwine_photo_recover': False,
+            }))['status'] == 'fixture_done'
+        options = {'expected_last_attempt': fields['expected_last_attempt'], 'idle_only': False}
+        assert observed == [('photos', 4, 25, options | {'recover': True}), ('photos', 4, 25, options)]
+    finally:
+        await engine.transport.close()
+
+
+def as_amwine_row(key):
+    row = cursor('amwine', key)
+    row['state'].update(source='amwine', sales_channel='direct', scope='category_then_branch_cards',
+                        query='категория снеки', am_category='/catalog/product/sneki/')
+    return row
+
+
+def test_amwine_photo_field_scheduler_prioritizes_stored_links_even_during_backoff(tmp_path, monkeypatch):
+    from grocery import amwine_photo_audit
+
+    row = as_amwine_row('photo-delay')
+    attempts = []
+    now = time.time()
+
+    def field_plan(progress, candidate, *, now, recover=False):
+        attempts.append(recover)
+        return {'pending': 2, 'ready': 0, 'retry_after': now + 60}
+
+    monkeypatch.setattr(amwine_photo_audit, 'field_plan', field_plan)
+    assert maintenance.select_field_audit(maintenance.CatalogProgress(tmp_path), [row], {}, now=now) == (None, True)
+    assert attempts == [False]
+
+
+@pytest.mark.parametrize('supported', [True, False])
+def test_amwine_photo_recovery_scheduling_respects_capability_without_disabling_existing_work(
+        tmp_path, monkeypatch, supported):
+    from grocery import amwine_photo_audit
+
+    recovery_row = as_amwine_row('recover-links')
+    ordinary_row = as_amwine_row('verify-links')
+    ordinary_row['state']['store'] = ordinary_row['state']['store'] | {'id': 'another-branch'}
+    ordinary_row['last_attempt'] = recovery_row['last_attempt'] - 1
+    monkeypatch.setattr(maintenance.CatalogQueue, 'rows', lambda self: [recovery_row, ordinary_row])
+
+    def field_plan(progress, row, *, now, recover=False):
+        if row['id'] == 'recover-links':
+            count = 2 if recover else 0
+        else:
+            assert not recover
+            count = 1
+        return {'pending': count, 'ready': count, 'retry_after': 0}
+
+    monkeypatch.setattr(amwine_photo_audit, 'field_plan', field_plan)
+    state = {'batches_started': maintenance.FIELD_AUDIT_SLOT - 1}
+    requested = []
+    summary = {'checked': 0, 'pending': 2}
+
+    def handle(request):
+        match (request.method, request.url.path):
+            case ('GET', '/api/shopping-capabilities'):
+                ordinary = {'field_audit_limit': 'amwine_photo_limit'}
+                recovery = {'field_audit_recover': 'amwine_photo_recover'} if supported else {}
+                return httpx.Response(200, json={'catalog_category_queue': {'amwine': ordinary | recovery}})
+            case ('POST', '/api/catalog-queue/continue'):
+                requested.append(json.loads(request.content))
+                return httpx.Response(200, json={'status': 'running', 'job_id': 'photos'})
+            case _:
+                assert request.url.path == maintenance.JOBS + 'photos'
+                return httpx.Response(200, json={'status': 'photos_audited', 'field_audit': summary})
+
+    with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
+        maintenance.catalog_tick(tmp_path, client, state, None)
+
+    request, = requested
+    assert request['queue_id'] == ('recover-links' if supported else 'verify-links')
+    assert request['amwine_photo_limit'] == 4 and request['max_requests'] == (6 if supported else 4)
+    assert request.get('amwine_photo_recover', False) is supported
+    assert state['last_batch'].get('amwine_photo_recover', False) is supported
+    assert state['last_batch']['journal_status'] == 'field_audit'
+    assert state['last_batch']['pages_read'] == state['last_batch']['price_rows'] == 0
+    assert state['last_batch']['new_deal_event_ids'] == []
+    assert (maintenance.AMWINE_PHOTO_RECOVERY_UNSUPPORTED not in state) is supported
+    assert 'amwine_photos_unsupported_until' not in state

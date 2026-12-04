@@ -42,6 +42,8 @@ X5_FIELD_AUDIT_LIMIT = 3
 X5_FIELD_AUDIT_REQUESTS = 11
 PEREKRESTOK_LABEL_REQUESTS = 8
 AMWINE_PHOTO_REQUESTS = 4
+AMWINE_PHOTO_RECOVERY_REQUESTS = 6
+AMWINE_PHOTO_RECOVERY_UNSUPPORTED = 'amwine_photo_recovery_unsupported_until'
 FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit',
                             'perekrestok_label_limit', 'amwine_photo_limit')
 FIELD_AUDIT_GENERATION_FIELDS = ('globus_field_generation', 'x5_field_generation', 'perekrestok_label_generation')
@@ -219,6 +221,9 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             from .amwine_photo_audit import field_plan as amwine_photo_plan
 
             plan = amwine_photo_plan(progress,row,now=now)
+            if plan is not None and not plan['pending'] and state.get(AMWINE_PHOTO_RECOVERY_UNSUPPORTED,0) <= now:
+                plan = amwine_photo_plan(progress,row,now=now,recover=True)
+                row = {**row,'amwine_photo_recover':True}
             if not plan or plan['pending'] <= 0:
                 continue
             pending = True
@@ -494,6 +499,8 @@ def prepare_catalog_attempt(runtime, state):
                        perekrestok_label_generation=field_generation(row))
     elif field and row['source'] == 'amwine':
         request.update(amwine_photo_limit=AMWINE_PHOTO_REQUESTS,max_requests=AMWINE_PHOTO_REQUESTS)
+        if row.get('amwine_photo_recover'):
+            request.update(amwine_photo_recover=True,max_requests=AMWINE_PHOTO_RECOVERY_REQUESTS)
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
     elif menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None:
@@ -515,14 +522,15 @@ def supports_globus_discovery(client):
     return isinstance(globus, dict) and globus.get('discovery_field') == 'globus_discovery'
 
 
-def supports_field_audit(client, source, request_field):
+def supports_field_audit(client, source, request_field, *, recovery=False):
     response = client.get('/api/shopping-capabilities')
     if response.status_code == 404:
         return False
     capabilities = response.raise_for_status().json()
     catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities,dict) else None
     capability = catalog.get(source) if isinstance(catalog,dict) else None
-    return isinstance(capability,dict) and capability.get('field_audit_limit')==request_field
+    return (isinstance(capability,dict) and capability.get('field_audit_limit')==request_field
+            and (not recovery or capability.get('field_audit_recover')=='amwine_photo_recover'))
 
 
 def catalog_tick(runtime, client, state, ledger):
@@ -542,8 +550,13 @@ def catalog_tick(runtime, client, state, ledger):
     # idempotent request after a lost response rather than replacing that job.
     while not state.get('pending_start') and (capability := FIELD_AUDIT_CAPABILITIES.get(attempt['source'])):
         request_field, unsupported_status, unsupported_until = capability
-        if request_field not in attempt['request'] or supports_field_audit(client,attempt['source'],request_field):
+        recovery = attempt['request'].get('amwine_photo_recover',False)
+        if request_field not in attempt['request'] or supports_field_audit(
+                client,attempt['source'],request_field,recovery=recovery):
             break
+        if recovery:
+            unsupported_until = AMWINE_PHOTO_RECOVERY_UNSUPPORTED
+            unsupported_status = 'amwine_photo_recovery_unsupported'
         state[unsupported_until] = time.time()+INTERVAL_SECONDS
         state['status'] = unsupported_status
         save_status(runtime,state)
@@ -593,6 +606,8 @@ def catalog_tick(runtime, client, state, ledger):
         key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],
                              next(iter(generations.values()),None))
         state['active_job'].update(field_params | generations,field_work_key=key)
+        if attempt['request'].get('amwine_photo_recover'):
+            state['active_job']['amwine_photo_recover'] = True
         attempts = state.setdefault('field_attempts', {})
         attempts[key] = {'attempted_at':attempt['created_at']}
         if len(attempts) > 500:
