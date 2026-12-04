@@ -1,14 +1,18 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
 from grocery.budget import BudgetClient
+from grocery.catalog_labels import verified_label_origin
 from grocery.engine import Engine
+from grocery.lenta import NUTRITION_MISSING_WARNING
 from grocery.lenta_nutrition import LentaNutritionEvidence
 from grocery.lenta_photos import LentaPhotos
+from grocery.list_workflow import nutrition_summary, verified_nutrition
 from grocery.models import Nutrition, SearchRequest
 from grocery.ranking import rank
 from tests.test_globus_label_routes import install_search_product_route
@@ -133,8 +137,148 @@ def test_lenta_nutrition_conflict_preserves_price_rank_and_excludes_nutrition_ra
     assert enriched.nutrition == original.nutrition
 
 
+def test_lenta_nutrition_agreement_requires_complete_matching_readings_and_exact_photo(tmp_path):
+    original = listed_offer()
+    ledger = LentaNutritionEvidence(tmp_path)
+    digest = sha256(png()).hexdigest()
+    cards = [published(PICTURED), published(PICTURED, archived=True)]
+    with pytest.raises(ValueError):
+        ledger.record_agreement(STORE.id, SKU, IMAGE, digest, PICTURED, cards)
+    proof = store_photo(tmp_path, original)
+    for store_id, url, photo_digest in (
+        ("327", IMAGE, proof["sha256"]),
+        (STORE.id, IMAGE.replace("package.png", "replacement.png"), proof["sha256"]),
+        (STORE.id, IMAGE, "a" * 64),
+    ):
+        with pytest.raises(ValueError):
+            ledger.record_agreement(store_id, SKU, url, photo_digest, PICTURED, cards)
+
+    incomplete = {field: value for field, value in PICTURED.items() if field != "carbs"}
+    for package, readings in (
+        (incomplete, cards),
+        (PICTURED, [*cards, published(incomplete)]),
+        (PICTURED, [*cards, published(PICTURED | {"basis": "100ml"})]),
+        (PICTURED, [*cards, published(PICTURED | {"carbs": 1})]),
+        (PICTURED, [*cards, published(PICTURED, sku="527671")]),
+    ):
+        with pytest.raises(ValueError):
+            ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], package, readings)
+    assert ledger.apply_offers([original]) == [original]
+
+    recorded = ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)
+    assert recorded["inserted"] and recorded["state"] == "agree"
+    assert not ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)["inserted"]
+    enriched, = LentaNutritionEvidence(tmp_path).apply_offers([original])
+    assert enriched.nutrition.model_dump(include=set(PICTURED)) == PICTURED
+    assert enriched.nutrition.carbs == 0
+    assert enriched.metrics["nutrition_evidence"]["state"] == "agree"
+    origin = enriched.metrics["nutrition_observation"]
+    assert origin["scope"] == "lenta_product_label"
+    assert verified_label_origin(enriched) == origin
+    trade_fields = {"metrics", "nutrition", "warnings"}
+    assert enriched.model_dump(exclude=trade_fields) == original.model_dump(exclude=trade_fields)
+    assert NUTRITION_MISSING_WARNING in original.warnings
+    assert enriched.warnings == [warning for warning in original.warnings if warning != NUTRITION_MISSING_WARNING]
+    assert enriched.metrics["weight_price"] == original.metrics["weight_price"]
+    assert "nutrition_observation" not in original.metrics and original.nutrition.basis == "unknown"
+
+
+def test_lenta_nutrition_agreement_is_removed_when_gallery_branch_or_proof_changes(tmp_path, monkeypatch):
+    original = listed_offer()
+    proof = store_photo(tmp_path, original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, [published(PICTURED)])
+    enriched, = ledger.apply_offers([original])
+    assert enriched.nutrition.model_dump(include=set(PICTURED)) == PICTURED
+    projected = {key: enriched.metrics[key] for key in ("nutrition_evidence", "nutrition_observation")}
+
+    new_gallery = listed_offer(image=IMAGE.replace("package.png", "replacement.png"))
+    other_branch = listed_offer(store=STORE.model_copy(update={"id": "327"}))
+    other_title = listed_offer(title=TITLE.replace("50%", "45%"))
+    replacements = [new_gallery, other_branch, other_title]
+    carried = [current.model_copy(update={"metrics": current.metrics | projected, "nutrition": enriched.nutrition,
+                                         "warnings": enriched.warnings})
+               for current in replacements]
+    for revoked, current in zip(ledger.apply_offers(carried), replacements, strict=True):
+        assert revoked.model_dump(exclude={"warnings"}) == current.model_dump(exclude={"warnings"})
+        assert sorted(revoked.warnings) == sorted(current.warnings)
+    assert ledger.apply_offers([enriched]) == [enriched]
+
+    after_expiry = (datetime.fromisoformat(proof["checked_at"]) + timedelta(days=31)).timestamp()
+    monkeypatch.setattr("grocery.lenta_nutrition.time", SimpleNamespace(time=lambda: after_expiry))
+    expired, = ledger.apply_offers([enriched])
+    assert expired.model_dump(exclude={"warnings"}) == original.model_dump(exclude={"warnings"})
+    assert sorted(expired.warnings) == sorted(original.warnings)
+
+
+def test_lenta_nutrition_agreement_never_overrides_an_unresolved_conflict(tmp_path):
+    original = listed_offer()
+    proof = store_photo(tmp_path, original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    cards = [published(PICTURED)]
+    ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)
+    previously_agreed, = ledger.apply_offers([original])
+    assert previously_agreed.nutrition.model_dump(include=set(PICTURED)) == PICTURED
+
+    ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, [published(PICTURED | {"fat": 31})])
+    later = ledger.record_agreement(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED,
+                                    [*cards, published(PICTURED, archived=True)])
+    assert later["inserted"]
+    from_clean, from_agreement = ledger.apply_offers([original, previously_agreed])
+    assert from_clean.model_dump(exclude={"warnings"}) == from_agreement.model_dump(exclude={"warnings"})
+    assert sorted(from_clean.warnings) == sorted(from_agreement.warnings)
+    assert from_clean.nutrition.basis == "unknown"
+    assert from_clean.metrics["nutrition_evidence"]["state"] == "conflicting"
+    assert from_clean.metrics["nutrition_evidence"]["different_fields"] == ["fat"]
+    assert "nutrition_observation" not in from_clean.metrics
+
+
+@pytest.mark.parametrize("same_photo", [False, True], ids=["different-gallery-photos", "different-readings-of-one-photo"])
+def test_lenta_nutrition_incompatible_agreements_remain_unresolved(tmp_path, same_photo):
+    original = listed_offer()
+    other_url = IMAGE if same_photo else IMAGE.replace("package.png", "side.png")
+    if not same_photo:
+        original.metrics["product_photo"]["images"] = [IMAGE, other_url]
+    first = store_photo(tmp_path, original)
+    second = first if same_photo else store_photo(tmp_path, original, image=other_url, content=png(bytes((0, 0, 0, 0))))
+    ledger = LentaNutritionEvidence(tmp_path)
+    recorded = ledger.record_agreement(STORE.id, SKU, IMAGE, first["sha256"], PICTURED, [published(PICTURED)])
+    assert recorded["inserted"] and recorded["state"] == "agree"
+    previously_agreed, = ledger.apply_offers([original])
+    assert previously_agreed.nutrition.fat == PICTURED["fat"]
+
+    alternate = PICTURED | {"fat": 31}
+    recorded = ledger.record_agreement(STORE.id, SKU, other_url, second["sha256"], alternate, [published(alternate)])
+    assert recorded["inserted"] and recorded["state"] == "agree"
+    for offer in ledger.apply_offers([original, previously_agreed]):
+        evidence = offer.metrics["nutrition_evidence"]
+        assert evidence["state"] == "conflicting" and evidence["different_fields"] == ["fat"]
+        panels = sorted(evidence["competing_labels"], key=lambda panel: panel["package_photo"]["values"]["fat"])
+        assert [panel["package_photo"]["values"] for panel in panels] == [PICTURED, alternate]
+        assert [panel["package_photo"]["photo"] for panel in panels] == [first, second]
+        assert evidence.get("values") is None and offer.nutrition == Nutrition()
+        assert "nutrition_observation" not in offer.metrics
+        assert offer.price_rub == original.price_rub and offer.observed_at == original.observed_at
+
+
+def test_lenta_nutrition_summary_cannot_use_media_fallback_during_conflict(tmp_path):
+    original = listed_offer()
+    media_label = Nutrition(**PICTURED)
+    media = {"nutrition": media_label.model_dump()}
+    assert verified_nutrition(original, media).nutrition == media_label
+
+    proof = store_photo(tmp_path, original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, [published(PICTURED | {"fat": 31})])
+    conflicting, = ledger.apply_offers([original])
+    resolved = verified_nutrition(conflicting, media)
+    assert resolved == conflicting and resolved.nutrition.basis == "unknown"
+    assert nutrition_summary(resolved)["price_per_g_protein_rub"] is None
+
+
 @pytest.mark.asyncio
-async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(tmp_path):
+@pytest.mark.parametrize("agrees", [False, True])
+async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(tmp_path, agrees):
     engine = Engine(tmp_path)
     await engine.transport.http.aclose()
 
@@ -145,8 +289,10 @@ async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(t
     original = listed_offer()
     other_branch = listed_offer(store=STORE.model_copy(update={"id": "327"}))
     proof = store_photo(tmp_path, original)
-    LentaNutritionEvidence(tmp_path).record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED,
-                                          [published(PICTURED | {"fat": 31}, archived=True)])
+    ledger = LentaNutritionEvidence(tmp_path)
+    method = ledger.record_agreement if agrees else ledger.record
+    reading = PICTURED if agrees else PICTURED | {"fat": 31}
+    method(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, [published(reading, archived=True)])
     _, search_id, _ = save_search(engine, other_branch, original)
     app = FastAPI()
     install_search_product_route(app, engine)
@@ -158,10 +304,17 @@ async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(t
             different = (await api.get(route, params=parameters | {"store_id": "327"})).raise_for_status().json()
             repeated = (await api.get(route, params=parameters | {"store_id": STORE.id})).raise_for_status().json()
         product = matching["product"]
-        assert product["metrics"]["nutrition_evidence"]["different_fields"] == ["fat"]
-        assert product["nutrition"] == original.nutrition.model_dump()
+        evidence = product["metrics"]["nutrition_evidence"]
+        if agrees:
+            assert evidence["state"] == "agree"
+            assert {field: product["nutrition"][field] for field in PICTURED} == PICTURED
+            assert product["metrics"]["nutrition_observation"]["scope"] == "lenta_product_label"
+        else:
+            assert evidence["different_fields"] == ["fat"]
+            assert product["nutrition"] == original.nutrition.model_dump()
         assert product["observed_at"] == original.observed_at and product["price_rub"] == original.price_rub
         assert "nutrition_evidence" not in different["product"]["metrics"]
+        assert different["product"]["nutrition"] == other_branch.nutrition.model_dump()
         assert matching == repeated
         assert engine._get_snapshot(search_id).results[0].offers == [other_branch, original]
     finally:

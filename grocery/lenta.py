@@ -17,6 +17,7 @@ from .product_media import attach_photo
 BASE = 'https://integration.api.lenta.com'
 CHANNEL = 'locc'
 PICKUP_CHANNEL = 'lenta_online_pickup'
+NUTRITION_MISSING_WARNING = 'КБЖУ в ответе этого API отсутствуют.'
 HUB_FORMATS = {'hypermarket': 'HM', 'supermarket': 'SM'}
 PROYEZD = re.compile(r'(?<![\w-])(?:проезд|пр\s*-\s*д)(?![\w-])', re.IGNORECASE)
 ACCESS_STOPS = {401:'needs_login', 403:'http_forbidden', 429:'rate_limited'}
@@ -150,7 +151,7 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     regular = number(prices.get('costRegular' if weighted else 'priceRegular'))
     amount, unit = (None, 'unknown') if weighted else amount_from_name(raw['name'])
     warnings = ['Цена онлайн-самовывоза выбранного магазина Ленты. Цена полки и физический остаток отдельно не подтверждены.',
-                'КБЖУ в ответе этого API отсутствуют.']
+                NUTRITION_MISSING_WARNING]
     loyalty = prices.get('isLoyaltyCardPrice') is True
     blocked = raw.get('isBlockedForSale') is True or features.get('isBlockedForSale') is True
     if loyalty:
