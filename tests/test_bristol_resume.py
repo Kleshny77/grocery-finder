@@ -1,4 +1,7 @@
 import asyncio
+import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -158,9 +161,10 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory', 'menu_changed', 'page_502', 'postverify_502'],
-                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory', 'menu-restart',
-                              'page-http-502', 'postverify-http-502'])
+@pytest.mark.parametrize('bad_tail', [None, 'breadcrumb', 'subcategory', 'foreign_store', 'menu_changed',
+                                     'head_variant_changed', 'page_502', 'postverify_502'],
+                         ids=['natural-end', 'foreign-breadcrumb', 'foreign-subcategory', 'foreign-store',
+                              'menu-restart', 'variant-restart', 'page-http-502', 'postverify-http-502'])
 async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp_path, monkeypatch, bad_tail):
     scope = 'published_product_category'
     category = {'id': 135, 'name': 'Молочные продукты, сыр, яйца', 'slug': 'molochnye-produkty-syr-qjca-135'}
@@ -181,7 +185,14 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
     head = [str(sku) for sku in range(2001, 2025)]
     tail = ['2025', '2026']
     hidden = '2002'
+    range_only = '2003'
+    unpriced = {hidden, range_only}
     raw_error = 'private-fixture-sentinel'
+
+    def saved_cards():
+        with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db:
+            row, = db.execute('SELECT data FROM passes').fetchone()
+        return json.loads(row).get('sku_card_observations', {})
 
     async def api(self, path, **params):
         if path == '/api/v3/shops/by_square':
@@ -210,10 +221,25 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         for sku in head if page == 1 else tail:
             prices = {'regular_price': 213 if resumed and page == 1 else 75}
             if sku == hidden:
+                prices = {}
+            elif sku == range_only:
                 prices = {'type': 'one_price_yellow_to', 'price_to': 77, 'regular_price': 99}
             category_token = '999' if page == 2 and sku == tail[-1] and bad_tail == 'subcategory' else '178'
-            rows.append({'id': int(sku), 'name': f'Творог {sku} 200 г', 'prices': prices,
-                         'categories': [category_token]})
+            amount = 400 if resumed and sku == hidden and bad_tail == 'head_variant_changed' else 200
+            row = {'id': int(sku), 'name': f'Творог {sku} {amount} г', 'prices': prices,
+                   'categories': [category_token]}
+            if sku == hidden:
+                row['remnants_amount'] = 0
+            if sku == range_only:
+                row['remnants_amount'] = 5
+            if sku == tail[0]:
+                row['remnants_amount'] = True
+            if sku == tail[-1]:
+                row['name'] = f'Творог {sku} 200/400 г'
+                row['remnants_amount'] = 6
+                if bad_tail == 'foreign_store':
+                    row['shop_number'] = 'other-store'
+            rows.append(row)
         breadcrumb_id = 999 if page == 2 and bad_tail == 'breadcrumb' else 135
         return {
             'category_name': category['name'],
@@ -235,13 +261,13 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         response = await initial.search(request)
         source, = initial._get_snapshot(response['search_id']).results
         assert calls == [1]
-        assert {offer.catalog_product_id for offer in source.catalog_price_evidence} == set(head) - {hidden}
+        assert {offer.catalog_product_id for offer in source.catalog_price_evidence} == set(head) - unpriced
         first_offer = next(offer for offer in source.catalog_price_evidence if offer.catalog_product_id == head[0])
         offer_key = key(first_offer)
         saved, = initial.catalog_queue.rows()
         state = saved['state']
         assert saved['status'] == 'pending' and saved['seen_ids'] == head
-        assert saved['unresolved_ids'] == [hidden]
+        assert set(saved['unresolved_ids']) == unpriced
         assert state['scope'] == scope and state['next_offset'] == 24 and state['total_index_hits'] is None
         assert state['bristol_category_id'] == category['id']
         assert state['bristol_category_title'] == category['name']
@@ -251,7 +277,20 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         original_menu = state['bristol_food_menu']['fingerprint']
         with initial.price_history.connect() as db:
             original_prices = db.execute('SELECT identity, observed, price FROM prices ORDER BY identity').fetchall()
-        assert len(original_prices) == 23 and all(row[1:] == (original_stamp, 75) for row in original_prices)
+        assert len(original_prices) == 22 and all(row[1:] == (original_stamp, 75) for row in original_prices)
+        original_cards = saved_cards()
+        assert set(original_cards) == set(head)
+        assert original_cards[hidden] == {
+            'name': f'Творог {hidden} 200 г', 'package_amount': 200, 'package_unit': 'g',
+            'observed_at': original_stamp, 'published_availability': 'unknown',
+            'published_stock_indicator_segments': 0,
+        }
+        assert original_cards[range_only]['published_stock_indicator_segments'] == 5
+        assert 'bristol_category_cards' not in state
+        checkpoint, = source.browser_evidence['pagination']
+        initial.catalog_queue.record(request, checkpoint, catalog_result=source)
+        assert initial.catalog_queue.get(saved['id']) == saved
+        assert saved_cards() == original_cards
     finally:
         await initial.transport.close()
 
@@ -259,23 +298,29 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
     calls.clear()
     reopened = Engine(tmp_path)
     try:
-        result = await continue_bristol(reopened, saved, max_pages=1 if bad_tail == 'menu_changed' else 2)
+        restart = bad_tail in {'menu_changed', 'head_variant_changed'}
+        result = await continue_bristol(reopened, saved, max_pages=1 if restart else 2)
         updated = reopened.catalog_queue.get(saved['id'])
         depth, = CatalogProgress(tmp_path).rows()
         assert depth['store']['id'] == shop['number'] and depth['scope'] == scope
-        if bad_tail == 'menu_changed':
-            assert result['status'] == 'index_restarted' and calls == []
+        if restart:
+            assert result['status'] == 'index_restarted'
+            assert calls == ([1] if bad_tail == 'head_variant_changed' else [])
             assert updated['state']['next_offset'] == 0 and not updated['seen_ids']
             assert depth['unique_products_read'] == 0 and not depth['end_reached']
+            assert saved_cards() == {}
 
+            calls.clear()
             result = await continue_bristol(reopened, updated, max_pages=1)
             updated = reopened.catalog_queue.get(saved['id'])
             depth, = CatalogProgress(tmp_path).rows()
             assert calls == [1] and result['continuation']['pages_read'] == 1
-            assert updated['state']['bristol_food_menu']['fingerprint'] != original_menu
+            assert (updated['state']['bristol_food_menu']['fingerprint'] != original_menu) == (bad_tail == 'menu_changed')
             assert updated['state']['next_offset'] == 24 and updated['seen_ids'] == head
             assert depth['unique_products_read'] == 24 and not depth['end_reached']
             assert depth['pages'] == 1
+            assert saved_cards()[hidden]['observed_at'] == resumed_stamp
+            assert saved_cards()[hidden]['package_amount'] == (400 if bad_tail == 'head_variant_changed' else 200)
             return
         assert depth['total'] is None and depth['complete'] is False and depth['full_assortment_verified'] is False
         published = depth['published_category']
@@ -283,13 +328,23 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert published['title'] == category['name'] and published['slug'] == category['slug']
         assert published['head_verified'] is (bad_tail is None)
         prices = depth['sku_price_observations']
-        assert prices['with_saved_price_evidence'] == (23 if bad_tail else 25)
+        assert prices['with_saved_price_evidence'] == (22 if bad_tail else 24)
+        fields = depth['catalog_field_coverage']
+        total = 24 if bad_tail else 26
+        assert fields['exact_name'] == {'confirmed': 24 if bad_tail else 25, 'total': total}
+        assert fields['published_name'] == {'confirmed': total, 'total': total}
+        assert fields['published_stock_indicator'] == {'confirmed': 2, 'total': total}
+        assert fields['availability'] == {'confirmed': 0, 'total': total}
+        assert depth['physical_shelf_verified'] is False
+        group, = CatalogProgress(tmp_path).bristol_menu_progress(shop['number'])['categories']
+        assert group['catalog_field_coverage'] == fields
 
         if bad_tail:
             assert calls == ([1, 2, 1] if bad_tail == 'postverify_502' else [1, 2])
             assert result['pages_read'] == 0
             assert updated['state']['next_offset'] == 24 and updated['seen_ids'] == head
             assert depth['unique_products_read'] == 24 and depth['end_reached'] is False
+            assert saved_cards() == original_cards
             if bad_tail in {'page_502', 'postverify_502'}:
                 cause = {'code': 'catalog_read_failed', 'http_status': 502}
                 if bad_tail == 'page_502':
@@ -299,6 +354,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
                 assert result['status'] == updated['last_error'] == 'catalog_read_failed'
                 assert result['read_failure'] == updated['state']['read_failure'] == cause
                 assert raw_error not in str(result) and raw_error not in str(updated['state'])
+            elif bad_tail == 'foreign_store':
+                assert result['status'] == 'store_context_unverified'
             else:
                 assert result['status'] == 'category_context_unverified'
                 assert 'http_status' not in result.get('read_failure', {})
@@ -306,9 +363,15 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
             assert calls == [1, 2, 1]
             assert result['continuation']['pages_read'] == 1
             assert updated['status'] == 'complete' and updated['state']['next_offset'] is None
-            assert updated['seen_ids'] == head + tail and updated['unresolved_ids'] == [hidden]
+            assert updated['seen_ids'] == head + tail and set(updated['unresolved_ids']) == unpriced
             assert updated['state']['bristol_category_head_verified'] is True
             assert depth['unique_products_read'] == 26 and depth['end_reached'] is True
+            cards = saved_cards()
+            assert len(cards) == 26 and all(cards[sku] == card for sku, card in original_cards.items())
+            for sku in tail:
+                assert cards[sku]['observed_at'] == resumed_stamp
+                assert 'published_stock_indicator_segments' not in cards[sku]
+            assert 'package_amount' not in cards[tail[-1]]
             source, = reopened._get_snapshot(result['search_id']).results
             suffix = [offer for offer in source.offers if offer.catalog_product_id in tail]
             assert {offer.catalog_product_id for offer in suffix} == set(tail)

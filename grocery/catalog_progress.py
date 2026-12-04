@@ -3,6 +3,7 @@ from collections import Counter
 import hashlib,json,sqlite3,time,math
 from contextlib import closing
 from datetime import datetime, timezone
+from .catalog_fields import catalog_field_coverage
 from .coverage_signals import observe as observe_signal, tables as signal_tables
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,21 @@ def card_observed_time(value):
         return stamp if stamp is not None and math.isfinite(stamp) else None
     except (ValueError,TypeError,OverflowError,OSError):
         return None
+
+
+def bristol_category_fields(row):
+    cards = row.get('sku_card_observations', {})
+    ids = set(row.get('ids', ()))
+    reported_total = row.get('total') if (row.get('starts_at_zero') and not row.get('total_changed')
+                                           and not row.get('duplicate_or_invalid_ids')) else None
+    fields = catalog_field_coverage(ids, reported_total=reported_total, price=row.get('sku_prices'),
+        exact_name=(sku for sku, card in cards.items() if card.get('package_unit') in ('g','ml','piece')))
+    fields['published_name'] = {'confirmed':len(ids & cards.keys()), 'total':len(ids)}
+    fields['published_stock_indicator'] = {
+        'confirmed':sum('published_stock_indicator_segments' in cards[sku] for sku in ids & cards.keys()),
+        'total':len(ids),
+    }
+    return fields
 
 
 def fixprice_listing_evidence(passes):
@@ -611,9 +627,12 @@ class CatalogProgress:
             else:
                 status = 'in_progress' if row else 'missing'
             counts[status] += 1
-            groups.append({**item, 'status':status, 'unique_products_read':len(ids),
-                           'with_saved_price_evidence':len(prices),
-                           'declared_sku_total':None if row.get('total_changed') else row.get('total')})
+            group = {**item, 'status':status, 'unique_products_read':len(ids),
+                     'with_saved_price_evidence':len(prices),
+                     'declared_sku_total':None if row.get('total_changed') else row.get('total')}
+            if 'sku_card_observations' in row:
+                group['catalog_field_coverage'] = bristol_category_fields(row)
+            groups.append(group)
 
         return {'store':menu_row['store'], 'observed_at':menu['observed_at'], 'fingerprint':fingerprint,
                 'retailer_menu_rows':menu['retailer_menu_rows'], 'observed_food_category_count':len(groups),
@@ -668,6 +687,10 @@ class CatalogProgress:
                 r.pop('variant_anchors',None)
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
+            if r['source']=='bristol' and r.get('scope')=='published_product_category':
+                r['catalog_field_coverage'] = bristol_category_fields(r)
+                r.pop('sku_card_observations',None)
+                r['physical_shelf_verified'] = False
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
                 r.update(field_summary(r))

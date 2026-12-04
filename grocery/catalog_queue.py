@@ -1732,6 +1732,10 @@ class CatalogQueue:
             return
         bristol_category = bristol_cursor_scope(state)
         magnolia_category = magnolia_cursor_scope(state)
+        bristol_cards = None
+        if bristol_category and 'bristol_category_cards' in state:
+            state = state.copy()
+            bristol_cards = state.pop('bristol_category_cards')
         key=self.key(state,request)
         stamp=time.time()
         observed_at=state.get('read_at',stamp)
@@ -1800,6 +1804,12 @@ class CatalogQueue:
             branch_prices = exact_branch_price_evidence(accepted)
             if state['source']=='amwine':
                 branch_cards = am_card_observations(state,result,articles,observed_at)
+            elif (bristol_category and pages_read and isinstance(bristol_cards, dict)
+                  and (published_category or {}).get('bristol_food_menu')
+                  and result is not None and result.source=='bristol' and result.status=='partial'
+                  and result.read_method=='native_browser' and not result.cache_hit
+                  and any(store.model_dump() == state['store'] for store in result.stores)):
+                branch_cards = {sku:bristol_cards[sku] for sku in articles & bristol_cards.keys()}
             elif state['source']=='winelab' and pages_read:
                 branch_cards = winelab_stock_observations(state,result,articles,observed_at)
             elif state['source']=='fixprice' and state['scope']==FIXPRICE_CATEGORY_SCOPE:
@@ -1868,8 +1878,12 @@ class CatalogQueue:
                                      (fixprice_published_category(old['state']).get('menu') or {}).get('fingerprint'))
                 bristol_menu = (published_category or {}).get('bristol_food_menu')
                 if bristol_menu and position==0 and pages_read:
-                    previous_menu = old['state'].get('bristol_food_menu') or {}
-                    new_menu_pass = bristol_menu['fingerprint'] != previous_menu.get('fingerprint')
+                    previous = old['state']
+                    previous_menu = previous.get('bristol_food_menu') or {}
+                    new_menu_pass = (bristol_menu['fingerprint'] != previous_menu.get('fingerprint')
+                        or not same_address
+                        or any(state.get(field) != previous.get(field) for field in
+                               ('shop_id','community_id','bristol_category_head_variants')))
                 old_city = old['state'].get('kb_city_category') or {}
                 new_city_pass = bool(city_depth and city_depth['complete'] and
                                      (not old_city.get('complete') or old_city.get('ids') != city_depth['ids']))
@@ -2014,6 +2028,7 @@ class CatalogQueue:
                 if bristol_category:
                     depth.update(pass_context=json.dumps(bristol_category),
                                  sku_categories={sku:[str(bristol_category[1])] for sku in processed},
+                                 sku_card_observations=branch_cards,
                                  published_category=published_category)
                 if magnolia_category:
                     from .magnolia_fields import category_anchors
@@ -2088,6 +2103,8 @@ class CatalogQueue:
             if bristol_cursor_scope(state):
                 state.update(bristol_category_head=[],bristol_category_head_verified=False)
                 state.pop('bristol_food_menu',None)
+                state.pop('bristol_category_head_variants',None)
+                state.pop('bristol_category_boundary_variants',None)
             elif state['source'] == 'winelab':
                 state['winelab_next_page'] = 0
             elif state['source'] == 'amwine':
