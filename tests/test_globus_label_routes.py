@@ -164,6 +164,38 @@ def install_search_product_route(app, engine):
 
 
 @pytest.mark.asyncio
+async def test_saved_list_and_detail_do_not_restore_an_unresolved_variants_cached_fields(tmp_path):
+    engine = Engine(tmp_path)
+    old = saved_offer().model_copy(update={
+        "name": "Кофе чёрный, в ассортименте, 200мл", "amount": 200, "amount_unit": "ml",
+        "nutrition": Nutrition(basis="100g", kcal=2),
+    })
+    request = SearchRequest(query="кофе", sources=["globus"])
+    engine.shopping.write("lists", "saved", {
+        "id": "saved", "name": "Сохранённое", "request": request.model_dump(),
+        "items": [{"id": "one", "offer": old.model_dump(), "quantity": 1, "selected": True}]})
+    media = list_workflow.Media(engine)
+    media.save(old, {"id": old.id, "name": old.name, "nutrition": old.nutrition.model_dump(),
+                     "images": ["https://image.globus.ru/mobile/coffee.jpg"]})
+    before = engine.shopping.path.read_bytes()
+    app = FastAPI()
+    list_workflow.install(app, engine)
+    try:
+        async with httpx.AsyncClient(base_url="http://local", transport=httpx.ASGITransport(app=app)) as client:
+            row, = (await client.get("/api/lists/saved")).raise_for_status().json()["items"]
+            assert row["selected"] and row["offer"]["price_rub"] == old.price_rub
+            assert row["offer"]["nutrition"]["basis"] == "unknown"
+            assert row["nutrition_summary"]["label"]["basis"] == "unknown"
+            assert row["photo_status"] == "photo_missing"
+            item = (await client.get("/api/lists/saved/items/one/detail")).raise_for_status().json()
+            assert item["product"]["nutrition"]["basis"] == "unknown"
+            assert item["content"]["images"] == []
+        assert engine.shopping.path.read_bytes() == before
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("has_current", [False, True])
 async def test_later_label_publication_projects_into_saved_routes_without_rewriting_storage(
         tmp_path, monkeypatch, has_current):

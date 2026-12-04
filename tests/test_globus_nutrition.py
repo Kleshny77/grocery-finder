@@ -196,6 +196,25 @@ async def test_two_confirmed_groups_resume_without_rereading_or_overwriting_cata
 
 
 @pytest.mark.asyncio
+async def test_assorted_label_is_unresolved_even_when_the_legacy_card_lists_all_nutrients():
+    seed = category_seed(1)
+    row = seed["pages"][0]["products"][0]
+    row["name"] = "Кофе чёрный, в ассортименте, 200мл"
+    result = await labels.inspect_labels(LabelTransport(seed), "5017", CATEGORY, seed=seed, max_requests=6)
+    saved, = result["attempts"]
+    assert saved["status"] == "variant_unresolved" and "nutrition" not in saved
+    assert result["unresolved_variant_skus"] == [row["sku"]]
+    assert result["catalog_field_coverage"]["exact_name"] == {"confirmed": 0, "total": 1}
+    legacy = deepcopy(result)
+    legacy["attempts"][0].update(status="observed", nutrition={"basis": "100g", "kcal": 2,
+                                                             "protein": 0, "fat": 0, "carbs": 0})
+    offline = LabelTransport(seed)
+    repeated = await labels.inspect_labels(offline, "5017", CATEGORY, seed=seed, previous=legacy)
+    assert not offline.calls and repeated["attempts"] == legacy["attempts"]
+    assert repeated["catalog_field_coverage"]["nutrition"]["confirmed"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", [
     {"id": "743914_ST"}, {"id": "000000000000743914_KG"},
     {"name": "Какао контрольный 0, 240г"}, {"url": "/products/another-743914_ST/"},
