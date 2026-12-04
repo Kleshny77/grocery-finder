@@ -355,6 +355,69 @@ async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case',['fresh','legacy-gallery','variant-during-image'])
+async def test_magnit_targeted_gallery_photo_preserves_primary_and_checks_variant(tmp_path,case):
+    base = 'https://images-foodtech.magnit.ru/fixture/'
+    urls = [base+name for name in ('front.png','side.png','label.png')]
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+
+    class Upstream(MagnitCategoryAPI):
+        complete_gallery = case != 'legacy-gallery'
+        pdp_reads = 0
+
+        async def read(self, url, *, method='GET', **kwargs):
+            data = await super().read(url,method=method,**kwargs)
+            if urlsplit(url).path == detail_path:
+                self.pdp_reads += 1
+                gallery = urls if self.complete_gallery else urls[:2]
+                data['gallery'] = [{'type':'IMAGE','url':url} for url in gallery]
+            return data
+
+    image_requests = []
+    image_label = png(bytes((0,0,0,0)))
+
+    def serve_image(request):
+        consume()
+        url = str(request.url)
+        image_requests.append(url)
+        if case == 'variant-during-image' and url==urls[2]:
+            ledger.record_detail(sid,FIRST_SKU,{'state':'variant_unverified'},now())
+        return httpx.Response(200,headers={'Content-Type':'image/png'},content=image_label if url==urls[2] else png())
+
+    upstream = Upstream()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            sid = (await submit_snapshot(client,BODY))['snapshot']['id']
+            job = {**BODY,'snapshot_id':sid}
+            await submit_snapshot(client,{**job,'snapshot_detail_limit':1,'snapshot_verify_photos':True})
+            as_saved = ledger.details(sid,FIRST_SKU)[FIRST_SKU]
+            upstream.complete_gallery = True
+            result = await submit_snapshot(client,{**job,'snapshot_gallery_photo':{'sku':FIRST_SKU,'position':3}})
+            trace = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':FIRST_SKU})).raise_for_status().json()
+            unknown = await submit_snapshot(client,{**job,'snapshot_gallery_photo':{'sku':'9999','position':1}})
+            assert unknown['stop_reason'] == 'gallery_sku_not_eligible_in_snapshot'
+
+    assert upstream.pdp_reads == (2 if case=='legacy-gallery' else 1)
+    assert image_requests == [urls[0],urls[2]]
+    assert result['request_budget']['used'] == (4 if case=='legacy-gallery' else 3)
+    detail = trace['detail_observation']
+    assert detail['photo_observation'] == as_saved['photo_observation']
+    assert detail['photo_gallery']['urls'] == urls
+    observation = result['gallery_photo']
+    assert observation['url'] == urls[2] and observation['sha256'] != detail['photo_observation']['sha256']
+    if case == 'variant-during-image':
+        assert not observation['stored'] and observation['state'] == 'context_changed'
+        assert 'photo_gallery_observations' not in detail
+    else:
+        assert observation['stored'] and observation['state'] == 'working'
+        assert detail['photo_gallery_observations'][urls[2]]['sha256'] == observation['sha256']
+        assert result['snapshot']['field_coverage']['working_photo']['confirmed'] == 1
+    if case == 'fresh':
+        assert detail == as_saved | {'photo_gallery_observations':detail['photo_gallery_observations']}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('out_of_stock',[{'quantity':0},{'isMissing':True}],ids=['zero-quantity','missing-marker'])
 async def test_magnit_exact_detail_refreshes_catalog_stock_without_replacing_listing(tmp_path,monkeypatch,out_of_stock):
     class StockDetails(MagnitCategoryAPI):

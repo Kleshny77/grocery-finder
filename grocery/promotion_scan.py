@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .budget import current_budget
 from .catalog_category_audit import CatalogCategoryAuditRequest, reconcile_category
 from .edadeal import EdadealStoreReader, BRANCHES, RETAILER
@@ -21,6 +21,12 @@ from .normalize import distance
 NAMES = {'dixy': 'Дикси', 'perekrestok': 'Перекрёсток', 'pyaterochka': 'Пятёрочка',
          'chizhik': 'Чижик', 'yarche': 'Ярче!', 'avoska': 'Авоська',
          'avokado': 'Авокадо', 'dobryninsky': 'Добрынинский', 'bristol': 'Бристоль'}
+
+
+class SnapshotGalleryPhoto(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    sku: str = Field(pattern=r'^[0-9]{2,14}$')
+    position: int = Field(ge=1, strict=True)
 
 
 class PromotionScanRequest(SearchRequest):
@@ -40,6 +46,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
     snapshot_retry_details: bool = False
     snapshot_verify_photos: bool = False
+    snapshot_gallery_photo: SnapshotGalleryPhoto | None = None
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
@@ -61,6 +68,8 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Для повтора карточек укажи их лимит')
         if self.snapshot_verify_photos and not self.snapshot_detail_limit:
             raise ValueError('Для проверки фотографий укажи лимит карточек')
+        if self.snapshot_gallery_photo and (not self.snapshot_id or self.page_offset or self.snapshot_detail_limit):
+            raise ValueError('Для проверки ракурса укажи сохранённый снимок без смещения и пакетного чтения')
         if self.page_offset and len(self.store_ids) != 1:
             raise ValueError('Продолжение страниц требует одного точного магазина')
         if self.skip_store_ids and (self.source != 'magnit' or self.store_ids):

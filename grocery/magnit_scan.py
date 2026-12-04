@@ -255,7 +255,7 @@ def saved_photo_gallery(detail, listing_name):
             or not isinstance(name,str) or canonical_text(name)!=canonical_text(listing_name)):
         return None
     urls = gallery.get('urls')
-    if isinstance(urls,list) and 0<len(urls)<=2 and all(image_url('magnit',url) for url in urls):
+    if isinstance(urls,list) and urls and all(image_url('magnit',url) for url in urls):
         return gallery
     return None
 
@@ -286,17 +286,40 @@ async def read_gallery_photo(http, urls, deadline):
     return photo, None
 
 
+async def verify_snapshot_gallery_position(reader, snapshots, ident, target, gallery, deadline):
+    result = {'sku':target.sku,'position':target.position,'stored':False}
+    urls = (gallery or {}).get('urls', ())
+    if len(urls) < target.position:
+        return result | {'state':'position_not_published'}, None
+    url = urls[target.position-1]
+    photo, stop = await read_gallery_photo(reader.t.http,[url],deadline)
+    stored = photo['state']!='unverified' and snapshots.record_gallery_photo(
+        ident,target.sku,gallery,photo,gallery_url=url)
+    state = 'context_changed' if photo['state']=='working' and not stored else photo['state']
+    return result | photo | {'state':state,'stored':stored}, stop
+
+
 async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):
     attempted = 0
     stop = None
     verify_photos = getattr(request,'snapshot_verify_photos',False)
-    quantity_skus = {row['sku'] for page in snapshots.pages(ident) for row in page['rows']
-                     if row['price_state'] == 'quantity_required'}
-    candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
-                                             verify_photos=verify_photos, quantity_skus=quantity_skus)
-    saved_details = snapshots.details(ident) if verify_photos else {}
+    target = getattr(request,'snapshot_gallery_photo',None)
+    target_result = None
+    if target:
+        listing = snapshots.latest_listing(ident,target.sku)
+        if not listing or listing[1]['price_state']=='excluded_adult' or not listing[1].get('name'):
+            return {'status':'error','source':'magnit','stop_reason':'gallery_sku_not_eligible_in_snapshot'}
+        candidates = {target.sku:listing[1]['name']}
+        quantity_skus = set()
+        saved_details = snapshots.details(ident,target.sku)
+    else:
+        quantity_skus = {row['sku'] for page in snapshots.pages(ident) for row in page['rows']
+                         if row['price_state'] == 'quantity_required'}
+        candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
+                                                 verify_photos=verify_photos, quantity_skus=quantity_skus)
+        saved_details = snapshots.details(ident) if verify_photos else {}
     eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
-    for sku, name in islice(eligible,request.snapshot_detail_limit):
+    for sku, name in islice(eligible,1 if target else request.snapshot_detail_limit):
         budget = current_budget.get()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (budget and not budget.remaining()):
@@ -307,8 +330,13 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             request.snapshot_retry_details or not (detail or {}).get('conditional_price_checked_at'))
         if detail and not check_quantity and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
             gallery = saved_photo_gallery(detail,name)
-            if gallery:
-                photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'],deadline)
+            if (target and gallery and len(gallery['urls'])>=target.position
+                    and detail.get('last_attempt_state')=='verified'):
+                target_result, stop = await verify_snapshot_gallery_position(
+                    reader,snapshots,ident,target,gallery,deadline)
+                break
+            if gallery and not target:
+                photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'][:2],deadline)
                 snapshots.record_gallery_photo(ident,sku,gallery,photo)
                 attempted += 1
                 if stop:
@@ -319,6 +347,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         try:
             data = await asyncio.wait_for(reader.t.json(endpoint,params=params),remaining)
             evidence = magnit_detail_observation(data,sku,name,store,store_type)
+            if target and evidence['state']=='verified':
+                evidence = {'state':'verified','verified_name':evidence['verified_name']}
             if sku in quantity_skus and evidence['state'] == 'verified':
                 available = evidence.get('stock_observation', {}).get('availability') != 'unavailable'
                 evidence['conditional_price_observation'] = confirmed_detail_quantity_price(data) if available else None
@@ -343,19 +373,25 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         urls = []
         if evidence['state']=='verified' and isinstance(data.get('gallery'),list):
             urls = list(dict.fromkeys(url for candidate in gallery_urls(data)
-                                     if (url:=image_url('magnit',candidate))))[:2]
+                                     if (url:=image_url('magnit',candidate))))
             evidence['photo_gallery'] = {'urls':urls,'observed_at':stamp}
         if verify_photos:
             photo = {'state':'unverified','checked_at':stamp}
             if evidence['state'] == 'verified':
-                photo, stop = await read_gallery_photo(reader.t.http,urls,deadline)
+                photo, stop = await read_gallery_photo(reader.t.http,urls[:2],deadline)
             evidence['photo_observation'] = photo
         snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),stamp)
         attempted += 1
+        if target and not stop and evidence['state']=='verified':
+            target_result, stop = await verify_snapshot_gallery_position(
+                reader,snapshots,ident,target,evidence.get('photo_gallery'),deadline)
+        elif target:
+            target_result = {'sku':sku,'position':target.position,'state':evidence['state'],'stored':False}
         if stop:
             break
     return {'status':'complete','source':'magnit','scope':'published_catalog_detail_evidence',
             'snapshot':snapshots.manifest(ident) | generations.status(ident),
+            **({'gallery_photo':target_result} if target_result else {}),
             'details_attempted':attempted,'stop_reason':stop}
 
 
@@ -377,7 +413,8 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     if ident:
         try:
             context = snapshots.context(ident)
-            if not branch_matches(context['store'],selected) or context['channel']!=CHANNEL or context['sort']!=sort:
+            if (context['source']!='magnit' or not branch_matches(context['store'],selected)
+                    or context['channel']!=CHANNEL or context['sort']!=sort):
                 raise ValueError('snapshot_context_changed')
             expected_scope = CATEGORY_SCOPE if category_id is not None else 'published_catalog'
             saved_category = context.get('category')
@@ -406,7 +443,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             return {'status':'error','stop_reason':reason,'source':'magnit'}
     if ident:
         try:
-            if request.snapshot_detail_limit:
+            if request.snapshot_detail_limit or getattr(request,'snapshot_gallery_photo',None):
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)
             publication = generations.status(ident)

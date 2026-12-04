@@ -297,8 +297,25 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     manifest = reopened.manifest(ident)
     assert manifest['field_coverage'] == baseline
     assert manifest['pictured_package_nutrition_coverage'] == {
-        'confirmed':1,'total':1,'total_basis':'observed_skus','branch_comparison':{'conflict':1}
+        'confirmed':1,'total':1,'total_basis':'observed_skus','branch_comparison':{'conflict':1},
+        'conflicting_skus':0,
     }
+
+    second_url = 'https://images-foodtech.magnit.ru/back2.webp'
+    gallery = {'urls':[photo['url'],second_url],'observed_at':'2026-12-03T00:00:10+00:00'}
+    snapshots.record_detail(ident,sku,saved | {'photo_gallery':gallery},gallery['observed_at'])
+    second_photo = photo | {'url':second_url,'sha256':'b'*64,'checked_at':'2026-12-03T00:00:20+00:00'}
+    assert snapshots.record_gallery_photo(ident,sku,gallery,second_photo,gallery_url=second_url)
+    assert snapshots.record_package_label(ident,sku,second_photo['sha256'],
+                                          **(reading | {'nutrition':nutrition | {'carbs':1}}))
+    conflict = reopened.trace(ident,sku)
+    assert 'pictured_package_nutrition' not in conflict
+    assert [row['nutrition']['carbs'] for row in conflict['conflicting_package_labels']] == [0,1]
+    coverage = reopened.manifest(ident)['pictured_package_nutrition_coverage']
+    assert [coverage['confirmed'],coverage['conflicting_skus']] == [0,1]
+    gone = {'state':'not_found','checked_at':'2026-12-03T00:00:30+00:00'}
+    assert snapshots.record_gallery_photo(ident,sku,gallery,gone,gallery_url=second_url)
+    assert reopened.trace(ident,sku)['pictured_package_nutrition'] == label
 
     later = '2026-12-03T00:01:00+00:00'
     snapshots.record_detail(ident,sku,saved | {
