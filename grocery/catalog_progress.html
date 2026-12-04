@@ -135,12 +135,22 @@ function dixyCards(x){
  const cards=x.dixy_card_observations;
  if(!cards)return '';
  return '<small>Точные названия в карточках филиала · '+cards.exact_cards+' из '+x.unique_products_read
-  +' · полное КБЖУ '+cards.with_complete_nutrition+' · ссылки на фото '+cards.with_photo_candidate
-  +' (загрузка не проверялась)</small>'
+  +' · полное КБЖУ в ответе '+cards.with_complete_nutrition+' · кандидаты фото '+cards.with_photo_candidate+'</small>'
   +'<small>Возможность покупки на сайте · '+cards.website_buyable+' разрешена · '
   +cards.website_not_buyable+' недоступна · '+cards.website_buyability_unknown+' без подтверждения'
   +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
   +' · остаток на полке неизвестен</small>';
+}
+function dixyFields(x){
+ const fields=x.catalog_field_coverage;
+ if(x.source!=='dixy'||!fields)return '';
+ const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
+ const bases=fields.nutrition?.bases;
+ return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+' точных адресных карточек · полный ассортимент филиала неизвестен</small>'
+  +'<small>Цена '+count('price')+' · точное название '+count('exact_name')+' · полное КБЖУ '+count('nutrition')
+  +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
+  +'<small>Проверенное фото '+count('working_photo')+' · наличие подтверждено '+count('availability')
+  +' · все поля карточки '+count('complete_card')+'</small>';
 }
 function globusObservedTime(value){
  if(value==null||value==='')return 'время не указано';
@@ -251,8 +261,9 @@ async function load(){
      +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
    +dixyCards(x)
+   +dixyFields(x)
    +globusFields(x)
-   +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
+   +(x.percent!=null?'<small>'+x.percent+(x.scope==='network_index_then_store_article_prices'?'% индекса по запросу':'% прохода')+'</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
    +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
