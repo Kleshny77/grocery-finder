@@ -10,9 +10,10 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs,urlencode,urljoin,urlsplit
 import httpx
 from .budget import BudgetClient,BudgetExceeded
-from .magnolia_categories import (CATEGORY_SCOPE, category_menu_url, category_target, published_categories,
-                                 category_page_matches, validate_category_window)
-from .models import Nutrition,Offer,SourceResult,Store,now
+from .magnolia_categories import (CATEGORY_SCOPE, PublishedCategory, category_menu_url, category_target,
+                                 category_targets, published_categories, category_page_matches,
+                                 validate_category_window)
+from .models import Nutrition,Offer,SearchRequest,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
 from .product_media import attach_photo
 from .ranking import relevance
@@ -54,7 +55,7 @@ def category_selector(query):
     return (words[1] if len(words) == 2 else '') if words and words[0].casefold() == 'категория' else None
 
 
-async def read_published_category(client, selector):
+async def read_published_category_menu(client):
     home = await client.get(BASE + '/', follow_redirects=False)
     check_response(home)
     if str(home.url) != BASE + '/':
@@ -64,7 +65,11 @@ async def read_published_category(client, selector):
     check_response(menu)
     if str(menu.url) != url:
         raise ValueError('Wrong Magnolia category menu')
-    return category_target(selector, published_categories(menu.text, source_url=url))
+    return published_categories(menu.text, source_url=url)
+
+
+async def read_published_category(client, selector):
+    return category_target(selector, await read_published_category_menu(client))
 
 
 def native_shops(text,req):
@@ -428,6 +433,16 @@ class Magnolia:
         self.category=None
 
     def client(self):return BudgetClient(base_url=BASE,timeout=15,follow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
+
+    async def plan_categories(self, request: SearchRequest, store_id: str,
+                              selectors: list[str]) -> tuple[Store, tuple[PublishedCategory, ...]]:
+        async with self.client() as client:
+            matches = [store for store in await read_directory(client, request) if store.id == store_id]
+            if len(matches) != 1:
+                raise ValueError('context_unverified')
+            store, = matches
+            menu = await read_published_category_menu(client)
+        return store, category_targets(selectors, menu)
 
     def failure(self, reason, *, evidence=None):
         return SourceResult(source=self.id,status='partial',error_code=reason,truncated=True,browser_evidence=evidence or {})

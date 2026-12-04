@@ -736,7 +736,24 @@ class CatalogQueue:
             db.execute('CREATE INDEX IF NOT EXISTS batches_job ON catalog_batches(job_id)')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_observations(
                 batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS catalog_source_pauses(
+                source TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
         self.path.chmod(0o600)
+
+    @staticmethod
+    def _pause_source(db, source, retry_after):
+        db.execute('''INSERT INTO catalog_source_pauses VALUES(?, ?)
+                      ON CONFLICT(source) DO UPDATE SET retry_after=max(retry_after, excluded.retry_after)''',
+                   (source, retry_after))
+
+    def pause_source(self, source, retry_after):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self._pause_source(db, source, retry_after)
+
+    def source_retry_after(self, source):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?', (source,)).fetchone()
+        return row[0] if row else 0
 
     @staticmethod
     def key(state,request,*,legacy=False):
@@ -767,6 +784,59 @@ class CatalogQueue:
             return None
         row['state'].setdefault('read_at',row['last_attempt'])
         return row
+
+    def register_magnolia_categories(self, request, store, categories):
+        """Register page-one work together, without creating an observation."""
+        from .continuation import same_branch
+        from .models import SearchRequest, Store
+
+        stamp = time.time()
+        location = request.location.model_dump()
+        store_data = store.model_dump()
+        candidates = []
+        for category in categories:
+            path = category['path']
+            query = SearchRequest(query=path, location=request.location, sources=['magnolia'])
+            url = MAGNOLIA_BASE + path
+            state = {'source':'magnolia','store':store_data,'sales_channel':'direct','scope':MAGNOLIA_CATEGORY_SCOPE,
+                     'query':path,'magnolia_category':category,'page':1,'next_page':1,'page_url':url,'next_url':url,
+                     'product_ids':[],'pages_read':0,'read_at':stamp}
+            magnolia_cursor_scope(state)
+            key = self.key(state, query)
+            row = {'id':key,'source':'magnolia','state':state,'request':query.model_dump(),
+                   'read_day':observation_day(stamp),'seen_ids':[],'unique_products_read':0,
+                   'unresolved_ids':[],'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,
+                   'pages_read':0,'status':'pending','last_error':None,'retry_after':0,'last_attempt':stamp,
+                   'full_assortment_verified':False}
+            candidates.append((category, row))
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = {}
+            for data, in db.execute('''
+                SELECT data FROM cursors
+                WHERE json_extract(data, '$.source')='magnolia'
+                  AND json_extract(data, '$.state.store.id')=?
+                  AND json_extract(data, '$.state.magnolia_category.path') IS NOT NULL
+                ORDER BY updated DESC, id
+            ''', (store.id,)):
+                saved = json.loads(data)
+                state = saved['state']
+                if saved['request']['location'] == location and cursor_channel(state) == 'direct':
+                    existing.setdefault(state['magnolia_category']['path'], saved)
+            queued = []
+            for category, row in candidates:
+                # Direct searches may have already registered the same path under its title.
+                prior = existing.get(category['path'])
+                if prior:
+                    if not same_branch(Store.model_validate(prior['state']['store']), store):
+                        raise ValueError('category_branch_changed')
+                    row = prior
+                else:
+                    db.execute('INSERT INTO cursors VALUES(?,?,?)', (row['id'], json.dumps(row,ensure_ascii=False), stamp))
+                queued.append({'path':category['path'],'title':category['title'],'queue_id':row['id'],
+                               'created':prior is None,'status':row['status']})
+        return queued
 
     @staticmethod
     def _commit_batch(db, batch_id, stamp, *, depth=None, offers=(), observation=None):
@@ -1010,10 +1080,11 @@ class CatalogQueue:
             retry_after=stamp+CURSOR_FAILURE_COOLDOWN if error else 0
             if state['source']=='krasnoe_beloe' and error=='rate_limited':
                 retry_after=max(retry_after,state.get('kb_retry_after',0))
-            if magnolia_category and error == 'rate_limited':
+            if state['source']=='magnolia' and error=='rate_limited':
                 publisher_retry = (state.get('read_failure') or {}).get('retry_after')
                 if type(publisher_retry) in (float, int) and math.isfinite(publisher_retry):
                     retry_after = max(retry_after, publisher_retry)
+                self._pause_source(db, 'magnolia', retry_after)
             row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
                  'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
                  'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'unresolved_reasons':reasons,'remaining_rows':remaining,
@@ -1170,9 +1241,15 @@ class CatalogQueue:
         return row
 
     def rows(self):
-        today=observation_day(time.time())
+        clock=time.time()
+        today=observation_day(clock)
         with closing(sqlite3.connect(self.path)) as db:
-            return [self._read_row(data,today) for data, in db.execute('SELECT data FROM cursors ORDER BY updated')]
+            pauses=dict(db.execute('SELECT source,retry_after FROM catalog_source_pauses WHERE retry_after>?',(clock,)))
+            rows=[self._read_row(data,today) for data, in db.execute('SELECT data FROM cursors ORDER BY updated')]
+        for row in rows:
+            if retry_after := pauses.get(row['source']):
+                row['retry_after'] = max(row.get('retry_after', 0), retry_after)
+        return rows
 
     def get(self,key):
         with closing(sqlite3.connect(self.path)) as db:

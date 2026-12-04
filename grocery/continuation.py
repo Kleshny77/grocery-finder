@@ -169,6 +169,10 @@ async def more(engine,search_id,request):
         lenta=request.source=='lenta'
         magnolia=request.source=='magnolia'
         magnolia_category=bool(magnolia_cursor_scope(state))
+        if magnolia:
+            pause=engine.catalog_queue.source_retry_after(request.source)
+            if pause>time.time():
+                return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
         kb=request.source=='krasnoe_beloe'
         bristol=request.source=='bristol'
         winelab=request.source=='winelab'
@@ -193,7 +197,9 @@ async def more(engine,search_id,request):
                     'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
         if amwine and state.get('am_manifest_day') not in (None,observation_day(time.time())):
             state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
-        if ((dixy_addressed or lenta or magnolia or bristol or winelab or fixprice) and cursor_position(state,following=True)
+        following_position = cursor_position(state,following=True)
+        if ((dixy_addressed or lenta or magnolia or bristol or winelab or fixprice) and following_position
+                and not (magnolia_category and following_position == [0,0])
                 and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
                    engine.catalog_queue.restart_offset_index)(snapshot.request,state)
@@ -400,7 +406,10 @@ async def more(engine,search_id,request):
                     break
                 previous_total=state.get('total_index_hits')
                 next_total=next_state.get('total_index_hits')
-                if same_day and previous_total!=next_total and not ((dixy_addressed or lenta or bristol or packet_reader) and previous_total is None):
+                first_magnolia_page = magnolia_category and position == [0,0]
+                may_discover_total = previous_total is None and (dixy_addressed or lenta or bristol or packet_reader
+                                                                or first_magnolia_page)
+                if same_day and previous_total!=next_total and not may_discover_total:
                     if (dixy_addressed or bristol or winelab or fixprice) and isinstance(next_total,int):
                         state=engine.catalog_queue.restart_offset_index(snapshot.request,state,next_total)
                         reason='index_restarted'

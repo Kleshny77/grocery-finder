@@ -1,0 +1,220 @@
+import asyncio
+import time
+
+import httpx
+import pytest
+
+from grocery.engine import Engine
+from grocery.magnolia import SELECTOR, Magnolia
+from grocery.magnolia_categories import BASE, category_targets
+from tests.test_magnolia_category import (CATEGORY, CATEGORY_TITLE, MENU as MENU_PATH, OTHER_CATEGORY,
+                                          ROOT_CATEGORY, category_api, category_context_response,
+                                          category_page, category_request, continue_category, next_page, stored_prices)
+
+
+DAIRY = '/catalog/dairy/'
+MILK = DAIRY + 'milk/'
+KEFIR = DAIRY + 'kefir/'
+DRINKS = '/catalog/drinks/'
+DRY_MILK = DRINKS + 'dry_milk/'
+MENU = {DAIRY: 'Молочные продукты', MILK: 'Молоко', KEFIR: 'Кефир',
+        DRINKS: 'Напитки', DRY_MILK: 'Сухое молоко'}
+
+
+def test_magnolia_category_plan_deduplicates_paths_in_requested_order():
+    selected = category_targets(['Кефир', BASE + KEFIR, 'категория Молоко', MILK, DAIRY], MENU)
+    assert tuple(category['path'] for category in selected) == (KEFIR, MILK, DAIRY)
+    assert selected[1]['path_titles'] == [
+        {'path': DAIRY, 'title': 'Молочные продукты'}, {'path': MILK, 'title': 'Молоко'},
+    ]
+
+
+@pytest.mark.parametrize('selector', ['/catalog/unknown/', 'молочных', 'https://other.example' + MILK])
+def test_magnolia_category_plan_requires_every_selector_in_menu(selector):
+    with pytest.raises(ValueError, match='^category_not_in_published_menu$'):
+        category_targets([MILK, selector, KEFIR], MENU)
+
+
+def test_magnolia_category_plan_rejects_ambiguous_names_even_after_exact_selection():
+    menu = {**MENU, DRY_MILK: MENU[MILK]}
+    with pytest.raises(ValueError, match='^category_title_ambiguous$'):
+        category_targets([MILK, 'Молоко'], menu)
+
+
+async def submit_magnolia_plan(api, selectors):
+    location = category_request(CATEGORY).location.model_dump(mode='json')
+    async with asyncio.timeout(10):
+        reply = (await api.post('/api/catalog-queue/continue', json={
+            'magnolia_categories': {'store_id': '9', 'location': location, 'selectors': selectors},
+        })).raise_for_status().json()
+        while reply.get('status') == 'running':
+            polled = await api.get(f"/api/catalog-queue/jobs/{reply['job_id']}")
+            reply = polled.raise_for_status().json()
+        return reply
+
+
+@pytest.mark.asyncio
+async def test_magnolia_category_plan_queues_and_reads_independent_categories(tmp_path, monkeypatch):
+    calls = []
+    pages = {
+        CATEGORY: {'ids': range(101, 105), 'price': 91, 'title': CATEGORY_TITLE, 'native_id': 394, 'count': '4 товара'},
+        OTHER_CATEGORY: {'ids': range(201, 203), 'price': 113, 'title': 'Сливки', 'native_id': 395, 'count': '2 товара'},
+    }
+    selectors = [CATEGORY_TITLE, OTHER_CATEGORY, CATEGORY]
+    planning_calls = [('POST', SELECTOR + 'delivery.php'), ('GET', '/'), ('GET', MENU_PATH)]
+
+    def upstream(request):
+        path = request.url.path
+        calls.append((request.method, path))
+        if response := category_context_response(request):
+            return response
+        assert request.method == 'GET' and not request.url.query and path in pages
+        return httpx.Response(200, text=category_page(**pages[path], navigation=''))
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            async def queued_rows():
+                rows = (await api.get('/api/catalog-queue')).raise_for_status().json()['cursors']
+                return {row['id']: row for row in rows}
+
+            plan = await submit_magnolia_plan(api, selectors)
+            assert calls == planning_calls and plan['status'] == 'categories_queued' and plan['store_id'] == '9'
+            first, second = plan['categories']
+            first_id, second_id = first['queue_id'], second['queue_id']
+            assert first_id != second_id
+            assert [(item['path'], item['title'], item['created'], item['status']) for item in (first, second)] == [
+                (CATEGORY, CATEGORY_TITLE, True, 'pending'), (OTHER_CATEGORY, 'Сливки', True, 'pending'),
+            ]
+            initial = await queued_rows()
+            assert initial.keys() == {first_id, second_id}
+            assert all(row['pages_read'] == 0 and not row['seen_ids'] for row in initial.values())
+            assert stored_prices(engine) == []
+
+            calls.clear()
+            rejected = await submit_magnolia_plan(api, [ROOT_CATEGORY, '/catalog/unknown/'])
+            assert calls == planning_calls
+            assert rejected['status'] == 'category_not_in_published_menu' and 'categories' not in rejected
+            assert await queued_rows() == initial
+
+            result = await continue_category(api, initial[first_id])
+            assert result['continuation']['pages_read'] == 1
+            after_first = await queued_rows()
+            assert after_first[first_id]['status'] == 'complete' and after_first[second_id] == initial[second_id]
+            first_prices = stored_prices(engine)
+            assert len(first_prices) == 4 and all(row[2] == 91 for row in first_prices)
+
+            calls.clear()
+            repeated = await submit_magnolia_plan(api, selectors)
+            assert calls == planning_calls and repeated['status'] == 'categories_queued'
+            assert [(item['queue_id'], item['created'], item['status']) for item in repeated['categories']] == [
+                (first_id, False, 'complete'), (second_id, False, 'pending'),
+            ]
+            assert await queued_rows() == after_first and stored_prices(engine) == first_prices
+
+            result = await continue_category(api, after_first[second_id])
+            assert result['continuation']['pages_read'] == 1
+            passes = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+            finished = await queued_rows()
+        assert calls.count(('GET', OTHER_CATEGORY)) == 1 and ('GET', CATEGORY) not in calls
+        progress = {row['published_category']['path']: row for row in passes}
+        assert progress.keys() == pages.keys()
+        assert finished[first_id] == after_first[first_id] and finished[second_id]['status'] == 'complete'
+        for plan_row in (first, second):
+            path = plan_row['path']
+            depth = progress[path]
+            ids = pages[path]['ids']
+            assert set(finished[plan_row['queue_id']]['seen_ids']) == set(map(str, ids))
+            assert depth['unique_products_read'] == depth['total'] == len(ids)
+            assert depth['complete'] and depth['percent'] == 100 and not depth['full_assortment_verified']
+            assert depth['sku_price_observations']['with_saved_price_evidence'] == len(ids)
+        final_prices = stored_prices(engine)
+        assert [row for row in final_prices if row[2] == 91] == first_prices
+        assert [row[2] for row in final_prices if row[2] != 91] == [113, 113]
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_magnolia_category_plan_reuses_search_cursor_saved_by_title(tmp_path, monkeypatch):
+    calls = []
+    ids = range(101, 105)
+
+    def upstream(request):
+        path = request.url.path
+        calls.append((request.method, path))
+        if response := category_context_response(request):
+            return response
+        assert request.method == 'GET' and path == CATEGORY and not request.url.query
+        page = category_page(ids, price=91, count='5 товаров', native_id=394, navigation=next_page(CATEGORY, 2))
+        return httpx.Response(200, text=page)
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    request = category_request(CATEGORY_TITLE)
+    engine = Engine(tmp_path)
+    try:
+        await engine.search(request)
+        original, = engine.catalog_queue.rows()
+        original_prices = stored_prices(engine)
+        assert original['state']['query'] == request.query
+        assert original['state']['next_page'] == 2 and original['remaining_rows'] == 1
+        assert original['seen_ids'] == list(map(str, ids)) and len(original_prices) == 4
+
+        calls.clear()
+        async with category_api(engine) as api:
+            plan = await submit_magnolia_plan(api, [CATEGORY, OTHER_CATEGORY])
+            rows = (await api.get('/api/catalog-queue')).raise_for_status().json()['cursors']
+        assert calls == [('POST', SELECTOR + 'delivery.php'), ('GET', '/'), ('GET', MENU_PATH)]
+        assert plan['status'] == 'categories_queued'
+        reused, created = plan['categories']
+        assert reused == {'path': CATEGORY, 'title': CATEGORY_TITLE, 'created': False,
+                          'status': 'pending', 'queue_id': original['id']}
+        assert created['path'] == OTHER_CATEGORY and created['created'] is True
+        assert len(rows) == 2 and engine.catalog_queue.get(original['id']) == original
+        new_row = engine.catalog_queue.get(created['queue_id'])
+        assert new_row['status'] == 'pending' and new_row['pages_read'] == 0
+        assert stored_prices(engine) == original_prices
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_magnolia_category_plan_respects_publisher_pause_after_restart(tmp_path, monkeypatch):
+    calls = []
+
+    def upstream(request):
+        path = request.url.path
+        calls.append((request.method, path))
+        if path == '/':
+            return httpx.Response(429, headers={'Retry-After': '3600'})
+        assert path == SELECTOR + 'delivery.php'
+        return category_context_response(request)
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            limited = await submit_magnolia_plan(api, [CATEGORY])
+        assert limited['status'] == 'rate_limited'
+        failure = limited['read_failure']
+        assert failure['code'] == 'rate_limited' and failure['http_status'] == 429
+        deadline = failure['retry_after']
+        assert deadline >= time.time() + 3590
+        assert calls == [('POST', SELECTOR + 'delivery.php'), ('GET', '/')]
+        assert engine.catalog_queue.rows() == []
+    finally:
+        await engine.transport.close()
+
+    calls.clear()
+    reopened = Engine(tmp_path)
+    try:
+        async with category_api(reopened) as api:
+            paused = await submit_magnolia_plan(api, [OTHER_CATEGORY])
+        assert paused['status'] == 'backoff' and paused['retry_after'] == deadline
+        assert calls == [] and reopened.catalog_queue.rows() == []
+    finally:
+        await reopened.transport.close()
