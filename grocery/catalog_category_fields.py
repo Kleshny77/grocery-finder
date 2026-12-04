@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 from .catalog_category_audit import reconcile_category
 from .coverage_signals import stamp
 from .deep_catalog import (DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, detail_field_matches_variant,
-                           encoded, kbju_complete, listing_gtin, unresolved_detail_conflicts)
+                           encoded, kbju_complete, listing_gtin, pictured_package_evidence,
+                           snapshot_nutrition_evidence, unresolved_detail_conflicts)
 from .normalize import amount_from_name, assorted_product, clean
 from .product_media import verified_photo
 
@@ -112,7 +113,7 @@ def nutrition_agrees(candidate, other):
         candidate[field] == other[field] for field in NUTRITION_FIELDS if other.get(field) is not None))
 
 
-def product_evidence(start_row, donor_page, donor_row, target_row, donor, local, store_id, clock):
+def product_evidence(start_row, donor_page, donor_row, target_row, donor, local, store_id, clock, donor_labels):
     variant = listing_variant(target_row)
     if variant is None or any(listing_variant(row) != variant for row in (start_row, donor_row)):
         return {}
@@ -141,7 +142,13 @@ def product_evidence(start_row, donor_page, donor_row, target_row, donor, local,
     local_nutrition = local.get('nutrition')
     listing_label = (target_row.get('offer') or {}).get('nutrition')
     nutrition_conflicts = {'nutrition', 'nutrition_blocks'}
-    if (kbju_complete(candidate) and valid_time(nutrition_at, earliest, clock)
+    package = pictured_package_evidence('magnit', donor_row, donor, donor_labels)
+    donor_nutrition = snapshot_nutrition_evidence(donor_row, donor_page, donor, package, {})
+    if donor_nutrition['state'] == 'conflicting':
+        pictured = package.get('pictured_package_nutrition')
+        if pictured and (not gtins or pictured['gtin'].zfill(14) in gtins):
+            result['nutrition_conflict'] = {'pictured_package_nutrition': pictured, 'source_url': source_url}
+    elif (kbju_complete(candidate) and valid_time(nutrition_at, earliest, clock)
             and detail_field_matches_variant(donor, nutrition_at)
             and not nutrition_conflicts & (conflicts | unresolved_detail_conflicts(donor))
             and all(not kbju_complete(value) and nutrition_agrees(candidate, value)
@@ -170,6 +177,7 @@ def reused_category_fields(snapshots, child, context, target_rows, local_details
     donors = {row['sku']: (page, row) for page in snapshots.pages(end) for row in page['rows']}
     earlier = {row['sku']: row for page in snapshots.pages(start) for row in page['rows']}
     details = snapshots.details(end)
+    package_labels = snapshots.package_labels(end)
     photos = [photo for sku, detail in details.items() if sku in donors
               and (photo := verified_photo('magnit', detail.get('photo_observation')))]
     repeated_urls = Counter(photo['url'] for photo in photos)
@@ -179,7 +187,8 @@ def reused_category_fields(snapshots, child, context, target_rows, local_details
         if sku in details and sku in donors and sku in earlier:
             donor_page, donor = donors[sku]
             fields = product_evidence(earlier[sku], donor_page, donor, target, details[sku],
-                                      local_details.get(sku) or {}, context['store']['id'], clock)
+                                      local_details.get(sku) or {}, context['store']['id'], clock,
+                                      package_labels.get(sku))
             if (photo := fields.get('photo')) and (repeated_urls[photo['url']] > 1
                                                   or repeated_digests[photo['sha256']] > 1):
                 fields.pop('photo')

@@ -229,6 +229,64 @@ async def test_magnit_links_only_verified_variant_fields_and_repeats_idempotentl
 
 
 @pytest.mark.asyncio
+async def test_magnit_inherits_parent_package_nutrition_conflict_without_resolving_it(tmp_path, monkeypatch):
+    snapshots, request, child = saved_category_field_evidence(tmp_path, monkeypatch)
+    original_pages = snapshots.pages(child)
+    parent = request['parent_end']
+    route = f'/api/catalog-snapshots/{child}'
+    sku = {'sku': YOGURT_SKU}
+    package_nutrition = NUTRITION | {'protein': 6.1}
+    app = FastAPI()
+    jobs = install(app, SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path)))
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            linked = (await client.post('/api/catalog-category-audits', json={**request,
+                                                  'link_verified_fields': True})).raise_for_status().json()
+            assert linked['status'] == 'matched'
+            before = (await client.get(route)).raise_for_status().json()
+            trace_before = (await client.get(route, params=sku)).raise_for_status().json()
+            assert trace_before['nutrition_evidence']['values'] == NUTRITION
+            assert trace_before['nutrition_evidence']['source'] == 'catalog_parent'
+
+            monkeypatch.setattr('grocery.deep_catalog.now', lambda: stamp(80))
+            assert snapshots.record_package_label(
+                parent, YOGURT_SKU, PARENT_PHOTO['sha256'], name=YOGURT_NAME, package_amount=160,
+                package_unit='g', gtin='4600000000008', nutrition=package_nutrition,
+            )
+            parent_trace = (await client.get(f'/api/catalog-snapshots/{parent}', params=sku)).raise_for_status().json()
+            manifest = (await client.get(route)).raise_for_status().json()
+            trace = (await client.get(route, params=sku)).raise_for_status().json()
+    finally:
+        await jobs.close()
+
+    pictured = parent_trace['pictured_package_nutrition']
+    assert pictured['nutrition'] == package_nutrition
+    assert pictured['branch_comparison'] == {'state': 'conflict', 'different_fields': ['protein']}
+    assert parent_trace['detail_observation']['nutrition'] == NUTRITION
+    assert parent_trace['nutrition_evidence']['state'] == 'conflicting'
+    assert trace['nutrition_evidence']['state'] == 'conflicting'
+    assert trace['nutrition_evidence']['source'] == 'catalog_parent'
+    assert trace['nutrition_evidence'].get('values') is None
+    assert trace['detail_observation'] is None
+    evidence = trace['reused_variant_evidence']
+    assert evidence['parent_snapshot_id'] == parent
+    assert 'nutrition' not in evidence
+    assert evidence['nutrition_conflict']['pictured_package_nutrition'] == pictured
+    assert evidence['nutrition_conflict']['source_url'] == PARENT_DETAIL_URL
+    for field in ('exact_name', 'photo'):
+        assert evidence[field] == trace_before['reused_variant_evidence'][field]
+    assert manifest['field_coverage']['nutrition']['confirmed'] == 0
+    assert manifest['nutrition_evidence']['confirmed'] == 0
+    assert manifest['nutrition_evidence']['conflicting'] == 1
+    for field in ('assortment', 'price', 'availability', 'exact_name', 'working_photo'):
+        assert manifest['field_coverage'][field] == before['field_coverage'][field]
+    assert manifest['freshness'] == before['freshness']
+    assert trace['freshness'] == trace_before['freshness']
+    assert trace['observed_at'] == trace_before['observed_at'] == stamp(41)
+    assert snapshots.pages(child) == original_pages
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('snapshot_role', 'conflict'), [
     ('child', 'variant_unverified'),
     ('child', 'card_not_found'),
