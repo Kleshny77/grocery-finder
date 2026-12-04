@@ -273,6 +273,30 @@ async def test_unverified_continuation_does_not_replace_published_evidence(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_selected_branch_category_reads_published_model_name_with_empty_suffix(tmp_path):
+    def named_model(page, data):
+        [model] = data["products"]["items"]
+        model.update(name_optional="Газонокосилка аккумуляторная Karcher LMO 18-33 Battery Set",
+                     name_required="",url="/products/karcher-lmo-18-33-battery-set-10000/",
+                     state_id=2,active=False)
+
+    transport = GlobusQueueTransport(total=1, mutate=named_model)
+    engine = Engine(tmp_path)
+    engine.transport.json = transport.json
+    try:
+        async with category_api(engine) as api:
+            [chosen] = (await plan(api))["categories"]
+            result = await submit(api, requests=6, queue_id=chosen["queue_id"])
+            assert result["continuation"]["exact_prices_on_pages"] == 1
+            [saved] = (await progress(api))["passes"]
+            assert saved["catalog_field_coverage"]["exact_name"] == {"confirmed":1,"total":1}
+            assert saved["catalog_field_coverage"]["price"] == {"confirmed":1,"total":1}
+            assert saved["catalog_availability_counts"]["temporarily_unavailable"] == 1
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_promotion_root_stays_unverified_but_resolved_groups_can_be_queued(tmp_path):
     transport = GlobusQueueTransport()
     engine = Engine(tmp_path)

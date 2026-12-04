@@ -875,7 +875,7 @@ class CatalogQueue:
                                'created':prior is None,'status':row['status']})
         return queued
 
-    def register_globus_categories(self, request, store, report, paths=None):
+    def register_globus_categories(self, request, store, report, paths=None, *, refresh_completed=True):
         from .continuation import same_branch
         from .globus_catalog import category_arguments
         from .models import SearchRequest, Store
@@ -900,7 +900,8 @@ class CatalogQueue:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             saved = db.execute('SELECT data,observed FROM globus_menus WHERE store_id=?',(store.id,)).fetchone()
-            if saved and (saved[1] > read_at or not same_branch(Store.model_validate(json.loads(saved[0])['store']), store)):
+            previous_menu = json.loads(saved[0]) if saved else {}
+            if saved and (saved[1] > read_at or not same_branch(Store.model_validate(previous_menu['store']), store)):
                 raise ValueError('globus_navigation_context_changed')
             existing, all_existing = {}, []
             for raw, in db.execute('''SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
@@ -911,6 +912,8 @@ class CatalogQueue:
                     raise ValueError('globus_navigation_context_changed')
                 existing.setdefault(state['globus_category']['path'], row)
                 all_existing.append(row)
+            menu['all_paths_registered'] = paths is None or (
+                previous_menu.get('all_paths_registered') is True and previous_menu['fingerprint'] == fingerprint)
             db.execute('INSERT OR REPLACE INTO globus_menus VALUES(?,?,?)',
                        (store.id,json.dumps(menu,ensure_ascii=False),read_at))
             for row in all_existing:
@@ -926,7 +929,8 @@ class CatalogQueue:
                 prior = existing.get(path)
                 if prior and prior['state']['globus_category'] != category:
                     prior = None
-                if prior and (prior['status'] != 'complete' or stamp-prior['last_attempt'] < 86400):
+                if prior and (not refresh_completed or prior['status'] != 'complete'
+                              or stamp-prior['last_attempt'] < 86400):
                     row = prior
                 else:
                     query = SearchRequest(query='категория '+str(category['id']),location=request.location,sources=['globus'])
@@ -944,6 +948,11 @@ class CatalogQueue:
                 queued.append({'id':category['id'],'path':path,'title':category['title'],'queue_id':row['id'],
                                'created':prior is None,'status':row['status']})
         return queued
+
+    def globus_menu_timestamps(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return dict(db.execute('''SELECT store_id,observed FROM globus_menus
+                WHERE json_extract(data,'$.all_paths_registered')=1'''))
 
     def globus_menu_progress(self, store_id):
         with closing(sqlite3.connect(self.path)) as db,db:

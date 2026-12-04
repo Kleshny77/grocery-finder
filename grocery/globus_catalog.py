@@ -49,8 +49,10 @@ def inspect_product(row, *, store_id=None, observed_at=None):
         if status := storefront_availability(row, sku=sku, store_id=store_id, stamp=observed_at):
             observation["catalog_availability"] = status
     optional, required = row.get("name_optional"), row.get("name_required")
-    if isinstance(optional, str) and isinstance(required, str) and clean(optional) and clean(required):
-        observation.update(name=clean(f"{optional} {required}"), seller_variant=clean(required))
+    if isinstance(optional, str) and clean(optional) and isinstance(required, str):
+        observation["name"] = clean(f"{optional} {required}")
+        if variant := clean(required):
+            observation["seller_variant"] = variant
         if path := globus_product_path(row.get("url")):
             observation["product_path"] = path
         if url := Globus.product_image(row):
@@ -182,7 +184,16 @@ def report(store_id, arguments, pages, budget, directory, error=None):
 
 async def directory_store(transport, headers, store_id):
     location = await transport.json(Globus.base + "directories/stores", headers=headers, follow_redirects=False)
+    return directory_store_from_response(location, store_id)
+
+
+def directory_store_from_response(location, store_id):
+    """Use one current official directory response for a selected-store read."""
+    if not isinstance(location, dict) or location.get("errors") or not isinstance(location.get("data"), dict):
+        raise ValueError("globus_store_not_verified")
     stores = (location.get("data") or {}).get("stores", [])
+    if not isinstance(stores, list):
+        raise ValueError("globus_store_not_verified")
     matches = [row for row in stores if isinstance(row, dict) and str(row.get("id")) == store_id]
     if len(matches) != 1 or not isinstance(matches[0].get("name"), str) or not clean(matches[0]["name"]):
         raise ValueError("globus_store_not_verified")
@@ -248,7 +259,7 @@ def category_http_error(error):
     return details
 
 
-async def inspect_navigation(transport, store_id, *, charge_parent=False):
+async def inspect_navigation(transport, store_id, *, charge_parent=False, directory_response=None):
     if not isinstance(store_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", store_id):
         raise ValueError("globus_store_id_invalid")
     if not source_policy("globus")["search_allowed"] or not sales_scope_allowed("globus", "direct"):
@@ -263,7 +274,8 @@ async def inspect_navigation(transport, store_id, *, charge_parent=False):
     token = current_budget.set(budget)
     try:
         async with asyncio.timeout(30):
-            directory = await directory_store(transport, headers, store_id)
+            directory = (directory_store_from_response(directory_response, store_id)
+                         if directory_response is not None else await directory_store(transport, headers, store_id))
             await globus.guest_context(headers, allow_new=True)
             await globus.select_store_context(headers, store_id)
             response = await transport.json(Globus.base + NAVIGATION_ROUTE, method="POST", headers=headers,
