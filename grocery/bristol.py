@@ -10,7 +10,7 @@ from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, C
                                 CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded, current_budget
 from .models import Offer, SourceResult, Store, now
-from .normalize import clean, distance, finalize_offer, number
+from .normalize import amount_from_name, assorted_product, clean, distance, finalize_offer, number
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
 
@@ -129,6 +129,31 @@ def product_offer(product, store, shop_id, endpoint='products/search'):
         evidence_urls=['https://api.mobile.bristol.ru/api/v2/shops/' + str(shop_id),
             'https://api.mobile.bristol.ru/api/v3/' + endpoint + '?shop_number=' + store.id],
         warnings=['Цена опубликована для выбранного филиала. КБЖУ и точный физический остаток неизвестны.']))
+
+
+def listing_name(product):
+    name = product.get('name')
+    return clean(name) if isinstance(name, str) else ''
+
+
+def listing_variants_fingerprint(rows):
+    variants = [(str(row['id']), listing_name(row)) for row in rows]
+    return hashlib.sha256(json.dumps(variants, ensure_ascii=False).encode()).hexdigest()
+
+
+def category_listing_card(product, observed_at):
+    name = listing_name(product)
+    if not name:
+        return None
+    card = {'name':name, 'observed_at':observed_at, 'published_availability':'unknown'}
+    amount, unit = amount_from_name(name)
+    if amount is not None and math.isfinite(amount) and not assorted_product(name):
+        card.update(package_amount=amount, package_unit=unit)
+    segments = product.get('remnants_amount')
+    # The retailer displays this value as a five-segment indicator.
+    if type(segments) is int and 0 <= segments <= 5:
+        card['published_stock_indicator_segments'] = segments
+    return card
 
 
 class Bristol(BackgroundCatalogWorker):
@@ -319,6 +344,9 @@ class Bristol(BackgroundCatalogWorker):
         ending, pages, stop = False, 0, None
         read_failure, stage, attempted_page = None, 'cursor_context', None
         head = state.get('bristol_category_head') if state and offset else None
+        head_variants = state.get('bristol_category_head_variants') if state and offset else None
+        boundary_variants = state.get('bristol_category_boundary_variants') if state and offset else None
+        category_cards = {}
         head_verified = False
         if category and state:
             seen.update(state.get('seen_ids', []))
@@ -340,8 +368,9 @@ class Bristol(BackgroundCatalogWorker):
                 raise BristolReadError('pagination_gap')
             if offset and self.verify_boundary:
                 stage, attempted_page = 'boundary', first_page-1
-                _, ids, reported = await read_page(first_page-1)
-                if ids!=previous or reported!=total:
+                repeated, ids, reported = await read_page(first_page-1)
+                if (ids != previous or reported != total or category and boundary_variants is not None
+                        and listing_variants_fingerprint(repeated) != boundary_variants):
                     raise BristolReadError('page_changed')
             for page in range(first_page,first_page+page_limit):
                 stage, attempted_page = 'page', page
@@ -349,6 +378,7 @@ class Bristol(BackgroundCatalogWorker):
                 if category and budget and budget.remaining() < 2:
                     raise BudgetExceeded('Нужен лимит на страницу и итоговую сверку филиала')
                 rows, ids, reported = await read_page(page)
+                observed_at = now() if category else None
                 if (offset or pages) and total!=reported:
                     raise BristolReadError('page_changed' if state else 'changed_total')
                 total = reported
@@ -359,18 +389,25 @@ class Bristol(BackgroundCatalogWorker):
                     raise BristolReadError('short_page')
                 candidate_ending = after == total if total is not None else len(ids) < PAGE_SIZE
                 if category:
+                    variants = listing_variants_fingerprint(rows)
                     if head is None:
-                        head = list(ids)
+                        head, head_variants = list(ids), variants
                     if candidate_ending:
                         stage, attempted_page = 'head', 1
                         if budget and budget.remaining() < 2:
                             raise BudgetExceeded('Нужен лимит на начало категории и итоговую сверку филиала')
-                        _, repeated_head, head_total = await read_page(1)
-                        if repeated_head != head or head_total != total:
+                        repeated, repeated_head, head_total = await read_page(1)
+                        repeated_variants = listing_variants_fingerprint(repeated)
+                        if (repeated_head != head or head_total != total
+                                or head_variants is not None and repeated_variants != head_variants):
                             raise BristolReadError('page_changed')
+                        head_variants = repeated_variants
                         head_verified = True
+                    boundary_variants = variants
                 stage, attempted_page = 'page', page
                 for sku, product in zip(ids,rows):
+                    if category and (card := category_listing_card(product, observed_at)):
+                        category_cards[sku] = card
                     offer = product_offer(product,store,raw['id'],'products' if category else 'products/search')
                     if offer:
                         if category:
@@ -418,6 +455,9 @@ class Bristol(BackgroundCatalogWorker):
                 unresolved_reasons=gaps,stop_reason=None if stop=='request_budget' else stop)
             if category:
                 checkpoint.update(category, bristol_category_head=head, bristol_category_head_verified=head_verified,
+                                  bristol_category_head_variants=head_variants,
+                                  bristol_category_boundary_variants=boundary_variants,
+                                  bristol_category_cards=category_cards,
                                   read_at=time.time())
             if read_failure:
                 checkpoint['read_failure'] = read_failure
