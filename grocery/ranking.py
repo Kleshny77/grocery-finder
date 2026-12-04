@@ -144,8 +144,12 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     out["catalog_only"] = request.catalog_only
     from .field_feedback import shelf_assessment
     out['shelf_assessment']=shelf_assessment(offer)
-    if offer.metrics.get('field_feedback'):out['field_feedback']=offer.metrics['field_feedback']
-    if offer.metrics.get('catalog_read'):out['catalog_read']=offer.metrics['catalog_read']
+    for key in ('field_feedback', 'catalog_read', 'nutrition_observation'):
+        if offer.metrics.get(key):
+            out[key] = offer.metrics[key]
+    from .product_media import saved_photo
+    if photo := saved_photo(offer):
+        out['product_photo'] = photo
     if not request.catalog_only and is_delivery and out["delivery_total_known"] and offer.amount and offer.amount_unit in ("g", "ml"):
         out["comparison_unit_price"] = round(out["checkout_total_rub"] * 1000 / (offer.amount * request.quantity), 2)
         out["comparison_includes_delivery"] = True
