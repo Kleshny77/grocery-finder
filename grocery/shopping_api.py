@@ -85,6 +85,8 @@ class QueueRequest(BaseModel):
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     globus_field_limit:int|None=Field(default=None,ge=1,le=4)
     globus_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
+    x5_field_limit:int|None=Field(default=None,ge=1,le=4)
+    x5_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -95,7 +97,8 @@ class QueueRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_category_mode(self):
-        field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None)
+        field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
+                       self.x5_field_limit is not None)
         if self.globus_discovery and (self.globus_categories or self.magnolia_categories
                 or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
                 or self.expected_last_attempt is not None or any(field_modes)):
@@ -108,10 +111,12 @@ class QueueRequest(BaseModel):
                                          or self.repair_price_evidence or self.expected_last_attempt is not None
                                          or any(field_modes)):
             raise ValueError('Укажите либо категории «Магнолии», либо продолжение или проверку цен.')
-        if any(field_modes) and (all(field_modes) or not self.queue_id or self.retry_prices or self.repair_price_evidence):
+        if any(field_modes) and (sum(field_modes)>1 or not self.queue_id or self.retry_prices or self.repair_price_evidence):
             raise ValueError('Для проверки полей укажите позицию очереди и одну сеть.')
         if self.globus_field_generation is not None and self.globus_field_limit is None:
             raise ValueError('Поколение каталога указывается при проверке полей «Глобуса».')
+        if (self.x5_field_limit is None) != (self.x5_field_generation is None):
+            raise ValueError('Для проверки полей «Пятёрочки» укажите лимит и поколение адресной выдачи.')
         return self
 
     @model_serializer(mode='wrap')
@@ -132,6 +137,9 @@ class QueueRequest(BaseModel):
             payload.pop('globus_field_limit',None)
         if self.globus_field_generation is None:
             payload.pop('globus_field_generation',None)
+        if self.x5_field_limit is None:
+            payload.pop('x5_field_limit',None)
+            payload.pop('x5_field_generation',None)
         return payload
 
 
@@ -162,7 +170,10 @@ def install(app,engine,jobs):
                 'other_selected_refresh':'Точечное обновление остальных источников пока не подключено'},
             'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
-            'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
+            'catalog_category_queue':{'pyaterochka':{'endpoint':'/api/catalog-queue/continue',
+                                                     'field_audit_limit':'x5_field_limit',
+                                                     'field_generation':'x5_field_generation'},
+                                      'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
                                                 'discovery_field':'globus_discovery',
@@ -411,6 +422,11 @@ def install(app,engine,jobs):
             return await audit_fields(engine,request.queue_id,request.globus_field_limit,
                 expected_last_attempt=request.expected_last_attempt,expected_generation=request.globus_field_generation,
                 idle_only=request.idle_only)
+        if request.x5_field_limit is not None:
+            from .x5_fields import audit_fields
+            return await audit_fields(engine,request.queue_id,request.x5_field_limit,
+                expected_last_attempt=request.expected_last_attempt,expected_generation=request.x5_field_generation,
+                budget_seconds=request.budget_seconds,idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)

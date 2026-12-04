@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
+from copy import deepcopy
 import json
 import time
 
 import httpx
+import pytest
 
 from grocery.background_maintenance import catalog_tick, home_prices, oldest_branch, poll_fresh_access, read_status, scan_magnit_tick, select_cursor, unpriced_branch
 from grocery.deal_watch import Ledger, scheduled_run_due
@@ -297,3 +299,194 @@ def test_startup_timeout_preserves_the_saved_task_for_the_next_tick(tmp_path, mo
     assert saved['status'] == 'retry_next_tick'
     assert saved['startup_error_code'] == 'catalog_startup_timeout'
     assert saved['active_job'] == active
+
+
+def x5_field_cursor(key='fields', generation='a'*32):
+    row = {**cursor('pyaterochka',key),'status':'complete','x5_detail_generation':generation}
+    row['state'].update(source='pyaterochka',query=key,sales_channel='direct',store={'id':'37PB'})
+    return row
+
+
+def x5_field_summary(row, **changes):
+    return {'queue_id':row['id'],'generation':row['x5_detail_generation'],
+            'field_ready':5,'field_pending':5,**changes}
+
+
+def install_x5_field_queue(monkeypatch, rows, summaries):
+    from grocery.catalog_queue import CatalogQueue
+    monkeypatch.setattr(CatalogQueue,'rows',lambda self:rows)
+    monkeypatch.setattr(CatalogQueue,'x5_detail_progress',lambda self,selected:summaries)
+
+
+@pytest.mark.parametrize('blocked', ['source','cursor','branch','row','field','policy','channel',
+                                   'generation','not_ready','unsupported'])
+def test_x5_field_selector_obeys_policy_scope_generation_and_all_pauses(monkeypatch, blocked):
+    from grocery import background_maintenance as maintenance
+
+    now = time.time()
+    row = x5_field_cursor()
+    summary = x5_field_summary(row)
+    state = {}
+    key = maintenance.field_work_key(row['id'],row['last_attempt'],summary['generation'])
+    if blocked == 'source': state['source_paused_until'] = {'pyaterochka':now+100}
+    elif blocked == 'cursor': state['cursor_paused_until'] = {row['id']:now+100}
+    elif blocked == 'branch': state['branch_paused_until'] = {'pyaterochka:37PB':now+100}
+    elif blocked == 'row': row['retry_after'] = now+100
+    elif blocked == 'field': state['field_attempts'] = {key:{'retry_after':now+100}}
+    elif blocked == 'policy':
+        original = maintenance.source_policy
+        monkeypatch.setattr(maintenance,'source_policy',lambda source:original(source) | {'scheduled_discovery':source!='pyaterochka'})
+    elif blocked == 'channel': row['state']['sales_channel'] = 'edadeal'
+    elif blocked == 'generation': summary['generation'] = 'another-generation'
+    elif blocked == 'not_ready': summary['field_ready'] = 0
+    elif blocked == 'unsupported': state['x5_fields_unsupported_until'] = now+100
+    selected, pending = maintenance.select_field_audit(None,[row],state,now=now,x5_progress=[summary])
+    assert selected is None
+    if blocked in {'source','cursor','branch','row','field','not_ready'}:
+        assert pending
+
+
+def test_x5_field_selector_rotates_queries_and_does_not_carry_old_generation_pause():
+    from grocery import background_maintenance as maintenance
+
+    now = time.time()
+    first, second = x5_field_cursor('curd'), x5_field_cursor('milk')
+    old_key = maintenance.field_work_key(first['id'],first['last_attempt'],'a'*32)
+    state = {'field_attempts':{old_key:{'attempted_at':now,'retry_after':now+100}}}
+    chosen, pending = maintenance.select_field_audit(None,[first,second],state,now=now,
+        x5_progress=[x5_field_summary(first),x5_field_summary(second)])
+    assert pending and chosen['id']=='milk'
+    first['x5_detail_generation'] = 'b'*32
+    chosen, pending = maintenance.select_field_audit(None,[first],state,now=now,
+                                                     x5_progress=[x5_field_summary(first)])
+    assert pending and chosen['x5_field_generation']=='b'*32
+
+
+def test_x5_field_slot_leaves_regular_catalog_turns_available(tmp_path, monkeypatch):
+    from grocery import background_maintenance as maintenance
+
+    fields, pages = x5_field_cursor(), cursor('dixy','pages')
+    install_x5_field_queue(monkeypatch,[fields,pages],[x5_field_summary(fields)])
+    first = maintenance.prepare_catalog_attempt(tmp_path,{'batches_started':0})
+    slot = maintenance.prepare_catalog_attempt(tmp_path,{'batches_started':1})
+    third = maintenance.prepare_catalog_attempt(tmp_path,{'batches_started':2})
+    assert first['request']['queue_id']==third['request']['queue_id']=='pages'
+    request = slot['request']
+    assert request['queue_id']=='fields' and request['x5_field_generation']=='a'*32
+    assert request['x5_field_limit']==3 and request['max_requests']==11
+    assert request['idle_only'] is True and request['retry_prices'] is False
+    assert request['expected_last_attempt']==fields['last_attempt']
+
+
+def test_x5_field_job_recovers_exact_start_and_does_not_publish_price_events(tmp_path, monkeypatch):
+    from grocery import background_maintenance as maintenance
+
+    row = x5_field_cursor()
+    install_x5_field_queue(monkeypatch,[row],[x5_field_summary(row)])
+    original = deepcopy(row)
+    posts, reads = [], []
+    result = {'status':'field_audit_pending','field_audit':{'checked':3,'pending':2},
+              'field_coverage':{'nutrition':{'confirmed':3,'total':5}},
+              'confirmed':3,'search_id':'must-not-republish','continuation':{'pages_read':10}}
+
+    class NoEvents:
+        def compare(self,*args,**kwargs):
+            pytest.fail('A field read published price or stock notifications')
+
+    def handle(request):
+        reads.append((request.method,request.url.path))
+        if request.url.path=='/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'pyaterochka':{'field_audit_limit':'x5_field_limit'}}})
+        if request.method=='POST':
+            posts.append((request.headers['Idempotency-Key'],json.loads(request.content)))
+            if len(posts)==1:
+                raise httpx.ReadTimeout('Job started, response lost',request=request)
+            return httpx.Response(200,json={'status':'running','job_id':'x5-fields'})
+        assert request.url.path==maintenance.JOBS+'x5-fields'
+        return httpx.Response(200,json=result)
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            catalog_tick(tmp_path,client,{},NoEvents())
+        state = read_status(tmp_path)
+        assert state['pending_start']['request']==posts[0][1]
+        assert posts[0][1]['x5_field_limit']==3 and posts[0][1]['max_requests']==11
+        catalog_tick(tmp_path,client,state,NoEvents())
+    assert posts[0]==posts[1] and reads.count(('GET','/api/shopping-capabilities'))==1
+    assert reads.count(('GET',maintenance.JOBS+'x5-fields'))==1
+    batch = read_status(tmp_path)['last_batch']
+    assert batch['journal_status']=='field_audit' and batch['field_audit']==result['field_audit']
+    assert batch['field_coverage']==result['field_coverage'] and batch['x5_field_generation']=='a'*32
+    assert batch['pages_read']==batch['price_rows']==0 and batch['new_deal_event_ids']==[]
+    assert row==original and 'active_job' not in state and 'pending_start' not in state
+
+
+@pytest.mark.parametrize('capability', [None,{}, {'field_audit_limit':'old-field'}])
+def test_old_server_skips_x5_field_mode_but_starts_one_regular_job(tmp_path, monkeypatch, capability):
+    from grocery import background_maintenance as maintenance
+
+    field, pages = x5_field_cursor(), cursor('dixy','pages')
+    install_x5_field_queue(monkeypatch,[field,pages],[x5_field_summary(field)])
+    calls = []
+
+    def handle(request):
+        calls.append((request.method,request.url.path))
+        if request.url.path=='/api/shopping-capabilities':
+            return httpx.Response(404) if capability is None else httpx.Response(200,
+                json={'catalog_category_queue':{'pyaterochka':capability}})
+        if request.method=='POST':
+            body = json.loads(request.content)
+            assert body['queue_id']=='pages' and 'x5_field_limit' not in body
+            return httpx.Response(200,json={'status':'running','job_id':'ordinary'})
+        assert request.url.path==maintenance.JOBS+'ordinary'
+        return httpx.Response(200,json={'status':'complete'})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        state = {'batches_started':1}
+        catalog_tick(tmp_path,client,state,None)
+    assert state['x5_fields_unsupported_until']>time.time()
+    assert calls.count(('POST','/api/catalog-queue/continue'))==1
+    assert state['last_batch']['queue_id']=='pages'
+
+
+def test_one_x5_field_start_per_tick_and_resumed_active_job_only_polls(tmp_path, monkeypatch):
+    from grocery import background_maintenance as maintenance
+
+    rows = [x5_field_cursor('curd'),x5_field_cursor('milk')]
+    install_x5_field_queue(monkeypatch,rows,[x5_field_summary(row) for row in rows])
+    calls = []
+
+    def handle(request):
+        calls.append((request.method,request.url.path))
+        if request.url.path=='/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'pyaterochka':{'field_audit_limit':'x5_field_limit'}}})
+        if request.method=='POST':
+            return httpx.Response(200,json={'status':'running','job_id':'one'})
+        assert request.url.path==maintenance.JOBS+'one'
+        return httpx.Response(200,json={'status':'field_audit_pending','field_audit':{'pending':3}})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        state = {}
+        catalog_tick(tmp_path,client,state,None)
+        assert calls.count(('POST','/api/catalog-queue/continue'))==1
+        active = {key:state['last_batch'][key] for key in ('job_id','queue_id','source','store_id',
+                  'x5_field_limit','x5_field_generation','field_work_key','started_at')}
+        calls.clear()
+        catalog_tick(tmp_path,client,{'active_job':active},None)
+    assert calls==[('GET',maintenance.JOBS+'one')]
+
+
+def test_x5_field_refusal_retains_publisher_backoff_without_price_events(tmp_path):
+    from grocery import background_maintenance as maintenance
+
+    deadline = time.time()+7200
+    active = {'job_id':'blocked','source':'pyaterochka','store_id':'37PB','queue_id':'fields',
+              'x5_field_limit':3,'x5_field_generation':'a'*32,'field_work_key':'fields:gen'}
+    state = {'active_job':active}
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,json={'status':'rate_limited','retry_after':deadline,
+                                               'field_audit':{'pending':5}}))) as client:
+        catalog_tick(tmp_path,client,state,None)
+    assert state['source_paused_until']['pyaterochka']>=deadline
+    assert state['last_batch']['journal_status']=='field_audit'
+    assert state['last_batch']['new_deal_event_ids']==[] and state['last_batch']['price_rows']==0
