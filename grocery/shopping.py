@@ -296,6 +296,9 @@ def package_cost(o, need, request):
     finalize_offer(o)
     weight_unit = {'kg':'g', 'liter':'ml'}.get(o.price_basis)
     if weight_unit:
+        # A published price threshold does not establish an orderable weight.
+        if o.weight_promotion:
+            return None
         quote = checkout_prices(o.model_dump(), 1, allow_loyalty=request.allow_loyalty)
         if need.unit != weight_unit or quote['unit_rub'] is None:
             return None

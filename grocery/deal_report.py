@@ -140,13 +140,20 @@ def publish(runtime, report_id, offers, *, intro=None, batches=()):
         key = escape(key_of(offer), quote=True)
         quote=checkout_prices(offer,1)
         multi=quote['conditional'] if offer.get('price_basis') not in {'kg', 'liter'} else None
+        by_weight = quote.get('weight_conditional')
         condition = 'По карте' if (multi or quote).get('requires_loyalty') else 'Карта не указана'
         unit = price_text(offer, quote['best_unit_rub'], quote) if quote['best_unit_rub'] is not None else 'Цена утратила актуальность'
-        discount = f'−{offer["discount_percent"]:g}%<small>От {price_text(offer, quote["reference_rub"], quote)}</small>'
+        percent = quote['best_discount_percent'] if by_weight else offer.get('discount_percent')
+        discount = f'−{percent:g}%<small>От {price_text(offer, quote["reference_rub"], quote)}</small>' if percent is not None else '—'
         if quote.get('weighted_rate_unverified'):
             unit = 'Единица старой цены не подтверждена'
             discount = '—'
         else:
+            if by_weight:
+                minimum = f'{by_weight["minimum_weight_g"] / 1000:g}'.replace('.', ',')
+                unit = f'{price_text(offer, by_weight["unit_rub"], quote)}<small>По акции от {minimum} кг</small>'
+                if quote['single_unit_rub'] is not None:
+                    unit += f'<small>Обычная цена {price_text(offer, quote["single_unit_rub"], quote)}</small>'
             unit += weight_price_html(offer)
         if multi:
             prefix = 'Набор из' if multi['set_only'] else 'От'

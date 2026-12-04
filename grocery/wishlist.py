@@ -38,8 +38,10 @@ def deal_terms(o):
     quantity_terms = (promotion['price_rub'], promotion['minimum_quantity'],
                       bool(promotion.get('requires_loyalty')), promotion.get('bundle_total_rub'),
                       promotion.get('valid_until')) if promotion else None
+    by_weight = o.get('weight_promotion')
+    weight_terms = (by_weight['price_rub_per_kg'],by_weight['minimum_weight_g']) if by_weight else None
     return (o.get('price_rub'), o.get('regular_price_rub'), bool(o.get('requires_loyalty')),
-            o.get('applied_min_quantity'), quantity_terms)
+            o.get('applied_min_quantity'), quantity_terms, weight_terms)
 
 
 def matches_selected_deal(selected, offer):
@@ -51,7 +53,7 @@ def matches_selected_deal(selected, offer):
 def selected_promotion(offer):
     return bool(not offer.get('price_is_reference_only') and not legacy_globus_weight_price(offer) and (
         (offer.get('regular_price_rub') or 0) > offer['price_rub']
-        or offer.get('quantity_promotion') or offer.get('applied_min_quantity')
+        or offer.get('quantity_promotion') or offer.get('weight_promotion') or offer.get('applied_min_quantity')
         or offer.get('requires_loyalty')))
 
 
@@ -310,7 +312,7 @@ class Wishlist:
                 row.update(disposition='archive',archive_reason='bad_offer',version=row['version']+1,
                            selection_revision=time.time()*1000,versioned_choice=True)
                 db.execute('INSERT INTO selection_history(key,before,after_version,changed_at) VALUES(?,?,?,?)',(key,raw,row['version'],stamp))
-                fields=('price','discount','card','applied_quantity','quantity_terms')
+                fields=('price','discount','card','applied_quantity','quantity_terms','weight_terms')
                 changes=[name for name,old,new in zip(fields,deal_terms(selected),deal_terms(current)) if old!=new]
                 event={'event_id':event_id,'kind':'selection_removed','previous':selected,'original':row['original'],
                        'current':current,'checked_at':stamp,'reason':'unavailable' if unavailable else 'terms_changed',

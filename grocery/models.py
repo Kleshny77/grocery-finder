@@ -126,6 +126,12 @@ class QuantityPromotion(BaseModel):
     valid_until: str | None = None
 
 
+class WeightPromotion(BaseModel):
+    price_rub_per_kg: float = Field(gt=0, allow_inf_nan=False)
+    minimum_weight_g: int = Field(gt=0, strict=True)
+    condition: str
+
+
 class Offer(BaseModel):
     id: str
     source: str
@@ -153,6 +159,7 @@ class Offer(BaseModel):
     price_condition: str | None = None
     requires_loyalty: bool = False
     quantity_promotion: QuantityPromotion | None = None
+    weight_promotion: WeightPromotion | None = None
     applied_min_quantity: int | None = Field(default=None, ge=2)
     single_price_rub: float | None = Field(default=None, gt=0)
     single_requires_loyalty: bool | None = None
