@@ -144,6 +144,13 @@ function dixyCards(x){
   +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
   +' · остаток на полке неизвестен</small>';
 }
+function amwineSlots(x){
+ const slots=x.amwine_listing_slots||x.amwine_card_slots;
+ if(!slots)return '';
+ const label=x.amwine_listing_slots?'Строки витрины':'Проверенные позиции карточек';
+ return '<small>'+label+' · '+esc(slots.rows_read)+' из '+esc(slots.reported_rows)
+  +(slots.rows_without_article?' · без артикула '+esc(slots.rows_without_article):'')+'</small>';
+}
 function addressedFields(x,fields=x.catalog_field_coverage){
  const isBristol=x.source==='bristol'&&x.scope==='published_product_category';
  const isAmwine=x.source==='amwine';
@@ -153,6 +160,7 @@ function addressedFields(x,fields=x.catalog_field_coverage){
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
  const bases=fields.nutrition?.bases;
  const scope=!isCategory?' точных адресных карточек · полный ассортимент филиала неизвестен'
+  :isAmwine&&x.amwine_card_slots?.rows_without_article?' точных артикулов в проверенных карточках'
   :fields.assortment?.total==null?' SKU раздела · полный размер раздела неизвестен'
   :' из '+esc(fields.assortment.total)+' заявленных SKU раздела';
  return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+scope+'</small>'
@@ -341,6 +349,7 @@ async function load(){
      +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
    +dixyCards(x)
+   +amwineSlots(x)
    +addressedFields(x)
    +fieldFreshness(x)
    +globusFields(x)
@@ -350,7 +359,8 @@ async function load(){
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
    +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
   $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.category_candidate?.title||x.query)+'</td><td>'
-   +position(x.next_position)+'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
+   +(x.amwine_next_listing_page!=null?'Страница '+esc(x.amwine_next_listing_page):position(x.next_position))
+   +'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
    +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error)
      :x.status==='pending'?(x.category_candidate?'Ожидает первой страницы':'Ожидает продолжения'):'Остались неподтверждённые карточки')
    +(x.status==='pending'&&x.last_stop_reason==='request_budget'?'<small>Часть прохода сохранена при достижении лимита задания.</small>':'')
@@ -360,6 +370,7 @@ async function load(){
    +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')
    +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>'
      +priceReasonLabels(x.unresolved_price_reasons).map(label=>'<small>'+label+'</small>').join(''):'')
+   +(x.amwine_unresolved_articles?'<small>Без артикула · '+esc(x.amwine_unresolved_articles)+'</small>':'')
    +(x.unresolved_products_from_prior_days?'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>':'')
    +retryControl(x)+'</td></tr>').join('');
   $('pending').querySelectorAll('[data-retry]').forEach(button=>button.onclick=()=>retryPrices(button));
