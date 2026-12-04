@@ -35,13 +35,14 @@ jobs:
       - name: Run deep catalog regressions
         run: >-
           python -m pytest -q tests/test_deep_catalog.py tests/test_catalog_generations.py
-          tests/test_magnit_category_snapshot.py tests/test_catalog_category_audit.py
+          tests/test_magnit_category_snapshot.py tests/test_catalog_category_audit.py tests/test_magnit_listing_field_reuse.py
           tests/test_catalog_fields.py tests/test_product_media.py
           tests/test_coverage_signals.py tests/test_deep_offer_contract.py tests/test_deep_search_contract.py
           tests/test_perekrestok_native.py tests/test_perekrestok_labels.py
           tests/test_perekrestok_labels_engine.py tests/test_perekrestok_label_lists.py
           tests/test_perekrestok_photo_routes.py tests/test_perekrestok_category_progress.py
           tests/test_perekrestok_category_cursor.py tests/test_perekrestok_category_head.py tests/test_shopping_extensions.py
+          tests/test_perekrestok_category_refresh.py tests/test_perekrestok_refresh_reporting.py
           tests/test_perekrestok_field_audit.py tests/test_perekrestok_label_queue_api.py
           tests/test_x5.py tests/test_x5_label_provenance.py tests/test_x5_detail_progress.py
           tests/test_x5_detail_store.py tests/test_x5_fields.py tests/test_background_x5.py
@@ -57,7 +58,7 @@ jobs:
           tests/test_kb_mobile.py tests/test_krasnoe_beloe.py
           tests/test_bristol.py tests/test_bristol_resume.py tests/test_bristol_menu_progress.py tests/test_bristol_children.py
           tests/test_winelab.py tests/test_winelab_resume.py
-          tests/test_amwine.py tests/test_amwine_resume.py tests/test_amwine_category.py
+          tests/test_amwine.py tests/test_amwine_resume.py tests/test_amwine_category.py tests/test_amwine_photos.py
           tests/test_globus_delivery.py tests/test_globus_catalog.py tests/test_globus_nutrition.py
           tests/test_globus_label_store.py tests/test_globus_label_routes.py tests/test_globus_weight_prices.py tests/test_globus_selected.py
           tests/test_globus_weight_routes.py tests/test_globus_queue.py tests/test_globus_fields.py tests/test_globus_promotions.py
