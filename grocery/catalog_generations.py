@@ -132,11 +132,18 @@ class CatalogGenerations:
             if status == 'accepted':
                 self._publish_full(db, scope, context, manifest)
             # Compare unversioned terminal windows separately; they cannot establish a full catalog.
+            category_listing = manifest.get('category_listing')
+            incomplete_category = category_listing is not None and not category_listing['declared_count_matched']
             comparable = (status == 'accepted' or (status == 'unverified' and not manifest['source_limited']
-                          and not manifest['duplicate_rows'] and manifest['reported_total'] is not None))
-            if comparable or (status == 'quarantined' and reason != 'snapshot_older_than_generation'):
+                          and not manifest['duplicate_rows'] and manifest['reported_total'] is not None
+                          and not incomplete_category))
+            error = None
+            if status == 'quarantined' and reason != 'snapshot_older_than_generation':
+                error = reason
+            elif status == 'unverified' and incomplete_category:
+                error = 'category_listing_incomplete'
+            if comparable or error:
                 sample = manifest['unique_skus'] - manifest['price_states'].get('excluded_adult', 0)
-                error = reason if status == 'quarantined' else None
                 series = 'snapshot_versioned' if context['source_revision'] else 'snapshot_unversioned:' + encoded(context['sort'])
                 if context['scope']==CATEGORY_SCOPE:
                     series += ':'+str(context['category']['id'])
@@ -146,7 +153,8 @@ class CatalogGenerations:
                     count=manifest['unique_skus'] if comparable or error == 'sku_count_dropped' else None,
                     sample_count=sample if comparable else None,
                     unknown=sample-manifest['verified_priced_skus'] if comparable else None,
-                    error=error, previous_count=head['unique_skus'] if head else None)
+                    error=error, previous_count=head['unique_skus'] if head else None,
+                    category_id=category_listing['id'] if category_listing else None)
             db.execute('INSERT INTO deep_snapshot_decisions VALUES(?,?)', (ident, encoded(result)))
             return result
 
