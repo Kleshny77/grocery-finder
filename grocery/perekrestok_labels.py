@@ -33,7 +33,7 @@ def exact_identity(sku, title, *, weighted=False):
         # This marker never becomes a package amount on the public offer.
         return (sku, title.casefold(), 0, "kg") if title else None
     amount, unit = amount_from_name(title)
-    if amount is None or unit not in ("g", "ml"):
+    if amount is None or unit not in ("g", "ml", "piece"):
         return None
     return sku, title.casefold(), amount, unit
 
