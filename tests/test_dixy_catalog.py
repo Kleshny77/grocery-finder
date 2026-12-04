@@ -79,6 +79,7 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
             product.update(symbol='кг', realSymbol='кг', ratio=0.7, recQuantum='0.7', section_id='39')
         if mode=='category_membership':
             product['section_id'] = '39' if i == 102 else '0' if i == 103 else '12'
+            product['section'] = 'Фрукты' if i == 102 else 'Творог'
             if i == 102:
                 product.update(symbol='кг', realSymbol='кг', ratio=0.7, realRatio=0.7,
                                recQuantum='0.7', canBuy=False)
@@ -303,12 +304,14 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
         weighted = cards['102']
         assert weighted['exact_name'] == row(102)['title']
         assert weighted['category_id'] == '39'
+        assert weighted['category_name'] == 'Фрукты'
         assert weighted['website_buyable'] is False
         assert weighted['order_step'] == {'quantity':0.7,'unit':'kg'}
         assert datetime.fromisoformat(weighted['observed_at']).tzinfo is not None
         assert not {'price', 'price_rub', 'price_basis', 'quantity', 'stock'} & weighted.keys()
         assert cards['100']['website_buyable'] is True
         assert cards['103'].get('website_buyable') is None
+        assert 'category_name' not in cards['103']
 
         sid = engine._save_snapshot(request,[first])
         await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
@@ -318,9 +321,14 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
         assert '102' not in batches[0]['sku_prices']
         assert '112' not in batches[10]['sku_card_observations']
         async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
-            response = await client.get('/api/catalog-progress')
+            response = await client.get('/api/catalog-progress?dixy_store_id=1')
         assert response.status_code == 200
-        progress, = response.json()['passes']
+        result = response.json()
+        branch, = result['dixy_branch_coverage']
+        assert {category['category_id']:category['category_name'] for category in branch['published_categories']} == {
+            '12':'Творог', '39':'Фрукты',
+        }
+        progress, = result['passes']
         assert progress['scope'] == 'network_index_then_store_article_prices'
         assert progress['unique_products_read'] == 20
         assert progress['categories'] == [

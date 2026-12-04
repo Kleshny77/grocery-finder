@@ -135,13 +135,16 @@ async def test_dixy_branch_categories_require_latest_card_for_each_exact_variant
     tied_card = variant("105", 600)
     tied_price = variant("105", 650)
 
-    save_pass(progress, "творог", old, cards=[original | {"category_id": "11"}], prices=[(original, old)])
+    save_pass(progress, "творог", old, cards=[original | {"category_id": "11", "category_name": "Старый раздел"}],
+              prices=[(original, old)])
     save_pass(progress, "новая фасовка", recent, cards=[original | {"category_id": "11"}],
               prices=[(changed_pack, later)], sku_categories={"100": ["11"]})
+    save_pass(progress, "первая подпись", recent, cards=[original | {"category_id": "11", "category_name": "Творог"}])
+    save_pass(progress, "спорная подпись", recent, cards=[original | {"category_id": "11", "category_name": "Выпечка"}])
     save_pass(progress, "категория по старой карточке", recent,
               cards=[missing_in_latest | {"category_id": "14"}, recategorized | {"category_id": "15"}])
     save_pass(progress, "категория по новой карточке", later,
-              cards=[missing_in_latest, recategorized | {"category_id": "16"}],
+              cards=[missing_in_latest, recategorized | {"category_id": "16", "category_name": "Сырники"}],
               prices=[(recategorized, later)])
     save_pass(progress, "первая классификация", later, cards=[conflicting | {"category_id": "22"}])
     save_pass(progress, "вторая классификация", later, cards=[conflicting | {"category_id": "23"}])
@@ -162,6 +165,8 @@ async def test_dixy_branch_categories_require_latest_card_for_each_exact_variant
                                              "conflicting_latest_category": 1, "category_tree_verified": False}
     categories = {entry["category_id"]: entry for entry in branch["published_categories"]}
     assert categories.keys() == {"11", "16"}
+    assert "category_name" not in categories["11"]
+    assert categories["16"]["category_name"] == "Сырники"
     for entry in categories.values():
         coverage = entry["catalog_field_coverage"]
         assert coverage["assortment"] == {"confirmed": 1, "total": None, "total_basis": "unknown"}
