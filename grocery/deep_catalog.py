@@ -470,7 +470,7 @@ class CatalogSnapshots:
             raise ValueError('package_label_sku_not_in_snapshot')
         _, row = listing
         if (not isinstance(name,str) or not row.get('name') or canonical_text(name)!=canonical_text(row['name'])
-                or type(package_amount) not in {int,float} or package_unit not in ('g','ml')
+                or type(package_amount) not in {int,float} or package_unit not in ('g','ml','piece')
                 or (package_amount,package_unit) != amount_from_name(row['name'])):
             raise ValueError('package_label_variant_mismatch')
         if (published_gtin := listing_gtin(row)) and published_gtin!=gtin.zfill(14):
