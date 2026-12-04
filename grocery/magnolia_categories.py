@@ -5,6 +5,7 @@ The caller independently verifies the selected branch on every category page.
 """
 from html.parser import HTMLParser
 import re
+from typing import TypedDict
 from urllib.parse import parse_qsl, urlsplit
 
 from .normalize import clean
@@ -16,6 +17,12 @@ CATEGORY_PAGER_KEY = 'PAGEN_1'
 CATEGORY_SCOPE = 'published_product_category'
 _PATH = re.compile(r'/catalog/(?:[A-Za-z0-9_-]+/){1,16}')
 _MENU_LABEL_CLASSES = frozenset({'m-megamenu__root', 'm-megamenu__group-title', 'm-megamenu__link'})
+
+
+class PublishedCategory(TypedDict):
+    path: str
+    title: str
+    path_titles: list[dict[str, str]]
 
 
 def _menu_url(url):
@@ -139,8 +146,7 @@ def published_categories(text, *, source_url=None):
     return _menu_checked(parser.links)
 
 
-def category_target(value,menu):
-    menu = _menu_checked(menu)
+def _category_target(value, menu) -> PublishedCategory:
     if not isinstance(value,str):
         raise ValueError('category_not_in_published_menu')
     value = clean(value)
@@ -157,6 +163,19 @@ def category_target(value,menu):
     hierarchy = ['/'+'/'.join(segments[:end])+'/' for end in range(2,len(segments)+1)]
     return {'path':path,'title':menu[path],
             'path_titles':[{'path':parent,'title':menu[parent]} for parent in hierarchy]}
+
+
+def category_target(value, menu) -> PublishedCategory:
+    return _category_target(value, _menu_checked(menu))
+
+
+def category_targets(selectors: list[str], menu) -> tuple[PublishedCategory, ...]:
+    menu = _menu_checked(menu)
+    selected = {}
+    for selector in selectors:
+        category = _category_target(selector, menu)
+        selected.setdefault(category['path'], category)
+    return tuple(selected.values())
 
 
 def category_page_matches(url,path,page):

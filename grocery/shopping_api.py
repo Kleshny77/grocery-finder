@@ -1,13 +1,18 @@
 """Local shopping workflow routes shared by chat tools and HTTP clients."""
 import asyncio
-from typing import Literal
+import time
+from typing import Annotated,Literal
+
+import httpx
 from fastapi import APIRouter,HTTPException
-from pydantic import BaseModel,ConfigDict,Field,StrictBool,model_serializer
+from pydantic import BaseModel,ConfigDict,Field,StrictBool,model_serializer,model_validator
 from .shopping import SaveList,TasteRequest,Need,BasketRequest,Reference,Selection,SelectionConflict,resolve,quantity_comparison,optimize
 from .selected_refresh import refresh
 from .alternatives import AlternativeRequest,find
 from .continuation import ContinueRequest,more,options,SUPPORTED_SOURCES
-from .models import Offer,SearchRequest,SourceResult
+from .budget import BudgetExceeded
+from .magnolia import Magnolia,category_http_failure
+from .models import Location,Offer,SearchRequest,SourceResult
 from .jobs import AttemptKey, SearchJobs
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
@@ -58,8 +63,16 @@ class RefreshListJob(RefreshList):
 class UndoList(BaseModel):
     version:int=Field(ge=0)
 
+class MagnoliaCategoryPlan(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    store_id:str=Field(pattern=r'^[0-9]{1,12}$')
+    location:Location
+    selectors:list[Annotated[str,Field(min_length=1,max_length=256)]]=Field(min_length=1,max_length=12)
+
+
 class QueueRequest(BaseModel):
     queue_id:str|None=None
+    magnolia_categories:MagnoliaCategoryPlan|None=None
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -68,12 +81,21 @@ class QueueRequest(BaseModel):
     idle_only:bool=False
     expected_last_attempt:float|None=None
 
+    @model_validator(mode='after')
+    def validate_category_mode(self):
+        if self.magnolia_categories and (self.queue_id is not None or self.retry_prices
+                                         or self.repair_price_evidence or self.expected_last_attempt is not None):
+            raise ValueError('Укажите либо категории «Магнолии», либо продолжение или проверку цен.')
+        return self
+
     @model_serializer(mode='wrap')
     def serialize_request(self, handler):
         payload = handler(self)
         if not self.repair_price_evidence:
             # Keep the fingerprint of saved cursor attempts from before this mode.
             payload.pop('repair_price_evidence',None)
+        if self.magnolia_categories is None:
+            payload.pop('magnolia_categories',None)
         return payload
 
 
@@ -103,6 +125,8 @@ def install(app,engine,jobs):
                 'other_selected_refresh':'Точечное обновление остальных источников пока не подключено'},
             'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
+            'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
+                                                   'max_selectors':12}},
             'background_only':True,'model_calls_on_search':False}
 
     async def checked(call):
@@ -254,10 +278,44 @@ def install(app,engine,jobs):
     @router.post('/search/{search_id}/continue')
     async def continuation(search_id:str,request:ContinueRequest):return await checked(lambda:more(engine,search_id,request))
 
+    async def queue_magnolia_categories(plan):
+        from .background_maintenance import read_status
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+        from .preferences import sales_scope_allowed
+
+        if not sales_scope_allowed('magnolia','direct'):
+            return {'status':'excluded_channel'}
+        req=SearchRequest(query='категория',location=plan.location,sources=['magnolia'])
+        async with engine.search_lock:
+            runtime=engine.transport.runtime
+            pause=max(read_status(runtime).get('source_paused_until',{}).get('magnolia',0),
+                      engine.catalog_queue.source_retry_after('magnolia'))
+            if pause>time.time():
+                return {'status':'backoff','retry_after':pause}
+            try:
+                store, categories=await Magnolia(engine.transport).plan_categories(req,plan.store_id,plan.selectors)
+                queued=engine.catalog_queue.register_magnolia_categories(req,store,categories)
+            except BudgetExceeded:
+                return {'status':'request_budget'}
+            except httpx.HTTPStatusError as error:
+                reason, evidence=category_http_failure(error,'category_menu_unavailable')
+                if reason=='rate_limited':
+                    pause=max(time.time()+CURSOR_FAILURE_COOLDOWN,evidence['read_failure'].get('retry_after',0))
+                    engine.catalog_queue.pause_source('magnolia',pause)
+                return {'status':reason,**evidence}
+            except (httpx.RequestError,ValueError) as error:
+                reason=str(error) if isinstance(error,ValueError) else ''
+                if reason not in {'category_not_in_published_menu','category_title_ambiguous','category_branch_changed',
+                                   'category_menu_unverified','category_menu_hierarchy_unverified','category_menu_changed'}:
+                    reason='context_unverified'
+                return {'status':reason}
+        return {'status':'categories_queued','store_id':store.id,'categories':queued}
+
     async def run_cursor(request):
-        import time
         from .continuation import retry_prices
         from .progress import current_progress
+        if request.magnolia_categories:
+            return await queue_magnolia_categories(request.magnolia_categories)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)
