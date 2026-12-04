@@ -15,7 +15,7 @@ from .magnolia_categories import (CATEGORY_SCOPE, PublishedCategory, category_me
                                  validate_category_window)
 from .models import Nutrition,Offer,SearchRequest,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
-from .product_media import attach_photo
+from .product_media import attach_photo, image_url
 from .ranking import relevance
 
 BASE='https://shop.mgnl.ru'
@@ -120,8 +120,10 @@ class ProductPage(HTMLParser):
     def __init__(self):
         super().__init__()
         self.buy = None
+        self.buy_sections = 0
         self.price_visible = False
         self.title = []
+        self.headings = 0
         self.old_price = []
         self.read_title = False
         self.old_price_depth = 0
@@ -130,14 +132,16 @@ class ProductPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        classes = attrs.get('class', '').split()
+        classes = (attrs.get('class') or '').split()
         if tag == 'section':
             if 'data-m-pdp-buy' in attrs:
+                self.buy_sections += 1
                 self.buy = attrs
                 self.buy_depth = 1
             elif self.buy_depth:
                 self.buy_depth += 1
         if tag == 'h1':
+            self.headings += 1
             self.read_title = True
         if tag == 'img' and 'm-pgal__img' in classes and attrs.get('src') and attrs.get('alt'):
             self.images.append((attrs['alt'], attrs['src']))
@@ -213,6 +217,44 @@ def matching_photo_urls(images, title):
             continue
 
 
+def _variant_name(name: str) -> str:
+    return clean(name).casefold().replace('ё', 'е')
+
+
+def _exact_photo_urls(images, title, *, limit):
+    if not title:
+        return []
+    urls = dict.fromkeys(url for candidate in matching_photo_urls(images, title)
+                         if (url := image_url('magnolia', candidate)))
+    return list(urls)[:limit]
+
+
+def _pickup_unavailable(buy):
+    return 'is-out' in (buy.get('class') or '').split() and number(buy.get('data-max')) == 0
+
+
+def parse_category_card_fields(text: str, store: Store, region: str | None,
+                               anchor: dict[str, str], observed_at: str) -> dict | None:
+    """Read exact product fields independently of a visible payable price."""
+    validate_context(text, store, region)
+    sku, path, measure = anchor.get('sku'), anchor.get('path'), anchor.get('measure')
+    if (not isinstance(sku, str) or not sku.isdecimal() or not isinstance(path, str) or product_path(path) != path
+            or measure not in ('шт', 'кг', 'л')):
+        return None
+    page = ProductPage()
+    page.feed(text)
+    page.close()
+    buy = page.buy or {}
+    name = clean(''.join(page.title))
+    if (page.headings != 1 or page.buy_sections != 1 or not name or _variant_name(name) != _variant_name(anchor.get('name', ''))
+            or buy.get('data-m-product') != sku or buy.get('data-measure') != measure):
+        return None
+    return {'exact_name': name, 'observed_at': observed_at,
+            'nutrition': nutrition_label(text, BASE + path).model_dump(mode='json'),
+            'published_availability': 'out_of_stock' if _pickup_unavailable(buy) else 'unknown',
+            'photo_urls': _exact_photo_urls(page.images, name, limit=10)}
+
+
 def parse_selected_product(text, old, stamp, *, region=None):
     validate_context(text, old.store, region)
     page = ProductPage()
@@ -226,7 +268,7 @@ def parse_selected_product(text, old, stamp, *, region=None):
     regular = number(''.join(page.old_price))
     if not name or not basis or price is None or price <= 0:
         return None
-    unavailable = 'is-out' in buy.get('class', '').split() and number(buy.get('data-max')) == 0
+    unavailable = _pickup_unavailable(buy)
     label = nutrition_label(text, old.url)
     metrics = {}
     if label.basis != 'unknown':
@@ -337,6 +379,7 @@ class CatalogPage:
     category_variants: list[list[str | None]] = field(default_factory=list)
     declared_total: int | None = None
     native_category_id: int | None = None
+    category_photo_urls: dict[str, list[str]] = field(default_factory=dict)
 
     def category_count_matches(self, previous_count):
         if self.declared_total is None:
@@ -355,7 +398,8 @@ class CatalogPage:
             result.update(scope=CATEGORY_SCOPE, magnolia_category=category,
                           magnolia_category_boundary=self.category_variants,
                           magnolia_native_category_id=self.native_category_id,
-                          total_index_hits=self.declared_total)
+                          total_index_hits=self.declared_total,
+                          magnolia_category_photo_urls=self.category_photo_urls)
         return result
 
 
@@ -386,6 +430,8 @@ async def read_catalog_page(client, store, query, region, page, url, *, category
             return CatalogPage(page, str(response.url), None, [], [], stamp, False, 'pagination_unverified')
         variants = [[row['data-m-product'], clean(row.get('name')), product_path(row.get('url')),
                      row.get('data-measure')] for row in parser.cards]
+        photo_urls = {row['data-m-product']: photos for row in parser.cards
+                      if (photos := _exact_photo_urls(row.get('images', ()), clean(row.get('name')), limit=3))}
         prices = [offer for row in parser.cards if (offer := parse_card(row, store, stamp))]
         for offer in prices:
             offer.price_context_method = 'magnolia_published_category_pickup'
@@ -394,7 +440,8 @@ async def read_catalog_page(client, store, query, region, page, url, *, category
                                              'match_query':clean(query).casefold().replace('ё','е')}
         return CatalogPage(page, str(response.url), window['next_url'], ids, prices, stamp,
                            str(state.get('regionId')) == region, category_variants=variants,
-                           declared_total=window.get('declared_total'), native_category_id=window.get('native_category_id'))
+                           declared_total=window.get('declared_total'), native_category_id=window.get('native_category_id'),
+                           category_photo_urls=photo_urls)
     prices = [offer for row in parser.cards if (offer := parse_card(row, store, stamp))]
     links = {urljoin(BASE,link) if link else '' for link in parser.next_links}
     terminal = published_last_page(response.text)
