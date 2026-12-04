@@ -197,6 +197,18 @@ def reused_category_fields(snapshots, child, context, target_rows, local_details
     return end, reused
 
 
-def reuse_summary(parent, reused):
+def snapshot_field_evidence(snapshots, ident, context, rows, details, clock):
+    from .magnit_listing_fields import reused_listing_fields
+
+    parent, fields = reused_category_fields(snapshots, ident, context, rows, details, clock)
+    if parent:
+        return {'parent_snapshot_id': parent}, fields
+    donor, fields = reused_listing_fields(snapshots, ident, context, rows, details, clock)
+    if donor:
+        return {'donor_snapshot_id': donor}, fields
+    return {}, fields
+
+
+def reuse_summary(provenance, reused):
     counts = Counter(field for product in reused.values() for field in product)
-    return {'parent_snapshot_id': parent, **{field: counts[field] for field in ('exact_name', 'nutrition', 'photo')}}
+    return provenance | {field: counts[field] for field in ('exact_name', 'nutrition', 'photo')}
