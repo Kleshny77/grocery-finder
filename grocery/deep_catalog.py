@@ -305,8 +305,9 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
         catalog = {'source':'catalog_detail','values':direct,'observed_at':detail_at}
     elif kbju_complete(listed):
         catalog = {'source':'catalog_listing','values':listed,'observed_at':page['observed_at']}
-    elif inherited and kbju_complete(inherited.get('value')):
-        catalog = {'source':'catalog_parent','values':inherited['value'],'observed_at':inherited.get('observed_at')}
+    elif (parent_nutrition := inherited.get('nutrition')) and kbju_complete(parent_nutrition.get('value')):
+        catalog = {'source':'catalog_parent','values':parent_nutrition['value'],
+                   'observed_at':parent_nutrition.get('observed_at')}
     if catalog and not all(nutrition_agrees(catalog['values'],other) for other in (direct,listed)):
         return {'state':'conflicting'}
     if catalog:
@@ -325,6 +326,8 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
         return {'state':'agree','source':'catalog_and_package','values':values,'catalog':catalog,'package':pictured}
     if catalog:
         return {'state':'catalog_only',**catalog}
+    if 'nutrition_conflict' in inherited:
+        return {'state':'conflicting','source':'catalog_parent'}
     return {'state':'unknown'}
 
 
@@ -805,7 +808,7 @@ class CatalogSnapshots:
                 exact_names.add(sku)
             if sku in reused and 'photo' in reused[sku]:
                 photos.add(sku)
-            resolved = snapshot_nutrition_evidence(row,page,detail,package,reused.get(sku,{}).get('nutrition'))
+            resolved = snapshot_nutrition_evidence(row,page,detail,package,reused.get(sku,{}))
             nutrition_states[resolved['state']] += 1
             if 'values' in resolved:
                 resolved_nutrition[sku] = resolved['values']['basis']
@@ -905,7 +908,7 @@ class CatalogSnapshots:
         else:
             state = 'comparable_price'
         assorted = unresolved_assortment_variant(context['source'],row,detail or {})
-        resolved = (snapshot_nutrition_evidence(row,page,detail or {},package_projection,reused.get(sku,{}).get('nutrition'))
+        resolved = (snapshot_nutrition_evidence(row,page,detail or {},package_projection,reused.get(sku,{}))
                     if not assorted else {'state':'unknown'})
         if assorted and detail:
             variant_fields = {'verified_name','name_observed_at','nutrition','nutrition_observed_at',
