@@ -9,7 +9,7 @@ import pytest
 from grocery import perekrestok_catalog as catalog
 from grocery.budget import BudgetClient
 from grocery.catalog_labels import apply_product_labels
-from grocery.discounts import checkout_prices
+from grocery.discounts import checkout_prices, discount_summary
 from grocery.engine import Engine
 from grocery.models import SearchRequest
 from grocery.perekrestok import parse_product
@@ -66,6 +66,17 @@ def test_published_weight_promotion_appears_in_search_without_guessing_a_total()
     need = Need(reference=Reference(source=offer.source,offer_id=offer.id,store_id=offer.store.id),
                 unit="g",amount=1000)
     assert package_cost(offer,need,request) is None
+
+
+def test_equal_weight_rates_do_not_hide_other_branch_prices():
+    first = parse_product(published_weight_promotion(),STORE.model_copy(update={"distance_m":500}),minutes_ago(2))
+    closer = first.model_copy(update={"store":first.store.model_copy(update={"id":"998","distance_m":400})})
+    different = first.model_copy(update={"store":first.store.model_copy(update={"id":"555","distance_m":100}),
+                                         "price_rub":239.24})
+    rates = discount_summary({"nearby_catalog":[first,closer,different]},["nearby_catalog"],10)
+    assert {(row["store"]["id"],row["price_rub"]) for row in rates["conditional_discount_offers"]} == {
+        ("998",219.99),("555",239.24),
+    }
 
 
 @pytest.mark.parametrize("changes", [
