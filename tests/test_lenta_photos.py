@@ -1,0 +1,214 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+
+import httpx
+import pytest
+
+from grocery.budget import BudgetClient
+from grocery.engine import Engine
+from grocery.lenta import parse_product
+from grocery.models import SearchRequest, SourceResult, Store
+from tests.test_magnolia_category import category_api
+from tests.test_product_media import png
+
+
+STORE = Store(id="326", name="Лента", address="Москва, Измайловский проезд, 3, стр. 2",
+              latitude=55.8, longitude=37.7, distance_m=50)
+SKU = "516648"
+TITLE = "Сыр КИПРИНО Томленое молоко 50%, без змж, весовой"
+IMAGE = f"https://cdn.api.lenta.com/resample/webp/900x900/photo/{SKU}/package.png"
+INTEGRATION = "integration.api.lenta.com"
+CDN = "cdn.api.lenta.com"
+
+
+def exact_card(*, sku=SKU, store=STORE, title=TITLE, image=IMAGE):
+    return {"id": int(sku), "storeId": int(store.id), "name": title,
+            "features": {"isWeight": True}, "weight": {"net": 300},
+            "images": [{"pathLarge": image}]}
+
+
+def listed_offer(*, sku=SKU, store=STORE, title=TITLE, image=IMAGE, stamp=None):
+    raw = exact_card(sku=sku, store=store, title=title, image=image)
+    raw["prices"] = {"cost": 112499, "price": 33750, "costRegular": 149999, "priceRegular": 45000,
+                     "isLoyaltyCardPrice": True}
+    stamp = stamp or (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    offer = parse_product(raw, store, stamp, "сыр")
+    assert offer is not None
+    return offer
+
+
+def save_search(engine, *offers):
+    request = SearchRequest(query="сыр", sources=["lenta"], allow_loyalty=True, location={
+        "address": STORE.address, "latitude": STORE.latitude, "longitude": STORE.longitude, "radius_m": 100,
+    })
+    search_id = engine._save_snapshot(request, [SourceResult(source="lenta", status="ok", offers=list(offers))])
+    return f"/api/search/{search_id}/lenta-photo-audits", search_id, request
+
+
+def reference(offer):
+    return {"source": offer.source, "offer_id": offer.id, "store_id": offer.store.id,
+            "sales_channel": offer.sales_channel}
+
+
+@asynccontextmanager
+async def local_api(runtime, upstream):
+    engine = Engine(runtime)
+    await engine.transport.http.aclose()
+    engine.transport.http = BudgetClient(transport=httpx.MockTransport(upstream))
+    try:
+        async with category_api(engine) as api:
+            yield engine, api
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_lenta_photo_survives_without_price_and_reuses_bound_proof(tmp_path):
+    from grocery.lenta_photos import LentaPhotos
+
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        assert request.method == "GET"
+        if request.url.host == INTEGRATION:
+            assert request.url.path == f"/catalog/v1/items/{SKU}"
+            assert dict(request.url.params) == {"stores": STORE.id, "channel": "locc", "retailBrand": "lo"}
+            return httpx.Response(200, json=exact_card())
+        assert str(request.url) == IMAGE
+        return httpx.Response(200, content=png(), headers={"Content-Type": "image/png"})
+
+    original = listed_offer()
+    async with local_api(tmp_path, upstream) as (engine, api):
+        url, search_id, request = save_search(engine, original)
+        result = (await api.post(url, json={"items": [reference(original)]})).raise_for_status().json()
+        item = result["items"][SKU]
+        assert item["state"] == "working"
+        proof = item["photo"]
+        assert proof["url"] == IMAGE
+        assert proof["sha256"] == sha256(png()).hexdigest()
+        assert datetime.fromisoformat(proof["checked_at"]) > datetime.fromisoformat(original.observed_at)
+        assert result["retailer_requests"] == 2
+        assert [request.url.host for request in calls] == [INTEGRATION, CDN]
+
+        updated, = LentaPhotos(tmp_path).apply_offers([original])
+        assert updated.metrics["product_photo"]["verification"] == proof
+        assert updated.model_dump(exclude={"metrics"}) == original.model_dump(exclude={"metrics"})
+        assert updated.metrics["weight_price"] == original.metrics["weight_price"]
+
+        snapshot = engine._get_snapshot(search_id)
+        assert snapshot.results[0].offers[0].model_dump() == original.model_dump()
+        comparison = engine._comparison(request, snapshot.results, search_id)
+        comparison_item = next(row for group in comparison["groups"].values() for row in group if row["id"] == SKU)
+        assert comparison_item["metrics"]["product_photo"]["verification"] == proof
+        assert comparison_item["observed_at"] == original.observed_at
+        assert comparison_item["price_rub"] == original.price_rub
+        assert comparison_item["availability"] == original.availability
+
+        repeat = (await api.post(url, json={"items": [reference(original)]})).raise_for_status().json()
+        assert repeat["items"][SKU]["state"] == "reused"
+        assert repeat["items"][SKU]["photo"] == proof
+        assert repeat["retailer_requests"] == 0
+        assert len(calls) == 2
+
+    different_id = STORE.model_copy(update={"id": "327"})
+    different_address = STORE.model_copy(update={"address": "Москва, Измайловский проезд, 5"})
+    different_offers = [
+        listed_offer(image=IMAGE.replace("package.png", "new.png")),
+        listed_offer(title=TITLE.replace("50%", "45%")),
+        listed_offer(store=different_id),
+        listed_offer(store=different_address),
+        original.model_copy(update={"store_context_verified": False}),
+    ]
+    assert all("verification" not in candidate.metrics["product_photo"]
+               for candidate in LentaPhotos(tmp_path).apply_offers(different_offers))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("changes", "state"), [
+    ({"id": 527671}, "context_unverified"),
+    ({"storeId": 327}, "context_unverified"),
+    ({"name": TITLE.replace("50%", "45%")}, "context_unverified"),
+    ({"isWeight": False}, "context_unverified"),
+    ({"images": [{"pathLarge": IMAGE.replace("package.png", "new.png")}]}, "photo_set_changed"),
+])
+async def test_lenta_photo_mismatched_exact_card_never_fetches_cdn(tmp_path, changes, state):
+    card = exact_card() | changes
+    calls = []
+
+    def upstream(request):
+        calls.append(request.url.host)
+        assert request.url.host == INTEGRATION
+        return httpx.Response(200, json=card)
+
+    original = listed_offer()
+    async with local_api(tmp_path, upstream) as (engine, api):
+        url, _, _ = save_search(engine, original)
+        result = (await api.post(url, json={"items": [reference(original)]})).raise_for_status().json()
+        assert result["items"][SKU]["state"] == state
+        assert result["retailer_requests"] == 1
+        assert calls == [INTEGRATION]
+
+
+@pytest.mark.asyncio
+async def test_lenta_photo_audit_rejects_untrusted_inputs_and_respects_access_denial(tmp_path):
+    calls = []
+
+    def upstream(request):
+        calls.append((request.url.host, request.url.path))
+        return httpx.Response(403)
+
+    original = listed_offer()
+    second = listed_offer(sku="527671", title="Сыр VARDEVAAL Маасдам с козьим молоком 45%, без змж, весовой",
+                          image=IMAGE.replace(SKU, "527671"))
+    other_store = listed_offer(store=STORE.model_copy(update={"id": "327"}))
+    ref = reference(original)
+    async with local_api(tmp_path, upstream) as (engine, api):
+        url, _, _ = save_search(engine, original, second, other_store)
+        for invalid_items in (
+            [dict(ref, photo={"state": "working"})],
+            [ref, ref],
+            [ref, reference(other_store)],
+            [dict(ref, source="magnit")],
+            [dict(ref, sales_channel="direct")],
+        ):
+            assert (await api.post(url, json={"items": invalid_items})).is_client_error
+        assert not calls
+
+        result = (await api.post(url, json={"items": [ref, reference(second)]})).raise_for_status().json()
+        assert result["items"] == {SKU: {"state": "access_refused", "http_status": 403}}
+        assert result["retailer_requests"] == 1
+        assert result["retry_after"] > datetime.now(timezone.utc).timestamp()
+        retry = (await api.post(url, json={"items": [reference(second)]})).raise_for_status().json()
+        assert retry["status"] == "backoff"
+        assert retry["retailer_requests"] == 0
+        assert calls == [(INTEGRATION, f"/catalog/v1/items/{SKU}")]
+
+
+@pytest.mark.asyncio
+async def test_lenta_photo_audit_blocks_a_shared_image_across_audit_batches(tmp_path):
+    from grocery.lenta_photos import LentaPhotos
+
+    other_sku = '527671'
+    other_title = 'Сыр VARDEVAAL Маасдам с козьим молоком 45%, без змж, весовой'
+    other_image = IMAGE.replace(SKU,other_sku)
+    cards = {SKU:exact_card(),other_sku:exact_card(sku=other_sku,title=other_title,image=other_image)}
+
+    def upstream(request):
+        if request.url.host == INTEGRATION:
+            return httpx.Response(200,json=cards[request.url.path.rsplit('/',1)[1]])
+        return httpx.Response(200,content=png(),headers={'Content-Type':'image/png'})
+
+    original = listed_offer()
+    other = listed_offer(sku=other_sku,title=other_title,image=other_image)
+    async with local_api(tmp_path,upstream) as (engine, api):
+        url, _, _ = save_search(engine,original,other)
+        first = (await api.post(url,json={'items':[reference(original)]})).raise_for_status().json()
+        assert first['items'][SKU]['state'] == 'working'
+        first_proof, = LentaPhotos(tmp_path).apply_offers([original])
+        assert 'verification' in first_proof.metrics['product_photo']
+        second = (await api.post(url,json={'items':[reference(other)]})).raise_for_status().json()
+        assert second['items'][other_sku] == {'state':'proof_conflict'}
+        assert all('verification' not in offer.metrics['product_photo']
+                   for offer in LentaPhotos(tmp_path).apply_offers([first_proof,other]))
