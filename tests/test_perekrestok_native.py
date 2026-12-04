@@ -1095,6 +1095,64 @@ async def test_e06_category_label_queue_reuses_context_and_resumes_without_repea
 
 
 @pytest.mark.asyncio
+async def test_e06_label_report_counts_only_confirmed_catalog_fields_and_replays_offline(tmp_path, monkeypatch):
+    seed = label_queue_seed()
+    page = seed["pages"][0]
+    stamp = page["observed_at"]
+    page["offers"][0].update(price_basis="package", observed_at=stamp, availability="confirmed",
+                             stock_observed_at=stamp, stock_evidence="perekrestok_retail_feed_balance_state")
+    page["product_observations"].extend([
+        {"sku": "4216657", "name": DETAIL_TITLE},
+        {"sku": "1234", "name": "Творог без фасовки"},
+    ])
+    availability = {"4216657": "confirmed", "4274201": "unavailable", "1234": "confirmed"}
+    for row in page["product_observations"]:
+        row["availability"] = availability.get(row["sku"], "unknown")
+        if row["availability"] != "unknown":
+            row.update(stock_observed_at=stamp, stock_evidence="perekrestok_retail_feed_balance_state")
+
+    workers = []
+
+    class LabelWorker(LabelQueueWorker):
+        def __init__(self, transport):
+            super().__init__(transport)
+            workers.append(self)
+
+        async def rpc(self, route, method="GET", body=None):
+            data = await super().rpc(route, method, body)
+            if route == "catalog/product/plu4216657":
+                data["features"] = [{"title": "Пищевая ценность на 100 г", "items": [
+                    {"title": "Ккал", "displayValues": ["120 ккал"]},
+                    {"title": "Белки", "displayValues": ["16 г"]},
+                    {"title": "Жиры", "displayValues": ["5 г"]},
+                    {"title": "Углеводы", "displayValues": ["3 г"]},
+                ]}]
+            elif route == "catalog/product/plu4331301":
+                data["title"] = data["title"].replace("180г", "170г")
+            return data
+
+    monkeypatch.setattr(catalog, "Perekrestok", LabelWorker)
+    transport = SimpleNamespace(runtime=tmp_path)
+    result = await catalog.inspect_catalog(transport, "410", max_requests=13, labels_from=seed)
+    assert result["request_budget"] == {"used": 7, "limit": 13}
+    assert result["missing_exact_variant"] == 1 and result["pending_skus"] == 0
+    assert result["nutrition_verified_skus"] == 2 and result["complete_kbju_skus"] == 1
+    assert result["attempts"][2]["error_code"] == "product_variant_unverified"
+    assert result["field_coverage"] == {
+        "assortment": {"confirmed": 4, "total": None, "total_basis": "unknown"},
+        "price": {"confirmed": 1, "total": 4},
+        "availability": {"confirmed": 3, "total": 4},
+        "nutrition": {"confirmed": 1, "total": 4, "bases": {"100g": 1, "100ml": 0}},
+        "exact_name": {"confirmed": 2, "total": 4},
+        "working_photo": {"confirmed": 0, "total": 4},
+        "complete_card": {"confirmed": 0, "total": 4},
+    }
+    replay = await catalog.inspect_catalog(transport, "410", max_requests=4, labels_from=seed, labels_previous=result)
+    assert replay["request_budget"] == {"used": 0, "limit": 4} and len(workers) == 1
+    assert replay["field_coverage"] == result["field_coverage"] and replay["attempts"] == result["attempts"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("second_block_failure", [None, "http_forbidden", "context_unverified", "timeout"],
                          ids=["both-blocks-confirmed", "second-check-403", "second-check-wrong-sap", "404-then-timeout"])
 async def test_e06_category_labels_use_two_confirmed_blocks_in_one_worker(tmp_path, monkeypatch, second_block_failure):
