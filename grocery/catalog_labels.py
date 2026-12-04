@@ -8,6 +8,7 @@ LABEL_SCOPES = {
     "perekrestok": {"general_product_detail", "selected_store_product_detail", "perekrestok_product_label"},
     "globus": {"globus_product_label"},
     "dixy": {"general_product_detail", "dixy_product_label"},
+    "magnolia": {"selected_store_product_detail", "magnolia_product_label"},
 }
 
 
@@ -29,6 +30,9 @@ def apply_product_labels(runtime, offers):
     if "dixy" in sources:
         from .dixy_field_store import DixyProductFields
         offers = DixyProductFields(runtime).apply_offers(offers)
+    if "magnolia" in sources:
+        from .magnolia_field_store import MagnoliaProductFields
+        offers = MagnoliaProductFields(runtime).apply_offers(offers)
     return offers
 
 

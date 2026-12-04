@@ -10,7 +10,7 @@ import pytest
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.dixy_field_store import DixyProductFields
-from grocery.dixy_progress import exact_nutrition, pass_field_coverage
+from grocery.dixy_progress import address_field_anchors, exact_nutrition, pass_field_coverage
 from grocery.engine import Engine
 from grocery.models import Nutrition, now
 from tests.test_dixy_detail_fields import nutrition_block
@@ -393,3 +393,43 @@ def test_dixy_new_partial_branch_label_controls_older_complete_label(tmp_path, n
     saved = (Nutrition(**label), saved_at)
     assert exact_nutrition(address, saved, read_at.timestamp()) == ((label, saved_at) if confirmed
                                                                   else (new_label, observed_at))
+
+
+@pytest.mark.parametrize('price_age, expected', [(10,'card'),(5,'neither'),(2,'price')])
+@pytest.mark.asyncio
+async def test_dixy_progress_uses_only_the_latest_addressed_variant(tmp_path, price_age, expected):
+    clock = datetime.now(timezone.utc)
+    observed_at = (clock - timedelta(seconds=5)).isoformat()
+    price_at = (clock - timedelta(seconds=price_age)).isoformat()
+    old_title, new_title = 'Творог тестовый 450 г', 'Творог тестовый 350 г'
+    url = f'https://dixy.ru/product/tvorog-test-{FIRST}/'
+    price = {'id':'91001', 'name':old_title, 'url':url, 'observed_at':price_at, 'price_rub':100,
+             'sales_channel':'direct', 'price_context_method':'dixy_http_address_card',
+             'price_basis':'package', 'price_audience':'public'}
+    card = {'sku':FIRST, 'exact_name':new_title, 'product_id':'91001', 'url':url, 'observed_at':observed_at,
+            'store_id':STORE['id'], 'store_address':STORE['address']}
+    progress = CatalogProgress(tmp_path)
+    progress.record('dixy',STORE,'dixy_http_store',QUERY,[FIRST],total=1,complete=True,
+                    observed_at=clock.timestamp(),scope='network_index_then_store_article_prices',
+                    sku_prices={FIRST:price}, sku_card_observations={FIRST:card})
+    label = {'basis':'100g','kcal':100,'protein':16,'fat':3,'carbs':3}
+    audited = {'identity':{'article':FIRST,'product_id':'91001','source_url':url}, 'status':'verified',
+               'exact_name':old_title, 'observed_at':price_at, 'nutrition':label}
+    assert DixyProductFields(tmp_path).publish({FIRST:{'product_id':'91001','title':old_title,'url':url}},
+                                              {FIRST:audited}) == 1
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get('/api/catalog-progress',params={'dixy_store_id':STORE['id']})).raise_for_status().json()
+    finally:
+        await engine.transport.close()
+    row, = response['passes']
+    fields = row['catalog_field_coverage']
+    assert row['sku_price_observations']['with_saved_price_evidence'] == 1
+    assert fields['exact_name']['confirmed'] == (expected != 'neither')
+    assert fields['price']['confirmed'] == fields['nutrition']['confirmed'] == (expected == 'price')
+    raw = {'source':'dixy', 'id':STORE['id'], 'store':STORE, 'scope':'network_index_then_store_article_prices',
+           'channel':'dixy_http_store', 'ids':[FIRST], 'sku_prices':{FIRST:price}, 'sku_card_observations':{FIRST:card}}
+    anchor = address_field_anchors(raw).get(FIRST)
+    if expected == 'card':
+        assert anchor['title'] == new_title and 'price_observed_at' not in anchor

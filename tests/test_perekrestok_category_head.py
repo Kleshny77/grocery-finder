@@ -41,11 +41,22 @@ class CategoryReader(CatalogTreeReader):
         skus = list(range(7000001 + (page - 1) * 48, min(7000001 + page * 48, 7000101)))
         if page == 1 and self.fault == "changed_head":
             skus[0] = 7000101
-        return {"sapId": "2017", "categoryId": 117,
+        result = {"sapId": "2017", "categoryId": 117,
                 "paginator": {"current": page, "step": 48, "nextPageExists": page < 3},
                 "items": [{"title": "Творог Тестовый 5% 180 г",
                            "masterData": {"plu": sku, "slug": f"tvorog-{sku}", "unitName": "шт", "quantum": 1000},
                            "priceTag": {"price": 4999}, "balanceState": "few"} for sku in skus]}
+        if page == 1 and self.fault == "head_title" or page == 2 and self.fault == "boundary_title":
+            result["items"][0]["title"] = "Творог Другой 5% 180 г"
+        if page == 1 and self.fault == "head_package":
+            result["items"][0]["title"] = "Творог Тестовый 5% 200 г"
+        if page == 1 and self.fault == "head_unit" or page == 2 and self.fault == "boundary_unit":
+            result["items"][0]["masterData"].update(unit=2,unitName="кг",quantumStep=1000)
+        if page == 1 and self.fault == "head_quantum":
+            result["items"][0]["masterData"]["quantum"] = 2000
+        if page == 1 and self.fault == "head_price_stock":
+            result["items"][0].update(priceTag={"price":5999},balanceState="none")
+        return result
 
 
 def install_reader(monkeypatch, fault=None):
@@ -193,3 +204,98 @@ def test_saved_head_rejects_missing_pages_without_index_error(pages):
               "category_head":catalog.category_head("410","2017",117,["7000001"],"2026-12-03T15:00:00Z")}
     with pytest.raises(ValueError,match="category_head_unverified"):
         catalog.saved_category_head(report,"410",117)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,expected_pages", [
+    ("head_title",[2,3,1]), ("head_package",[2,3,1]), ("head_unit",[2,3,1]),
+    ("head_quantum",[2,3,1]), ("boundary_title",[2]), ("boundary_unit",[2]),
+])
+async def test_same_plu_changed_variant_or_native_units_restarts_through_normal_api(
+        tmp_path, monkeypatch, fault, expected_pages):
+    initial = await seed_category(tmp_path)
+    before = raw_category(tmp_path)
+    head = initial["state"]["perekrestok_category"]["head"]
+    proof = head["variant_rows"]
+    assert [entry["identity"][0] for entry in proof] == head["sku_rows"]
+    assert proof[0] == {"identity":["7000001","творог тестовый 5% 180 г",180.0,"g"],
+                        "source_units":{"unitName":"шт","quantum":1000}}
+    assert initial["state"]["category_boundary_variants"][0]["identity"][0] == "7000049"
+    workers = install_reader(monkeypatch,fault)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            result = await continue_category(api,initial)
+        assert result["status"] == "index_restarted" and result["reason"] == "category_page_changed"
+        assert result["pages_read"] == 0 and only_category(engine.catalog_queue)["state"]["next_offset"] == 0
+        assert raw_category(tmp_path) == before
+        assert workers[0].feed_pages == expected_pages
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_replayed_head_price_or_stock_change_does_not_change_variant_proof(tmp_path,monkeypatch):
+    initial = await seed_category(tmp_path)
+    original_head = deepcopy(initial["state"]["perekrestok_category"]["head"])
+    workers = install_reader(monkeypatch,"head_price_stock")
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            result = await continue_category(api,initial)
+        assert result["status"] == "continued" and workers[0].feed_pages == [2,3,1]
+        head = only_category(engine.catalog_queue)["state"]["perekrestok_category"]["head"]
+        assert head["generation"] == original_head["generation"]
+        assert head["variant_rows"] == original_head["variant_rows"]
+        assert raw_category(tmp_path)["sku_prices"]["7000001"]["price_rub"] == 49.99
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_sku_only_report_is_not_upgraded_to_variant_proof_on_terminal_replay(tmp_path,monkeypatch):
+    report = await catalog.read_category_products(CategoryReader(),"410",117,max_pages=2)
+    for page in report["pages"]:
+        page.pop("variant_rows")
+    old = report["category_head"]
+    report["category_head"] = catalog.category_head("410","2017",117,old["sku_rows"],old["observed_at"])
+    import_category_pass(tmp_path,report,"410")
+    initial = only_category(CatalogQueue(tmp_path))
+    assert "category_boundary_variants" not in initial["state"]
+    assert "variant_rows" not in initial["state"]["perekrestok_category"]["head"]
+    workers = install_reader(monkeypatch,"head_package")
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            result = await continue_category(api,initial)
+        assert result["status"] == "continued" and workers[0].feed_pages == [2,3,1]
+        head = only_category(engine.catalog_queue)["state"]["perekrestok_category"]["head"]
+        assert head["generation"] == report["category_head"]["generation"] and head["rechecked_at"]
+        assert "variant_rows" not in head
+    finally:
+        await engine.transport.close()
+
+
+def test_weighted_variant_anchor_retains_native_unit_and_step_without_price_or_stock():
+    from tests.test_perekrestok_native import BANANAS
+
+    row = deepcopy(BANANAS)
+    anchor, = catalog.category_variant_rows([row])
+    assert anchor["identity"][2:] == [0,"kg"]
+    assert anchor["source_units"]["unit"] == 2 and anchor["source_units"]["quantumStep"] == 500
+    changed = deepcopy(row)
+    changed.update(priceTag={"price":1},balanceState="none")
+    assert catalog.same_category_variants([anchor],catalog.category_variant_rows([changed]))
+    changed["masterData"]["quantumStep"] = 750
+    assert not catalog.same_category_variants([anchor],catalog.category_variant_rows([changed]))
+    assert set(anchor) == {"identity","source_units"}
+
+
+@pytest.mark.asyncio
+async def test_tampered_ordered_head_variant_is_rejected_before_reader_requests():
+    report = await catalog.read_category_products(CategoryReader(),"410",117,max_pages=2)
+    report["category_head"]["variant_rows"][0]["identity"][1] = "творог другой 5% 180 г"
+    reader = CategoryReader()
+    with pytest.raises(ValueError,match="category_head_unverified"):
+        await catalog.read_category_products(reader,"410",117,max_pages=1,previous=report)
+    assert reader.calls == [] and reader.feed_pages == []
