@@ -484,7 +484,8 @@ def install(app,engine,jobs):
             if request.queue_id is None:
                 return {'status':'price_retry_requires_cursor'}
             return await retry_prices(engine,request.queue_id,request.budget_seconds,
-                                      repair_evidence=request.repair_price_evidence)
+                                      repair_evidence=request.repair_price_evidence,
+                                      expected_last_attempt=request.expected_last_attempt)
         from .wishlist import Wishlist
         from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible
         from .perekrestok_progress import (category_cursor_scope as perekrestok_cursor_scope,
@@ -630,6 +631,8 @@ def install(app,engine,jobs):
         if dixy_store_id is not None:
             result['dixy_price_retries'] = [row for row in progress.dixy_price_retries(dixy_store_id)
                                             if sales_scope_allowed('dixy',row['channel'])]
+            result['dixy_card_retries'] = [row for row in progress.dixy_card_retries(dixy_store_id)
+                                           if sales_scope_allowed('dixy',row['channel'])]
         return result
 
     @router.get('/catalog-queue')

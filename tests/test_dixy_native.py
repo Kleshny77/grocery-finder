@@ -162,7 +162,8 @@ def test_dixy_retry_diagnostics_keep_missing_article_hidden_price_and_wrong_stor
 
 
 @pytest.mark.asyncio
-async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog(monkeypatch):
+@pytest.mark.parametrize('failure', [None, 'price_hidden', 'store_context_unverified'])
+async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog(monkeypatch, failure):
     reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
     req = SearchRequest(query='молоко', per_source_limit=10)
     store = dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
@@ -184,17 +185,34 @@ async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog
             assert command['store_id'] == '1523'
             return {'selection_sent':True}
         articles.append(command['query'])
-        return {'products':[deepcopy(RAW)]}
+        card = deepcopy(RAW)
+        if failure == 'price_hidden':
+            card['hidePrice'] = True
+        elif failure == 'store_context_unverified':
+            card['store']['storeAddress'] = 'Другой филиал'
+        return {'products':[card]}
 
     monkeypatch.setattr(Dixy, '_index', index)
     monkeypatch.setattr(reader, 'read', read)
     result = await reader.read_catalog(req)
-    assert articles == [str(RAW['xml_id'])]
-    assert result.offers[0].store_context_verified
+    sku = str(RAW['xml_id'])
+    assert articles == [sku]
     assert not result.browser_evidence['pagination']
-    assert result.browser_evidence['price_retry'] == {
-        'attempted_ids':articles,'unresolved_ids':[],'next_offset':22,'stop_reason':None,
-    }
+    retry = result.browser_evidence['price_retry']
+    assert retry['attempted_ids'] == articles and retry['next_offset'] == 22 and retry['stop_reason'] is None
+    if failure:
+        assert not result.offers and not result.catalog_price_evidence
+        assert retry['unresolved_ids'] == [sku] and retry['unresolved_reasons'] == {sku:failure}
+    else:
+        assert result.offers[0].store_context_verified and retry['unresolved_ids'] == []
+    if failure == 'store_context_unverified':
+        assert 'dixy_card_observations' not in retry
+    else:
+        card = retry['dixy_card_observations'][sku]
+        assert set(retry['dixy_card_observations']) == {sku}
+        assert card['sku'] == sku and card['store_id'] == '1523' and card['store_address'] == ADDRESS
+        assert card['exact_name'] == RAW['title'] and card['product_id'] == str(RAW['id'])
+        assert card['url'].endswith(RAW['url']) and card['observed_at']
 
 
 @pytest.mark.asyncio

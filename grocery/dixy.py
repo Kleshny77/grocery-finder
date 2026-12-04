@@ -248,7 +248,7 @@ def article_failure(rows, exact, candidate, store):
     return 'card_unverified'
 
 
-def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
+def price_retry_evidence(discovery, attempted, unresolved, reasons, failed, *, card_observations=None):
     offset = discovery['offset']
     end = offset + len(discovery['products'])
     result = {'attempted_ids': attempted, 'unresolved_ids': unresolved,
@@ -256,6 +256,8 @@ def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
     if unresolved:
         result['unresolved_reasons'] = {sku:reasons[sku] for sku in unresolved}
         result['reasons'] = dict(Counter(result['unresolved_reasons'].values()))
+    if card_observations:
+        result['dixy_card_observations'] = card_observations
     if not discovery.get('_saved_article_retry'):
         if anchors := dixy_unresolved_anchors(discovery, attempted, unresolved):
             result['dixy_article_anchors'] = anchors
@@ -445,7 +447,9 @@ class Dixy:
                 offers, wrong, weighted, unresolved, categories, price_evidence = self.article_page_offers(
                     store, req, products, attempted, delivery=delivery, note=note, exact_retry=price_retry)
                 if price_retry:
-                    retry = price_retry_evidence(discovery, attempted, unresolved, failures, failed)
+                    cards = addressed_card_observations(store, products) if not delivery else None
+                    retry = price_retry_evidence(discovery, attempted, unresolved, failures, failed,
+                                                 card_observations=cards)
                     if read_failure:
                         retry['read_failure'] = read_failure
                     return [offer for offer in offers if offer.store_context_verified], wrong, weighted, retry, price_evidence

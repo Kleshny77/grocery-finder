@@ -150,6 +150,10 @@ class CatalogProgress:
                 store_id TEXT NOT NULL, address TEXT NOT NULL, channel TEXT NOT NULL, sku TEXT NOT NULL,
                 observed REAL NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(store_id,address,channel,sku))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS dixy_address_card_retries (
+                store_id TEXT NOT NULL, address TEXT NOT NULL, channel TEXT NOT NULL, pass_key TEXT NOT NULL,
+                pass_observed_at REAL NOT NULL, sku TEXT NOT NULL, observed REAL NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(store_id,address,channel,sku))''')
             db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
                 pass_key TEXT PRIMARY KEY, address TEXT NOT NULL, observed REAL NOT NULL,
                 snapshot TEXT NOT NULL, summary TEXT NOT NULL)''')
@@ -323,7 +327,11 @@ class CatalogProgress:
         return (row.get('last_attempt_at')==pass_observed_at
                 and normalized_address(row['store'].get('address'))==normalized_address(store.get('address')))
 
-    def record_price_evidence(self, source, store, channel, query, pass_observed_at, sku_prices, *, batch_id):
+    def record_price_evidence(self, source, store, channel, query, pass_observed_at, sku_prices, *, batch_id,
+                              sku_card_observations=None, sku_card_index_names=None, sku_card_price_gaps=None):
+        from .dixy import same_address
+        from .dixy_field_store import product_key
+        from .market import canonical_text
         from .offer_state import evidence_age
         from .ranking import normalized_address
 
@@ -356,15 +364,47 @@ class CatalogProgress:
                             observed=excluded.observed,data=excluded.data
                         WHERE excluded.observed > dixy_address_price_retries.observed''',
                         (store['id'],address,channel,sku,observed,json.dumps(price,ensure_ascii=False)))
+            if archive and sku_card_observations:
+                indexed = set(row['ids']) if same_pass else set()
+                for sku, card in sku_card_observations.items():
+                    observed = card_observed_time(card.get('observed_at'))
+                    variant = product_key(sku,card.get('product_id'),card.get('exact_name'),card.get('url'))
+                    if (not variant or observed is None or observed > clock.timestamp() or card.get('sku') != sku
+                            or card.get('store_id') != store['id']
+                            or not same_address(card.get('store_address'),store.get('address'))):
+                        continue
+                    db.execute('''INSERT INTO dixy_address_card_retries VALUES(?,?,?,?,?,?,?,?)
+                        ON CONFLICT(store_id,address,channel,sku) DO UPDATE SET
+                            pass_key=excluded.pass_key,pass_observed_at=excluded.pass_observed_at,
+                            observed=excluded.observed,data=excluded.data
+                        WHERE excluded.observed > dixy_address_card_retries.observed''',
+                        (store['id'],address,channel,key,pass_observed_at,sku,observed,json.dumps(card,ensure_ascii=False)))
+                    if sku not in indexed:
+                        continue
+                    earlier = row.get('sku_card_observations',{}).get(sku,{})
+                    price = row.get('sku_prices',{}).get(sku,{})
+                    earlier_variant = product_key(sku,earlier.get('product_id'),earlier.get('exact_name'),earlier.get('url'))
+                    price_variant = product_key(sku,price.get('catalog_product_id') or price.get('id'),
+                                                price.get('name'),price.get('url'))
+                    known = {value for value in (earlier_variant,price_variant) if value}
+                    index_name = (sku_card_index_names or {}).get(sku)
+                    original_variant = (known == {variant} if known
+                                        else bool(index_name and canonical_text(index_name) == variant[2]))
+                    previous = card_observed_time(earlier.get('observed_at'))
+                    if original_variant and (previous is None or previous < observed):
+                        row.setdefault('sku_card_observations',{})[sku] = card
+                        if not price and (gap := (sku_card_price_gaps or {}).get(sku)):
+                            row.setdefault('sku_price_gaps',{})[sku] = gap
             if not same_pass:
                 return
-            prices = row.setdefault('sku_prices', {})
-            for sku in set(row['ids']) & sku_prices.keys():
-                current_age = evidence_age(sku_prices[sku].get('observed_at'),as_of=clock)
-                previous_age = evidence_age((prices.get(sku) or {}).get('observed_at'),as_of=clock)
-                if current_age is not None and current_age>=0 and (previous_age is None or current_age<previous_age):
-                    prices[sku] = sku_prices[sku]
-                    row.get('sku_price_gaps',{}).pop(sku,None)
+            if sku_prices:
+                prices = row.setdefault('sku_prices', {})
+                for sku in set(row['ids']) & sku_prices.keys():
+                    current_age = evidence_age(sku_prices[sku].get('observed_at'),as_of=clock)
+                    previous_age = evidence_age((prices.get(sku) or {}).get('observed_at'),as_of=clock)
+                    if current_age is not None and current_age>=0 and (previous_age is None or current_age<previous_age):
+                        prices[sku] = sku_prices[sku]
+                        row.get('sku_price_gaps',{}).pop(sku,None)
             db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
 
     def dixy_price_retries(self, store_id):
@@ -373,6 +413,14 @@ class CatalogProgress:
                 FROM dixy_address_price_retries WHERE store_id=? GROUP BY channel,address''',(store_id,)).fetchall()
         return [{'channel':channel,'address':address,'confirmed_articles':count,
                  'last_price_at':datetime.fromtimestamp(last,timezone.utc).isoformat()}
+                for channel,address,count,last in observations]
+
+    def dixy_card_retries(self, store_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            observations = db.execute('''SELECT channel,address,COUNT(*),MAX(observed)
+                FROM dixy_address_card_retries WHERE store_id=? GROUP BY channel,address''',(store_id,)).fetchall()
+        return [{'channel':channel,'address':address,'observed_articles':count,
+                 'last_card_at':datetime.fromtimestamp(last,timezone.utc).isoformat()}
                 for channel,address,count,last in observations]
 
     def saved_magnolia_category(self, store_id, query, path):
