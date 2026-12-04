@@ -14,7 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
-from .normalize import clean, distance
+from .normalize import amount_from_name, clean, distance
 from .offer_state import evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
@@ -174,10 +174,13 @@ def freshness_policy(clock, price, stock):
     return {'as_of': clock.isoformat(), 'price_max_age_seconds': price, 'stock_max_age_seconds': stock}
 
 
+NUTRITION_FIELDS = ('kcal','protein','fat','carbs')
+
+
 def kbju_complete(nutrition):
     return (isinstance(nutrition,dict) and nutrition.get('basis') in {'100g','100ml'}
             and all(type(value := nutrition.get(field)) in {int,float} and isfinite(value) and value>=0
-                    for field in ('kcal','protein','fat','carbs')))
+                    for field in NUTRITION_FIELDS))
 
 
 def snapshot_photo_working(source, photo):
@@ -200,6 +203,46 @@ def detail_field_matches_variant(detail, field_observed_at):
         return True
     matched_at = identity.get('matched_again_at')
     return bool(matched_at and isinstance(field_observed_at,str) and field_observed_at >= matched_at)
+
+
+def label_photo(source, row, detail):
+    photo = verified_photo(source, detail.get('photo_observation'))
+    gallery = detail.get('photo_gallery') or {}
+    title = detail.get('verified_name')
+    if (photo and row.get('price_state')!='excluded_adult'
+            and detail.get('last_attempt_state')=='verified' and row.get('name')
+            and isinstance(title,str) and canonical_text(title)==canonical_text(row['name'])
+            and photo['url'] in gallery.get('urls', ())
+            and gallery.get('observed_at')==detail.get('name_observed_at')
+            and detail_field_matches_variant(detail, gallery.get('observed_at'))
+            and detail_field_matches_variant(detail, photo['checked_at'])):
+        return photo
+    return None
+
+
+def pictured_label(source, row, detail, labels):
+    if not labels or not (photo := label_photo(source,row,detail)):
+        return None
+    label = labels.get(photo['sha256'])
+    if not label or label['photo']['url'] != photo['url'] or label['name'] != row['name']:
+        return None
+    branch_nutrition = detail.get('nutrition') or (row.get('offer') or {}).get('nutrition') or {}
+    published = [field for field in NUTRITION_FIELDS if branch_nutrition.get(field) is not None]
+    changed = []
+    if (unresolved_detail_conflicts(detail) & {'nutrition','nutrition_blocks'}
+            or detail.get('nutrition') and not detail_field_matches_variant(detail,detail.get('nutrition_observed_at'))):
+        relation = 'unverified'
+    elif not published:
+        relation = 'not_published'
+    elif branch_nutrition.get('basis') != label['nutrition']['basis']:
+        relation = 'different_basis'
+    else:
+        changed = [field for field in published if branch_nutrition[field] != label['nutrition'][field]]
+        if changed:
+            relation = 'conflict'
+        else:
+            relation = 'agrees' if len(published)==len(NUTRITION_FIELDS) else 'agrees_on_published_fields'
+    return label | {'branch_comparison':{'state':relation,'different_fields':changed}}
 
 
 def detail_excluded_adult(detail):
@@ -239,6 +282,8 @@ class CatalogSnapshots:
                 recorded_at TEXT NOT NULL, content_hash TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,offset))''')
             db.execute('''CREATE TABLE IF NOT EXISTS deep_snapshot_details(snapshot_id TEXT NOT NULL, sku TEXT NOT NULL,
                 observed_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,sku))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_package_labels(snapshot_id TEXT NOT NULL, sku TEXT NOT NULL,
+                photo_sha256 TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,sku,photo_sha256))''')
 
     def connect(self):
         if self.read_only:
@@ -360,6 +405,61 @@ class CatalogSnapshots:
             details = db.execute("""SELECT sku,observed_at,data FROM deep_snapshot_details
                 WHERE snapshot_id=? AND (? IS NULL OR sku=?)""",(ident,sku,sku)).fetchall()
         return {key: dict(json.loads(raw), observed_at=stamp) for key, stamp, raw in details}
+
+    def latest_listing(self, ident, sku):
+        return max(((page,row) for page in self.pages(ident) for row in page['rows'] if row['sku']==sku),
+                   key=lambda pair: pair[0]['observed_at'], default=None)
+
+    def package_labels(self, ident, sku=None):
+        with closing(self.connect()) as db:
+            if self.read_only and not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_package_labels'").fetchone():
+                return {}
+            entries = db.execute("""SELECT sku,photo_sha256,data FROM deep_package_labels
+                WHERE snapshot_id=?1 AND (?2 IS NULL OR sku=?2)""",(ident,sku)).fetchall()
+        result = defaultdict(dict)
+        for key, digest, raw in entries:
+            result[key][digest] = json.loads(raw)
+        return result
+
+    def record_package_label(self, ident, sku, photo_sha256, *, name, package_amount, package_unit, gtin, nutrition):
+        if not (isinstance(gtin,str) and re.fullmatch(r'(?:[0-9]{8}|[0-9]{12,14})',gtin)
+                and sum(int(digit)*(1 if i%2==0 else 3) for i,digit in enumerate(reversed(gtin))) % 10 == 0):
+            raise ValueError('package_label_gtin_invalid')
+        if not kbju_complete(nutrition):
+            raise ValueError('package_label_nutrition_incomplete')
+        context = self.context(ident)
+        listing = self.latest_listing(ident,sku)
+        if not listing:
+            raise ValueError('package_label_sku_not_in_snapshot')
+        _, row = listing
+        if (not isinstance(name,str) or not row.get('name') or canonical_text(name)!=canonical_text(row['name'])
+                or type(package_amount) not in {int,float} or package_unit not in ('g','ml')
+                or (package_amount,package_unit) != amount_from_name(row['name'])):
+            raise ValueError('package_label_variant_mismatch')
+        offer = row.get('offer') or {}
+        if offer.get('gtin_verified') and (published_gtin := offer.get('gtin')) and published_gtin.zfill(14)!=gtin.zfill(14):
+            raise ValueError('package_label_gtin_mismatch')
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM deep_snapshot_details WHERE snapshot_id=? AND sku=?',(ident,sku)).fetchone()
+            detail = json.loads(found[0]) if found else {}
+            photo = label_photo(context['source'],row,detail)
+            if not photo or photo['sha256']!=photo_sha256:
+                raise ValueError('package_label_photo_unverified')
+            label = {'evidence':'visually_read_package_photo','name':row['name'],'gtin':gtin,
+                     'package_amount':package_amount,'package_unit':package_unit,'photo':photo,
+                     'nutrition':{field:nutrition[field] for field in ('basis',*NUTRITION_FIELDS)}}
+            found = db.execute('SELECT data FROM deep_package_labels WHERE snapshot_id=? AND sku=? AND photo_sha256=?',
+                               (ident,sku,photo_sha256)).fetchone()
+            if found:
+                previous = json.loads(found[0])
+                fields = ('name','gtin','package_amount','package_unit','nutrition')
+                if any(previous[key]!=label[key] for key in fields) or previous['photo']['url']!=photo['url']:
+                    raise ValueError('package_label_observation_conflict')
+                return False
+            db.execute('INSERT INTO deep_package_labels VALUES (?,?,?,?)',
+                       (ident,sku,photo_sha256,encoded(label | {'recorded_at':now()})))
+        return True
 
     def detail_candidates(self, ident, *, retry=False, verify_photos=False, quantity_skus=()):
         checked = self.details(ident)
@@ -545,12 +645,16 @@ class CatalogSnapshots:
         conditional_prices = Counter()
         priced, stock, exact_names, photos = set(), set(), set(), set()
         nutrition_bases = {}
+        package_labels = self.package_labels(ident)
+        package_comparisons = Counter()
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
                 priced.add(sku)
             if row.get('availability') in {'available','unavailable'}:
                 stock.add(sku)
             detail = details.get(sku) or {}
+            if package_label := pictured_label(context['source'],row,detail,package_labels.get(sku)):
+                package_comparisons[package_label['branch_comparison']['state']] += 1
             if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
                 conditional_prices[quote['freshness']['state']] += 1
             name = detail.get('verified_name')
@@ -595,6 +699,8 @@ class CatalogSnapshots:
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
+            'pictured_package_nutrition_coverage':{'confirmed':sum(package_comparisons.values()),
+                'total':len(ids),'total_basis':'observed_skus','branch_comparison':dict(package_comparisons)},
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
             'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
@@ -620,14 +726,14 @@ class CatalogSnapshots:
         clock = clock or datetime.now(timezone.utc)
         policy = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         context = self.context(ident)
-        record = max(((p,r) for p in self.pages(ident) for r in p['rows'] if r['sku']==sku),
-                     key=lambda pair: pair[0]['observed_at'], default=None)
+        record = self.latest_listing(ident,sku)
         if not record:
             return {'snapshot_id':ident,'sku':sku,'state':'not_observed_in_snapshot','stock_inference':False,
                     'freshness':policy | row_freshness({}, {'price_state':'not_observed'}, context, clock,
                                                        price_max_age_seconds, stock_max_age_seconds)}
         page,row=record
         detail = self.details(ident,sku).get(sku)
+        package_label = pictured_label(context['source'],row,detail or {},self.package_labels(ident,sku).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
         conditional = snapshot_conditional_price(row, context, detail or {}, clock, price_max_age_seconds)
         verified_price = price_matches_snapshot(row, context)
@@ -650,6 +756,7 @@ class CatalogSnapshots:
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
                 **({'verified_quantity_price':conditional} if conditional else {}),
+                **({'pictured_package_nutrition':package_label} if package_label else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
