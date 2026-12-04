@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from grocery.lenta import Lenta, directory_groups, match_hub, parse_product
+from grocery.lenta import Lenta, directory_groups, match_hub, parse_product, parse_product_detail
 from grocery.models import SearchRequest, SourceResult, now
 from grocery.selected_refresh import LentaSelected, refresh
 from grocery.transport import NetworkBlocked
@@ -41,6 +41,19 @@ def test_price_context_units_and_loyalty_stay_explicit():
     assert parse_product(dict(raw, features={'isWeight':True}), store, now(), REQ.query) is None
     assert parse_product(dict(raw, saleLimit={'minSaleQuantity':2}), store, now(), REQ.query) is None
     assert parse_product(dict(raw, prices={'price':10000, 'isQuantPrice':True}), store, now(), REQ.query) is None
+
+
+@pytest.mark.parametrize('field', ['large', 'pathLarge', 'pathOriginal'])
+def test_lenta_keeps_the_native_photo_on_exact_pickup_cards(field):
+    store = match_hub([DIRECTORY], [HUB], REQ)
+    url = 'https://cdn.api.lenta.com/resample/webp/900x900/photo/123/package.png'
+    row = dict(id=123, storeId=1515, name='Творог 200 г', prices={'price': 11499},
+               images=[{'id': 123, field: url}])
+    offer = parse_product_detail(row, store, now(), REQ.query)
+    assert offer.metrics['product_photo']['images'] == [url]
+    assert offer.nutrition.basis == 'unknown'
+    assert offer.availability == 'unknown'
+    assert parse_product_detail({**row, 'storeId': 326}, store, now(), REQ.query) is None
 
 
 def test_pickup_hub_accepts_official_address_with_reordered_road_type():

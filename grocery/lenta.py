@@ -132,8 +132,9 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
         url=f"https://lenta.com/product/{raw.get('slug', '')}-{raw['id']}/", observed_at=stamp,
         evidence_urls=[BASE + '/catalog/v1/items?' + urlencode(params)],
         warnings=warnings))
-    attach_photo(offer,raw['id'],clean(raw['name']),
-                 [row.get('large') or row.get('original') for row in raw.get('images') or [] if isinstance(row,dict)],stamp)
+    images = [row.get('large') or row.get('original') or row.get('pathLarge') or row.get('pathOriginal')
+              for row in raw.get('images') or [] if isinstance(row, dict)]
+    attach_photo(offer, raw['id'], offer.name, images, stamp)
     return offer
 
 
