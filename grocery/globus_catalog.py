@@ -7,6 +7,7 @@ import httpx
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
+from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .models import now
 from .normalize import clean
 from .preferences import sales_scope_allowed, source_policy
@@ -46,10 +47,16 @@ def inspect_product(row):
     if type(category) is int and category > 0:
         observation["product_main_category_id"] = category
     # One package or piece can be corroborated by the independently labelled display price.
-    if amount := Globus.package_display_price(row):
-        observation.update(display_price_rub=amount / 100, price_basis="package")
-        if ordinary := Globus.ordinary_package_price(row, amount):
-            observation["ordinary_price_rub"] = ordinary / 100
+    weight = weight_display(row)
+    if weight is None and has_weight_fields(row):
+        return observation
+    if amount := weight[0] if weight else Globus.package_display_price(row):
+        observed_price = rubles_per_kg(amount, weight[1]) if weight else amount / 100
+        observation.update(display_price_rub=observed_price, price_basis="kg" if weight else "package")
+        if weight:
+            observation["weight_price"] = weight_price_details(row, *weight, amount)
+        if ordinary := Globus.ordinary_display_price(row, amount):
+            observation["ordinary_price_rub"] = rubles_per_kg(ordinary, weight[1]) if weight else ordinary / 100
             if ordinary > amount:
                 observation["display_price_requires_loyalty"] = True
         else:

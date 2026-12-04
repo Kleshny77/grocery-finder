@@ -1,6 +1,7 @@
 """Publish selectable watch results at a stable local report URL."""
 from datetime import datetime
 from html import escape
+import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlsplit
@@ -16,6 +17,37 @@ REPORT_THEME = (
     'a{color:#9bcaff}a:visited{color:#cbb8f8}'
     ':focus-visible{outline:2px solid #8fdbb2;outline-offset:2px}'
 )
+
+
+def price_text(offer, value, quote=None):
+    if value is None:
+        return '—'
+    basis = offer.get('price_basis')
+    options = [option for option in (quote or {}).get('price_options', offer.get('price_options') or [])
+               if option.get('unit_rub') == value and option.get('price_basis') in {'kg', 'liter'}]
+    if options and len({option['price_basis'] for option in options}) == 1:
+        basis = options[0]['price_basis']
+    if (quote or {}).get('weighted_rate_unverified'):
+        basis = None
+    return f'{value:.2f} ₽' + {'kg': ' / кг', 'liter': ' / л'}.get(basis, '')
+
+
+def weight_price_html(offer):
+    fields = (offer.get('metrics') or {}).get('weight_price') if offer.get('source') == 'globus' else None
+    if not isinstance(fields, dict):
+        return ''
+    def positive(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+    rows = []
+    if positive(fields.get('display_price_rub')) and positive(fields.get('display_mass_g')):
+        rows.append(f'На сайте: {fields["display_price_rub"]:.2f} ₽ / {fields["display_mass_g"]:g} г')
+    if positive(fields.get('estimated_piece_rub')) and positive(fields.get('estimated_piece_g')):
+        unit = fields.get('estimated_piece_unit')
+        piece = f'1 {unit}; ' if unit in {'шт', 'уп'} else ''
+        rows.append(f'≈ {fields["estimated_piece_rub"]:.2f} ₽ за {fields["estimated_piece_g"]:g} г ({piece}вес приблизительный)')
+        if type(fields.get('minimum_pieces')) is int and fields['minimum_pieces'] > 1:
+            rows.append(f'Минимум {fields["minimum_pieces"]} {unit if unit in {"шт", "уп"} else "шт"}')
+    return ''.join(f'<small>{escape(row)}</small>' for row in rows)
 
 
 def photo_link(offer):
@@ -92,23 +124,29 @@ def publish(runtime, report_id, offers, *, intro=None, batches=()):
         checked_at = datetime.fromisoformat(offer['observed_at']).astimezone(MOSCOW)
         key = escape(key_of(offer), quote=True)
         quote=checkout_prices(offer,1)
-        multi=quote['conditional']
+        multi=quote['conditional'] if offer.get('price_basis') not in {'kg', 'liter'} else None
         condition = 'По карте' if (multi or quote).get('requires_loyalty') else 'Карта не указана'
-        unit = f'{quote["best_unit_rub"]:.2f} ₽' if quote['best_unit_rub'] is not None else 'Цена утратила актуальность'
+        unit = price_text(offer, quote['best_unit_rub'], quote) if quote['best_unit_rub'] is not None else 'Цена утратила актуальность'
+        discount = f'−{offer["discount_percent"]:g}%<small>От {price_text(offer, quote["reference_rub"], quote)}</small>'
+        if quote.get('weighted_rate_unverified'):
+            unit = 'Единица старой цены не подтверждена'
+            discount = '—'
+        else:
+            unit += weight_price_html(offer)
         if multi:
             prefix = 'Набор из' if multi['set_only'] else 'От'
             unit+=f'<small>{prefix} {multi["minimum"]} шт. · {multi["minimum_total_rub"]:.2f} ₽ за набор</small>'
             if quote['single_unit_rub'] is not None:
-                unit+=f'<small>Одна упаковка {quote["single_unit_rub"]:.2f} ₽</small>'
+                unit+=f'<small>Одна упаковка {price_text(offer, quote["single_unit_rub"], quote)}</small>'
         rows.append(f'<tr><td><input type="checkbox" disabled data-key="{key}" aria-label="В желаемое · {name}"></td>'
                     f'<td>{index}</td><td>{product}</td><td>{escape(store.get("name") or offer["source"])}'
                     f'<small>{escape(store["address"])}</small></td><td>{unit}</td>'
-                    f'<td>−{offer["discount_percent"]:g}%<small>От {quote["reference_rub"]:.2f} ₽</small></td>'
+                    f'<td>{discount}</td>'
                     f'<td>{condition}</td><td>{checked_at:%d.%m %H:%M:%S} МСК</td></tr>')
     controls = Path(__file__).with_name('deal_choices.js').read_text()
     html = (intro + '<p role="status" id="choice-status">Загрузка отметок…</p><div style="overflow:auto">'
             f'<table data-report="{escape(report_id, quote=True)}"><thead><tr><th>Хочу</th><th>№</th><th>Товар</th>'
-            '<th>Магазин</th><th>Упаковка</th><th>Скидка сети</th><th>Условия</th><th>Цена получена</th>'
+            '<th>Магазин</th><th>Цена и единица</th><th>Скидка сети</th><th>Условия</th><th>Цена получена</th>'
             '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div><script type="module">'
             + controls + '</script></html>')
     if offers:

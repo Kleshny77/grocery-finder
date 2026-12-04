@@ -30,7 +30,7 @@ from .field_feedback import FieldFeedback,FieldReport,shelf_assessment
 from .purchase_mode import PurchaseMode,purchase_channel
 from .route_validation import REASONS,item_issue,route_current,verify_magnit
 from .shopping import SelectionConflict
-from .discounts import checkout_prices
+from .discounts import checkout_prices, legacy_globus_weight_price
 
 
 def resolve_saved_offers(engine, values):
@@ -44,10 +44,12 @@ def resolve_saved_offers(engine, values):
 def comparison(original,latest):
     a,b=Offer.model_validate(original),Offer.model_validate(latest)
     same=context_equal(a,b)
+    units_match = a.price_basis == b.price_basis and not any(legacy_globus_weight_price(row) for row in (original,latest))
     return {'relation':'same_store' if same else 'other_store',
-            'price_change_rub':round(b.price_rub-a.price_rub,2) if same else None,
-            'original':original,'alternative_price_rub':None if same else b.price_rub,
-            'note':'Цена того же филиала' if same else 'Другой филиал: это альтернатива, а не изменение исходной акции'}
+            'price_change_rub':round(b.price_rub-a.price_rub,2) if same and units_match else None,
+            'original':original,'alternative_price_rub':b.price_rub if units_match and not same else None,
+            'note':'Для сравнения нужна подтверждённая цена в одной единице' if not units_match else (
+                'Цена того же филиала' if same else 'Другой филиал: это альтернатива, а не изменение исходной акции')}
 
 
 def visit_review(route, field, observations, receipt_docs, visits):
@@ -128,7 +130,9 @@ def list_view(engine,list_id):
         x['purchase_channel']=purchase_channel(x['offer'])
         x['route_access']=route_access(o.source,x['offer'].get('store') or {})
         selected=active.get(key_of(x['offer']))
-        if selected and not matches_selected_deal(selected,x['offer']):
+        if selected and legacy_globus_weight_price(selected):
+            x['route_issue']=x.get('route_issue') or 'needs_refresh'
+        elif selected and not matches_selected_deal(selected,x['offer']):
             x['route_issue']=x.get('route_issue') or 'selected_terms_changed'
         x['catalog_progress']=[r for r in depths if o.store and r['source']==o.source and str(r['store']['id'])==o.store.id and r['channel']==o.sales_channel]
         x['receipt_checks']=[r for r in receipts if r.get('offer') and r['offer']['source']==o.source and r['offer']['id']==o.id and o.store and r['offer']['store']['id']==o.store.id and r['offer']['sales_channel']==o.sales_channel]

@@ -5,7 +5,8 @@ import re
 from .models import Offer, SearchRequest
 from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
 from .normalize import amount_from_name, clean, finalize_offer
-from .discounts import apply_quantity_promotion, checkout_prices, discount_summary, distinct_offers, price_is_current
+from .discounts import (apply_quantity_promotion, checkout_prices, discount_summary, distinct_offers,
+                        legacy_globus_weight_price, price_is_current)
 from .offer_state import availability_observation
 from .product_identity import listing_sku
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query, sweet_potato_substitution
@@ -144,7 +145,7 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     out["catalog_only"] = request.catalog_only
     from .field_feedback import shelf_assessment
     out['shelf_assessment']=shelf_assessment(offer)
-    for key in ('field_feedback', 'catalog_read', 'nutrition_observation'):
+    for key in ('field_feedback', 'catalog_read', 'nutrition_observation', 'weight_price'):
         if offer.metrics.get(key):
             out[key] = offer.metrics[key]
     from .product_media import saved_photo
@@ -187,6 +188,7 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
     check_substitutions = not request.match_queries and is_sweet_potato_query(request.query)
     for o in offers:
         if (o.price_is_reference_only or o.price_audience == "personal" or not price_is_current(o.price_valid_until)
+                or o.source == "globus" and legacy_globus_weight_price(o.model_dump())
                 or (o.metrics.get('field_feedback') or {}).get('blocks_recommendation')):
             excluded += 1
             continue

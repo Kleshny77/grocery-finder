@@ -2,6 +2,7 @@
 from itertools import islice
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
+import re
 
 from .normalize import finalize_offer
 
@@ -15,9 +16,18 @@ def price_is_current(valid_until, at=None):
         return False
 
 
+def legacy_globus_weight_price(offer):
+    """Old Globus snapshots stored a mass quote as a packet price."""
+    sku = offer.get("catalog_product_id") or offer.get("id")
+    return (offer.get("source") == "globus" and offer.get("sales_channel", "direct") == "direct"
+            and offer.get("price_basis") != "kg" and isinstance(sku, str)
+            and re.fullmatch(r"[0-9]{18}_KG", sku) is not None)
+
+
 def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     """Keep the one-package price, the advertised option and the basket distinct."""
-    weighted = offer.get('price_basis') in {'kg', 'liter'}
+    legacy_weight = legacy_globus_weight_price(offer)
+    weighted = offer.get('price_basis') in {'kg', 'liter'} or legacy_weight
     promotion = offer.get('quantity_promotion') if not weighted else None
     minimum = offer.get('applied_min_quantity') if not weighted else None
     price = offer.get('price_rub')
@@ -42,7 +52,7 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     bundle_total = (promotion or {}).get('bundle_total_rub')
     single_expiry = offer.get('price_valid_until')
     expiry = (promotion or {}).get('valid_until') or (single_expiry if minimum else None)
-    reference_only = bool(offer.get('price_is_reference_only'))
+    reference_only = bool(offer.get('price_is_reference_only')) or legacy_weight
     personal = offer.get('price_audience') == 'personal'
     single_current = not reference_only and not personal and price_is_current(single_expiry, at)
     if conditional and (reference_only or personal or not price_is_current(expiry, at)):
@@ -87,11 +97,14 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     if offer.get('bank_price_rub') is not None:
         options.append(rate | {'kind':'bank','unit_rub':offer['bank_price_rub'],'eligible':False,
                                'valid_until':None,'condition':offer.get('bank_price_condition')})
-    return {'single_unit_rub':single if single_current else None,'conditional':conditional,
+    result = {'single_unit_rub':single if single_current else None,'conditional':conditional,
             'quantity':quantity,'applies':applies,'unit_rub':payable,'total_rub':payable_total,'best_unit_rub':best,
             'best_discount_percent':percent(best),'actual_discount_percent':percent(payable),
             'reference_rub':reference or None,'price_options':options,
             'requires_loyalty':conditional['requires_loyalty'] if applies else single_card}
+    if legacy_weight:
+        result.update(weighted_rate_unverified=True, reference_rub=None, price_options=[])
+    return result
 
 
 def apply_quantity_promotion(offer, request):
@@ -136,6 +149,7 @@ def distinct_offers(ordered_offers, limit):
             key = (offer.store.id, offer.price_rub, offer.observed_at)
             branches.setdefault(key, {
                 'store': offer.store.model_dump(), 'price_rub': offer.price_rub,
+                'price_basis': offer.price_basis,
                 'unit_price': offer.unit_price, 'unit_price_unit': offer.unit_price_unit,
                 'requires_loyalty': offer.requires_loyalty,
                 'applied_min_quantity': offer.applied_min_quantity,

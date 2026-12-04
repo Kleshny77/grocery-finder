@@ -19,6 +19,7 @@ from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant
 from .offer_state import observation
+from .discounts import legacy_globus_weight_price
 from .progress import current_progress, save_progress
 
 
@@ -42,11 +43,13 @@ def deal_terms(o):
 
 
 def matches_selected_deal(selected, offer):
-    return deal_terms(selected) == deal_terms(offer)
+    return (not legacy_globus_weight_price(selected) and not legacy_globus_weight_price(offer)
+            and selected.get('price_basis','package') == offer.get('price_basis','package')
+            and deal_terms(selected) == deal_terms(offer))
 
 
 def selected_promotion(offer):
-    return bool(not offer.get('price_is_reference_only') and (
+    return bool(not offer.get('price_is_reference_only') and not legacy_globus_weight_price(offer) and (
         (offer.get('regular_price_rub') or 0) > offer['price_rub']
         or offer.get('quantity_promotion') or offer.get('applied_min_quantity')
         or offer.get('requires_loyalty')))
@@ -173,7 +176,15 @@ class Wishlist:
             elif store_id and o['source']=='magnit':
                 row['product_url']=live_magnit_url(o['id'],store_id,SearchRequest(query='товар'))
             current = row['current']
-            row['change_rub']=round(current['price_rub']-row['original']['price_rub'],2) if current and not current.get('price_is_reference_only') else None
+            original = row['original']
+            comparable = (current and not current.get('price_is_reference_only')
+                          and not legacy_globus_weight_price(original) and not legacy_globus_weight_price(current)
+                          and current.get('price_basis','package') == original.get('price_basis','package'))
+            row['change_rub']=round(current['price_rub']-original['price_rub'],2) if comparable else None
+            if legacy_globus_weight_price(o):
+                row['weighted_rate_unverified']=True
+            if legacy_globus_weight_price(original):
+                row['original_weighted_rate_unverified']=True
             row['observation']=observation(row['current'] or row['original'],row['check_status'],row['checked_at'])
             row['field_feedback']=feedback.for_offer(o,states)
             row['shelf_assessment']=shelf_assessment(o)
