@@ -14,7 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
-from .normalize import amount_from_name, clean, distance
+from .normalize import amount_from_name, assorted_product, clean, distance
 from .offer_state import evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
@@ -205,10 +205,15 @@ def detail_field_matches_variant(detail, field_observed_at):
     return bool(matched_at and isinstance(field_observed_at,str) and field_observed_at >= matched_at)
 
 
+def unresolved_assortment_variant(source, row, detail):
+    return source == 'magnit' and (assorted_product(row.get('name')) or assorted_product(detail.get('verified_name')))
+
+
 def label_photos(source, row, detail):
     gallery = detail.get('photo_gallery') or {}
     title = detail.get('verified_name')
     if not (row.get('price_state')!='excluded_adult'
+            and not unresolved_assortment_variant(source,row,detail)
             and detail.get('last_attempt_state')=='verified' and row.get('name')
             and isinstance(title,str) and canonical_text(title)==canonical_text(row['name'])
             and gallery.get('observed_at')==detail.get('name_observed_at')
@@ -671,6 +676,11 @@ class CatalogSnapshots:
                 'declared_count_matched':bool(reader_verified and head_replay and full_positions
                                               and consistency and not limited)}
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
+        newest = {}
+        for page in sorted(pages, key=lambda p: p['observed_at']):
+            newest.update((row['sku'], (page, row)) for row in page['rows'])
+        assorted_skus = {sku for sku, (_, row) in newest.items()
+                         if unresolved_assortment_variant(context['source'],row,details.get(sku,{}))}
         by_category = defaultdict(set)
         categorized = set()
         for row in all_rows:
@@ -682,7 +692,8 @@ class CatalogSnapshots:
                               if detail.get('category_ids')
                               and detail_field_matches_variant(detail,detail.get('category_observed_at'))}
         detail_categories = Counter(category for categories in detail_memberships.values() for category in categories)
-        detail_nutrition = {sku for sku, detail in details.items() if detail.get('nutrition')}
+        detail_nutrition = {sku for sku, detail in details.items()
+                            if sku not in assorted_skus and detail.get('nutrition')}
         full_kbju = {sku for sku in detail_nutrition if kbju_complete(details[sku]['nutrition'])}
         detail_conflicts = {sku: unresolved_detail_conflicts(detail) for sku, detail in details.items()}
         category_conflicts = {sku for sku, fields in detail_conflicts.items() if 'categories' in fields}
@@ -694,9 +705,6 @@ class CatalogSnapshots:
         expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
         category_ids = sorted(by_category.keys() | (expected_categories or {}).keys())
         clock = clock or datetime.now(timezone.utc)
-        newest = {}
-        for page in sorted(pages, key=lambda p: p['observed_at']):
-            newest.update((row['sku'], (page, row)) for row in page['rows'])
         counts = Counter(row['price_state'] for _, row in newest.values())
         fresh = {'price': Counter(), 'stock': Counter()}
         catalog_availability = Counter()
@@ -716,14 +724,20 @@ class CatalogSnapshots:
             if row.get('availability') in {'available','unavailable'}:
                 stock.add(sku)
             detail = details.get(sku) or {}
+            if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
+                conditional_prices[quote['freshness']['state']] += 1
+            fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
+            for field in fresh:
+                fresh[field][fields[field]['state']] += 1
+            catalog_availability[fields['stock']['availability']] += 1
+            if sku in assorted_skus:
+                continue
             package = pictured_package_evidence(context['source'],row,detail,package_labels.get(sku))
             package_identities += int('pictured_package_identity' in package)
             package_identity_conflicts += int('conflicting_package_identities' in package)
             package_conflicts += int('conflicting_package_labels' in package)
             if label := package.get('pictured_package_nutrition'):
                 package_comparisons[label['branch_comparison']['state']] += 1
-            if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
-                conditional_prices[quote['freshness']['state']] += 1
             name = detail.get('verified_name')
             if (isinstance(name,str) and name and row.get('name')
                     and detail_field_matches_variant(detail,detail.get('name_observed_at'))
@@ -744,10 +758,6 @@ class CatalogSnapshots:
                 exact_names.add(sku)
             if sku in reused and 'photo' in reused[sku]:
                 photos.add(sku)
-            fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
-            for field in fresh:
-                fresh[field][fields[field]['state']] += 1
-            catalog_availability[fields['stock']['availability']] += 1
         freshness = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         freshness.update({field: {state: counts[state] for state in ('fresh', 'stale', 'expired', 'unknown')}
                           for field, counts in fresh.items()})
@@ -779,11 +789,13 @@ class CatalogSnapshots:
                 'total':len(ids),'total_basis':'observed_skus','branch_comparison':dict(package_comparisons),
                 'conflicting_skus':package_conflicts},
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
-            'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
+            'nutrition_observed_skus':len({r['sku'] for r in all_rows
+                                           if r['sku'] not in assorted_skus and r.get('known_nutrition')}),
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
                                  for c,count in sorted(detail_categories.items())],
             'detail_observations':{'attempted_skus':len(details),
-                'verified_cards':sum(detail_field_matches_variant(d,d.get('name_observed_at')) for d in details.values()),
+                'verified_cards':sum(sku not in assorted_skus and detail_field_matches_variant(d,d.get('name_observed_at'))
+                                     for sku, d in details.items()),
                 'category_observed_skus':len(detail_memberships),
                 'category_missing_after_enrichment_skus':len(uncategorized - detail_memberships.keys()),
                 'overlapping_category_memberships':detail_categories.total()-len(detail_memberships),
@@ -832,13 +844,23 @@ class CatalogSnapshots:
             state = 'query_filter'
         else:
             state = 'comparable_price'
+        assorted = unresolved_assortment_variant(context['source'],row,detail or {})
+        if assorted and detail:
+            variant_fields = {'verified_name','name_observed_at','nutrition','nutrition_observed_at',
+                              'photo_observation','photo_gallery','photo_gallery_observations'}
+            detail = {key: value for key, value in detail.items() if key not in variant_fields}
+            if 'last_conflicts' in detail:
+                detail['last_conflicts'] = {key: value for key, value in detail['last_conflicts'].items()
+                                            if key not in {'nutrition','nutrition_blocks'}}
         return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
                 **({'verified_quantity_price':conditional} if conditional else {}),
                 **package_projection,
-                **({'reused_variant_evidence': {'parent_snapshot_id': parent, **reused[sku]}} if sku in reused else {}),
+                **({'reused_variant_evidence': {'parent_snapshot_id': parent, **reused[sku]}}
+                   if not assorted and sku in reused else {}),
+                **({'variant_state':'assortment_unspecified'} if assorted else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
