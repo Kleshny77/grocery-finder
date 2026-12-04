@@ -20,7 +20,7 @@ from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
 from grocery.dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
-from grocery.dixy_detail_fields import dixy_photo_urls, dixy_public_fields
+from grocery.dixy_detail_fields import dixy_photo_urls, dixy_public_fields, preferred_nutrition
 from grocery.market import canonical_text
 from grocery.models import now
 from grocery.normalize import amount_from_name
@@ -146,8 +146,7 @@ def checkpoint(path, report, anchors):
     for sku, anchor in anchors.items():
         row = items.get(sku,{})
         label = row.get('nutrition') if row.get('status') == 'verified' else None
-        if not kbju_complete(label):
-            label = anchor.get('address_nutrition')
+        label = preferred_nutrition(label,anchor.get('address_nutrition'))
         if kbju_complete(label):
             labels[sku] = label['basis']
     report['catalog_fields'] = catalog_field_coverage(
