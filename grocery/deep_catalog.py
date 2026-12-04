@@ -112,7 +112,7 @@ def price_matches_snapshot(row, context):
             and branch_matches(context['store'], offer.get('store') or {}))
 
 
-def row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds):
+def row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds, *, detail=None):
     offer = row.get('offer') or {}
     price_stamp = (offer.get('observed_at') or page['observed_at']) if price_matches_snapshot(row, context) else None
     stock_state = row.get('availability', 'unknown')
@@ -121,6 +121,24 @@ def row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_ag
     price = field_freshness(price_stamp, price_max_age_seconds, clock,
                             valid_until=offer.get('price_valid_until'), cached=offer.get('cache_hit', False))
     stock = field_freshness(stock_stamp, stock_max_age_seconds, clock, cached=offer.get('cache_hit', False))
+    stock_evidence = row.get('stock_evidence') or offer.get('stock_evidence')
+    detail = detail or {}
+    observation = detail.get('stock_observation')
+    name = detail.get('verified_name')
+    if (context['source']=='magnit' and context['channel']=='magnit_in_store' and isinstance(observation,dict)
+            and observation.get('evidence')=='magnit_exact_pdp'
+            and observation.get('availability') in {'available','unavailable'}
+            and isinstance(name,str) and row.get('name') and canonical_text(name)==canonical_text(row['name'])):
+        stamp = observation.get('observed_at')
+        age = evidence_age(stamp,as_of=clock)
+        listing_age = evidence_age(stock_stamp,as_of=clock)
+        if (age is not None and age>=0 and (listing_age is None or listing_age<0 or age<listing_age)
+                and detail_field_matches_variant(detail,stamp)):
+            stock = field_freshness(stamp,stock_max_age_seconds,clock)
+            stock_state = observation['availability']
+            stock_evidence = observation['evidence']
+    if stock_evidence:
+        stock['evidence'] = stock_evidence
     stock['reported_state'] = stock_state
     stock['availability'] = stock_state if stock['state'] == 'fresh' else 'unknown'
     return {'price': price, 'stock': stock}
@@ -343,6 +361,7 @@ class CatalogSnapshots:
             previous = json.loads(found[1]) if found else {}
             state = evidence['state']
             payload = dict(evidence, last_attempt_state=state)
+            observation = payload.pop('stock_observation',None)
             conflicts = dict(previous.get('last_conflicts') or {})
             if found and previous.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
                 conflicts.setdefault('identity', {'observed_at':found[0], 'state':previous['last_attempt_state']})
@@ -388,6 +407,9 @@ class CatalogSnapshots:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+                if (isinstance(observation,dict) and observation.get('evidence')=='magnit_exact_pdp'
+                        and observation.get('availability') in {'available','unavailable'}):
+                    payload['stock_observation'] = observation | {'observed_at':stamp}
                 if 'photo_gallery' in evidence:
                     payload['photo_gallery'] = evidence['photo_gallery']
                 else:
@@ -482,6 +504,7 @@ class CatalogSnapshots:
             newest.update((row['sku'], (page, row)) for row in page['rows'])
         counts = Counter(row['price_state'] for _, row in newest.values())
         fresh = {'price': Counter(), 'stock': Counter()}
+        catalog_availability = Counter()
         priced, stock, exact_names, photos = set(), set(), set(), set()
         nutrition_bases = {}
         for sku, (page, row) in newest.items():
@@ -504,12 +527,15 @@ class CatalogSnapshots:
                 nutrition_bases[sku] = detail['nutrition']['basis']
             elif sku not in nutrition_conflicts and kbju_complete(listing_label):
                 nutrition_bases[sku] = listing_label['basis']
-            fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
+            fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
             for field in fresh:
                 fresh[field][fields[field]['state']] += 1
+            catalog_availability[fields['stock']['availability']] += 1
         freshness = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         freshness.update({field: {state: counts[state] for state in ('fresh', 'stale', 'expired', 'unknown')}
                           for field, counts in fresh.items()})
+        freshness['catalog_availability'] = {state:catalog_availability[state] for state in
+                                              ('available','unavailable','unknown')}
         return {'id':ident,'source':context['source'],'store_id':context['store']['id'],'channel':context['channel'],
             'zone':context['zone'],'schema':context['schema'],'sort':context['sort'],'start':context['started_at'],
             'first_observed_at':min((p['observed_at'] for p in pages),default=None),
@@ -559,7 +585,8 @@ class CatalogSnapshots:
                     'freshness':policy | row_freshness({}, {'price_state':'not_observed'}, context, clock,
                                                        price_max_age_seconds, stock_max_age_seconds)}
         page,row=record
-        fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
+        detail = self.details(ident,sku).get(sku)
+        fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
         verified_price = price_matches_snapshot(row, context)
         search_match = None
         if query and verified_price:
@@ -579,7 +606,7 @@ class CatalogSnapshots:
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
-                'detail_observation':self.details(ident,sku).get(sku),
+                'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
                 'freshness':policy | fields}

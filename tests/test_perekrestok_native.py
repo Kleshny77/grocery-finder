@@ -711,7 +711,7 @@ async def test_c04_category_feed_keeps_sku_scope_and_requires_matching_branch(se
         return
     calls = [body for route, method, body in reader.calls if route == "catalog/product/feed" and method == "POST"]
     assert calls == [{"filter": {"category": 117}, "page": number, "perPage": 48,
-                      "withBestProductReviews": False} for number in (1, 2)]
+                      "withBestProductReviews": False} for number in ((1, 2) if second_sku == 123 else (1, 2, 1))]
     assert (reader.calls[-1][0], result["request_filter"]) == ("user/current", {"category": 117})
     assert result["pages"][0]["sku_categories"] == {"123": ["373"]}
     assert result["pages"][0]["offers"][0]["price_rub"] == 49.99
@@ -731,8 +731,9 @@ async def test_c04_category_continuation_verifies_same_page_before_reading_tail(
                 return await super().rpc(route, method, body)
             self.calls.append((route, method, body))
             number = body["page"]
-            return {"sapId": "2017", "paginator": {"current": number, "nextPageExists": number == 2},
-                    "items": [{"masterData": {"plu": anchor_sku if number == 2 else third_sku}}]}
+            sku = "301" if number == 1 else anchor_sku if number == 2 else third_sku
+            return {"sapId": "2017", "paginator": {"current": number, "nextPageExists": number in (1, 2)},
+                    "items": [{"masterData": {"plu": sku}}]}
 
     previous = {"source": "perekrestok", "scope": "selected_store_category_feed", "status": "observed",
                 "selected_store_verified": True, "selected_store": {"id": "410", "address": CATALOG_TREE_ADDRESS},
@@ -741,12 +742,13 @@ async def test_c04_category_continuation_verifies_same_page_before_reading_tail(
                            "sku_rows": ["301"], "overlap_with_previous_pages": 0},
                           {"page": 2, "paginator": {"current": 2, "nextPageExists": True},
                            "sku_rows": ["302"], "overlap_with_previous_pages": 0}]}
+    previous["category_head"] = catalog.category_head("410","2017",117,["301"],"2026-12-03T15:00:00Z")
     reader = Reader()
     result = await catalog.read_category_products(reader, "410", "117", max_pages=1, previous=previous)
     pages = [body["page"] for route, _, body in reader.calls if route == "catalog/product/feed"]
     assert result["checked_boundary_page"] == 2 and not result["full_assortment_verified"]
     if anchor_sku == "302":
-        assert pages == [2,3] and result["end_of_feed_reported"]
+        assert pages == ([2,3] if third_sku == "301" else [2,3,1]) and result["end_of_feed_reported"]
         assert result["prior_sku_ids"] == ["301","302"]
         assert result["unique_skus_returned"] == 1 and result["pages"][0]["sku_rows"] == [third_sku]
         if third_sku == "301":

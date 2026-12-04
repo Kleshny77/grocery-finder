@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 from .catalog_fields import catalog_field_coverage
 from .catalog_progress import CatalogProgress, card_observed_time, observation_day
 from .models import Location, SearchRequest, Store
-from .perekrestok_catalog import CATEGORY_PAGE_SIZE, category_label_queue, saved_category_boundary
+from .perekrestok_catalog import (CATEGORY_PAGE_SIZE, category_label_queue, saved_category_boundary,
+                                 saved_category_head)
 
 
 SOURCE = 'perekrestok'
@@ -125,7 +126,7 @@ def previous_category_report(state):
     category = state['perekrestok_category']
     page = category['windows'][-1]['page']
     ordered = state['category_boundary']
-    return {
+    report = {
         'source':SOURCE, 'scope':SCOPE, 'sales_channel':'direct', 'status':'observed',
         'selected_store':state['store'], 'selected_store_verified':True,
         'selected_sap_id':category['selected_sap_id'], 'request_filter':category['request_filter'],
@@ -134,6 +135,9 @@ def previous_category_report(state):
         'pages':[{'page':page,'sku_rows':ordered,'overlap_with_previous_pages':0,
                   'paginator':{'current':page,'step':CATEGORY_PAGE_SIZE,'nextPageExists':True}}],
     }
+    if head := category.get('head'):
+        report['category_head'] = head
+    return report
 
 
 def category_batch(report, store_id, previous_state=None):
@@ -161,12 +165,26 @@ def category_batch(report, store_id, previous_state=None):
     all_windows = old_category['windows'] + windows if previous else windows
     if has_next and any(sku is None for page in report['pages'] for sku in page['sku_rows']):
         raise ValueError('category_progress_boundary_sku_missing')
+    head = saved_category_head(report,store_id,category)
+    if previous:
+        expected_head = saved_category_head(previous,store_id,category)
+        if (head is None or expected_head is None
+                or any(head.get(key) != expected_head.get(key) for key in ('generation','sku_rows','observed_at'))):
+            raise ValueError('category_progress_head_unverified')
+    if previous_state and not has_next:
+        checked = card_observed_time(head.get('rechecked_at')) if head else None
+        if checked is None or not observed_at <= checked <= time.time():
+            raise ValueError('category_progress_head_unverified')
+    if head and has_next:
+        head = {key:value for key,value in head.items() if key != 'rechecked_at'}
     category_info = {
         'category_id':category, 'title':f'Раздел №{category}', 'selected_sap_id':sap,
         'request_filter':{'category':category}, 'page_size':CATEGORY_PAGE_SIZE, 'windows':all_windows,
         'read_started_at':all_windows[0]['observed_at'], 'source_url':report['source_url'],
         'seed_fingerprint':old_category['seed_fingerprint'] if previous else queue['seed_fingerprint'],
     }
+    if head:
+        category_info.update(head=head,generation=head['generation'])
     fingerprint_inputs = [category_info,memberships,prices,cards,variants]
     if previous:
         fingerprint_inputs.append(old_category['report_fingerprint'])
@@ -227,13 +245,16 @@ async def continue_category(engine, snapshot, search_id, request, state):
         validation_state = {**state,'next_offset':0}
     elif state['next_offset']:
         previous = previous_category_report(state)
-    max_requests = 6 if previous else 5
+    max_requests = 7 if previous else 6
     if (budget := current_budget.get()) and budget.remaining() < max_requests:
         return {**result,'status':'request_budget'}
     category_id = state['perekrestok_category']['category_id']
     store_id = state['store']['id']
-    report = await inspect_catalog(engine.transport,store_id,category_id=category_id,previous=previous,
-                                   max_requests=max_requests,budget_seconds=min(60,request.budget_seconds))
+    if previous and saved_category_head(previous,store_id,category_id) is None:
+        report = {'status':'partial','error_code':'category_head_unverified'}
+    else:
+        report = await inspect_catalog(engine.transport,store_id,category_id=category_id,previous=previous,
+                                       max_requests=max_requests,budget_seconds=min(60,request.budget_seconds))
     expected = active['last_attempt']
     reason = report.get('error_code')
     if report.get('status') == 'observed':
@@ -255,7 +276,8 @@ async def continue_category(engine, snapshot, search_id, request, state):
     reason = reason or ('worker_unconfigured' if report.get('status') == 'disabled' else 'context_unverified')
     if reason in {'request_budget','timeout','excluded_source'}:
         return {**result,'status':'time_limit' if reason=='timeout' else reason}
-    restart = bool(previous and reason in {'category_page_changed','category_page_overlap','category_day_changed'})
+    restart = bool(previous and reason in {'category_page_changed','category_page_overlap','category_day_changed',
+                                          'category_head_unverified'})
     scope = report.get('failure_scope')
     blocked = report.get('status') == 'network_blocked' and scope != 'branch'
     row = queue.save_perekrestok_category(snapshot.request,state,expected=expected,error=reason,
