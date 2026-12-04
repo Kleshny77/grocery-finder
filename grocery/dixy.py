@@ -204,6 +204,10 @@ def addressed_card_observations(store, products):
         can_buy = row.get('canBuy')
         card = {'sku':article['id'], 'store_id':store.id, 'store_address':address, 'exact_name':article['name'],
                 'observed_at':row['_observed_at'], 'website_buyable':can_buy if type(can_buy) is bool else None}
+        product_id = row.get('id')
+        if type(product_id) in (str,int) and re.fullmatch(r'[1-9][0-9]*',str(product_id)):
+            card['product_id'] = str(product_id)
+            card['url'] = urlsplit(urljoin(BASE,row['url']))._replace(query='',fragment='').geturl()
         if step := card_order_step(row):
             card['order_step'] = step
         if nutrition := card_nutrition(row):

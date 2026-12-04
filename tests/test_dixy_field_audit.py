@@ -9,6 +9,7 @@ import pytest
 
 from grocery.catalog_progress import CatalogProgress
 from tests.test_dixy_detail_fields import nutrition_block
+from tests.test_product_media import png
 
 
 STAMP = '2020-12-04T00:20:00+00:00'
@@ -29,7 +30,7 @@ def audit(monkeypatch):
     return module
 
 
-def archive(tmp_path):
+def archive(tmp_path, *, card_observations=None):
     runtime = tmp_path / 'archive'
     runtime.mkdir()
     args = SimpleNamespace(runtime=runtime, report=tmp_path / 'fields.json', store=STORE['id'],
@@ -46,9 +47,11 @@ def archive(tmp_path):
     prices['2000001004']['price_basis'] = 'kg'
     prices['2000001005']['url'] = 'https://dixy.ru/product/tvorog-2000001015/'
     prices['2000001006']['price_context_method'] = 'network_index'
-    progress.record('dixy', STORE, 'dixy_http_store', QUERY, prices, total=9, complete=True,
+    indexed = [*prices, *(card_observations or {})]
+    progress.record('dixy', STORE, 'dixy_http_store', QUERY, indexed, total=9, complete=True,
                     observed_at=datetime.fromisoformat(STAMP).timestamp(),
-                    scope='network_index_then_store_article_prices', sku_prices=prices)
+                    scope='network_index_then_store_article_prices', sku_prices=prices,
+                    sku_card_observations=card_observations)
     return args, progress.path, prices
 
 
@@ -148,3 +151,68 @@ async def test_dixy_audit_resumes_only_the_remaining_read_only_archive_anchors(t
     with pytest.raises(ValueError, match='расходятся с сохранёнными артикулами'):
         await audit.run(args)
     assert len(transports) == 2
+
+
+@pytest.mark.asyncio
+async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path, monkeypatch, audit):
+    unpriced = '2000001007'
+    other_store = '2000001008'
+    wrong_article = '2000001009'
+    photo_url = 'https://dixy.ru/upload/iblock/test/bananas.png'
+
+    def card(sku, **changes):
+        return {
+            'sku': sku, 'exact_name': 'Бананы спелые', 'store_id': STORE['id'],
+            'store_address': STORE['address'], 'observed_at': STAMP, 'product_id': str(int(sku) - 2000001000 + 91000),
+            'url': f'https://dixy.ru/product/banany-spelye-{sku}/', 'photo_candidates': [photo_url],
+            **changes,
+        }
+
+    branches = {
+        unpriced: card(unpriced),
+        other_store: card(other_store, store_address='Москва, Другая улица, 9'),
+        wrong_article: card(wrong_article, url='https://dixy.ru/product/banany-spelye-2000001019/'),
+    }
+    args, ledger, prices = archive(tmp_path, card_observations=branches)
+    args.max_cards = 3
+    original = ledger.read_bytes()
+    accepted = {prices[sku]['url']: sku for sku in (FIRST, SECOND)}
+    unpriced_url = branches[unpriced]['url']
+    calls = []
+
+    def handle(request):
+        assert request.method == 'GET'
+        url = str(request.url)
+        calls.append(url)
+        if url in accepted:
+            return page(accepted[url], prices[accepted[url]])
+        if url == unpriced_url:
+            return httpx.Response(200, headers={'Content-Type': 'text/html'}, text='<h1>Бананы спелые</h1>')
+        assert url == photo_url
+        return httpx.Response(200, headers={'Content-Type': 'image/png'}, content=png())
+
+    transports = use_mock_transport(audit, monkeypatch, handle)
+    result = await audit.run(args)
+    assert result['last_run'] == {'status': 'complete_sample', 'requests': 4, 'http_status': None}
+    assert len(calls) == 4 and set(calls) == {*accepted, unpriced_url, photo_url}
+    assert calls.index(unpriced_url) < calls.index(photo_url)
+    report = json.loads(args.report.read_bytes())
+    assert set(report['anchors']) == {FIRST, SECOND, unpriced}
+    anchored = report['anchors'][unpriced]
+    assert anchored.get('price_rub') is None
+    assert anchored['title'] == branches[unpriced]['exact_name'] and anchored['address_observed_at'] == STAMP
+    entry = report['observations'][unpriced]
+    assert entry['status'] == 'variant_unverified' and entry['exact_name'] == anchored['title']
+    assert entry['exact_name_source'] == 'address_card' and entry['exact_name_observed_at'] == STAMP
+    assert entry['photo']['state'] == 'working' and entry['photo']['url'] == photo_url
+    fields = result['catalog_fields']
+    assert fields['exact_name'] == {'confirmed': 3, 'total': 3}
+    assert fields['price'] == {'confirmed': 2, 'total': 3}
+    assert fields['working_photo'] == {'confirmed': 1, 'total': 3}
+    assert result['public_details_pending'] == 0
+
+    resumed = await audit.run(args)
+    assert resumed['last_run']['requests'] == 0 and len(calls) == 4
+    assert resumed['catalog_fields'] == fields
+    assert all(transport.http.is_closed for transport in transports)
+    assert ledger.read_bytes() == original
