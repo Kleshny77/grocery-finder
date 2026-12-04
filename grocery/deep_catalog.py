@@ -379,7 +379,7 @@ class CatalogSnapshots:
                            or verify_photos and not (snapshot_photo_working(source,detail.get('photo_observation'))
                                and detail_field_matches_variant(detail,detail['photo_observation'].get('checked_at')))))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:(
-            checked[sku]['state'] == 'verified', checked[sku]['observed_at']))}
+            checked[sku].get('last_attempt_state') != 'card_read_failed', checked[sku]['observed_at']))}
 
     def record_detail(self, ident, sku, evidence, stamp):
         with closing(self.connect()) as db, db:
