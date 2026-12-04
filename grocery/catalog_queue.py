@@ -2205,6 +2205,8 @@ class CatalogQueue:
                         observed_at=observed_at,sku_prices=branch_prices or {},sku_price_gaps=state.get('unresolved_reasons',{}),
                         sku_categories={sku:[state['am_category']] for sku in processed},sku_card_observations=branch_cards,
                         amwine_card_slots=amwine_card_slots,
+                        amwine_unidentified_manifest_rows=sum(candidate['article'] is None for candidate in state['am_candidates'])
+                        if amwine_card_slots is not None else None,
                         pass_context=json.dumps(context+['category_then_branch_cards'])))
                 self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
                                    offers=offers,observation=observation)

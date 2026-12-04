@@ -160,7 +160,8 @@ function addressedFields(x,fields=x.catalog_field_coverage){
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
  const bases=fields.nutrition?.bases;
  const scope=!isCategory?' точных адресных карточек · полный ассортимент филиала неизвестен'
-  :isAmwine&&x.amwine_card_slots?.rows_without_article?' точных артикулов в проверенных карточках'
+  :isAmwine&&(x.amwine_unidentified_manifest_rows||x.amwine_card_slots?.rows_without_article)
+    ?' точных артикулов в проверенных карточках'
   :fields.assortment?.total==null?' SKU раздела · полный размер раздела неизвестен'
   :' из '+esc(fields.assortment.total)+' заявленных SKU раздела';
  return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+scope+'</small>'

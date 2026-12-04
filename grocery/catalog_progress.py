@@ -69,6 +69,7 @@ def amwine_card_fields(row):
     prices = row.get('sku_prices', {})
     reported_total = row.get('total') if (
         row['scope'] == 'category_then_branch_cards' and row.get('starts_at_zero')
+        and not row.get('amwine_unidentified_manifest_rows')
         and not (row.get('amwine_card_slots') or {}).get('rows_without_article')
         and not row.get('total_changed') and not row.get('duplicate_or_invalid_ids')) else None
     photo_urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
@@ -348,7 +349,7 @@ class CatalogProgress:
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
                sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None,
-               amwine_listing_slots=None,amwine_card_slots=None):
+               amwine_listing_slots=None,amwine_card_slots=None,amwine_unidentified_manifest_rows=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -373,6 +374,11 @@ class CatalogProgress:
                     or (next_offset is None and slots['rows_read'] != total)
                     or (next_offset is not None and (type(next_offset) is not int or slots['rows_read'] != next_offset))):
                 raise ValueError('amwine_slot_progress_unverified')
+        if amwine_unidentified_manifest_rows is not None and (
+                slot_key!='amwine_card_slots' or type(amwine_unidentified_manifest_rows) is not int
+                or not slots['rows_without_article'] <= amwine_unidentified_manifest_rows
+                <= slots['reported_rows'] - slots['rows_read'] + slots['rows_without_article']):
+            raise ValueError('amwine_slot_progress_unverified')
         k=pass_key(source,store['id'],channel,query,pass_context)
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE');found=db.execute('SELECT data FROM passes WHERE key=?',(k,)).fetchone()
@@ -449,6 +455,8 @@ class CatalogProgress:
                         or r['starts_at_zero'] and len(r['ids']) != slots['rows_read']-slots['rows_without_article']):
                     raise ValueError('amwine_slot_progress_unverified')
                 r[slot_key] = slots
+                if amwine_unidentified_manifest_rows is not None:
+                    r['amwine_unidentified_manifest_rows'] = amwine_unidentified_manifest_rows
             if sku_categories is not None:
                 memberships = r.setdefault('sku_categories', {})
                 for sku in ids & sku_categories.keys():
@@ -488,7 +496,8 @@ class CatalogProgress:
             r['end_reached']=bool(complete and next_offset is None and not error)
             capped=channel=='edadeal' and (r['total'] or 0)>=PUBLISHED_WINDOW_LIMIT
             slot_progress = r.get('amwine_listing_slots') or r.get('amwine_card_slots')
-            unidentified_slots = bool(slot_progress and slot_progress['rows_without_article'])
+            unidentified_slots = bool(r.get('amwine_unidentified_manifest_rows')
+                                      or slot_progress and slot_progress['rows_without_article'])
             r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
                 and not r.get('duplicate_or_invalid_ids') and not capped and not unidentified_slots and r['total']==len(r['ids']))
             if r['complete']:r['last_complete_at']=stamp

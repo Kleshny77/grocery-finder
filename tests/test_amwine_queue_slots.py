@@ -119,3 +119,27 @@ def test_slot_count_with_missing_articles_is_not_a_sku_denominator(tmp_path):
     assert report['percent'] is None
     with sqlite3.connect(progress.path) as db:
         assert db.execute('SELECT count(*) FROM coverage_signal_series').fetchone()[0] == 0
+
+
+def test_unattempted_missing_article_hides_sku_denominator_until_resolved(tmp_path):
+    progress = CatalogProgress(tmp_path)
+    common = dict(source='amwine',store=STORE,channel='direct',query='категория продукты',scope=CARD_SCOPE,
+                  pass_context=CARD_SCOPE,total=2)
+    progress.record(**common,ids=['001'],next_offset=1,
+                    amwine_card_slots=slot_counts(1,0,2),amwine_unidentified_manifest_rows=1)
+    report, = progress.rows()
+    assert report['amwine_card_slots'] == slot_counts(1,0,2)
+    assert report['amwine_unidentified_manifest_rows'] == 1
+    assert report['catalog_field_coverage']['assortment'] == {
+        'confirmed':1,'total':None,'total_basis':'unknown',
+    }
+
+    progress.record(**common,ids=['002'],offset=1,complete=True,
+                    amwine_card_slots=slot_counts(2,0,2),amwine_unidentified_manifest_rows=0)
+    report, = progress.rows()
+    assert report.get('amwine_unidentified_manifest_rows',0) == 0
+    assert report['catalog_field_coverage']['assortment'] == {
+        'confirmed':2,'total':2,'total_basis':'source_reported',
+    }
+    assert report['complete'] is True
+    assert report['full_assortment_verified'] is False
