@@ -21,8 +21,10 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
-from .perekrestok_progress import (SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
-                                   category_cursor_scope as perekrestok_cursor_scope)
+from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CANDIDATE,
+                                   SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
+                                   category_cursor_scope as perekrestok_cursor_scope, category_request,
+                                   menu_candidate_cursor_scope as perekrestok_candidate_scope)
 from .winelab import published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
@@ -907,11 +909,17 @@ def catalog_cooldown(row, state):
                state.get('cursor_paused_until', {}).get(row['id'], 0))
 
 
+def perekrestok_cursor_eligible(state):
+    return state.get('perekrestok_in_latest_menu') is not False and not state.get('perekrestok_anchor_superseded')
+
+
 def scheduled_at(row, state, *, retry_prices=False):
     source = row['source']
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
         return None
     cursor = row.get('state') or {}
+    if not perekrestok_cursor_eligible(cursor):
+        return None
     if source == 'globus' and cursor.get('globus_in_menu') is False:
         return None
     if source=='krasnoe_beloe' and cursor.get('kb_manifest_day')!=observation_day(time.time()):
@@ -943,8 +951,10 @@ def queue_status(rows, state, clock):
             'ready_price_retries':sum(due <= clock for due in price_times),
             'next_attempt_after':min((due for due in page_times+price_times if due > clock),default=None),
             'pending':sum(row['status']=='pending' and (row.get('state') or {}).get('globus_in_menu') is not False
+                          and perekrestok_cursor_eligible(row.get('state') or {})
                           for row in rows),
             'paused':sum(row['status']=='paused' and (row.get('state') or {}).get('globus_in_menu') is not False
+                         and perekrestok_cursor_eligible(row.get('state') or {})
                          for row in rows)}
 
 
@@ -957,8 +967,10 @@ def queue_by_source(rows):
         'unique_catalog_ids_observed': len({sku for row in group for sku in row['seen_ids']}),
         'pages_read': sum(row['pages_read'] for row in group),
         'unfinished_queries': sum(row['status'] != 'complete' and (row.get('state') or {}).get('globus_in_menu') is not False
+                                  and perekrestok_cursor_eligible(row.get('state') or {})
                                   for row in group),
-        'paused_queries': sum(row['status'] == 'paused' for row in group),
+        'paused_queries': sum(row['status']=='paused' and perekrestok_cursor_eligible(row.get('state') or {})
+                              for row in group),
         'completed_queries_with_unresolved': sum(
             row['status'] == 'complete' and bool(row['unresolved_ids']) for row in group),
         'unresolved_products': sum(len(row['unresolved_ids']) for row in group),
@@ -983,6 +995,9 @@ class CatalogQueue:
                 source TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_branch_pauses(
                 store_id TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_menus(
+                store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL,
+                job_id TEXT, new_candidates INTEGER NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
                 cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
                 identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
@@ -1214,7 +1229,7 @@ class CatalogQueue:
 
     @staticmethod
     def key(state,request,*,legacy=False):
-        if category := globus_cursor_scope(state) or perekrestok_cursor_scope(state):
+        if category := globus_cursor_scope(state) or perekrestok_cursor_scope(state) or perekrestok_candidate_scope(state):
             context = (state['source'], state['store']['id'], cursor_channel(state), *category)
             return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()[:24]
         context=(state['source'],(state.get('store') or {}).get('id'),state.get('selected_address'),state['query'],request.location.model_dump())
@@ -1246,34 +1261,177 @@ class CatalogQueue:
         return row
 
     @staticmethod
-    def _perekrestok_category(db, store_id, category_id):
+    def _perekrestok_category(db, store_id, category_id, sap=None):
         row = db.execute('''SELECT data FROM cursors
             WHERE json_extract(data,'$.source')=?
               AND json_extract(data,'$.state.scope')=?
               AND json_extract(data,'$.state.sales_channel')='direct'
               AND json_extract(data,'$.state.store.id')=?
               AND json_extract(data,'$.state.perekrestok_category.category_id')=?
-            ORDER BY updated DESC,id LIMIT 1''',(PEREKRESTOK,PEREKRESTOK_CATEGORY_SCOPE,store_id,category_id)).fetchone()
+              AND (?5 IS NULL OR json_extract(data,'$.state.perekrestok_category.selected_sap_id')=?5)
+            ORDER BY updated DESC,id LIMIT 1''',(PEREKRESTOK,PEREKRESTOK_CATEGORY_SCOPE,store_id,category_id,sap)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def perekrestok_category(self, store_id, category_id):
+    def perekrestok_category(self, store_id, category_id, *, sap=None):
         with closing(sqlite3.connect(self.path)) as db:
-            return self._perekrestok_category(db,store_id,category_id)
+            return self._perekrestok_category(db,store_id,category_id,sap)
+
+    @staticmethod
+    def _perekrestok_menu(db, store_id):
+        row = db.execute('SELECT data FROM perekrestok_menus WHERE store_id=?',(store_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def perekrestok_menu(self, store_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._perekrestok_menu(db,store_id)
+
+    def perekrestok_menu_receipt(self, store_id, job_id):
+        if not job_id:
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT new_candidates FROM perekrestok_menus WHERE store_id=? AND job_id=?',
+                             (store_id,job_id)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _perekrestok_menu_rows(db, store_id):
+        entries = db.execute('''SELECT id,data FROM cursors
+            WHERE json_extract(data,'$.source')=?
+              AND json_extract(data,'$.state.scope') IN (?,?)
+              AND json_extract(data,'$.state.store.id')=?''',
+            (PEREKRESTOK,PEREKRESTOK_CATEGORY_SCOPE,PEREKRESTOK_MENU_CANDIDATE,store_id))
+        return {key:json.loads(data) for key,data in entries}
+
+    def perekrestok_menu_candidate(self, store_id, category_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('''SELECT data FROM cursors
+                WHERE json_extract(data,'$.source')=?
+                  AND json_extract(data,'$.state.scope')=?
+                  AND json_extract(data,'$.state.store.id')=?
+                  AND json_extract(data,'$.state.perekrestok_category.category_id')=?
+                  AND json_extract(data,'$.state.perekrestok_in_latest_menu')=1
+                ORDER BY updated DESC,id LIMIT 1''',
+                (PEREKRESTOK,PEREKRESTOK_MENU_CANDIDATE,store_id,category_id)).fetchone()
+        return self._read_row(row[0],observation_day(time.time())) if row else None
+
+    def register_perekrestok_menu(self, menu, *, job_id=None):
+        from .continuation import same_branch
+        from .models import Store
+
+        stamp = time.time()
+        store = menu['store']
+        sap = menu['selected_sap_id']
+        observed = datetime.fromisoformat(menu['observed_at']).timestamp()
+        created = 0
+        selected = set()
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            prior = self._perekrestok_menu(db,store['id'])
+            if prior:
+                previous = datetime.fromisoformat(prior['observed_at']).timestamp()
+                if observed==previous and prior!=menu:
+                    raise ValueError('perekrestok_navigation_conflict')
+                if observed<=previous:
+                    return 0
+            existing = self._perekrestok_menu_rows(db,store['id'])
+            if any(row['state']['perekrestok_category']['selected_sap_id']==sap
+                   and not same_branch(Store.model_validate(row['state']['store']),Store.model_validate(store))
+                   for row in existing.values()):
+                raise ValueError('perekrestok_navigation_branch_unverified')
+            for entry in menu['categories']:
+                category = entry | {'selected_sap_id':sap}
+                state = {'source':PEREKRESTOK,'scope':PEREKRESTOK_MENU_CANDIDATE,'sales_channel':'direct',
+                         'store':store,'perekrestok_category':category,'perekrestok_in_latest_menu':True,
+                         'menu_observed_at':menu['observed_at'],'query':f"Раздел №{entry['category_id']}",'next_offset':0}
+                request = category_request(state)
+                key = self.key(state,request)
+                selected.add(key)
+                before = existing.get(key)
+                if before and before['state']['scope']==PEREKRESTOK_CATEGORY_SCOPE:
+                    continue
+                if before:
+                    row = before | {'state':state}
+                else:
+                    row = {'id':key,'source':PEREKRESTOK,'state':state,'request':request.model_dump(),
+                           'pages_read':0,'seen_ids':[],'unique_products_read':0,'unresolved_ids':[],
+                           'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,
+                           'status':'pending','retry_after':0,'last_attempt':stamp,'last_error':None,
+                           'full_assortment_verified':False}
+                    created += 1
+                db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
+            for key,row in existing.items():
+                state = row['state']
+                if perekrestok_candidate_scope(state):
+                    if key in selected or state.get('perekrestok_in_latest_menu') is False:
+                        continue
+                    state['perekrestok_in_latest_menu'] = False
+                else:
+                    category = state['perekrestok_category']
+                    superseded = category['selected_sap_id']!=sap
+                    if superseded==bool(state.get('perekrestok_anchor_superseded')):
+                        continue
+                    state['perekrestok_anchor_superseded'] = superseded
+                db.execute('UPDATE cursors SET data=?,updated=? WHERE id=?',(json.dumps(row,ensure_ascii=False),stamp,key))
+            db.execute('INSERT OR REPLACE INTO perekrestok_menus VALUES(?,?,?,?,?)',
+                       (store['id'],json.dumps(menu,ensure_ascii=False),observed,job_id,created))
+        return created
+
+    def perekrestok_menu_progress(self, store_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            with db:
+                db.execute('BEGIN')
+                menu = self._perekrestok_menu(db,store_id)
+                if menu is None:
+                    return None
+                existing = self._perekrestok_menu_rows(db,store_id)
+        sap = menu['selected_sap_id']
+        rows = {state['perekrestok_category']['category_id']:row for row in existing.values()
+                if (state := row['state'])['perekrestok_category']['selected_sap_id']==sap}
+        categories = []
+        for item in menu['categories']:
+            row = rows[item['category_id']]
+            checked = row['state']['scope']==PEREKRESTOK_CATEGORY_SCOPE
+            categories.append(item | {'queue_id':row['id'],'status':row['status'],'addressed_feed_observed':checked,
+                                      'retry_after':row['retry_after']})
+        return menu | {'categories':categories,'navigation_candidates':len(categories),
+                       'addressed_categories':sum(item['addressed_feed_observed'] for item in categories)}
+
+    def pause_perekrestok_menu_candidate(self, candidate, reason, retry_after):
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM cursors WHERE id=?',(candidate['id'],)).fetchone()
+            today = observation_day(time.time())
+            if not found or self._read_row(found[0],today)!=candidate:
+                return False
+            row = json.loads(found[0])
+            row.update(status='paused',last_error=reason,retry_after=retry_after,last_attempt=time.time())
+            db.execute('UPDATE cursors SET data=?,updated=? WHERE id=?',
+                       (json.dumps(row,ensure_ascii=False),row['last_attempt'],candidate['id']))
+        return True
 
     def save_perekrestok_category(self, request, state, depth=None, *, expected=None, error=None,
-                                 restart=False, source_blocked=False, require_unstarted=False):
+                                 restart=False, source_blocked=False, require_unstarted=False,
+                                 expected_candidate=None, menu=None):
         key = self.key(state,request)
         stamp = time.time()
         observed_at = state['read_at']
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
+            current_menu = self._perekrestok_menu(db,state['store']['id'])
             if require_unstarted:
-                # The request is keyed by public branch ID and category, before the worker learns the SAP.
+                if current_menu!=menu:
+                    return None
                 category = state['perekrestok_category']['category_id']
-                if existing := self._perekrestok_category(db,state['store']['id'],category):
+                sap = menu['selected_sap_id'] if menu else None
+                if existing := self._perekrestok_category(db,state['store']['id'],category,sap):
                     return existing
+                if expected_candidate:
+                    found = db.execute('SELECT data FROM cursors WHERE id=?',(key,)).fetchone()
+                    if not found or self._read_row(found[0],observation_day(stamp))!=expected_candidate:
+                        return None
             old = self._find(db,state,request)
-            if expected is not None and old.get('last_attempt') != expected:
+            if expected is not None and (old.get('last_attempt')!=expected
+                                         or not perekrestok_cursor_eligible(old.get('state') or {})):
                 return None
             if depth:
                 progress = CatalogProgress(self.path.parent)
@@ -1281,7 +1439,7 @@ class CatalogQueue:
                 previous_state = old.get('state') or {}
                 previous_category = previous.get('published_category') or {}
                 last_read = previous.get('last_attempt_at',0)
-                if previous_state.get('read_at',0) >= last_read and previous_state:
+                if perekrestok_cursor_scope(previous_state) and previous_state.get('read_at',0) >= last_read:
                     last_read = previous_state['read_at']
                     previous_category = previous_state['perekrestok_category']
                 if observed_at < last_read:
@@ -1290,7 +1448,7 @@ class CatalogQueue:
                 if observed_at == last_read:
                     if previous_category.get('report_fingerprint') != fingerprint:
                         raise ValueError('category_progress_conflicting_observation')
-                    if old:
+                    if perekrestok_cursor_scope(previous_state):
                         return old
                 else:
                     self._commit_batch(db,'perekrestok-category:'+fingerprint,stamp,depth=depth)
@@ -1298,6 +1456,8 @@ class CatalogQueue:
                 return None
             if restart:
                 state = {**state,'offset':0,'next_offset':0}
+            if current_menu and current_menu['selected_sap_id']!=state['perekrestok_category']['selected_sap_id']:
+                state = state | {'perekrestok_anchor_superseded':True}
             status = 'paused' if error and not restart else 'complete' if state['next_offset'] is None else 'pending'
             retry_after = stamp+CURSOR_FAILURE_COOLDOWN if status == 'paused' else 0
             if source_blocked:
@@ -1958,7 +2118,8 @@ class CatalogQueue:
     @staticmethod
     def _read_row(data,today):
         row = json.loads(data)
-        row['state'].setdefault('read_at',row['last_attempt'])
+        if not perekrestok_candidate_scope(row['state']):
+            row['state'].setdefault('read_at',row['last_attempt'])
         if row.get('read_day')!=today:
             row.update(seen_ids=[],unique_products_read=0,pages_read=0)
         days=unresolved_days(row)
@@ -1977,6 +2138,9 @@ class CatalogQueue:
             pauses=dict(db.execute('SELECT source,retry_after FROM catalog_source_pauses WHERE retry_after>?',(clock,)))
             perekrestok_pauses=dict(db.execute('SELECT store_id,retry_after FROM perekrestok_branch_pauses WHERE retry_after>?',(clock,)))
             rows=[self._read_row(data,today) for data, in db.execute('SELECT data FROM cursors ORDER BY updated')]
+        if any(row['source']==PEREKRESTOK for row in rows):
+            from .perekrestok import perekrestok_access_retry_after
+            pauses[PEREKRESTOK] = max(pauses.get(PEREKRESTOK,0),perekrestok_access_retry_after(self.path.parent))
         for row in rows:
             retry_after = pauses.get(row['source'],0)
             if row['source']==PEREKRESTOK:

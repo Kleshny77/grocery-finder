@@ -281,11 +281,13 @@ async function load(){
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
    +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
-  $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.query)+'</td><td>'
+  $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.category_candidate?.title||x.query)+'</td><td>'
    +position(x.next_position)+'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
-   +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error):x.status==='pending'?'Ожидает продолжения':'Остались неподтверждённые карточки')
+   +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error)
+     :x.status==='pending'?(x.category_candidate?'Ожидает первой страницы':'Ожидает продолжения'):'Остались неподтверждённые карточки')
    +(x.status==='pending'&&x.last_stop_reason==='request_budget'?'<small>Часть прохода сохранена при достижении лимита задания.</small>':'')
-   +'<small>Последняя попытка · '+time(x.last_attempt)+'</small>'
+   +'<small>'+(x.category_candidate&&!x.last_error?'Меню получено · '+time(Date.parse(x.menu_observed_at)/1000)
+     :'Последняя попытка · '+time(x.last_attempt))+'</small>'
    +'<small>'+(x.last_price_at?'Последняя подтверждённая цена · '+time(Date.parse(x.last_price_at)/1000):'Цена филиала пока не подтверждена')+'</small>'
    +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')
    +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>'

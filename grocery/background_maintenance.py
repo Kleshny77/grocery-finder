@@ -377,6 +377,8 @@ def finish_globus_discovery(runtime, state, result):
 
 
 def prepare_catalog_attempt(runtime, state):
+    from .perekrestok_progress import menu_candidate_cursor_scope
+
     clock = time.time()
     for key in ('source_paused_until', 'cursor_paused_until', 'branch_paused_until'):
         state[key] = {identity: until for identity, until in state.get(key, {}).items() if until > clock}
@@ -422,6 +424,8 @@ def prepare_catalog_attempt(runtime, state):
                        globus_field_generation=row['state']['globus_generation'])
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
+    elif menu_candidate_cursor_scope(row['state']):
+        request.update(max_pages=1,max_requests=6)
     else:
         request.update(max_pages=3,max_requests=100)
     return {'attempt_key': uuid.uuid4().hex, 'number': next_batch, 'request':request,

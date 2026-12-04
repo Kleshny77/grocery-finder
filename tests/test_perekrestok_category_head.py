@@ -10,6 +10,9 @@ from grocery.catalog_queue import CatalogQueue
 from grocery.engine import Engine
 from grocery.models import SourceResult
 from grocery.perekrestok_progress import import_category_pass
+from grocery.perekrestok_menu import discover_categories
+from grocery.progress import current_job_id
+from grocery.shopping_api import PerekrestokMenuRead
 from grocery.transport import NetworkBlocked
 from tests.test_magnolia_category import category_api, continue_category
 from tests.test_perekrestok_category_cursor import only_category, raw_category
@@ -90,13 +93,132 @@ async def seed_category(runtime):
 
 
 async def start_section(api, *, key="perekrestok-start-117", store_id="410", category_id=117):
+    return await queue_request(api,key,{"perekrestok_category":{"store_id":store_id,"category_id":category_id},"max_requests":6})
+
+
+async def queue_request(api, key, body):
     response = await api.post("/api/catalog-queue/continue", headers={"Idempotency-Key":key},
-                              json={"perekrestok_category":{"store_id":store_id,"category_id":category_id},"max_requests":6})
+                              json=body)
     result = response.raise_for_status().json()
     job_id = result.get("job_id")
     while result["status"]=="running":
         result = (await api.get(f"/api/catalog-queue/jobs/{job_id}")).raise_for_status().json()
     return result | {"job_id":job_id}
+
+
+def navigation_worker(monkeypatch, navigation):
+    calls = []
+
+    class Worker(CategoryReader):
+        async def rpc(self, route, method="GET", body=None):
+            calls.append((route,method))
+            if route=="catalog":
+                consume()
+                leaves = [{"category":{"id":key,"title":value}} for key,value in navigation["entries"].items()]
+                return {"categories":[{"category":{"id":12,"title":"Молоко, сыр, яйца"},"children":leaves}]}
+            result = await super().rpc(route,method,body)
+            if (route.startswith("delivery/") or route=="user/current") and result["shop"]["sapId"]=="2017":
+                result["shop"]["sapId"] = navigation["sap"]
+            return result
+
+        async def with_worker(self, operation, *, ready_timeout):
+            return await operation()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(catalog,"Perekrestok",lambda transport:Worker(fault=navigation.get("fault")))
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_navigation_candidates_are_queued_and_promoted_by_addressed_feed(tmp_path, monkeypatch):
+    navigation = {"sap":"2017","entries":{117:"Творог",153:"Фрукты",167:"Посуда"}}
+    calls = navigation_worker(monkeypatch,navigation)
+    request = {"perekrestok_menu":{"store_id":"410"},"max_requests":5}
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            found = await queue_request(api,"perekrestok-menu-first-read",request)
+            state = (await api.get("/api/catalog-progress?perekrestok_store_id=410")).raise_for_status().json()
+            assert found["status"] == "categories_queued" and found["new_candidates"] == 3
+            menu = state["perekrestok_menu"]
+            assert not state["passes"] and menu["addressed_categories"] == 0
+            assert menu["navigation_scope"] == "general_catalog_tree" and not menu["menu_branch_verified"]
+            assert all(row["next_position"]==0 and row["last_price_at"] is None for row in state["pending_reads"])
+            ids = {row["category_id"]:row["queue_id"] for row in menu["categories"]}
+            assert "read_at" not in engine.catalog_queue.get(ids[117])["state"]
+            changed = {"sap":"2017","entries":{117:"Творог",153:"Свежие фрукты"}}
+            navigation.update(changed)
+            repeated = await queue_request(api,"perekrestok-menu-repeat-read",request)
+            assert repeated["new_candidates"] == 0 and repeated["menu"]["navigation_candidates"] == 2
+            assert engine.catalog_queue.get(ids[153])["state"]["perekrestok_category"]["title"] == "Свежие фрукты"
+            before = len(calls)
+            absent = await continue_category(api,engine.catalog_queue.get(ids[167]))
+            assert absent["status"] == "category_not_in_latest_menu" and len(calls) == before
+    finally:
+        await engine.transport.close()
+    reopened = Engine(tmp_path)
+    try:
+        before = len(calls)
+        token = current_job_id.set(repeated["job_id"])
+        try:
+            recovered = await discover_categories(reopened,PerekrestokMenuRead(store_id="410"),45)
+        finally:
+            current_job_id.reset(token)
+        assert recovered["status"] == "categories_queued" and recovered["new_candidates"] == 0
+        assert len(calls) == before
+        async with category_api(reopened) as api:
+            row = reopened.catalog_queue.get(ids[117])
+            assert row["id"] in {item["id"] for item in reopened.catalog_queue.rows()}
+            first = await continue_category(api,row)
+            assert first["status"] == "started" and first["queue_id"] == ids[117]
+            assert first["next_position"] == 48
+            proof = raw_category(tmp_path)
+            duplicate = await start_section(api)
+            assert duplicate["status"] == "already_started" and duplicate["request_budget"]["used"] == 0
+            state = (await api.get("/api/catalog-progress?perekrestok_store_id=410")).raise_for_status().json()
+            assert state["perekrestok_menu"]["addressed_categories"] == 1
+            assert len(state["passes"]) == 1 and state["passes"][0]["unique_products_read"] == 48
+            navigation["sap"] = "NEXT"
+            remapped = await queue_request(api,"perekrestok-menu-changed-sap",request)
+            new_id = next(item["queue_id"] for item in remapped["menu"]["categories"] if item["category_id"]==117)
+            assert new_id != ids[117] and remapped["menu"]["addressed_categories"] == 0
+            before = len(calls)
+            invalidated = await continue_category(api,reopened.catalog_queue.get(ids[117]))
+            assert invalidated["status"] == "category_not_in_latest_menu" and len(calls) == before
+        assert raw_category(tmp_path) == proof
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_menu_recheck_keeps_candidate_backoff_after_bad_address(tmp_path, monkeypatch):
+    navigation = {"sap":"2017","entries":{117:"Творог"}}
+    calls = navigation_worker(monkeypatch,navigation)
+    request = {"perekrestok_menu":{"store_id":"410"},"max_requests":5}
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            found = await queue_request(api,"perekrestok-menu-before-failure",request)
+            identifier = found["menu"]["categories"][0]["queue_id"]
+            navigation["fault"] = "final_context"
+            rejected = await continue_category(api,engine.catalog_queue.get(identifier))
+            assert rejected["status"] == "context_unverified"
+            assert engine.catalog_queue.source_retry_after("perekrestok") == 0
+            saved = engine.catalog_queue.get(identifier)
+            assert saved["status"] == "paused" and saved["retry_after"] == rejected["retry_after"]
+            checked = await queue_request(api,"perekrestok-menu-failure-repeat",request)
+            assert checked["new_candidates"] == 0
+            again = engine.catalog_queue.get(identifier)
+            assert again["retry_after"] == saved["retry_after"] and again["last_attempt"] == saved["last_attempt"]
+            before = len(calls)
+            skipped = await continue_category(api,again)
+            assert skipped["status"] == "backoff" and len(calls) == before
+            public = (await api.get("/api/catalog-progress?perekrestok_store_id=410")).raise_for_status().json()
+        assert not public["passes"] and public["perekrestok_menu"]["addressed_categories"] == 0
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
