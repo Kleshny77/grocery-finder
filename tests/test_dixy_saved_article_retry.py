@@ -15,6 +15,7 @@ from grocery.dixy import Dixy
 from grocery.engine import Engine
 from grocery.models import SearchRequest, Store
 from tests.test_dixy_catalog import ADDRESS, row as store_card
+from tests.test_dixy_detail_fields import FRONT, nutrition_block
 from tests.test_globus_queue import submit
 from tests.test_magnolia_category import category_api
 
@@ -175,6 +176,73 @@ async def test_dixy_saved_article_rejects_another_package_or_address(tmp_path, m
         assert current["unresolved_ids"] == ["100"]
         after, = CatalogProgress(tmp_path).rows()
         assert after["sku_price_observations"]["with_saved_price_evidence"] == 1
+        assert CatalogProgress(tmp_path).dixy_card_retries(STORE_ID) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_pass", [False, True])
+async def test_dixy_retry_persists_unpriced_address_card_on_replay(tmp_path, monkeypatch, replace_pass):
+    fixture = DixyIndexFixture(monkeypatch)
+    async with local_dixy(tmp_path) as (engine, api):
+        await engine.search(dixy_search())
+        saved, = engine.catalog_queue.rows()
+        assert saved["unresolved_ids"] == ["100"]
+        ledger = CatalogProgress(tmp_path)
+        before, = ledger.rows()
+        fixture.articles_without_card.clear()
+        fixture.card_overrides["100"] = {"hidePrice": True, "xml_id": "100",
+                                         "renderedProps": nutrition_block(), "src": FRONT}
+
+        def interrupted_projection(*args, **kwargs):
+            raise sqlite3.OperationalError("interruption before applying card")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(CatalogProgress, "record_price_evidence", interrupted_projection)
+            result = await retry(api, saved)
+        assert (result["addressed_cards"], result["confirmed"], result["remaining"]) == (1, 0, 1)
+        assert result["reasons"] == {"price_hidden": 1}
+        assert "search_id" not in result
+        batch, = engine.catalog_queue.batches(pending="depth")
+        observed = batch["depth"]["sku_card_observations"]["100"]["observed_at"]
+        assert batch["depth"]["sku_prices"] == {} and batch["offers"] == []
+        assert ledger.dixy_card_retries(STORE_ID) == []
+        current = engine.catalog_queue.get(saved["id"])
+        assert current["last_attempt"] == saved["last_attempt"]
+        assert current["unresolved_ids"] == ["100"]
+
+        if replace_pass:
+            state = saved["state"]
+            ledger.record("dixy", state["store"], "dixy_http_store", state["query"],
+                          scope=state["scope"], ids=["100", "102"], offset=0, total=2, complete=True)
+            before, = ledger.rows()
+        engine.catalog_queue.project_depth()
+        engine.catalog_queue.project_depth()
+        response = (await api.get("/api/catalog-progress", params={"dixy_store_id": STORE_ID})).raise_for_status().json()
+        archive, = response["dixy_card_retries"]
+        assert (archive["channel"], archive["observed_articles"], archive["last_card_at"]) == (
+            "dixy_http_store", 1, observed,
+        )
+        assert response["dixy_price_retries"] == []
+        assert engine.catalog_queue.batches(pending="depth") == []
+        after, = response["passes"]
+        for field in ("unique_products_read", "pages", "total", "last_observed_at", "last_attempt_at"):
+            assert after[field] == before[field]
+        assert after.get("sku_price_observations") == before.get("sku_price_observations")
+        if replace_pass:
+            assert "dixy_card_observations" not in after
+            assert after["catalog_field_coverage"] == before["catalog_field_coverage"]
+        else:
+            fields = after["catalog_field_coverage"]
+            assert after["unresolved_price_reasons"] == {"price_hidden": 1}
+            assert fields["exact_name"] == {"confirmed": 2, "total": 2}
+            assert fields["price"] == {"confirmed": 1, "total": 2}
+            assert fields["nutrition"]["bases"] == {"100g": 1, "100ml": 0}
+            assert fields["working_photo"]["confirmed"] == fields["availability"]["confirmed"] == 0
+            assert after["dixy_card_observations"] == {
+                "exact_cards": 2, "website_buyable": 2, "website_not_buyable": 0, "website_buyability_unknown": 0,
+                "with_order_step": 0, "with_complete_nutrition": 1, "with_photo_candidate": 1,
+                "physical_stock_verified": False,
+            }
 
 
 @pytest.mark.asyncio

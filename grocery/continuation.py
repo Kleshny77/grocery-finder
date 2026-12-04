@@ -75,7 +75,7 @@ def same_winelab_branch(actual, expected, locator_only=False):
     return bool(actual.address) and same_branch(actual, expected)
 
 
-async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=False):
+async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=False, expected_last_attempt=None):
     from .dixy import INDEX_PAGE_SIZE
     from .progress import current_progress,save_progress
     async with engine.search_lock:
@@ -84,6 +84,8 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
             row=queue.get(queue_id)
         except ValueError:
             return {'status':'cursor_expired'}
+        if expected_last_attempt is not None and row['last_attempt'] != expected_last_attempt:
+            return {'status':'cursor_already_advanced'}
         if not cursor_in_sales_scope(row):
             return {'status':'excluded_channel', 'message':'Канал сохранён в истории и исключён из чтения.'}
         progress=current_progress.get()
@@ -163,7 +165,9 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
                 checkpoint['next_offset'] = last_retry.get('new_index_position')
         observed = None
         if result is not None and checkpoint['attempted_ids']:
-            claimed = (candidates & set(checkpoint['attempted_ids'])) - set(checkpoint['unresolved_ids'])
+            attempted = candidates & set(checkpoint['attempted_ids'])
+            checkpoint['attempted_ids'] = sorted(attempted)
+            claimed = attempted - set(checkpoint['unresolved_ids'])
             # A network recheck may find the same article on a changed
             # package. That quote cannot fill the previous variant's price.
             previous_anchors = row.get('dixy_retry_anchors',{})
@@ -177,9 +181,9 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
             result = dixy_retry_result(state, result, claimed, started)
             observed = (request, result)
         if repair_evidence:
-            summary = queue.finish_price_evidence_repair(row,checkpoint,candidates,observation=observed)
+            summary = queue.finish_price_evidence_repair(row,checkpoint,candidates,observation=observed,started=started)
         else:
-            summary = queue.finish_price_retry(row,checkpoint,observation=observed)
+            summary = queue.finish_price_retry(row,checkpoint,observation=observed,started=started)
         if result and (scope := result.browser_evidence.get('failure_scope')):
             summary['failure_scope'] = scope
         if not repair_evidence and summary.get('confirmed') and result and result.offers:

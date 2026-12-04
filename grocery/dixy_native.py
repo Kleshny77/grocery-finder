@@ -208,7 +208,8 @@ class DixyNative(BackgroundCatalogWorker):
             if price_retry_mode:
                 # This is a separate index walk. Skip already priced articles
                 # without moving the saved catalog continuation.
-                price_retry = price_retry_evidence(discovery, attempted, unresolved, failures, stop)
+                price_retry = price_retry_evidence(discovery, attempted, unresolved, failures, stop,
+                    card_observations=addressed_card_observations(store, products))
                 if stop:
                     price_retry['read_failure'] = read_failure
             elif discovery and (not stop or attempted):

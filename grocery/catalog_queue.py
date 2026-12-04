@@ -309,7 +309,7 @@ def dixy_address_card_evidence(state, result, processed, observed_at):
 
     channel = cursor_channel(state)
     if (state.get('scope') != 'network_index_then_store_article_prices'
-            or result.status not in {'ok','partial'}
+            or result.source != 'dixy' or result.cache_hit or result.status not in {'ok','partial'}
             or (channel, result.read_method) not in {('dixy_http_store','api'), ('dixy_web_store','native_browser')}):
         return None
     store = state['store']
@@ -857,16 +857,38 @@ def dixy_publisher_retry_after(retry):
     return observed if type(observed) in (int,float) and math.isfinite(observed) and observed > 0 else 0
 
 
-def price_only_depth(row, result, confirmed):
+def dixy_retry_depth(row, result, confirmed, retry, attempted, started, checked_at):
+    from .dixy_field_store import product_key
+    from .market import canonical_text
+
     state = row['state']
     channel = cursor_channel(state)
     if result is None or channel not in DIXY_STORE_CHANNELS or result.source!='dixy' or result.cache_hit:
         return None
     prices = dixy_price_evidence(state,result,confirmed)
-    if not prices:
+    cards = {}
+    if started is not None and (raw := retry.get('dixy_card_observations')):
+        retry_state = {**state,'dixy_card_observations':raw}
+        verified = dixy_address_card_evidence(retry_state,result,attempted,checked_at) or {}
+        anchors = row.get('dixy_retry_anchors',{})
+        for sku, card in verified.items():
+            observed = card_observed_time(card['observed_at'])
+            variant = product_key(sku,card.get('product_id'),card.get('exact_name'),card.get('url'))
+            anchor = anchors.get(sku)
+            if (variant and observed >= started
+                    and (not anchor or canonical_text(anchor['name']) == variant[2])):
+                cards[sku] = card
+    if not prices and not cards:
         return None
-    return dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,query=state['query'],
-                pass_observed_at=state.get('read_at',row['last_attempt']),sku_prices=prices)
+    depth = dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,query=state['query'],
+                 pass_observed_at=state.get('read_at',row['last_attempt']),sku_prices=prices)
+    if cards:
+        reasons = retry.get('unresolved_reasons',{})
+        price_gaps = {'price_hidden','numeric_price_missing','weighted_price_unverified','card_unverified'}
+        depth.update(sku_card_observations=cards,
+                     sku_card_index_names={sku:anchors[sku]['name'] for sku in cards if sku in anchors},
+                     sku_card_price_gaps={sku:reasons[sku] for sku in cards if reasons.get(sku) in price_gaps})
+    return depth
 
 
 def dixy_retry_anchors(evidence, unresolved, previous, checked_at, *, update_existing=True):
@@ -2185,7 +2207,7 @@ class CatalogQueue:
         if not row:raise ValueError('Продолжение не найдено')
         return self._read_row(row[0],observation_day(time.time()))
 
-    def finish_price_retry(self, previous, retry, *, observation=None):
+    def finish_price_retry(self, previous, retry, *, observation=None, started=None):
         key=previous['id']
         stamp=time.time()
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -2199,7 +2221,8 @@ class CatalogQueue:
             attempted=set(retry['attempted_ids']) & days.keys()
             reported_failed = set(retry['unresolved_ids']) & attempted
             reported_confirmed = attempted - reported_failed
-            depth = price_only_depth(row, observation[1], reported_confirmed) if observation else None
+            depth = (dixy_retry_depth(row, observation[1], reported_confirmed, retry, attempted, started, stamp)
+                     if observation else None)
             confirmed_articles = set(depth['sku_prices']) if depth else set()
             failed = attempted - confirmed_articles
             reasons=unresolved_reasons(row, days)
@@ -2225,6 +2248,8 @@ class CatalogQueue:
                      'checked':len(attempted),'confirmed':confirmed,'remaining':len(days),
                      'new_index_position':following,'checked_at':stamp,'stop_reason':reason,
                      'retry_after':0}
+            if depth and (cards := depth.get('sku_card_observations')):
+                summary['addressed_cards'] = len(cards)
             if counts := Counter(reasons[sku] for sku in failed if sku in reasons):
                 summary['reasons'] = dict(counts)
             if retry.get('read_failure'):
@@ -2287,7 +2312,7 @@ class CatalogQueue:
                 pass
         return summary
 
-    def finish_price_evidence_repair(self, previous, retry, missing, *, observation=None):
+    def finish_price_evidence_repair(self, previous, retry, missing, *, observation=None, started=None):
         key = previous['id']
         stamp = time.time()
         with closing(sqlite3.connect(self.path)) as db,db:
@@ -2299,7 +2324,8 @@ class CatalogQueue:
                 return {'status':'price_retry_state_changed'}
             attempted = set(retry['attempted_ids']) & missing
             confirmed = attempted - set(retry['unresolved_ids'])
-            depth = price_only_depth(row,observation[1],confirmed) if observation else None
+            depth = (dixy_retry_depth(row, observation[1], confirmed, retry, attempted, started, stamp)
+                     if observation else None)
             repaired = len(depth['sku_prices']) if depth else 0
             reason = retry['stop_reason']
             following = retry['next_offset']
@@ -2314,6 +2340,8 @@ class CatalogQueue:
             summary = dict(status='price_repair_paused' if reason else 'price_repair_finished',
                            checked=len(attempted),confirmed=repaired,remaining=remaining,new_index_position=following,
                            checked_at=stamp,stop_reason=reason,retry_after=retry_after)
+            if depth and (cards := depth.get('sku_card_observations')):
+                summary['addressed_cards'] = len(cards)
             for field in ('reasons','read_failure'):
                 if field in retry:
                     summary[field] = retry[field]
