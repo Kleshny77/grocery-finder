@@ -7,9 +7,11 @@ from .budget import BudgetExceeded
 from .models import Offer, SourceResult, now
 from .normalize import amount_from_name, clean, finalize_offer
 from .ozon_fresh import BASE, COMPOSER, parse_product, parse_tiles, widgets
+from .product_media import attach_photo
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
-from .background_worker import BackgroundCatalogWorker, CatalogAccessBlocked
+from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked,
+                                CatalogFormatError, response_http_status)
 
 
 def selected_address(data, expected):
@@ -162,10 +164,25 @@ class BackgroundOzon(BackgroundCatalogWorker):
             except CatalogAccessBlocked:
                 # Access denial applies to this session. Keep the saved page boundary.
                 raise
-            except NetworkBlocked:
-                processed.append(tile['id'])
-                unresolved.append(tile['id'])
-                continue
+            except (NetworkBlocked, TimeoutError, ConnectionError) as error:
+                status = response_http_status(getattr(error, 'http_status', None))
+                if status in {401, 403, 429}:
+                    # Preserve the session-wide access gate even for a generic
+                    # HTTP exception rather than the worker's typed subclass.
+                    raise CatalogAccessBlocked(status) from None
+                if status == 404:
+                    # A read card URL without a price is not store-stock evidence.
+                    processed.append(tile['id'])
+                    unresolved.append(tile['id'])
+                    continue
+                failure = {'stage':'product',
+                           'code':'schema_changed' if isinstance(error, CatalogFormatError) else 'catalog_read_failed',
+                           'product_id':tile['id']}
+                if status is not None:
+                    failure['http_status'] = status
+                # Only a successfully read prefix may move the detail cursor.
+                # The failed card remains first on the next permitted attempt.
+                break
             # Revalidate each product: an address change must not contaminate results.
             if not selected_address(raw, address):
                 failure = {'stage':'product','code':'address_context'}
@@ -179,17 +196,20 @@ class BackgroundOzon(BackgroundCatalogWorker):
                 unresolved.append(tile['id'])
                 continue
             amount, unit = amount_from_name(detail['name'] or tile['name'])
+            stamp = now()
             offer = finalize_offer(Offer(id=tile['id'], catalog_product_id=tile['id'], source=self.id,
                 name=detail['name'] or tile['name'], price_rub=detail['price'],
                 regular_price_rub=detail['regular_price'], requires_loyalty=detail['requires_loyalty'],
                 amount=amount, amount_unit=unit, nutrition=detail['nutrition'], url=BASE + detail_path,
-                ingredients=detail.get('ingredients'), ingredients_observed_at=now() if detail.get('ingredients') else None,
+                ingredients=detail.get('ingredients'), ingredients_observed_at=stamp if detail.get('ingredients') else None,
                 bank_price_rub=detail.get('bank_price_rub'), bank_price_condition='Оплата картой Ozon Банка' if detail.get('bank_price_rub') else None,
                 fulfillment='delivery_candidate', catalog_context_verified=True,
                 catalog_verified_address=address, availability='unavailable' if detail['available'] is False else 'unknown',
-                stock=None, delivery_address_verified=False, observed_at=now(),
+                stock=None, delivery_address_verified=False, observed_at=stamp,
                 evidence_urls=[BASE + path, COMPOSER + quote(detail_path, safe='')],
                 warnings=['Каталог Fresh для выбранного дома. Точный остаток и условия оформления не проверялись.']))
+            if detail['name']:
+                attach_photo(offer, tile['id'], detail['name'], detail['images'], stamp)
             if relevance(offer, req):
                 offers.append(offer)
         following_page, boundary = page_boundary(data, req.query, page_number)

@@ -229,7 +229,7 @@ class OzonSelected(BackgroundOzon):
             stamp=now()
             # The exact Fresh card proves this home's catalog, not a warehouse,
             # stock observation or checkout terms inherited from the saved offer.
-            found.append(finalize_offer(old.model_copy(deep=True,update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+            current = finalize_offer(old.model_copy(deep=True,update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
                 'edible_amount_g':None,'edible_amount_evidence':None,'price_basis':'package',
                 'catalog_product_id':old.id,'catalog_context_verified':True,'catalog_verified_address':address,
                 'store':None,'store_context_verified':False,'price_context_method':None,
@@ -246,7 +246,10 @@ class OzonSelected(BackgroundOzon):
                 'stock':None,'stock_observed_at':None,'stock_evidence':None,'fulfillment':'delivery_candidate',
                 'delivery_address_verified':False,'delivery_verified_address':None,'delivery_fee_rub':None,
                 'minimum_order_rub':None,'delivery_quote':None,
-                'warnings':['Каталог Fresh для выбранного дома. Точный остаток и условия оформления не проверялись.']})))
+                'warnings':['Каталог Fresh для выбранного дома. Точный остаток и условия оформления не проверялись.']}))
+            if detail['name']:
+                attach_photo(current,old.id,detail['name'],detail['images'],stamp)
+            found.append(current)
         return found
 
 

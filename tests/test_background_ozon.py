@@ -4,10 +4,13 @@ from types import SimpleNamespace
 import pytest
 
 from grocery.background_ozon import BackgroundOzon, fresh_page, selected_address
+from grocery.background_worker import CatalogAccessBlocked, CatalogFormatError, CatalogHTTPError
 from grocery.catalog_queue import CatalogQueue
 from grocery.models import Location, SearchRequest
 from grocery.ozon_fresh import parse_product, parse_tiles
+from grocery.product_media import saved_photo
 from grocery.ranking import access_group
+from grocery.transport import NetworkBlocked
 
 
 FIRST_ADDRESS = 'Тестовая ул., 11 к. 3'
@@ -89,8 +92,15 @@ async def test_brand_subcategory_keeps_fresh_home_and_sku_guards():
     (OTHER_ADDRESS, True, 0), (FIRST_ADDRESS, False, 0)])
 async def test_product_rechecks_home_fresh_and_ordinary_price(address, fresh, count):
     provider = BackgroundOzon(SimpleNamespace())
+    cover = 'https://ir.ozone.ru/s3/cola.webp'
+
     async def page(path):
-        return catalog(address, '688374530', fresh) if path.startswith('/product/') else catalog()
+        if not path.startswith('/product/'):
+            return catalog()
+        data = catalog(address, '688374530', fresh)
+        data['widgetStates']['webGallery-1'] = json.dumps({'sku':'688374530','coverImage':cover})
+        return data
+
     provider.page = page
     req = SearchRequest(query='кола', location=LOCATION)
     result = await provider.read_catalog(req)
@@ -101,6 +111,9 @@ async def test_product_rechecks_home_fresh_and_ordinary_price(address, fresh, co
         assert offer.price_rub == 79 and not offer.requires_loyalty
         assert access_group(offer, req) == 'address_catalog'
         assert offer.stock is None and not offer.delivery_address_verified
+        photo = saved_photo(offer)
+        assert photo['sku'] == offer.catalog_product_id and photo['images'] == [cover]
+        assert photo['observed_at'] == offer.observed_at and 'verification' not in photo
 
 
 @pytest.mark.asyncio
@@ -228,3 +241,124 @@ async def test_address_change_during_detail_batch_preserves_only_the_accepted_pr
     assert [offer.id for offer in continued.offers] == ids[1:]
     assert continued.browser_evidence['pagination'][0]['next_page'] is None
     assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[1:]
+
+
+@pytest.fixture
+def three_product_listing():
+    listing = catalog()
+    tile = json.loads(listing['widgetStates']['tileGridDesktop-1'])['items'][0]
+    ids = ['688374530', '688374531', '688374532']
+    listing['widgetStates']['tileGridDesktop-1'] = json.dumps({'items':[tile | {'sku':sku} for sku in ids]})
+    listing['widgetStates']['infiniteVirtualPaginator-1'] = json.dumps({'nextPage':''})
+    return ids, listing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure,code,status', [
+    (CatalogHTTPError(503, 'private technical error'), 'catalog_read_failed', 503),
+    (CatalogHTTPError(None, 'private technical error'), 'catalog_read_failed', None),
+    (CatalogFormatError('private technical error'), 'schema_changed', None),
+    (NetworkBlocked('private technical error'), 'catalog_read_failed', None),
+    (TimeoutError('private technical error'), 'catalog_read_failed', None),
+    (BrokenPipeError('private technical error'), 'catalog_read_failed', None),
+])
+async def test_technical_detail_failure_preserves_prefix_and_retries_failed_sku(
+        tmp_path, three_product_listing, failure, code, status):
+    ids, listing = three_product_listing
+    provider = BackgroundOzon(SimpleNamespace())
+    calls = []
+
+    async def failed_page(path):
+        calls.append(path)
+        if not path.startswith('/product/'):
+            return listing
+        sku = path.split('/')[2]
+        if sku == ids[1]:
+            raise failure
+        return catalog(FIRST_ADDRESS, sku)
+
+    provider.page = failed_page
+    request = SearchRequest(query='кола', location=LOCATION)
+    first = await provider.read_catalog(request)
+    cursor, = first.browser_evidence['pagination']
+    assert first.status == 'partial' and first.error_code == code
+    assert [offer.id for offer in first.offers] == ids[:1]
+    preserved = first.offers[0].model_dump()
+    assert cursor['processed_product_ids'] == ids[:1]
+    assert cursor['unresolved_product_ids'] == []
+    assert cursor['next_page'] == 1 and cursor['next_detail_offset'] == 1
+    assert cursor['read_failure'] == {'stage':'product', 'code':code, 'product_id':ids[1],
+                                     **({'http_status':status} if status is not None else {})}
+    assert 'private technical error' not in first.model_dump_json()
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[:2]
+    saved = CatalogQueue(tmp_path).record(request, cursor)
+    assert saved['status'] == 'paused' and saved['last_error'] == code
+    assert saved['unique_products_read'] == 1 and saved['retry_after'] > saved['last_attempt']
+
+    # Replay the adapter on a subsequent permitted attempt; the durable queue
+    # keeps its normal cooldown, rather than treating the failed SKU as done.
+    reopened = BackgroundOzon(SimpleNamespace())
+    reopened.continuation_state = CatalogQueue(tmp_path).get(saved['id'])['state']
+    calls.clear()
+
+    async def recovered_page(path):
+        calls.append(path)
+        return catalog(FIRST_ADDRESS, path.split('/')[2]) if path.startswith('/product/') else listing
+
+    reopened.page = recovered_page
+    continued = await reopened.read_catalog(request)
+    tail, = continued.browser_evidence['pagination']
+    assert [offer.id for offer in continued.offers] == ids[1:]
+    assert tail['processed_product_ids'] == ids[1:] and tail['next_page'] is None
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[1:]
+    assert first.offers[0].model_dump() == preserved
+
+
+@pytest.mark.asyncio
+async def test_card_http_404_is_read_without_price_or_stock_inference(three_product_listing):
+    ids, listing = three_product_listing
+    provider = BackgroundOzon(SimpleNamespace())
+    calls = []
+
+    async def page(path):
+        calls.append(path)
+        if not path.startswith('/product/'):
+            return listing
+        sku = path.split('/')[2]
+        if sku == ids[1]:
+            raise CatalogHTTPError(404)
+        return catalog(FIRST_ADDRESS, sku)
+
+    provider.page = page
+    result = await provider.read_catalog(SearchRequest(query='кола', location=LOCATION))
+    cursor, = result.browser_evidence['pagination']
+    assert result.error_code is None and 'read_failure' not in cursor
+    assert [offer.id for offer in result.offers] == [ids[0], ids[2]]
+    assert all(offer.availability == 'unknown' and offer.stock is None for offer in result.offers)
+    assert cursor['processed_product_ids'] == ids and cursor['unresolved_product_ids'] == ids[1:2]
+    assert cursor['next_page'] is None and result.browser_evidence['detail_failures'] == 1
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [CatalogAccessBlocked(status) for status in (401, 403, 429)]
+                         + [CatalogHTTPError(status) for status in (401, 403, 429)])
+async def test_detail_access_refusal_still_stops_the_session(three_product_listing, error):
+    ids, listing = three_product_listing
+    provider = BackgroundOzon(SimpleNamespace())
+    calls = []
+
+    async def page(path):
+        calls.append(path)
+        if not path.startswith('/product/'):
+            return listing
+        sku = path.split('/')[2]
+        if sku == ids[1]:
+            raise error
+        return catalog(FIRST_ADDRESS, sku)
+
+    provider.page = page
+    with pytest.raises(CatalogAccessBlocked) as caught:
+        await provider.read_catalog(SearchRequest(query='кола', location=LOCATION))
+    assert caught.value.http_status == error.http_status
+    assert [path.split('/')[2] for path in calls if path.startswith('/product/')] == ids[:2]
