@@ -608,11 +608,12 @@ def install(app,engine,jobs):
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
         from .coverage_journal import load_journal
-        from .catalog_progress import CatalogProgress
+        from .catalog_progress import CatalogProgress, pass_key
         from .catalog_queue import (DIXY_STORE_CHANNELS, can_retry_prices, cursor_channel, cursor_in_sales_scope,
                                     cursor_position, perekrestok_cursor_eligible, price_retry_backoff, queue_by_source,
                                     queue_status as count_queue, scheduled_at)
-        from .perekrestok_progress import menu_candidate_cursor_scope
+        from .deep_catalog import branch_matches
+        from .perekrestok_progress import category_cursor_scope, menu_candidate_cursor_scope
         from .preferences import sales_scope_allowed
         saved_rows=engine.catalog_queue.rows()
         rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
@@ -620,6 +621,7 @@ def install(app,engine,jobs):
         background = read_status(runtime)
         branches = load_journal(runtime / 'coverage-observations.json')['branches']
         pending=[]
+        perekrestok_refreshes={}
         for row in rows:
             saved=row['state']
             if (saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved)
@@ -631,6 +633,9 @@ def install(app,engine,jobs):
             store_id = (saved.get('store') or {}).get('id')
             branch = branches.get(f"{row['source']}:{store_id}", {})
             channel = cursor_channel(saved)
+            if (channel=='direct' and row['status'] in {'pending','paused'} and saved.get('perekrestok_refresh_from')
+                    and (scope := category_cursor_scope(saved))):
+                perekrestok_refreshes[pass_key(row['source'],store_id,channel,'',scope)] = row
             price = branch.get('last_price_example') or {}
             if row['source'] == 'dixy' and channel in DIXY_STORE_CHANNELS:
                 price_channel = 'direct' if channel == 'dixy_http_store' else channel
@@ -658,6 +663,18 @@ def install(app,engine,jobs):
         progress=CatalogProgress(runtime)
         saved_passes=progress.rows()
         passes=[p for p in saved_passes if sales_scope_allowed(p['source'], p['channel'])]
+        for observed in passes:
+            if (refresh_pending := observed.get('refresh_pending')) is None:
+                continue
+            cursor = perekrestok_refreshes.get(observed['key'])
+            saved = cursor['state'] if cursor else {}
+            if (not cursor or saved.get('perekrestok_refresh_from') != observed['published_category']['generation']
+                    or saved['perekrestok_category'].get('generation') != refresh_pending['generation']
+                    or saved['next_offset'] != refresh_pending['next_offset']
+                    or saved['read_at'] != refresh_pending['observed_at']
+                    or cursor['unique_products_read'] != refresh_pending['observed_skus']
+                    or not branch_matches(saved['store'],observed['store'])):
+                observed.pop('refresh_pending')
         x5_rows = [row for row in rows if row['source']=='pyaterochka' and
                    (pyaterochka_store_id is None or (row['state'].get('store') or {}).get('id')==pyaterochka_store_id)]
         x5_details = engine.catalog_queue.x5_detail_progress(x5_rows,include_records=pyaterochka_store_id is not None)

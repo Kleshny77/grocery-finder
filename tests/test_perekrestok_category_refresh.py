@@ -111,6 +111,9 @@ async def test_same_day_refresh_publishes_only_after_terminal_and_archives_origi
             assert while_pending['published_category']['generation'] == old_generation
             assert while_pending['refresh_pending']['generation'] == new_generation
             assert 'previous_pass' not in while_pending
+            assert while_pending['freshness']['price']['fresh'] == 2
+            assert while_pending['freshness']['stock'] == {'fresh': 0, 'stale': 2, 'expired': 0, 'unknown': 49}
+            assert while_pending['freshness']['catalog_availability']['unknown'] == 51
 
             pending = only_category(engine.catalog_queue)
             tail_result = await continue_category(api, pending)
@@ -120,6 +123,7 @@ async def test_same_day_refresh_publishes_only_after_terminal_and_archives_origi
             assert 'refresh_pending' not in current
             assert current['end_reached'] is True and current['unique_products_read'] == 51
             assert current['total'] is None and current['full_assortment_verified'] is False
+            assert current['freshness']['stock']['fresh'] == 2
             history = current['previous_pass']
             assert (history['generation'], history['historical'], history['observed_at']) == (
                 old_generation, True, original['last_observed_at'])

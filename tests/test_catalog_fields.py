@@ -1,7 +1,10 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import CatalogProgress
+from grocery.deep_catalog import branch_card_freshness
 
 
 def test_catalog_field_coverage_intersects_evidence_and_keeps_nutrition_bases_distinct():
@@ -40,6 +43,32 @@ def test_catalog_field_coverage_accepts_explicit_zero_but_not_false_for_no_obser
     assert empty['working_photo'] == empty['complete_card'] == {'confirmed': 0, 'total': 0}
     invalid = catalog_field_coverage([], reported_total=False)
     assert invalid['assortment'] == {'confirmed': 0, 'total': None, 'total_basis': 'unknown'}
+
+
+def test_branch_card_freshness_independently_ages_catalog_prices_and_availability():
+    clock = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    current = (clock - timedelta(minutes=3)).isoformat()
+    recent_price = (clock - timedelta(hours=2)).isoformat()
+    old_price = (clock - timedelta(days=2)).isoformat()
+    future = (clock + timedelta(minutes=1)).isoformat()
+    prices = {
+        '1': {'price_rub': 70, 'observed_at': recent_price},
+        '2': {'price_rub': 65, 'observed_at': old_price},
+        '3': {'price_rub': 60, 'observed_at': current, 'price_valid_until': recent_price},
+        '4': {'price_rub': 55, 'observed_at': future},
+        '5': {'price_rub': 50, 'observed_at': current, 'price_valid_until': 'unverified'},
+    }
+    cards = {
+        '1': {'published_availability': 'out_of_stock', 'observed_at': recent_price},
+        '2': {'published_availability': 'out_of_stock', 'observed_at': current},
+        '3': {'published_availability': 'limited', 'observed_at': current},
+        '4': {'published_availability': 'in_stock', 'observed_at': future},
+        '5': {'published_availability': 'unknown', 'observed_at': current},
+    }
+    result = branch_card_freshness(prices, prices, cards, clock)
+    assert result['price'] == {'fresh': 1, 'stale': 1, 'expired': 1, 'unknown': 2}
+    assert result['stock'] == {'fresh': 2, 'stale': 1, 'expired': 0, 'unknown': 2}
+    assert result['catalog_availability'] == {'available': 0, 'unavailable': 1, 'limited': 1, 'unknown': 3}
 
 
 def test_catalog_progress_does_not_round_an_unfinished_read_to_100_percent(tmp_path):
