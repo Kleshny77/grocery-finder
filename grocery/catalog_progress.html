@@ -135,12 +135,16 @@ function globusObservedTime(value){
 function globusMenu(menu){
  if(!menu)return '';
  const store=menu.store||{},counts=menu.entry_statuses||{};
+ const scopeCounts=menu.read_scope_statuses||{};
+ const statusLine=(label,status)=>'<small>'+esc(label)+' · завершено '+esc(status.complete??0)
+  +' · ожидают '+esc(status.pending??0)+' · на паузе '+esc(status.paused??0)
+  +' · ещё не в очереди '+esc(status.not_queued??0)+'</small>';
  return '<h2>Меню «Глобуса»</h2><p><b>'+esc(store.name||'Глобус')+' №'+esc(store.id)+'</b>'
   +(store.address?' · '+esc(store.address):'')+'<small>Меню получено: '+esc(globusObservedTime(menu.observed_at))+'</small></p>'
   +'<p>Знаменатель меню — '+esc(menu.navigation_entries)+' опубликованных URL.'
-  +'<small>Чтение завершено: '+esc(counts.complete??0)+' · ожидают: '+esc(counts.pending??0)
-  +' · на паузе: '+esc(counts.paused??0)+' · ещё не в очереди: '+esc(counts.not_queued??0)+'</small>'
-  +'<small>Групповые фильтры: '+esc(counts.grouped_facet_unverified??0)+' — чтение отключено, границы не подтверждены.</small></p>'
+  +statusLine('Обычные разделы',scopeCounts.category_path||counts)
+  +(scopeCounts.promotion_group?statusLine('Разделы акций',scopeCounts.promotion_group):'')
+  +'<small>Границы фильтров ещё не подтверждены для '+esc(counts.grouped_facet_unverified??0)+' узлов меню.</small></p>'
   +'<p>Уникальных SKU в прочитанных разделах: '+esc(menu.unique_catalog_skus_observed)
   +'<small>Повторных включений SKU в разделы: '+esc(menu.overlapping_memberships)
   +'. Счётчики категорий не складываются в ассортимент магазина.</small>'

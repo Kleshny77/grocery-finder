@@ -27,11 +27,12 @@ def image_url(sku):
 
 
 class GlobusFieldsTransport(GlobusQueueTransport):
-    def __init__(self, total=3, *, wrong_store=False, wrong_package=False, duplicate_photos=False):
+    def __init__(self, total=3, *, wrong_store=False, wrong_package=False, duplicate_photos=False, failed_sku=None):
         super().__init__(total, mutate=self.product_fields)
         self.wrong_store = wrong_store
         self.wrong_package = wrong_package
         self.duplicate_photos = duplicate_photos
+        self.failed_sku = failed_sku
         self.pdp_skus = []
         self.images = []
 
@@ -53,6 +54,9 @@ class GlobusFieldsTransport(GlobusQueueTransport):
             assert kwargs["follow_redirects"] is False
             self.pdp_skus.append(json["id"])
             self.calls.append(("catalog/pdp", method, json))
+            if json["id"] == self.failed_sku:
+                request = httpx.Request(method, url)
+                httpx.Response(502, request=request).raise_for_status()
             return {"data": {"product": {
                 "id": json["id"], "name": "Творог 5%, 500 г" if self.wrong_package else TITLE,
                 "url": json["url"], "food_energy": ENERGY, "price": 9900, "state_id": 4,
@@ -199,3 +203,39 @@ async def test_globus_excludes_shared_photo_urls_and_bytes(tmp_path):
         assert result["catalog_field_coverage"]["nutrition"]["confirmed"] == 4
         saved, = (await progress(api))["passes"]
         assert saved["catalog_field_coverage"] == result["catalog_field_coverage"]
+
+
+@pytest.mark.asyncio
+async def test_globus_unlinked_sku_can_disprove_photo_uniqueness(tmp_path):
+    class UnlinkedSkuTransport(GlobusFieldsTransport):
+        def product_fields(self, page, data):
+            super().product_fields(page, data)
+            data["products"]["items"][3].pop("url")
+
+    transport = UnlinkedSkuTransport(total=4, duplicate_photos=True)
+    async with local_api(tmp_path, transport) as (engine, api):
+        row = await catalogue(api, engine)
+        result = await audit(api, row, requests=13, limit=4)
+        assert result["field_audit"]["without_variant_anchor"] == 1
+        assert saved_fields(engine, row)["10002"]["photo"]["state"] == "ambiguous_shared"
+        assert transport.images == ["10000", "10001"]
+
+
+@pytest.mark.asyncio
+async def test_globus_detail_failure_preserves_earlier_skus_and_does_not_block_the_rest(tmp_path):
+    transport = GlobusFieldsTransport(total=7, failed_sku="10001")
+    async with local_api(tmp_path, transport) as (engine, api):
+        row = await catalogue(api, engine)
+        first = await audit(api, row, requests=13, limit=4)
+        assert first["stop_reason"] == "category_detail_unavailable"
+        assert first["field_audit"]["details_verified"] == 1
+        assert first["field_audit"]["pending"] == 6
+        assert transport.pdp_skus == ["10000", "10001"]
+        second = await audit(api, row, requests=13, limit=4)
+        assert second["field_audit"]["details_verified"] == 5
+        assert transport.pdp_skus[-4:] == ["10002", "10003", "10004", "10005"]
+        transport.failed_sku = None
+        last = await audit(api, row, requests=13, limit=4)
+        assert last["status"] == "field_audit_complete"
+        assert last["field_audit"]["details_verified"] == 7
+        assert transport.pdp_skus[-2:] == ["10006", "10001"]

@@ -158,7 +158,8 @@ def install(app,engine,jobs):
             'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
-                                                'max_explicit_paths':12,'omitted_paths':'all_normal_category_paths',
+                                                'max_explicit_paths':12,'omitted_paths':'all_supported_menu_paths',
+                                                'read_scopes':['category_path','promotion_group'],
                                                 'field_audit_limit':'globus_field_limit'}},
             'background_only':True,'model_calls_on_search':False}
 
