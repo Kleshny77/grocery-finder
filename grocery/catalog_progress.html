@@ -78,6 +78,7 @@ function retryControl(x){
  const retry=x.price_retry, paused=retry?.retry_after>Date.now()/1000;
  const reasons=priceReasonLabels(retry?.reasons);
  const result=retry?'<small>Последняя попытка · '+time(retry.checked_at)+' · прочитано '+retry.checked+', подтверждено '+retry.confirmed+
+  (retry.retry_kind==='saved_articles'?' · по сохранённым артикулам':'')+
   (retry.stop_reason?' · '+esc(stops[retry.stop_reason]||'Проверка приостановлена'):'')+'</small>'+
   (reasons.length?'<small>'+reasons.join(' · ')+'</small>':''):'';
  if(paused)return result+'<small>Повтор доступен после '+time(retry.retry_after)+'</small>';

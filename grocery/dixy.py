@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict
+from email.utils import parsedate_to_datetime
 import json
+from math import isfinite
 import re
+import time
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
@@ -27,6 +30,40 @@ INDEX = "https://sort.diginetica.net/search"
 INDEX_PAGE_SIZE = 10
 INDEX_KEY = "97PGH0KXFA"  # Public site key, published in cdn.diginetica.net/2164/client.js.
 LIMIT_NOTE = "Постраничный поиск Дикси; цены перечитываются по точным артикулам для выбранного магазина. Индекс сети сам по себе не подтверждает цену или наличие."
+
+
+def dixy_article_anchor(value):
+    """Keep only the official article and complete bounded product title."""
+    if not isinstance(value, dict) or type(value.get('id')) not in (str, int):
+        return None
+    sku = str(value['id'])
+    name = value.get('name')
+    if (not re.fullmatch(r'(?:ЦТ)?[A-Za-z0-9]{1,24}', sku)
+            or not isinstance(name, str) or not 1 <= len(name) <= 500):
+        return None
+    name = clean(name)
+    return {'id': sku, 'name': name} if name else None
+
+
+def dixy_retry_discovery(anchors):
+    """Saved identity targets are independent of today's mutable search index."""
+    if anchors is None or anchors == []:
+        return None
+    if not isinstance(anchors, list):
+        raise ValueError('Неверные сохранённые артикулы Дикси')
+    picked = [dixy_article_anchor(value) for value in anchors]
+    if any(value is None for value in picked) or len({value['id'] for value in picked}) != len(picked):
+        raise ValueError('Неверные сохранённые артикулы Дикси')
+    return {'products': picked, 'offset': 0, 'limit': len(picked), 'total': len(picked),
+            '_saved_article_retry': True}
+
+
+def dixy_unresolved_anchors(discovery, attempted, unresolved):
+    if discovery.get('_saved_article_retry'):
+        return {}
+    wanted = set(attempted).intersection(unresolved)
+    return {anchor['id']: anchor for row in discovery['products']
+            if (anchor := dixy_article_anchor(row)) is not None and anchor['id'] in wanted}
 
 
 def index_page(data, offset, limit):
@@ -167,13 +204,18 @@ def price_retry_evidence(discovery, attempted, unresolved, reasons, failed):
     if unresolved:
         result['unresolved_reasons'] = {sku:reasons[sku] for sku in unresolved}
         result['reasons'] = dict(Counter(result['unresolved_reasons'].values()))
+    if not discovery.get('_saved_article_retry'):
+        if anchors := dixy_unresolved_anchors(discovery, attempted, unresolved):
+            result['dixy_article_anchors'] = anchors
+        if discovery.get('observed_at'):
+            result['index_observed_at'] = discovery['observed_at']
     return result
 
 
 def article_read_error(error):
     if isinstance(error, httpx.HTTPStatusError):
         return {401:'access_check', 403:'http_forbidden', 429:'rate_limited'}.get(
-            error.response.status_code, 'temporary')
+            error.response.status_code, 'rate_limited' if error.response.headers.get('Retry-After') else 'temporary')
     if isinstance(error, BudgetExceeded):
         return 'request_budget'
     if isinstance(error, ValueError):
@@ -187,6 +229,14 @@ def read_failure_details(error, stage):
     details = {'stage':stage, 'code':article_read_error(error)}
     if isinstance(error, httpx.HTTPStatusError):
         details['http_status'] = error.response.status_code
+        if retry := error.response.headers.get('Retry-After'):
+            try:
+                clock = time.time()
+                stamp = clock + int(retry) if retry.isascii() and retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+                if isfinite(stamp) and stamp > clock:
+                    details['retry_after'] = stamp
+            except (OverflowError, OSError, TypeError, ValueError):
+                pass
     return details
 
 
@@ -212,6 +262,7 @@ class Dixy:
     def __init__(self, transport):
         self.t = transport
         self.price_retry_ids = None
+        self.price_retry_anchors = None
 
     def _client(self):
         # Every store gets its own anonymous session. Do not share a mutable
@@ -255,15 +306,16 @@ class Dixy:
         return [str(row['id']) for row in anchor['products']] == tail
 
     async def _offers(self, store: Store, req: SearchRequest, *, delivery=False, discovery=None):
-        price_retry = self.price_retry_ids is not None
+        price_retry = self.price_retry_ids is not None or bool(self.price_retry_anchors)
         candidates = discovery['products'] if discovery is not None else [None]
-        if price_retry:
+        if self.price_retry_ids is not None:
             candidates = [row for row in candidates if str(row['id']) in self.price_retry_ids]
             if not candidates:
                 return [], 0, 0, price_retry_evidence(discovery, [], [], {}, None), []
         async with self._client() as client:
             products, attempted, failures = [], [], {}
             read_failure = None
+            candidate = None
             note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
             stage = 'store_session'
             try:
@@ -310,6 +362,10 @@ class Dixy:
                 if discovery is None:
                     raise
                 read_failure = read_failure_details(error,stage)
+                if (discovery.get('_saved_article_retry') and stage == 'article' and candidate is not None
+                        and str(candidate['id']) not in attempted
+                        and read_failure['code'] in {'temporary', 'schema_changed', 'catalog_read_failed'}):
+                    read_failure['article_id'] = str(candidate['id'])
             failed = read_failure['code'] if read_failure else None
             state = None
             if discovery is not None:
@@ -319,7 +375,7 @@ class Dixy:
                     retry = price_retry_evidence(discovery, attempted, unresolved, failures, failed)
                     if read_failure:
                         retry['read_failure'] = read_failure
-                    return [offer for offer in offers if offer.store_context_verified], wrong, weighted, retry, []
+                    return [offer for offer in offers if offer.store_context_verified], wrong, weighted, retry, price_evidence
                 end = discovery['offset'] + len(attempted)
                 more = bool(candidates) and (len(attempted) < len(candidates) or end < discovery['total'])
                 state = {'source': self.id, 'store': store.model_dump(), 'query': req.query,
@@ -328,6 +384,7 @@ class Dixy:
                     'next_offset': end if more else None, 'offset': discovery['offset'], 'limit': discovery['limit'],
                     'total_index_hits': discovery['total'], 'product_ids': attempted,
                     'unresolved_product_ids': unresolved, 'sku_categories': categories,
+                    'dixy_article_anchors': dixy_unresolved_anchors(discovery, attempted, unresolved),
                     'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
@@ -428,7 +485,20 @@ class Dixy:
         runtime = getattr(self.t, 'runtime', None)
         config_path = runtime / 'background-dixy.json' if runtime else None
         continuation = getattr(self, 'continuation_state', None)
-        from .catalog_queue import cursor_channel
+        try:
+            saved_discovery = dixy_retry_discovery(self.price_retry_anchors)
+        except ValueError:
+            return SourceResult(source=self.id, status='partial', truncated=True, error_code='article_anchor_unverified',
+                                message='Сохранённые точные артикулы Дикси не прошли проверку.')
+        if saved_discovery is not None and not continuation:
+            return SourceResult(source=self.id, status='partial', truncated=True, error_code='store_context_unverified',
+                                message='Для повтора точных артикулов требуется сохранённый контекст филиала.')
+        price_retry_mode = self.price_retry_ids is not None or saved_discovery is not None
+        from .catalog_queue import CatalogQueue, cursor_channel
+        queue = CatalogQueue(runtime) if runtime and (runtime / 'catalog-queue.sqlite3').is_file() else None
+        if queue and (pause := queue.source_retry_after(self.id)) > time.time():
+            return SourceResult(source=self.id,status='partial',truncated=True,error_code='backoff',
+                                browser_evidence={'retry_after':pause,'failure_scope':'source'})
         if config_path and config_path.is_file() and (not continuation or cursor_channel(continuation)=='dixy_web_store'):
             import json
             config = json.loads(config_path.read_text())
@@ -436,6 +506,8 @@ class Dixy:
                 from .dixy_native import DixyNative
                 reader = DixyNative(self.t)
                 reader.continuation_state = getattr(self, 'continuation_state', None)
+                reader.price_retry_ids = self.price_retry_ids
+                reader.price_retry_anchors = self.price_retry_anchors
                 return await reader.search(req)
         async with self._client() as client:
             (await client.get("/")).raise_for_status()
@@ -450,6 +522,9 @@ class Dixy:
             if req.catalog_only:
                 try:
                     listing = await client.get(STORE_MAP)
+                    if listing.headers.get('Retry-After'):
+                        raise httpx.HTTPStatusError('Чтение карты Дикси приостановлено источником',
+                                                    request=listing.request, response=listing)
                     listing.raise_for_status()
                     map_stores = listing.json()
                     if not isinstance(map_stores, list):
@@ -457,7 +532,15 @@ class Dixy:
                     all_stores.extend(store for raw in map_stores
                                       if isinstance(raw, dict) and (store := self._store(raw, req)))
                     map_status = 'read'
-                except (httpx.HTTPError, ValueError, BudgetExceeded):
+                except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
+                    details = read_failure_details(error, 'store_map')
+                    if details['code'] in {'access_check', 'http_forbidden', 'rate_limited'}:
+                        if queue and details.get('retry_after'):
+                            queue.pause_source(self.id,details['retry_after'])
+                        return SourceResult(source=self.id, status='partial', truncated=True,
+                            error_code=details['code'],
+                            browser_evidence={'read_failure': details, 'failure_scope': 'source'},
+                            message='Источник приостановил чтение карты филиалов Дикси; поиск товаров остановлен.')
                     map_status = 'unconfirmed'
             all_stores.sort(key=lambda s: s.distance_m)
             scoped_stores, ambiguous = split_store_contexts(all_stores)
@@ -502,15 +585,16 @@ class Dixy:
                 return SourceResult(source=self.id, status='partial', stores=ambiguous, error_code='store_context_unverified',
                                     browser_evidence={'branches':context_checks},
                                     message='Контекст филиала Дикси изменился; продолжение остановлено.')
-        discovery = None
+        discovery = saved_discovery
         try:
-            if (continuation and self.price_retry_ids is None and getattr(self, 'verify_boundary', False)
+            if (continuation and not price_retry_mode and getattr(self, 'verify_boundary', False)
                     and not await self.index_boundary_matches(req, continuation)):
                 return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
                                     browser_evidence={'pagination_restart_store_id':stores[0].id})
-            discovery = await self._index(req, continuation['next_offset'] if continuation else 0,
-                                          continuation['limit'] if continuation else INDEX_PAGE_SIZE)
-            if (continuation and self.price_retry_ids is None
+            if discovery is None:
+                discovery = await self._index(req, continuation['next_offset'] if continuation else 0,
+                                              continuation['limit'] if continuation else INDEX_PAGE_SIZE)
+            if (continuation and not price_retry_mode
                     and continuation.get('total_index_hits') not in (None, discovery['total'])):
                 return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=stores,
                     browser_evidence={'pagination_restart_store_id':stores[0].id,
@@ -546,13 +630,13 @@ class Dixy:
         for result in results:
             if isinstance(result, BaseException):
                 failures += 1
-                if self.price_retry_ids is not None:
+                if price_retry_mode:
                     price_retry = price_retry_evidence(discovery, [], [], {}, article_read_error(result))
                 continue
             found, wrong, skipped, state, price_evidence = result
             catalog_price_evidence.extend(price_evidence)
             if state:
-                if self.price_retry_ids is None:
+                if not price_retry_mode:
                     pagination.append(state)
                 else:
                     price_retry = state
@@ -564,8 +648,9 @@ class Dixy:
             offers.extend(found)
             mismatches += wrong
             weighted += skipped
-        message = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
-        if discovery is not None:
+        message = ('Повторная проверка сохранённых точных артикулов выбранного филиала; текущий сетевой индекс не перечитывался.'
+                   if saved_discovery is not None else LIMIT_NOTE if discovery is not None else FALLBACK_NOTE)
+        if discovery is not None and saved_discovery is None:
             unresolved = sum(len(p["unresolved_product_ids"]) for p in pagination)
             message += f" В индексе сети найдено {discovery['total']} записей; это не ассортимент филиала. Не подтверждены при чтении артикула: {unresolved}."
         if delivery:
@@ -584,4 +669,5 @@ class Dixy:
                             browser_evidence={"pagination": pagination, 'branches':context_checks, 'store_map_status':map_status,
                                               'price_retry':price_retry,
                                               'failure_scope':'branch' if price_retry and price_retry['stop_reason'] else None,
-                                              "catalog_scope": "network_index_with_store_prices" if discovery is not None else "suggestions"})
+                                              "catalog_scope": "saved_articles_with_store_prices" if saved_discovery is not None
+                                              else "network_index_with_store_prices" if discovery is not None else "suggestions"})
