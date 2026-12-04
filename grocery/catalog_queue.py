@@ -671,6 +671,15 @@ def price_only_depth(row, result, confirmed):
                 pass_observed_at=state.get('read_at',row['last_attempt']),sku_prices=prices)
 
 
+def catalog_cooldown(row, state):
+    source = row['source']
+    store = (row.get('state') or {}).get('store') or {}
+    branch = f"{source}:{store.get('id')}"
+    return max(state.get('source_paused_until', {}).get(source, 0),
+               state.get('branch_paused_until', {}).get(branch, 0),
+               state.get('cursor_paused_until', {}).get(row['id'], 0))
+
+
 def scheduled_at(row, state, *, retry_prices=False):
     source = row['source']
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
@@ -680,11 +689,7 @@ def scheduled_at(row, state, *, retry_prices=False):
         return None
     if source=='krasnoe_beloe' and cursor.get('scope')==KB_CATEGORY_SCOPE and not usable_category_manifest(cursor.get('kb_city_category')):
         return None
-    store = cursor.get('store') or {}
-    branch = f"{source}:{store.get('id')}"
-    pause = max(state.get('source_paused_until', {}).get(source, 0),
-                state.get('branch_paused_until', {}).get(branch, 0),
-                state.get('cursor_paused_until', {}).get(row['id'], 0))
+    pause = catalog_cooldown(row,state)
     if retry_prices:
         if not can_retry_prices(row):
             return None

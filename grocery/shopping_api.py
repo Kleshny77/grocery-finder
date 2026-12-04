@@ -322,6 +322,10 @@ def install(app,engine,jobs):
         from .progress import current_progress
         if request.magnolia_categories:
             return await queue_magnolia_categories(request.magnolia_categories)
+        if request.magnolia_field_limit is not None:
+            from .magnolia_fields import audit_fields
+            return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,
+                                      expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)
@@ -329,9 +333,6 @@ def install(app,engine,jobs):
                 return {'status':'cursor_expired'}
             if expected['last_attempt'] != request.expected_last_attempt:
                 return {'status':'cursor_already_advanced'}
-        if request.magnolia_field_limit is not None:
-            from .magnolia_fields import audit_fields
-            return await audit_fields(engine,request.queue_id,request.magnolia_field_limit)
         if request.retry_prices and request.repair_price_evidence:
             return {'status':'price_check_modes_conflict'}
         if request.retry_prices or request.repair_price_evidence:
