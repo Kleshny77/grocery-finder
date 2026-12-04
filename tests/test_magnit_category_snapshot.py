@@ -206,15 +206,19 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
                 data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
                 data['items'][0].update(price=unit_minor, weighted={'isWeighted': False},
                                         promotion={'isPromotion': True}, badges=[{'text': condition}])
-            if path == detail_path and self.promotion:
-                data.update(price=unit_minor, quantity=3, weighted={'isWeighted': False},
-                            promotion={'isPromotion': True, 'oldPrice': 1001, 'endDate': end.isoformat()},
-                            badges=[{'text': condition, 'description':
-                                     'Купите два товара сразу. Если покажете карту Магнит Плюс, получите скидку. '
-                                     'Иначе цена станет доакционной. Только в магазинах Магнит. '
-                                     'Не распространяется на доставку или самовывоз.'}])
-            if path == detail_path and not self.matching:
-                data['name'] = f'Яйца {FIRST_SKU} 20 шт'
+            if path == detail_path:
+                data['details'] = [{'type': 'nutritionFactsType', 'name': 'Пищевая ценность в 100 граммах',
+                                    'parameters': [{'name': name, 'value': value} for name, value in (
+                                        ('ккал', 125), ('Белки', 10), ('Жиры', 8), ('Углеводы', 0))]}]
+                if self.promotion:
+                    data.update(price=unit_minor, quantity=3, weighted={'isWeighted': False},
+                                promotion={'isPromotion': True, 'oldPrice': 1001, 'endDate': end.isoformat()},
+                                badges=[{'text': condition, 'description':
+                                         'Купите два товара сразу. Если покажете карту Магнит Плюс, получите скидку. '
+                                         'Иначе цена станет доакционной. Только в магазинах Магнит. '
+                                         'Не распространяется на доставку или самовывоз.'}])
+                if not self.matching:
+                    data['name'] = f'Яйца {FIRST_SKU} 20 шт'
             return data
 
     upstream = Upstream()
@@ -241,6 +245,7 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
         assert quote['freshness']['observed_at'] == trace['detail_observation']['name_observed_at']
         assert trace['state'] == 'no_comparable_price'
         assert manifest['conditional_price_coverage'] == {'confirmed': 1, 'total': 1, 'stale': 0, 'expired': 0}
+        assert manifest['field_coverage']['nutrition']['confirmed'] == 1
         assert manifest['field_coverage']['price'] == manifest['field_coverage']['complete_card'] == {'confirmed': 0, 'total': 1}
         assert ledger.pages(sid) == listing
         assert ledger.manifest(sid, clock=end + timedelta(seconds=1))['conditional_price_coverage'] == {
