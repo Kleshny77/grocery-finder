@@ -35,9 +35,9 @@ from .normalize import assorted_product
 
 
 def resolve_saved_offers(engine, values):
-    from .catalog_labels import LABEL_SCOPES, apply_product_labels
+    from .catalog_labels import apply_product_labels, supports_product_fields
     offers = [Offer.model_validate(value) for value in values]
-    if any(offer.source in LABEL_SCOPES and offer.sales_channel == "direct" for offer in offers):
+    if any(supports_product_fields(offer.source, offer.sales_channel) for offer in offers):
         return apply_product_labels(engine.transport.runtime, offers)
     return offers
 

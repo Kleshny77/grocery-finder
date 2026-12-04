@@ -152,11 +152,14 @@ class Wishlist:
                                   (json.dumps(list(keys)),))
                 reports = []
             rows = [json.loads(raw) for raw, in data]
+        from .catalog_labels import supports_product_fields
         label_targets = []
         for row in rows:
             slot = "current" if row["current"] else "original"
             offer = row[slot]
-            if offer.get("source") == "globus" and offer.get("sales_channel") == "direct":
+            if ((offer.get("source") == "globus" and offer.get("sales_channel") == "direct")
+                    or (offer.get("source") == "dixy"
+                        and supports_product_fields('dixy', offer.get('sales_channel', 'direct')))):
                 try:
                     label_targets.append((offer, Offer.model_validate(offer)))
                 except ValidationError:

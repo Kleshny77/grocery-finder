@@ -16,7 +16,7 @@ from .discounts import price_is_current
 from .market import canonical_text
 from .normalize import distance
 from .offer_state import evidence_age
-from .product_media import image_url
+from .product_media import verified_photo
 from .ranking import normalized_address, relevance
 
 
@@ -126,11 +126,7 @@ def kbju_complete(nutrition):
 
 
 def snapshot_photo_working(source, photo):
-    return (isinstance(photo,dict) and photo.get('state')=='working'
-            and image_url(source,photo.get('url')) is not None
-            and photo.get('mime') in {'image/jpeg','image/png','image/webp'}
-            and isinstance(photo.get('sha256'),str) and bool(re.fullmatch(r'[a-f0-9]{64}',photo['sha256']))
-            and evidence_age(photo.get('checked_at')) is not None)
+    return verified_photo(source,photo) is not None
 
 
 def unresolved_detail_conflicts(detail):

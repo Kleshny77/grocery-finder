@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import io
+import re
 import warnings
 from urllib.parse import urlsplit
 
@@ -109,6 +110,19 @@ def image_url(source, url):
     return None
 
 
+def verified_photo(source, photo):
+    from .offer_state import evidence_age
+
+    fields = ('state','url','mime','sha256','checked_at')
+    if (isinstance(photo,dict) and photo.get('state') == 'working'
+            and image_url(source,photo.get('url')) is not None
+            and isinstance(photo.get('mime'),str) and photo['mime'] in PHOTO_FORMATS
+            and isinstance(photo.get('sha256'),str) and re.fullmatch(r'[a-f0-9]{64}',photo['sha256'])
+            and evidence_age(photo.get('checked_at')) is not None):
+        return {key:photo[key] for key in fields}
+    return None
+
+
 def gallery_urls(data):
     return [entry.get('url') for entry in data.get('gallery') or []
             if isinstance(entry,dict) and entry.get('type')=='IMAGE']
@@ -141,9 +155,15 @@ def photo_binding(offer, sku, title, urls, stamp):
 
 def saved_photo(offer):
     raw=offer.metrics.get('product_photo') or {}
-    if raw.get('source')!=offer.source:
+    if not isinstance(raw,dict) or raw.get('source')!=offer.source:
         return None
-    return photo_binding(offer,raw.get('sku'),raw.get('name'),raw.get('images') or [],raw.get('observed_at'))
+    title, urls = raw.get('name'), raw.get('images')
+    if not isinstance(title,str) or not isinstance(urls,(list,tuple)):
+        return None
+    binding = photo_binding(offer,raw.get('sku'),title,urls,raw.get('observed_at'))
+    if binding and (proof := verified_photo(offer.source,raw.get('verification'))) and proof['url'] in binding['images']:
+        binding['verification'] = proof
+    return binding
 
 
 def attach_photo(offer,sku,title,urls,stamp):

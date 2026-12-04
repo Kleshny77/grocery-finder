@@ -291,9 +291,9 @@ def product_details(search_id: str, source: str, offer_id: str):
                  and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS]
         if not items: raise ValueError('Товар не найден в разрешённых результатах этого поиска.')
         evidence = snapshot.reviews.get((source, offer_id))
-        from .catalog_labels import LABEL_SCOPES, apply_product_labels
+        from .catalog_labels import apply_product_labels, supports_product_fields
         offer = items[0]
-        if offer.source in LABEL_SCOPES and offer.sales_channel == "direct":
+        if supports_product_fields(offer.source, offer.sales_channel):
             offer = apply_product_labels(engine.transport.runtime, [offer])[0]
         from .offer_state import catalog_availability_observation
         product = offer.model_dump()
