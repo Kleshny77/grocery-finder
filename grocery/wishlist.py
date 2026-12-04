@@ -18,7 +18,7 @@ from .jobs import AttemptKey, SearchJobs
 from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant
-from .offer_state import observation
+from .offer_state import catalog_order_unavailable, observation
 from .discounts import legacy_globus_weight_price
 from .progress import current_progress, save_progress
 
@@ -190,6 +190,7 @@ class Wishlist:
             row['shelf_assessment']=shelf_assessment(o)
             selected = row.get('selected_offer') or row['original']
             row['recommendation_eligible']=(row['observation']['price_fresh'] and not o.get('price_is_reference_only')
+                and not catalog_order_unavailable(row['observation'].get('catalog_availability'))
                 and not (row['field_feedback'] or {}).get('blocks_recommendation')
                 and (row['disposition'] != 'wishlist' or not selected_promotion(selected) or matches_selected_deal(selected, o)))
         return {'items':rows,'reports':reports,'counts':{s:sum(r['disposition']==s for r in rows) for s in ['wishlist','archive','pending']},'generated_at':now()}

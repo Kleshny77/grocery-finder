@@ -1,13 +1,14 @@
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from grocery.budget import Budget, current_budget
 from grocery.models import SearchRequest
+from grocery.offer_state import availability_observation, catalog_availability_observation, observation
 from grocery.providers import Globus
 from grocery.ranking import rank
-
 
 ADDRESS = 'Москва, Тестовая улица, 1А корпус 3'
 
@@ -260,6 +261,43 @@ async def test_globus_invalid_photo_does_not_erase_the_verified_ordinary_price()
     result=await Globus(Transport(products=[row])).search(request())
     assert len(result.offers)==1 and result.offers[0].price_rub==389.99
     assert 'product_photo' not in result.offers[0].metrics
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_id,active,expected",[
+    (1, True, "available"), (2, False, "temporarily_unavailable"), (4, None, "unavailable"),
+    (4, True, None), (1, False, None), (True, True, None), ("1", True, None),
+])
+async def test_storefront_signal_is_bound_to_sku_and_branch_without_confirming_shelf(state_id,active,expected):
+    row=card_product()
+    row.update(state_id=state_id, active=active, quantity=0, quantity_max=99)
+    offer, = (await Globus(Transport(products=[row])).search(request())).offers
+    offer.store = offer.store.model_copy(update={"distance_m":1})
+    offer.fulfillment = "pickup"
+    payload=offer.model_dump()
+    status=catalog_availability_observation(payload)
+    assert offer.stock is None and offer.stock_observed_at is None and offer.availability == "unknown"
+    assert availability_observation(payload)["state"] == "unknown"
+    if expected is None:
+        assert status is None
+        return
+    assert status["state"] == expected and status["fresh"] and status["physical_stock_verified"] is False
+    assert catalog_availability_observation(payload | {"store_context_verified":False}) is None
+    assert catalog_availability_observation(payload | {"catalog_product_id":"different-SKU"}) is None
+    modified = payload | {"store":payload["store"] | {"id":"5102"}}
+    assert catalog_availability_observation(modified) is None
+    assert observation(payload)["price_fresh"]
+    assert not observation(payload, "network_blocked")["catalog_availability"]["fresh"]
+    future = datetime.now(timezone.utc) + timedelta(minutes=6)
+    assert not catalog_availability_observation(payload,as_of=future)["fresh"]
+    req = request().model_copy(update={"query":"какао","catalog_only":False,"verified_only":False})
+    ranked=rank([offer],req)
+    if expected == "available":
+        visible, = ranked["groups"]["nearby_unconfirmed"]
+        assert visible.metrics["catalog_availability"]["state"] == expected
+        assert visible.metrics["store_prices"][0]["catalog_availability"]["store_id"] == "5024"
+    else:
+        assert ranked["matched_offers"] == 0
 
 
 @pytest.mark.parametrize('style,comments',[

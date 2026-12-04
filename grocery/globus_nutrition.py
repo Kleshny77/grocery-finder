@@ -11,7 +11,7 @@ import httpx
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
-from .globus_catalog import category_arguments, directory_store, read_saved_pages, same_directory_store
+from .globus_catalog import category_arguments, category_statuses, directory_store, read_saved_pages, same_directory_store
 from .models import Nutrition, now
 from .normalize import assorted_product, clean, number
 from .perekrestok_labels import timestamp
@@ -174,6 +174,7 @@ def product_label_evidence(product, sku, name, path, stamp):
 
 def nutrition_report(seed, store_id, positions, observed, fingerprint, attempts, budget, error=None):
     unresolved = {sku for sku, row in observed.items() if assorted_product(row.get("name"))}
+    exact_names = {sku for sku, row in observed.items() if row.get("name") and sku not in unresolved}
     measured = [row for row in attempts if row["status"] == "observed" and row["sku"] not in unresolved]
     nutrition = {row["sku"]: "100g" for row in measured if complete_nutrition(row["nutrition"])}
     complete_ranges = sum(row["sku"] in nutrition and bool(row["nutrition"].get("ranges")) for row in attempts)
@@ -189,8 +190,8 @@ def nutrition_report(seed, store_id, positions, observed, fingerprint, attempts,
             "complete_labels_with_ranges": complete_ranges,
             "catalog_field_coverage": catalog_field_coverage(observed, reported_total=total,
                 price=(sku for sku, row in observed.items() if row.get("ordinary_price_rub") is not None),
-                exact_name=(sku for sku, row in observed.items() if row.get("name") and sku not in unresolved),
-                nutrition=nutrition),
+                exact_name=exact_names, nutrition=nutrition,
+                availability=(sku for sku, _ in category_statuses(seed["pages"], store_id) if sku in exact_names)),
             "published_category_read_complete": len(observed) == total,
             "physical_shelf_verified": False, "request_budget": {"used": budget.used, "limit": budget.limit}} | (error or {})
 

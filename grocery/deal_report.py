@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlsplit
 
 from .models import SearchRequest
+from .offer_state import catalog_availability_observation
 from .product_links import live_magnit_url, live_pyaterochka_url
 
 from .wishlist import Wishlist, key_of
@@ -48,6 +49,20 @@ def weight_price_html(offer):
         if type(fields.get('minimum_pieces')) is int and fields['minimum_pieces'] > 1:
             rows.append(f'Минимум {fields["minimum_pieces"]} {unit if unit in {"шт", "уп"} else "шт"}')
     return ''.join(f'<small>{escape(row)}</small>' for row in rows)
+
+
+def catalog_availability_html(offer):
+    status = catalog_availability_observation(offer)
+    if not status:
+        return ''
+    try:
+        observed = datetime.fromisoformat(status['observed_at'].replace('Z', '+00:00'))
+        if observed.tzinfo is None:
+            raise ValueError('catalog_status_timezone_missing')
+        time = observed.astimezone(MOSCOW).strftime('%d.%m.%Y %H:%M:%S МСК')
+    except (AttributeError, KeyError, TypeError, ValueError):
+        time = 'время не указано'
+    return ('<small>' + escape(status['label']) + '<br>Снимок статуса · ' + escape(time) + '</small>')
 
 
 def photo_link(offer):
@@ -142,7 +157,7 @@ def publish(runtime, report_id, offers, *, intro=None, batches=()):
                     f'<td>{index}</td><td>{product}</td><td>{escape(store.get("name") or offer["source"])}'
                     f'<small>{escape(store["address"])}</small></td><td>{unit}</td>'
                     f'<td>{discount}</td>'
-                    f'<td>{condition}</td><td>{checked_at:%d.%m %H:%M:%S} МСК</td></tr>')
+                    f'<td>{condition}{catalog_availability_html(offer)}</td><td>{checked_at:%d.%m %H:%M:%S} МСК</td></tr>')
     controls = Path(__file__).with_name('deal_choices.js').read_text()
     html = (intro + '<p role="status" id="choice-status">Загрузка отметок…</p><div style="overflow:auto">'
             f'<table data-report="{escape(report_id, quote=True)}"><thead><tr><th>Хочу</th><th>№</th><th>Товар</th>'

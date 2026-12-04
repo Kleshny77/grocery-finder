@@ -20,7 +20,7 @@ from .selected_refresh import context_equal, same_variant
 from .product_identity import product_keys
 from .preferences import include_in_new_deals, sales_scope_allowed, source_policy
 from .discounts import checkout_prices
-from .offer_state import fresh_observation, observation
+from .offer_state import catalog_availability_observation, catalog_order_unavailable, fresh_observation, observation
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ['pyaterochka', 'magnit', 'dixy', 'perekrestok', 'krasnoe_beloe', 'lenta']
@@ -74,7 +74,7 @@ def recent(o, as_of=None):
     return fresh_observation(o.get('observed_at'), max_age=600, as_of=as_of, cached=o.get('cache_hit'))
 
 
-def local_price(o):
+def local_price(o, *, as_of=None):
     store = o.get('store') or {}
     return (o.get('fulfillment') == 'pickup' and o.get('store_context_verified') and store.get('id') and store.get('address')
             and store.get('distance_m') is not None and store['distance_m'] <= 3000
@@ -82,6 +82,7 @@ def local_price(o):
             and o.get('price_audience') != 'personal'
             and sales_scope_allowed(o.get('source'), o.get('sales_channel'))
             and o.get('availability') != 'unavailable' and o.get('stock') != 0
+            and not catalog_order_unavailable(catalog_availability_observation(o, as_of=as_of))
             and not ((o.get('metrics') or {}).get('field_feedback') or {}).get('blocks_recommendation')
             and not o.get('applied_min_quantity'))
 
@@ -95,7 +96,7 @@ def discovery_price(o):
 
 
 def high_discount(o, *, at=None):
-    if not local_price(o):
+    if not local_price(o, as_of=at):
         return False
     prices=checkout_prices(discovery_price(o),1,at=at)
     return bool(prices['reference_rub'] and prices['best_unit_rub'] is not None
@@ -111,7 +112,7 @@ def wish_state(row, as_of=None):
     if any(not sales_scope_allowed(o.get('source'), o.get('sales_channel')) for o in (current, original)):
         return None
     evidence=observation(current, row['check_status'], as_of=as_of)
-    if evidence['state'] == 'unavailable':
+    if evidence['state'] == 'unavailable' or catalog_order_unavailable(evidence.get('catalog_availability')):
         return 'unavailable'
     if not evidence['price_fresh']:
         return None
@@ -191,7 +192,7 @@ class Ledger:
         for offer in offers:
             counts = sources[offer['source']]
             counts['rows'] += 1
-            if not local_price(offer) or not recent(offer, as_of):
+            if not local_price(offer, as_of=as_of) or not recent(offer, as_of):
                 continue
             counts['fresh_local_rows'] += 1
             offer = discovery_price(offer)
