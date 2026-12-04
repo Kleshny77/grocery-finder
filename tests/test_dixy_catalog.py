@@ -417,15 +417,29 @@ async def test_http_dixy_restarts_before_reading_prices_from_a_changed_index(tmp
         first = await Dixy(engine.transport).search(req)
         sid = engine._save_snapshot(req, [first])
         old_cursor = first.browser_evidence['pagination'][0]
+        ledger = CatalogProgress(tmp_path)
+        prior, = ledger.rows()
         result = await more(engine, sid, ContinueRequest(source='dixy',store_id='1'))
         assert result['status'] == 'index_restarted' and result['next_position'] == 0
         assert int(calls[-1].url.params['offset']) == last_offset
         saved = engine.catalog_queue.current(req, old_cursor)
         assert saved['state']['next_offset'] == 0 and not saved['seen_ids']
         assert saved['state']['total_index_hits'] == next_total
-        progress, = CatalogProgress(tmp_path).rows()
+        progress, = ledger.rows()
         assert progress['unique_products_read'] == 0 and not progress['fresh']
         assert not progress['full_assortment_verified']
+        previous = progress['previous_pass']
+        assert previous['historical'] is True and previous['full_assortment_verified'] is False
+        assert previous['observed_at'] == prior['last_observed_at']
+        assert previous['index_candidates_read'] == prior['unique_products_read'] == 10
+        assert previous['search_index_total'] == prior['total'] == 30
+        assert previous['catalog_field_coverage'] == prior['catalog_field_coverage']
+
+        ledger.record('dixy',progress['store'],progress['channel'],progress['query'],['new'],
+                      next_offset=1,total=next_total,scope=prior['scope'])
+        following, = CatalogProgress(tmp_path).rows()
+        assert following['unique_products_read'] == 1
+        assert following['previous_pass'] == previous
         assert len(engine._get_snapshot(sid).results[0].offers) == len(first.offers)
     finally:
         await engine.transport.close()
