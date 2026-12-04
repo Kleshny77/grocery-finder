@@ -4,7 +4,7 @@ Uses --runtime or this checkout's private .runtime and the anonymous worker.
 With --category, reads the product feed for one official category.
 With --product and --expected-name, diagnoses one exact PLU detail without
 normalizing unknown nutrition fields or reading prices.
-With --labels-from, reads up to two exact PLUs from a verified category window.
+With --labels-from, reads exact PLUs from a verified category window in groups.
 Pass the previous output using --labels-resume to continue the same window.
 With --publish-labels-to, persist verified labels in an explicit service runtime.
 """
@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from grocery.perekrestok_catalog import inspect_catalog
+from grocery.perekrestok_catalog import CATALOG_INSPECTION_MAX_REQUESTS, LABEL_INSPECTION_MAX_REQUESTS, inspect_catalog
 from grocery.perekrestok_labels import PerekrestokLabels
 from grocery.transport import Transport
 
@@ -54,8 +54,12 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", type=Path, default=Path(__file__).resolve().parent / ".runtime",
                         help="Обычный runtime сервиса: общие lock/cooldown и сохранённая сессия; без копирования.")
     parser.add_argument("--budget-seconds", type=int, default=55, choices=range(10, 61), metavar="10..60")
-    parser.add_argument("--max-requests", type=int, default=6, choices=range(1, 7), metavar="1..6")
+    parser.add_argument("--max-requests", type=int, default=CATALOG_INSPECTION_MAX_REQUESTS,
+                        choices=range(1, LABEL_INSPECTION_MAX_REQUESTS + 1), metavar="1..16",
+                        help="Для дерева и товаров максимум 6 запросов, для --labels-from максимум 16.")
     args = parser.parse_args()
+    if args.labels_from is None and args.max_requests > CATALOG_INSPECTION_MAX_REQUESTS:
+        parser.error("--max-requests больше 6 доступен только с --labels-from")
     args.previous = None
     if args.product is not None:
         if args.category is not None or args.resume is not None or args.summary or args.expected_name is None:
