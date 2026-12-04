@@ -44,8 +44,12 @@ PEREKRESTOK_LABEL_REQUESTS = 8
 AMWINE_PHOTO_REQUESTS = 4
 AMWINE_PHOTO_RECOVERY_REQUESTS = 6
 AMWINE_PHOTO_RECOVERY_UNSUPPORTED = 'amwine_photo_recovery_unsupported_until'
+AMWINE_NUTRITION_REQUESTS = 6
+AMWINE_NUTRITION_ATTEMPT = 'amwine_nutrition'
+AMWINE_NUTRITION_CAPABILITY = ('amwine_nutrition_limit','amwine_nutrition_audit_unsupported',
+                               'amwine_nutrition_unsupported_until')
 FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit',
-                            'perekrestok_label_limit', 'amwine_photo_limit')
+                            'perekrestok_label_limit', 'amwine_photo_limit', 'amwine_nutrition_limit')
 FIELD_AUDIT_GENERATION_FIELDS = ('globus_field_generation', 'x5_field_generation', 'perekrestok_label_generation')
 FIELD_AUDIT_CAPABILITIES = {
     'pyaterochka': ('x5_field_limit', 'x5_field_audit_unsupported', 'x5_fields_unsupported_until'),
@@ -151,7 +155,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
     ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok','amwine')
                      if source_policy(source)['scheduled_discovery'] and sales_scope_allowed(source,'direct')}
     for source, (_, _, unsupported_until) in FIELD_AUDIT_CAPABILITIES.items():
-        if state.get(unsupported_until,0) > now:
+        if source != 'amwine' and state.get(unsupported_until,0) > now:
             ready_sources.discard(source)
     x5 = {item['queue_id']:item for item in x5_progress if isinstance(item,dict) and item.get('queue_id')
           and isinstance(item.get('generation'),str) and re.fullmatch(r'[a-f0-9]{32}',item['generation'])}
@@ -199,12 +203,18 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
         if previous is None or row['last_attempt'] > previous['last_attempt']:
             latest[key] = row
     attempts = state.get('field_attempts',{})
-    def field_attempt(row):
-        return attempts.get(field_work_key(row['id'],row['last_attempt'],field_generation(row)),{})
+    def field_attempt(row, *, nutrition=False):
+        marker = AMWINE_NUTRITION_ATTEMPT if nutrition else field_generation(row)
+        return attempts.get(field_work_key(row['id'],row['last_attempt'],marker),{})
+
+    def last_field_attempt(row):
+        stamp = field_attempt(row).get('attempted_at',0)
+        if row['source'] == 'amwine':
+            stamp = max(stamp,field_attempt(row,nutrition=True).get('attempted_at',0))
+        return stamp
 
     active = ((key,row) for key,row in latest.items() if key not in ambiguous_perekrestok)
-    candidates = sorted(active,key=lambda entry: (field_attempt(entry[1]).get('attempted_at',0),
-                                                   -entry[1]['last_attempt']))
+    candidates = sorted(active,key=lambda entry: (last_field_attempt(entry[1]),-entry[1]['last_attempt']))
     pending = False
     for (source,_,category), row in candidates:
         if source == 'pyaterochka':
@@ -218,18 +228,27 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
                 return row, True
             continue
         if source == 'amwine':
-            from .amwine_photo_audit import field_plan as amwine_photo_plan
+            from .amwine_photo_audit import field_plan
 
-            plan = amwine_photo_plan(progress,row,now=now)
-            if plan is not None and not plan['pending'] and state.get(AMWINE_PHOTO_RECOVERY_UNSUPPORTED,0) <= now:
-                plan = amwine_photo_plan(progress,row,now=now,recover=True)
-                row = {**row,'amwine_photo_recover':True}
-            if not plan or plan['pending'] <= 0:
-                continue
-            pending = True
-            if plan['ready'] > 0 and max(catalog_cooldown(row,state),row.get('retry_after',0),
-                    field_attempt(row).get('retry_after',0),plan['retry_after']) <= now:
-                return row, True
+            row_ready_at = max(catalog_cooldown(row,state),row.get('retry_after',0))
+            if state.get(FIELD_AUDIT_CAPABILITIES['amwine'][2],0) <= now:
+                plan = field_plan(progress,row,now=now)
+                recovery = (plan is not None and not plan['pending']
+                            and state.get(AMWINE_PHOTO_RECOVERY_UNSUPPORTED,0) <= now)
+                if recovery:
+                    plan = field_plan(progress,row,now=now,recover=True)
+                if plan and plan['pending'] > 0:
+                    pending = True
+                    ready_at = max(row_ready_at,field_attempt(row).get('retry_after',0),plan['retry_after'])
+                    if plan['ready'] > 0 and ready_at <= now:
+                        return (row | {'amwine_photo_recover':True} if recovery else row), True
+            if state.get(AMWINE_NUTRITION_CAPABILITY[2],0) <= now:
+                plan = field_plan(progress,row,now=now,nutrition=True)
+                if plan and plan['pending'] > 0:
+                    pending = True
+                    ready_at = max(row_ready_at,field_attempt(row,nutrition=True).get('retry_after',0),plan['retry_after'])
+                    if plan['ready'] > 0 and ready_at <= now:
+                        return row | {'amwine_nutrition':True}, True
             continue
         if row['status']!='complete':
             continue
@@ -361,7 +380,8 @@ def finish_catalog_job(runtime, client, state, ledger):
         pauses[source] = max(pauses.get(source,0), clock+PROBE_COOLDOWN, retry_after)
     elif field_audit and (result.get('status') in {'failed','stopped','not_found'} or
                          reason in {'backoff','category_detail_unavailable','context_unverified',
-                                    'photo_read_unverified','amwine_photo_store_unavailable'}):
+                                    'photo_read_unverified','amwine_photo_store_unavailable',
+                                    'amwine_nutrition_store_unavailable'}):
         attempt = state.setdefault('field_attempts',{}).setdefault(active['field_work_key'],{})
         attempt['retry_after'] = max(attempt.get('retry_after',0),clock+JOB_FAILURE_COOLDOWN,retry_after)
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
@@ -497,6 +517,8 @@ def prepare_catalog_attempt(runtime, state):
     elif field and row['source'] == 'perekrestok':
         request.update(perekrestok_label_limit=FIELD_AUDIT_LIMIT,max_requests=PEREKRESTOK_LABEL_REQUESTS,
                        perekrestok_label_generation=field_generation(row))
+    elif field and row['source'] == 'amwine' and row.get('amwine_nutrition'):
+        request.update(amwine_nutrition_limit=FIELD_AUDIT_LIMIT,max_requests=AMWINE_NUTRITION_REQUESTS)
     elif field and row['source'] == 'amwine':
         request.update(amwine_photo_limit=AMWINE_PHOTO_REQUESTS,max_requests=AMWINE_PHOTO_REQUESTS)
         if row.get('amwine_photo_recover'):
@@ -529,7 +551,8 @@ def supports_field_audit(client, source, request_field, *, recovery=False):
     capabilities = response.raise_for_status().json()
     catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities,dict) else None
     capability = catalog.get(source) if isinstance(catalog,dict) else None
-    return (isinstance(capability,dict) and capability.get('field_audit_limit')==request_field
+    capability_field = 'nutrition_audit_limit' if request_field == AMWINE_NUTRITION_CAPABILITY[0] else 'field_audit_limit'
+    return (isinstance(capability,dict) and capability.get(capability_field)==request_field
             and (not recovery or capability.get('field_audit_recover')=='amwine_photo_recover'))
 
 
@@ -549,6 +572,8 @@ def catalog_tick(runtime, client, state, ledger):
     # A persisted start already passed capability admission. Retry its exact
     # idempotent request after a lost response rather than replacing that job.
     while not state.get('pending_start') and (capability := FIELD_AUDIT_CAPABILITIES.get(attempt['source'])):
+        if AMWINE_NUTRITION_CAPABILITY[0] in attempt['request']:
+            capability = AMWINE_NUTRITION_CAPABILITY
         request_field, unsupported_status, unsupported_until = capability
         recovery = attempt['request'].get('amwine_photo_recover',False)
         if request_field not in attempt['request'] or supports_field_audit(
@@ -603,8 +628,9 @@ def catalog_tick(runtime, client, state, ledger):
                     if name in attempt['request']}
     if field_params:
         generations = {name:attempt['request'][name] for name in FIELD_AUDIT_GENERATION_FIELDS if name in attempt['request']}
-        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],
-                             next(iter(generations.values()),None))
+        marker = (AMWINE_NUTRITION_ATTEMPT if 'amwine_nutrition_limit' in field_params
+                  else next(iter(generations.values()),None))
+        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],marker)
         state['active_job'].update(field_params | generations,field_work_key=key)
         if attempt['request'].get('amwine_photo_recover'):
             state['active_job']['amwine_photo_recover'] = True

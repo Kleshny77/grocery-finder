@@ -10,7 +10,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
-from .catalog_progress import CatalogProgress, observation_day, card_observed_time
+from .catalog_progress import CatalogProgress, amwine_nutrition_record, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .globus_queue import (SCOPE as GLOBUS_CATEGORY_SCOPE, cursor_scope as globus_cursor_scope,
                            menu_projection as globus_menu_projection, status_cards as globus_status_cards,
@@ -20,7 +20,7 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
                                  category_path as magnolia_category_path)
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
-from .normalize import clean, distance
+from .normalize import assorted_product, clean, distance
 from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CANDIDATE,
                                    SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
                                    category_cursor_scope as perekrestok_cursor_scope, category_request,
@@ -686,14 +686,16 @@ def am_card_observations(state, result, skus, stamp):
                 or not isinstance(path,str) or not path.startswith('/catalog/') or '?' in path or '#' in path
                 or record.get('url')!='https://amwine.ru'+path
                 or record.get('published_availability') not in ('in_stock','out_of_stock','limited','unknown')
-                or record.get('nutrition_basis')!='unknown' or record.get('nutrition_status')!='not_read'
                 or record.get('physical_stock_verified') is not False
                 or observed is None or not 0 <= stamp-observed <= 300):
             continue
         card = {key:record[key] for key in ('retailer_article','native_product_id','store_id','am_internal_id','url',
-                'observed_at','published_availability','nutrition_basis','nutrition_status','physical_stock_verified')}
+                'observed_at','published_availability','physical_stock_verified')}
+        card.update(nutrition_basis='unknown',nutrition_status='not_read')
         if isinstance(record.get('name'),str) and (name := clean(record['name'])):
             card['name'] = name
+            if record.get('nutrition_observed_at') == card['observed_at'] and not assorted_product(name):
+                card.update(amwine_nutrition_record(record.get('nutrition'),card['url'],card['observed_at']))
         if url := image_url('amwine',record.get('photo_candidate')):
             card['photo_candidate'] = url
             photo = verified_photo('amwine',record.get('photo'))

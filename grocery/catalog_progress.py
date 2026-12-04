@@ -45,7 +45,24 @@ def bristol_category_fields(row):
     return fields
 
 
+def amwine_nutrition_record(nutrition, url, checked_at):
+    from .deep_catalog import NUTRITION_FIELDS, kbju_complete
+
+    record = {'nutrition_basis':'unknown','nutrition_status':'unconfirmed',
+              'nutrition_observed_at':checked_at}
+    if not isinstance(nutrition,dict) or nutrition.get('basis') not in ('100g','100ml'):
+        return record
+    fields = {key:value for key in NUTRITION_FIELDS
+              if type(value := nutrition.get(key)) in (int,float) and math.isfinite(value) and value >= 0}
+    if not fields:
+        return record
+    values = fields | {'basis':nutrition['basis'],'evidence':url}
+    return record | {'nutrition':values,'nutrition_basis':values['basis'],
+                     'nutrition_status':'complete' if kbju_complete(values) else 'partial'}
+
+
 def amwine_card_fields(row):
+    from .deep_catalog import kbju_complete
     from .normalize import assorted_product
 
     cards = row.get('sku_card_observations', {})
@@ -66,7 +83,12 @@ def amwine_card_fields(row):
                 name = price.get('name')
         if isinstance(name, str) and name.strip() and not assorted_product(name):
             names.add(sku)
+    nutrition = {sku:label['basis'] for sku,card in cards.items() if sku in names
+                 and card.get('nutrition_status')=='complete'
+                 and card_observed_time(card.get('nutrition_observed_at')) is not None
+                 and kbju_complete(label := card.get('nutrition')) and label.get('evidence')==card.get('url')}
     return catalog_field_coverage(row['ids'], reported_total=reported_total, price=prices, exact_name=names,
+        nutrition=nutrition,
         availability=(sku for sku, card in cards.items() if card.get('published_availability') in
                       ('in_stock', 'out_of_stock', 'limited')),
         working_photo=(sku for sku, photo in photos.items() if sku in names and
@@ -211,7 +233,7 @@ class CatalogProgress:
             found = db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?', (job_id,)).fetchone()
         return json.loads(found[0]) if found else None
 
-    def save_amwine_photos(self, target, selected, outcomes, result, job_id, *, recover=False):
+    def save_amwine_fields(self, target, selected, outcomes, result, job_id, *, mode):
         from .product_media import image_url, verified_photo
 
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -230,11 +252,18 @@ class CatalogProgress:
                 return None
 
             urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
-            observations, written, recovered = {}, 0, 0
-            attempt_key = 'photo_candidate_attempt' if recover else 'photo_attempt'
+            observations, written, recovered, labels = {}, 0, 0, Counter()
+            attempt_key = {'nutrition':'nutrition_attempt','recover_photo':'photo_candidate_attempt',
+                           'verify_photo':'photo_attempt'}[mode]
             for sku, outcome in outcomes.items():
                 card = cards[sku]
-                if recover:
+                if mode == 'nutrition':
+                    if outcome['state'] in {'complete','partial','unconfirmed'}:
+                        nutrition = amwine_nutrition_record(outcome.get('nutrition'),card['url'],outcome['checked_at'])
+                        if 'nutrition' in nutrition or not card.get('nutrition'):
+                            card.update(nutrition)
+                        labels[nutrition['nutrition_status']] += 1
+                elif mode == 'recover_photo':
                     if url := image_url('amwine',outcome.get('candidate_url')):
                         card['photo_candidate'] = url
                         recovered += 1
@@ -251,8 +280,11 @@ class CatalogProgress:
             audit = result['field_audit'] | {
                 'attempted': len(observations), 'photos_written': written, 'outcomes': observations,
             }
-            if recover:
+            if mode == 'recover_photo':
                 audit['candidates_written'] = recovered
+            elif mode == 'nutrition':
+                audit['nutrition_complete'] = labels['complete']
+                audit['nutrition_partial'] = labels['partial']
             result = result | {'field_audit':audit,'field_coverage':amwine_card_fields(saved)}
             if observations:
                 db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(saved,ensure_ascii=False),target['key']))
@@ -1061,6 +1093,10 @@ class CatalogProgress:
                     'nutrition_not_read':sum(card.get('nutrition_status')=='not_read' for card in saved_cards.values()),
                     'physical_stock_verified':False,
                 }
+                if branch_cards:
+                    nutrition_states = Counter(card.get('nutrition_status') for card in saved_cards.values())
+                    r['card_observations'].update(nutrition_partial=nutrition_states['partial'],
+                                                  nutrition_unconfirmed=nutrition_states['unconfirmed'])
                 fixprice_category = r['source']=='fixprice' and r['scope']=='published_product_category'
                 if fixprice_category or r['source']=='winelab':
                     r['card_observations'].update(

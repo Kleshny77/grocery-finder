@@ -13,9 +13,9 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from .budget import BudgetClient, BudgetExceeded, current_budget
-from .catalog_progress import observation_day
+from .catalog_progress import amwine_nutrition_record, observation_day
 
-from .models import Offer, SourceResult, Store, now
+from .models import Nutrition, Offer, SourceResult, Store, now
 from .normalize import amount_from_name, assorted_product, clean, distance, finalize_offer, number
 from .product_media import attach_photo, image_url, verify_photo
 from .ranking import normalized_address, relevance
@@ -240,6 +240,7 @@ def native_offer(name, terms, observation, candidate, store, *, category=None, q
         source="amwine",name=name,url=url,price_rub=value,amount=amount,amount_unit=unit,store=store,
         store_context_verified=True,catalog_context_verified=True,fulfillment="pickup",observed_at=observation["observed_at"],
         availability="unavailable" if unavailable else "unknown",
+        nutrition=Nutrition(**observation.get("nutrition",{})),
         metrics={"catalog_read":read},
         evidence_urls=[SELECTOR,url],warnings=["Цена карточки выбранного магазина. Физический остаток неизвестен."]))
 
@@ -264,13 +265,19 @@ def native_photo_candidate(product, name):
     return None
 
 
-def native_card(product, candidate, store, internal_id, url, *, category=None, query=None):
+def native_card(product, candidate, store, internal_id, url, *, html=None, category=None, query=None):
     name = native_product_name(product,candidate["article"])
     terms = product.get("offers")
     observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],name=name,
         store_id=store.id,am_internal_id=internal_id,url=url,observed_at=now(),
         published_availability=published_availability(terms),nutrition_basis="unknown",
         nutrition_status="not_read",physical_stock_verified=False)
+    if html is not None and not assorted_product(name):
+        from .amwine_nutrition import published_nutrition
+
+        label = published_nutrition(html)
+        observation.update(amwine_nutrition_record(label.model_dump() if label else None,
+                                                   url,observation["observed_at"]))
     if candidate_url := native_photo_candidate(product,name):
         observation["photo_candidate"] = candidate_url
     return observation,native_offer(name,terms,observation,candidate,store,category=category,query=query)
@@ -461,7 +468,7 @@ class Amwine:
                             raise AmwineReadError("product_context_unverified")
                         require_selected(page.text,store,internal_id)
                         observation,offer = native_card(product_from_html(page.text),candidate,store,internal_id,url,
-                                                        category=category,query=req.query)
+                                                        html=page.text,category=category,query=req.query)
                         observations.append(observation)
                         if offer is None:
                             gaps[article] = "numeric_price_missing"
