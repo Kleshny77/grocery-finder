@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hashlib
 from io import BytesIO
 import time
 
@@ -508,6 +509,9 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
         assert initial['catalog_field_coverage']['working_photo']['confirmed'] == 0
         target = CatalogProgress(tmp_path).saved_globus_category(row['state'])
         shared, unique = image_url(sku), image_url('99900')
+        transport.duplicate_photos = False
+        unique_digest = hashlib.sha256(transport.photo(httpx.Request('GET',unique)).content).hexdigest()
+        transport.duplicate_photos = True
         proof = {
             'source':'globus','store_id':STORE_ID,'verified_store':row['state']['store'],
             'store_context_rechecked':True,'category_id':117,'generation':row['state']['globus_generation'],
@@ -515,7 +519,7 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
                 'returned_product_path':product_path(code),'observed_at':now(),
                 'media_urls':{'images':[shared,unique] if code==sku else [shared]}} for code in (sku,sibling)},
             'asset_checks':{sku:{'state':'working','url':unique,'checked_at':now(),'mime':'image/png',
-                                'sha256':'b'*64,'pictured_units':2,'pack_size_visible_verified':True}},
+                                'sha256':unique_digest,'pictured_units':2,'pack_size_visible_verified':True}},
         }
         missing_sibling = {**proof,'details':{**proof['details'], sibling:{}}}
         with pytest.raises(ValueError,match='globus_gallery_variant_unverified'):
@@ -530,7 +534,7 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
         other = original.model_copy(update={'store':original.store.model_copy(update={'id':OTHER_STORE})})
         exact, single, different_store = apply_gallery_photos(tmp_path,[original,sibling_offer,other])
         assert saved_photo(exact)['images'] == [unique]
-        assert saved_photo(exact)['verification']['sha256'] == 'b'*64
+        assert saved_photo(exact)['verification']['sha256'] == unique_digest
         assert single == sibling_offer and different_store == other
 
         from grocery.list_workflow import Media
@@ -538,6 +542,12 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
         media.save(original, {'id':sku,'name':original.name,'images':[shared],'observed_at':now()})
         assert media.key(exact) != media.key(original)
         assert media.cached(exact)['primary_url'] == unique
+        assert await media.download(exact,unique) is None
+        assert media.cached(exact)['cached_image'] is None
+        transport.duplicate_photos = False
+        downloaded = await media.download(exact,unique)
+        assert downloaded == {'cached_image':media.key(exact)+'.png','mime':'image/png'}
+        transport.duplicate_photos = True
 
         restored, = apply_gallery_photos(tmp_path/'absent',[exact])
         assert media.cached(restored)['primary_url'] == shared
