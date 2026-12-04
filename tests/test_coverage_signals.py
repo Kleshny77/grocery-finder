@@ -180,3 +180,52 @@ async def test_magnit_incomplete_category_tail_does_not_replace_baseline_or_repo
             assert closed['id'] == incident['id'] and closed['resolved_at'] == stamp(2)
     finally:
         await jobs.close()
+
+
+@pytest.mark.asyncio
+async def test_dixy_section_denial_keeps_addressed_cards_and_category_depth_independent(tmp_path):
+    from grocery.dixy_category_access import record_category_denial
+    from grocery.engine import Engine
+    from tests.test_magnolia_category import category_api
+
+    checked = datetime.now(timezone.utc) - timedelta(hours=2)
+    url = 'https://dixy.ru/catalog/molochnye-produkty-yaytsa/tvorog/'
+    address = 'Москва, Контрольная улица, д. 2'
+    evidence = {
+        'source': 'dixy', 'store_id': '1291', 'official_branch_address': address, 'category_url': url,
+        'started_at': (checked - timedelta(seconds=5)).isoformat(), 'ended_at': checked.isoformat(),
+        'status': 'stopped', 'full_assortment_verified': False, 'category_initializers': 1,
+        'control': {'returned_exact_articles': 1, 'matching_address': 1},
+        'requests': [{'path': path, 'http_status': status} for path, status in (
+            ('/ajax/ajax.php', 200), ('/ajax/json.php', 200),
+            ('/catalog/molochnye-produkty-yaytsa/tvorog/', 200), ('/ajax/listing-json.php', 403),
+        )],
+    }
+    progress = CatalogProgress(tmp_path)
+    store = STORE.model_dump() | {'id': '1291', 'address': address}
+    initial = progress.record('dixy', store, 'dixy_http_store', 'творог', ['200'],
+                              scope='network_index_then_store_article_prices', total=3, next_offset=1)
+    with pytest.raises(ValueError, match='dixy_category_context_unverified'):
+        record_category_denial(tmp_path, evidence | {'control': {'returned_exact_articles': 1, 'matching_address': 0}})
+    with pytest.raises(ValueError, match='dixy_category_access_unverified'):
+        record_category_denial(tmp_path, evidence | {'requests': evidence['requests'][:-1]})
+    record_category_denial(tmp_path, evidence)
+    record_category_denial(tmp_path, evidence)
+    assert progress.saved_pass('dixy', '1291', 'dixy_http_store', 'творог') == initial
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get('/api/catalog-progress?dixy_store_id=1291')).raise_for_status().json()
+            other = (await api.get('/api/catalog-progress?dixy_store_id=1604')).raise_for_status().json()
+    finally:
+        await engine.transport.close()
+    denial, = response['dixy_category_access']
+    assert denial['kind'] == 'reading_failed' and denial['reason'] == 'http_forbidden'
+    assert denial['last_observed_at'] == evidence['ended_at']
+    assert denial['details'] == {
+        'category_url': url, 'store_address': address, 'category_page_http_status': 200,
+        'list_http_status': 403, 'published_total_verified': False,
+    }
+    assert other['dixy_category_access'] == []
+    search_pass, = response['passes']
+    assert search_pass['unique_products_read'] == 1 and not search_pass['full_assortment_verified']
