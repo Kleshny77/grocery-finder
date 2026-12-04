@@ -1005,6 +1005,7 @@ def queue_by_source(rows):
 class CatalogQueue:
     def __init__(self,runtime):
         self.path=runtime/'catalog-queue.sqlite3'
+        self._dixy_categories_recovered = False
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('CREATE TABLE IF NOT EXISTS cursors(id TEXT PRIMARY KEY,data TEXT,updated REAL)')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_batches(
@@ -1717,10 +1718,18 @@ class CatalogQueue:
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute(f'UPDATE catalog_batches SET {field}=1 WHERE id=?',(batch_id,))
 
+    def _dixy_category_batches(self):
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+            return db.execute('''SELECT id,depth,depth_done FROM catalog_batches
+                WHERE json_extract(depth,'$.source')='dixy'
+                  AND json_extract(depth,'$.scope')='network_index_then_store_article_prices'
+                  AND json_type(depth,'$.sku_card_observations')='object'
+                  AND json_type(depth,'$.sku_categories')='object' ''').fetchall()
+
     def project_depth(self, limit=32):
         batches = self.batches(pending='depth', limit=limit)
+        progress = CatalogProgress(self.path.parent) if batches or not self._dixy_categories_recovered else None
         if batches:
-            progress = CatalogProgress(self.path.parent)
             for batch in batches:
                 depth = batch['depth']
                 if 'branch_depths' in depth:
@@ -1734,6 +1743,8 @@ class CatalogQueue:
                 else:
                     progress.record(**depth,batch_id=batch['id'])
                 self.acknowledge_batch(batch['id'], 'depth')
+        if not self._dixy_categories_recovered:
+            self._dixy_categories_recovered = progress.recover_dixy_card_categories(self._dixy_category_batches)
 
     def project_observations(self, limit=32):
         from .coverage_journal import CoverageJournal

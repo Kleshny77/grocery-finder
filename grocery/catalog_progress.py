@@ -1,5 +1,5 @@
 """Per-pass, per-channel depth. Historical rows never become fresh coverage."""
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib,json,sqlite3,time,math
 from contextlib import closing
 from datetime import datetime, timezone
@@ -139,6 +139,7 @@ class CatalogProgress:
             signal_tables(db)
             db.execute('CREATE TABLE IF NOT EXISTS passes(key TEXT PRIMARY KEY,data TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS page_receipts(id TEXT PRIMARY KEY, applied REAL NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS catalog_migrations(name TEXT PRIMARY KEY)')
             db.execute('''CREATE TABLE IF NOT EXISTS magnolia_field_observations (
                 pass_key TEXT NOT NULL, generation REAL NOT NULL, sku TEXT NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(pass_key, generation, sku))''')
@@ -431,6 +432,62 @@ class CatalogProgress:
                 WHERE json_extract(data,'$.source')='dixy' AND json_extract(data,'$.scope')=?
                   AND json_extract(data,'$.store.id')=?''',(ANCHOR_SCOPE,store_id))]
         return branch_field_coverage(self.path.parent,rows,time.time())
+
+    def recover_dixy_card_categories(self, load_batches):
+        """Restore category IDs only from the same accepted observations in the older outbox."""
+        from .dixy import card_category, same_address
+        from .dixy_field_store import product_key
+        from .dixy_progress import PRICE_CONTEXT, addressed_pass
+
+        marker = 'dixy_card_categories_v1'
+        with closing(sqlite3.connect(self.path)) as db,db:
+            if db.execute('SELECT 1 FROM catalog_migrations WHERE name=?',(marker,)).fetchone():
+                return True
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM catalog_migrations WHERE name=?',(marker,)).fetchone():
+                return True
+            batches = load_batches()
+            if any(not applied for _,_,applied in batches):
+                return False
+            now = time.time()
+            rows, categories = {}, defaultdict(set)
+            for batch_id, raw, _ in batches:
+                depth = json.loads(raw)
+                channel, store = depth['channel'], depth['store']
+                if channel not in PRICE_CONTEXT or not db.execute(
+                        'SELECT 1 FROM page_receipts WHERE id=?',(batch_id,)).fetchone():
+                    continue
+                key = pass_key('dixy',store['id'],channel,depth['query'])
+                if key not in rows:
+                    found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+                    rows[key] = json.loads(found[0]) if found else None
+                row = rows[key]
+                if not row or not addressed_pass(row) or not same_address(row['store'].get('address'),store.get('address')):
+                    continue
+                if any(store.get(field) is None or store[field]!=row['store'].get(field)
+                       for field in ('latitude','longitude')):
+                    continue
+                cards = row.get('sku_card_observations',{})
+                for sku in set(depth['ids']) & set(row['ids']) & depth['sku_categories'].keys() & cards.keys():
+                    card = depth['sku_card_observations'].get(sku)
+                    values = depth['sku_categories'][sku]
+                    if not card or 'category_id' in card or card != cards[sku] or not isinstance(values,list):
+                        continue
+                    stamp = card_observed_time(card.get('observed_at'))
+                    if (stamp is None or stamp > now or not 0 <= depth['observed_at']-stamp <= 300
+                            or card.get('sku') != sku or card.get('store_id') != store['id']
+                            or not same_address(card.get('store_address'),store.get('address'))
+                            or not product_key(sku,card.get('product_id'),card.get('exact_name'),card.get('url'))):
+                        continue
+                    categories[key,sku].update(card_category({'section_id':value}) for value in values)
+            changed = set()
+            for (key,sku), ids in categories.items():
+                if len(ids) == 1 and None not in ids:
+                    rows[key]['sku_card_observations'][sku]['category_id'] = next(iter(ids))
+                    changed.add(key)
+            db.executemany('UPDATE passes SET data=? WHERE key=?',[(json.dumps(rows[key],ensure_ascii=False),key) for key in changed])
+            db.execute('INSERT INTO catalog_migrations VALUES(?)',(marker,))
+        return True
 
     def saved_magnolia_category(self, store_id, query, path):
         key = pass_key('magnolia',store_id,'direct',query,path)
