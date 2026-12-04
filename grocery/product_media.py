@@ -129,7 +129,8 @@ def gallery_urls(data):
 
 
 def x5_image_urls(data):
-    links=data.get('image_links') or (data.get('media') or {}).get('image_links') or {}
+    media = data.get('media')
+    links = data.get('image_links') or (media.get('image_links') if isinstance(media,dict) else None)
     urls=(links.get('normal') or links.get('small')) if isinstance(links,dict) else None
     return [urls] if isinstance(urls,str) else urls if isinstance(urls,list) else []
 

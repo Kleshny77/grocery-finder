@@ -131,6 +131,8 @@ async def test_time_budget_keeps_completed_sources(tmp_path):
 async def test_x5_live_shape_separates_package_quantity_from_name():
     from pathlib import Path
     d=json.loads((Path(__file__).parent/'fixtures/x5_selected_detail.json').read_text())
+    image = 'https://catalog-images.x5static.net/product/3634908.jpg'
+    d['media'] = {'image_links': {'normal': image}}
     old=item('pyaterochka','37PB',name='Творог Лебедяньмолоко 9% БЗМЖ 300г',size=300)
     old.id='3634908';old.amount_unit='g'
     class Reader:
@@ -138,11 +140,25 @@ async def test_x5_live_shape_separates_package_quantity_from_name():
         async def store_payload(self,req):return {}
         def parse_stores(self,data,req):return [old.store],[]
         async def get(self,*args,**kw):return d
-    new=await selected_refresh.read_x5(Reader(),old,SearchRequest(query='творог'))
+    request = SearchRequest(query='творог')
+    new=await selected_refresh.read_x5(Reader(),old,request)
     assert new.amount==300 and new.amount_unit=='g' and new.ingredients
     assert selected_refresh.same_variant(old,new)
+    assert new.catalog_product_id == old.id
+    photo = new.metrics['product_photo']
+    assert (photo['sku'],photo['images'],photo['observed_at']) == (old.id,[image],new.observed_at)
+    assert 'verification' not in photo
+
+    d['media'] = []
+    assert (await selected_refresh.read_x5(Reader(),new,request)).metrics['product_photo'] == photo
     d['package_quantity']='200 г'
-    assert not selected_refresh.same_variant(old,await selected_refresh.read_x5(Reader(),old,SearchRequest(query='творог')))
+    changed = await selected_refresh.read_x5(Reader(),new,request)
+    assert not selected_refresh.same_variant(old,changed) and 'product_photo' not in changed.metrics
+
+    class WrongBranch(Reader):
+        async def get(self,*args,**kw):return {'data':d,'storeId':'33BA'}
+
+    assert await selected_refresh.read_x5(WrongBranch(),old,request) is None
 
 
 @pytest.mark.asyncio
