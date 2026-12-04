@@ -149,6 +149,21 @@ class Wishlist:
                                   (json.dumps(list(keys)),))
                 reports = []
             rows = [json.loads(raw) for raw, in data]
+        label_targets = []
+        for row in rows:
+            slot = "current" if row["current"] else "original"
+            offer = row[slot]
+            if offer.get("source") == "globus" and offer.get("sales_channel") == "direct":
+                try:
+                    label_targets.append((offer, Offer.model_validate(offer)))
+                except ValidationError:
+                    continue
+        if label_targets:
+            from .catalog_labels import apply_product_labels
+            resolved = apply_product_labels(self.path.parent, [offer for _, offer in label_targets])
+            for (raw, original), offer in zip(label_targets, resolved, strict=True):
+                if offer is not original:
+                    raw.update(nutrition=offer.nutrition.model_dump(), metrics=offer.metrics)
         for row in rows:
             o=row['current'] or row['original']
             store_id=(o.get('store') or {}).get('id')

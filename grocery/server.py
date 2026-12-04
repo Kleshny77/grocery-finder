@@ -291,7 +291,11 @@ def product_details(search_id: str, source: str, offer_id: str):
                  and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS]
         if not items: raise ValueError('Товар не найден в разрешённых результатах этого поиска.')
         evidence = snapshot.reviews.get((source, offer_id))
-        return {'product': items[0].model_dump(), 'ingredients_status': 'observed' if items[0].ingredients else 'unknown',
+        from .catalog_labels import LABEL_SCOPES, apply_product_labels
+        offer = items[0]
+        if offer.source in LABEL_SCOPES and offer.sales_channel == "direct":
+            offer = apply_product_labels(engine.transport.runtime, [offer])[0]
+        return {'product': offer.model_dump(), 'ingredients_status': 'observed' if offer.ingredients else 'unknown',
                 'reviews_status': evidence['status'] if evidence else 'not_requested',
                 'reviews': evidence.get('reviews', []) if evidence else [], 'review_evidence': evidence,
                 'note': 'Состав показан только при наличии в источнике. Отзывы читаются отдельно по запросу; цена не доказывает качество.'}
