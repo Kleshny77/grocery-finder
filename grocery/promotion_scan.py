@@ -261,6 +261,9 @@ def install(app, engine):
     def category_audit(request: CatalogCategoryAuditRequest):
         snapshots = CatalogSnapshots(engine.transport.runtime/'catalog-progress.sqlite3', read_only=True)
         try:
+            if request.link_verified_fields:
+                from .catalog_category_fields import link_category_fields
+                return link_category_fields(snapshots, request)
             return reconcile_category(snapshots, request)
         except ValueError as error:
             status = 404 if str(error)=='snapshot_unknown' else 422
