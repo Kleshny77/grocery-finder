@@ -17,6 +17,7 @@ from grocery.models import SearchRequest
 from grocery.price_history import key
 from grocery.shopping_api import install
 from tests.test_amwine_resume import stored_prices
+from tests.test_magnolia_category import category_api
 
 
 CATEGORY = '/catalog/product/konditerskie_izdeliya/shokolad/'
@@ -200,8 +201,11 @@ async def test_amwine_category_resumes_membership_before_reading_address_prices(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('card_failure', [None, 'sku', 'store'], ids=['verified', 'wrong-sku', 'wrong-store'])
-async def test_amwine_queue_persists_published_availability_separately_from_prices(tmp_path, monkeypatch, card_failure):
+@pytest.mark.parametrize(('card_failure', 'legacy_unnamed_card'), [
+    (None, False), ('sku', False), ('store', False), (None, True),
+], ids=['verified', 'wrong-sku', 'wrong-store', 'legacy-unnamed-card'])
+async def test_amwine_queue_persists_card_fields_separately_from_prices(
+        tmp_path, monkeypatch, card_failure, legacy_unnamed_card):
     api = AmwineCategoryAPI()
     api.card_prices['002'] = 0
     api.card_availability['002'] = 'https://schema.org/OutOfStock'
@@ -270,10 +274,24 @@ async def test_amwine_queue_persists_published_availability_separately_from_pric
             assert observation['published_availability'] == availability
             assert observation['nutrition_basis'] == 'unknown' and observation['nutrition_status'] == 'not_read'
             assert observation['physical_stock_verified'] is False
+            assert observation['name'] == f'Шоколад {article} 100 г'
 
-        depth, = [row for row in CatalogProgress(tmp_path).rows()
+        if legacy_unnamed_card:
+            del observations['001']['name']
+            del observations['002']['name']
+            with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db, db:
+                db.execute('UPDATE passes SET data = ? WHERE key = ?', (json.dumps(prices), prices['key']))
+
+        async with category_api(reopened) as client:
+            payload = (await client.get('/api/catalog-progress')).raise_for_status().json()
+        depth, = [row for row in payload['passes']
                   if row['source'] == 'amwine' and row['scope'] == PRICE_SCOPE]
         assert depth['full_assortment_verified'] is False
+        coverage = depth['catalog_field_coverage']
+        assert coverage['exact_name'] == {'confirmed': len(expected) - int(legacy_unnamed_card),
+                                          'total': len(expected)}
+        assert coverage['availability'] == {'confirmed': 2, 'total': len(expected)}
+        assert coverage['complete_card'] == {'confirmed': 0, 'total': len(expected)}
         assert depth['card_observations'] == {
             'checked_for_availability': len(expected), 'seller_in_stock': 1,
             'seller_out_of_stock': 1, 'seller_limited': 0, 'seller_unknown': int(card_failure is None),

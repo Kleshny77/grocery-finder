@@ -20,7 +20,7 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
                                  category_path as magnolia_category_path)
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
-from .normalize import distance
+from .normalize import clean, distance
 from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CANDIDATE,
                                    SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
                                    category_cursor_scope as perekrestok_cursor_scope, category_request,
@@ -690,6 +690,8 @@ def am_card_observations(state, result, skus, stamp):
             continue
         card = {key:record[key] for key in ('retailer_article','native_product_id','store_id','am_internal_id','url',
                 'observed_at','published_availability','nutrition_basis','nutrition_status','physical_stock_verified')}
+        if isinstance(record.get('name'),str) and (name := clean(record['name'])):
+            card['name'] = name
         if sku in accepted and accepted[sku]!=card:
             accepted.pop(sku)
             conflicts.add(sku)
