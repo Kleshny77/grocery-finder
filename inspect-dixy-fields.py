@@ -7,20 +7,17 @@ from contextlib import closing
 import fcntl
 import hashlib
 import json
-from math import isfinite
 from pathlib import Path
-import re
 import sqlite3
 from tempfile import NamedTemporaryFile
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
-from grocery.dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
-from grocery.dixy_detail_fields import dixy_photo_urls, dixy_public_fields, preferred_nutrition
+from grocery.dixy_detail_fields import dixy_public_fields, preferred_nutrition
+from grocery.dixy_progress import ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anchors, addressed_pass, distinct_photo_keys
 from grocery.market import canonical_text
 from grocery.models import now
 from grocery.normalize import amount_from_name
@@ -30,11 +27,6 @@ from grocery.transport import Transport
 
 SOURCE = 'dixy'
 CHANNEL = 'dixy_http_store'
-PRICE_CONTEXT = {
-    'dixy_http_store':('direct','dixy_http_address_card'),
-    'dixy_web_store':('dixy_web_store','native_store_directory_and_product_address'),
-}
-ANCHOR_SCOPE = 'network_index_then_store_article_prices'
 REPORT_SCOPE = 'public_fields_on_archived_branch_articles'
 MAX_HTML_BYTES = 2 * 1024 * 1024
 REQUEST_INTERVAL = 1.0
@@ -49,57 +41,16 @@ def load_sample(runtime, store_id, query, channel=CHANNEL):
         raise ValueError('Адресный проход «Дикси» для этого филиала и запроса не найден.')
     row = json.loads(saved[0])
     store = row['store']
-    if (row.get('source') != SOURCE or row.get('channel') != channel or row.get('scope') != ANCHOR_SCOPE
+    if (not addressed_pass(row) or row.get('channel') != channel
             or row.get('query') != query or str(store.get('id')) != store_id or not store.get('address')):
         raise ValueError('Архив не подтверждает контекст выбранного филиала.')
-
-    anchors = {}
-    indexed = set(row['ids'])
-    for article, evidence in sorted(row.get('sku_prices', {}).items()):
-        price = evidence.get('price_rub')
-        if (article not in indexed or (evidence.get('sales_channel'), evidence.get('price_context_method')) != PRICE_CONTEXT[channel]
-                or evidence.get('price_basis') != 'package'
-                or evidence.get('price_audience') != 'public' or type(price) not in (int, float)
-                or not isfinite(price) or price <= 0 or card_observed_time(evidence.get('observed_at')) is None
-                or not re.fullmatch(r'[0-9]+', str(evidence.get('id', '')))
-                or not isinstance(evidence.get('name'), str) or not evidence['name'].strip()
-                or linked_article(evidence) != article_code(article)):
-            continue
-        url = urlsplit(urljoin(BASE, evidence['url']))._replace(query='', fragment='').geturl()
-        anchors[article] = {'product_id': str(evidence['id']), 'title': evidence['name'], 'url': url,
-                            'price_rub': price, 'price_observed_at': evidence['observed_at']}
-    for article, evidence in row.get('sku_card_observations', {}).items():
-        if article not in indexed or not isinstance(evidence,dict):
-            continue
-        title, product_id = evidence.get('exact_name'), evidence.get('product_id')
-        stamp = card_observed_time(evidence.get('observed_at'))
-        if (stamp is None or evidence.get('sku') != article or evidence.get('store_id') != store_id
-                or not same_address(evidence.get('store_address'),store['address'])
-                or not dixy_article_anchor({'id':article, 'name':title})
-                or not isinstance(product_id,str) or not re.fullmatch(r'[1-9][0-9]*',product_id)
-                or linked_article(evidence) != article_code(article)):
-            continue
-        url = urlsplit(urljoin(BASE,evidence['url']))._replace(query='',fragment='').geturl()
-        anchor = anchors.setdefault(article, {'product_id':product_id, 'title':title, 'url':url})
-        if (anchor['product_id'] != product_id or anchor['url'] != url
-                or canonical_text(anchor['title']) != canonical_text(title)
-                or amount_from_name(anchor['title']) != amount_from_name(title)):
-            continue
-        anchor['address_observed_at'] = evidence['observed_at']
-        photos = evidence.get('photo_candidates')
-        if isinstance(photos,list):
-            candidates = dixy_photo_urls({'previews':[{'src':url} for url in photos]})[:2]
-            if candidates:
-                anchor['address_photo_candidates'] = candidates
-        if kbju_complete(evidence.get('nutrition')):
-            anchor['address_nutrition'] = evidence['nutrition']
+    anchors = address_field_anchors(row)
     if not anchors:
         raise ValueError('В проходе нет точных адресных карточек с публичными ссылками.')
 
-    anchors = dict(sorted(anchors.items()))
     context = {'source': SOURCE, 'branch_id': store_id, 'channel': channel, 'query': query,
                'anchor_day': row['day'], 'anchor_scope': ANCHOR_SCOPE, 'network_index_candidates': row['total'],
-               'network_index_candidates_read': len(indexed), 'anchor_skus': len(anchors)}
+               'network_index_candidates_read': len(set(row['ids'])), 'anchor_skus': len(anchors)}
     payload = json.dumps([context, store['address'], anchors], sort_keys=True, ensure_ascii=False)
     context['anchor_fingerprint'] = hashlib.sha256(payload.encode()).hexdigest()
     return context, anchors
@@ -149,11 +100,11 @@ def checkpoint(path, report, anchors):
         label = preferred_nutrition(label,anchor.get('address_nutrition'))
         if kbju_complete(label):
             labels[sku] = label['basis']
+    photos = {sku:row['photo'] for sku,row in items.items() if snapshot_photo_working(SOURCE,row.get('photo'))}
     report['catalog_fields'] = catalog_field_coverage(
         anchors, price={sku for sku, anchor in anchors.items() if 'price_observed_at' in anchor},
         exact_name=anchors, nutrition=labels,
-        working_photo={sku for sku, row in items.items()
-                       if snapshot_photo_working(SOURCE, row.get('photo'))},
+        working_photo=distinct_photo_keys(photos),
     )
     report['public_detail_status'] = dict(Counter(row['status'] for row in items.values()))
     report['public_details_pending'] = len(anchors) - len(items) + sum(row.get('pending', False) for row in items.values())

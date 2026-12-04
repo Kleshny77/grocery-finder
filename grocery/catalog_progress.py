@@ -596,6 +596,7 @@ class CatalogProgress:
                 }, 'full_assortment_verified':False}
 
     def rows(self):
+        from .dixy_progress import pass_field_coverage as dixy_field_coverage
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         from .globus_fields import field_summary as globus_field_summary
         from .magnolia_fields import field_summary
@@ -613,7 +614,10 @@ class CatalogProgress:
                 WHERE json_extract(p.data,'$.source')='globus' '''):
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
+        dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
         for r in rows:
+            if r['key'] in dixy_fields:
+                r['catalog_field_coverage'] = dixy_fields[r['key']]
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
                 r.update(field_summary(r))

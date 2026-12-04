@@ -1,0 +1,118 @@
+"""Field evidence for the exact address cards observed during a Dixy pass."""
+from collections import Counter
+from math import isfinite
+import re
+from urllib.parse import urljoin, urlsplit
+
+from .catalog_fields import catalog_field_coverage
+from .catalog_progress import card_observed_time
+from .deep_catalog import kbju_complete
+from .dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
+from .dixy_detail_fields import dixy_photo_urls
+from .dixy_field_store import DixyProductFields, current_field, product_key
+from .market import canonical_text
+from .normalize import amount_from_name
+
+
+ANCHOR_SCOPE = 'network_index_then_store_article_prices'
+PRICE_CONTEXT = {
+    'dixy_http_store':('direct','dixy_http_address_card'),
+    'dixy_web_store':('dixy_web_store','native_store_directory_and_product_address'),
+}
+
+
+def addressed_pass(row):
+    return (row.get('source') == 'dixy' and row.get('scope') == ANCHOR_SCOPE
+            and row.get('channel') in PRICE_CONTEXT)
+
+
+def address_field_anchors(row):
+    anchors = {}
+    if not addressed_pass(row):
+        return anchors
+    store = row['store']
+    store_id = str(store['id'])
+    indexed = set(row['ids'])
+    for article, evidence in row.get('sku_prices', {}).items():
+        if article not in indexed or not isinstance(evidence,dict):
+            continue
+        price = evidence.get('price_rub')
+        context = (evidence.get('sales_channel'),evidence.get('price_context_method'))
+        if (context != PRICE_CONTEXT[row['channel']] or evidence.get('price_basis') != 'package'
+                or evidence.get('price_audience') != 'public' or type(price) not in (int,float)
+                or not isfinite(price) or price <= 0 or card_observed_time(evidence.get('observed_at')) is None
+                or not re.fullmatch(r'[0-9]+',str(evidence.get('id','')))
+                or not isinstance(evidence.get('name'),str) or not evidence['name'].strip()
+                or linked_article(evidence) != article_code(article)):
+            continue
+        url = urlsplit(urljoin(BASE,evidence['url']))._replace(query='',fragment='').geturl()
+        anchors[article] = {'product_id':str(evidence['id']), 'title':evidence['name'], 'url':url,
+                            'price_rub':price, 'price_observed_at':evidence['observed_at']}
+    for article, evidence in row.get('sku_card_observations', {}).items():
+        if article not in indexed or not isinstance(evidence,dict):
+            continue
+        title, product_id = evidence.get('exact_name'), evidence.get('product_id')
+        stamp = card_observed_time(evidence.get('observed_at'))
+        if (stamp is None or evidence.get('sku') != article or evidence.get('store_id') != store_id
+                or not same_address(evidence.get('store_address'),store['address'])
+                or not dixy_article_anchor({'id':article, 'name':title})
+                or not isinstance(product_id,str) or not re.fullmatch(r'[1-9][0-9]*',product_id)
+                or linked_article(evidence) != article_code(article)):
+            continue
+        url = urlsplit(urljoin(BASE,evidence['url']))._replace(query='',fragment='').geturl()
+        anchor = anchors.setdefault(article,{'product_id':product_id, 'title':title, 'url':url})
+        if (anchor['product_id'] != product_id or anchor['url'] != url
+                or canonical_text(anchor['title']) != canonical_text(title)
+                or amount_from_name(anchor['title']) != amount_from_name(title)):
+            continue
+        anchor['address_observed_at'] = evidence['observed_at']
+        photos = evidence.get('photo_candidates')
+        if isinstance(photos,list):
+            candidates = dixy_photo_urls({'previews':[{'src':url} for url in photos]})[:2]
+            if candidates:
+                anchor['address_photo_candidates'] = candidates
+        if kbju_complete(evidence.get('nutrition')):
+            anchor['address_nutrition'] = evidence['nutrition']
+    return dict(sorted(anchors.items()))
+
+
+def distinct_photo_keys(photos):
+    """A shared URL or identical image cannot distinguish different variants."""
+    urls = Counter(photo['url'] for photo in photos.values())
+    digests = Counter(photo['sha256'] for photo in photos.values())
+    return {key for key,photo in photos.items() if urls[photo['url']]==digests[photo['sha256']]==1}
+
+
+def pass_field_coverage(runtime, rows, read_at):
+    passes = {}
+    keys = set()
+    for row in rows:
+        if not addressed_pass(row):
+            continue
+        exact = [(key, anchor) for article,anchor in address_field_anchors(row).items()
+                 if (key := product_key(article,anchor['product_id'],anchor['title'],anchor['url']))]
+        passes[row['key']] = exact
+        keys.update(key for key,_ in exact)
+    reusable = DixyProductFields(runtime).lookup_observations(keys,read_at)
+
+    summaries = {}
+    for run, exact in passes.items():
+        verified, priced, labels, photos = set(), set(), {}, {}
+        for key, anchor in exact:
+            verified.add(key)
+            if 'price_observed_at' in anchor:
+                priced.add(key)
+            saved_label, photo = reusable.get(key,(None,None))
+            label = anchor.get('address_nutrition')
+            label_at = current_field(anchor.get('address_observed_at'),read_at) if label else None
+            if saved_label and (label_at is None or label_at <= card_observed_time(saved_label[1])):
+                model, observed_at = saved_label
+                label, label_at = model.model_dump(exclude_none=True), card_observed_time(observed_at)
+            if label_at is not None and kbju_complete(label):
+                labels[key] = label['basis']
+            if photo:
+                photos[key] = photo
+
+        summaries[run] = catalog_field_coverage(verified,price=priced,exact_name=verified,nutrition=labels,
+                                                working_photo=distinct_photo_keys(photos))
+    return summaries

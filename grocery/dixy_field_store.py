@@ -155,10 +155,32 @@ class DixyProductFields:
             return {}
         return matches
 
+    def lookup_observations(self, keys, read_at):
+        found = self._lookup(list(dict.fromkeys(keys)),read_at)
+        observations = {}
+        for key,(raw_label,raw_photo) in found.items():
+            saved_label, photo = None, None
+            if raw_label:
+                try:
+                    stored = json.loads(raw_label)
+                    if current_field(stored['stamp'],read_at) is not None and (label := explicit_label(stored['values'])):
+                        saved_label = label, stored['stamp']
+                except (ValueError, KeyError, TypeError):
+                    pass
+            if raw_photo:
+                try:
+                    proof = verified_photo('dixy',json.loads(raw_photo))
+                    if proof and current_field(proof['checked_at'],read_at) is not None:
+                        photo = proof
+                except (ValueError, TypeError):
+                    pass
+            observations[key] = saved_label,photo
+        return observations
+
     def apply_offers(self, offers):
         read_at = time.time()
         identities = [offer_key(offer) for offer in offers]
-        found = self._lookup(list(dict.fromkeys(key for key in identities if key)),read_at)
+        found = self.lookup_observations((key for key in identities if key),read_at)
         return [apply_fields(offer,key,found.get(key,(None,None)),read_at) if key else offer
                 for offer,key in zip(offers,identities,strict=True)]
 
@@ -175,18 +197,13 @@ def apply_fields(offer, key, saved, read_at):
         updates['nutrition'] = Nutrition()
         metrics.pop('nutrition_observation')
 
-    raw_nutrition, raw_photo = saved
-    if raw_nutrition and (offer.nutrition.basis == 'unknown' or from_audit):
-        try:
-            stored = json.loads(raw_nutrition)
-            stamp = current_field(stored['stamp'],read_at)
-            label = explicit_label(stored['values'])
-            if stamp is not None and (previous_label is None or stamp >= previous_label) and label is not None:
-                updates['nutrition'] = label
-                metrics['nutrition_observation'] = {'scope':LABEL_SCOPE, 'observed_at':stored['stamp'],
-                                                     'source_url':key[3], 'cache_hit':True}
-        except (ValueError, KeyError, TypeError):
-            pass
+    saved_label, photo = saved
+    if saved_label and (offer.nutrition.basis == 'unknown' or from_audit):
+        label, stamp = saved_label
+        if previous_label is None or card_observed_time(stamp) >= previous_label:
+            updates['nutrition'] = label
+            metrics['nutrition_observation'] = {'scope':LABEL_SCOPE, 'observed_at':stamp,
+                                                 'source_url':key[3], 'cache_hit':True}
 
     raw_binding = metrics.get('product_photo')
     binding = saved_photo(offer)
@@ -194,16 +211,10 @@ def apply_fields(offer, key, saved, read_at):
     previous_photo = current_field(existing,read_at)
     if isinstance(raw_binding,dict) and 'verification' in raw_binding and previous_photo is None:
         metrics['product_photo'] = {field:value for field,value in raw_binding.items() if field != 'verification'}
-    if raw_photo:
-        try:
-            photo = verified_photo('dixy',json.loads(raw_photo))
-        except (ValueError, TypeError):
-            photo = None
-        stamp = current_field(photo['checked_at'],read_at) if photo else None
-        if stamp is not None and (previous_photo is None or stamp >= previous_photo):
-            bound = photo_binding(offer,key[1],offer.name,[photo['url']],photo['checked_at'])
-            if bound:
-                metrics['product_photo'] = bound | {'verification':photo}
+    if photo and (previous_photo is None or card_observed_time(photo['checked_at']) >= previous_photo):
+        bound = photo_binding(offer,key[1],offer.name,[photo['url']],photo['checked_at'])
+        if bound:
+            metrics['product_photo'] = bound | {'verification':photo}
 
     if metrics != offer.metrics:
         updates['metrics'] = metrics

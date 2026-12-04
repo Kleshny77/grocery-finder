@@ -2,13 +2,18 @@ from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
+from shutil import copyfile
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from grocery.catalog_progress import CatalogProgress
+from grocery.dixy_field_store import DixyProductFields
+from grocery.engine import Engine
+from grocery.models import now
 from tests.test_dixy_detail_fields import nutrition_block
+from tests.test_magnolia_category import category_api
 from tests.test_product_media import png
 
 
@@ -153,8 +158,8 @@ async def test_dixy_audit_resumes_only_the_remaining_read_only_archive_anchors(t
     assert len(transports) == 2
 
 
-@pytest.mark.asyncio
-async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path, monkeypatch, audit):
+@pytest.fixture
+def mixed_field_archive(tmp_path, monkeypatch, audit):
     unpriced = '2000001007'
     other_store = '2000001008'
     wrong_article = '2000001009'
@@ -175,7 +180,6 @@ async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path,
     }
     args, ledger, prices = archive(tmp_path, card_observations=branches)
     args.max_cards = 3
-    original = ledger.read_bytes()
     accepted = {prices[sku]['url']: sku for sku in (FIRST, SECOND)}
     unpriced_url = branches[unpriced]['url']
     calls = []
@@ -192,15 +196,26 @@ async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path,
         return httpx.Response(200, headers={'Content-Type': 'image/png'}, content=png())
 
     transports = use_mock_transport(audit, monkeypatch, handle)
+    return SimpleNamespace(args=args, ledger=ledger, accepted=accepted, branches=branches, unpriced=unpriced,
+                           other_store=other_store, photo_url=photo_url, calls=calls, transports=transports)
+
+
+@pytest.mark.asyncio
+async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path, audit, mixed_field_archive):
+    sample = mixed_field_archive
+    args, ledger, unpriced = sample.args, sample.ledger, sample.unpriced
+    original = ledger.read_bytes()
+    unpriced_url, photo_url = sample.branches[unpriced]['url'], sample.photo_url
+    calls = sample.calls
     result = await audit.run(args)
     assert result['last_run'] == {'status': 'complete_sample', 'requests': 4, 'http_status': None}
-    assert len(calls) == 4 and set(calls) == {*accepted, unpriced_url, photo_url}
+    assert len(calls) == 4 and set(calls) == {*sample.accepted, unpriced_url, photo_url}
     assert calls.index(unpriced_url) < calls.index(photo_url)
     report = json.loads(args.report.read_bytes())
     assert set(report['anchors']) == {FIRST, SECOND, unpriced}
     anchored = report['anchors'][unpriced]
     assert anchored.get('price_rub') is None
-    assert anchored['title'] == branches[unpriced]['exact_name'] and anchored['address_observed_at'] == STAMP
+    assert anchored['title'] == sample.branches[unpriced]['exact_name'] and anchored['address_observed_at'] == STAMP
     entry = report['observations'][unpriced]
     assert entry['status'] == 'variant_unverified' and entry['exact_name'] == anchored['title']
     assert entry['exact_name_source'] == 'address_card' and entry['exact_name_observed_at'] == STAMP
@@ -219,6 +234,61 @@ async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path,
     assert (await audit.run(args))['published'] == 3
     assert (await audit.run(args))['published'] == 0
     assert args.report.read_bytes() == before_publication
-    assert len(calls) == 4 and len(transports) == 2
-    assert all(transport.http.is_closed for transport in transports)
+    assert len(calls) == 4 and len(sample.transports) == 2
+    assert all(transport.http.is_closed for transport in sample.transports)
     assert ledger.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_dixy_catalog_progress_counts_only_fields_of_its_exact_addressed_cards(tmp_path, audit,
+                                                                                   mixed_field_archive):
+    sample = mixed_field_archive
+    source_before = sample.ledger.read_bytes()
+    await audit.run(sample.args)
+    runtime = tmp_path / 'service'
+    runtime.mkdir()
+    copyfile(sample.ledger, runtime / sample.ledger.name)
+    sample.args.publish_to = runtime
+    assert (await audit.run(sample.args))['published'] == 3
+
+    engine = Engine(runtime)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get('/api/catalog-progress')).raise_for_status().json()
+            before, = response['passes']
+            fields = before['catalog_field_coverage']
+            assert before['unique_products_read'] == 9
+            assert fields['assortment'] == {'confirmed': 3, 'total': None, 'total_basis': 'unknown'}
+            assert fields['price'] == {'confirmed': 2, 'total': 3}
+            assert fields['nutrition'] == {'confirmed': 2, 'total': 3, 'bases': {'100g': 2, '100ml': 0}}
+            assert fields['exact_name'] == {'confirmed': 3, 'total': 3}
+            assert fields['working_photo'] == {'confirmed': 1, 'total': 3}
+            assert fields['availability'] == fields['complete_card'] == {'confirmed': 0, 'total': 3}
+
+            # A global product record for a real indexed hit does not turn the
+            # corresponding card from another branch into an addressed card here.
+            article = sample.other_store
+            card = sample.branches[article]
+            anchor = {'product_id': card['product_id'], 'title': card['exact_name'], 'url': card['url']}
+            other_label = {
+                'identity': {'article': article, 'product_id': anchor['product_id'], 'source_url': anchor['url']},
+                'status': 'verified', 'exact_name': anchor['title'], 'observed_at': now(),
+                'nutrition': {'basis': '100g', 'kcal': 90, 'protein': 1, 'fat': 0, 'carbs': 20},
+            }
+            assert DixyProductFields(runtime).publish({article: anchor}, {article: other_label}) == 1
+            response = (await api.get('/api/catalog-progress')).raise_for_status().json()
+            after, = response['passes']
+            assert after['catalog_field_coverage'] == fields
+            assert after['unique_products_read'] == 9 and after['full_assortment_verified'] is False
+
+            # A decoded image attributed to different variants does not
+            # prove either variant's photo, even when both are addressed.
+            report = json.loads(sample.args.report.read_bytes())
+            duplicated = report['observations'][FIRST] | {'photo':report['observations'][sample.unpriced]['photo']}
+            assert DixyProductFields(runtime).publish({FIRST: report['anchors'][FIRST]}, {FIRST: duplicated}) == 1
+            response = (await api.get('/api/catalog-progress')).raise_for_status().json()
+            after, = response['passes']
+            assert after['catalog_field_coverage'] == fields | {'working_photo':{'confirmed':0, 'total':3}}
+    finally:
+        await engine.transport.close()
+    assert len(sample.calls) == 4 and sample.ledger.read_bytes() == source_before

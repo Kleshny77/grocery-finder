@@ -1,17 +1,21 @@
 """Coverage counts for evidence attached to exact SKU keys in a catalog read."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
+from typing import TypeVar
+
+
+SkuKey = TypeVar('SkuKey', bound=Hashable)
 
 
 def catalog_field_coverage(
-    observed_skus: Iterable[str],
+    observed_skus: Iterable[SkuKey],
     *,
     reported_total: int | None = None,
-    price: Iterable[str] | None = None,
-    availability: Iterable[str] | None = None,
-    nutrition: Mapping[str, str] | None = None,
-    exact_name: Iterable[str] | None = None,
-    working_photo: Iterable[str] | None = None,
+    price: Iterable[SkuKey] | None = None,
+    availability: Iterable[SkuKey] | None = None,
+    nutrition: Mapping[SkuKey, str] | None = None,
+    exact_name: Iterable[SkuKey] | None = None,
+    working_photo: Iterable[SkuKey] | None = None,
 ) -> dict:
     """Use the publisher's total only for assortment and the read SKU set for fields."""
     observed = set(observed_skus)
