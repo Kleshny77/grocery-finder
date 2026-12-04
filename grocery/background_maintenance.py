@@ -316,7 +316,8 @@ def prepare_catalog_attempt(runtime, state):
         if field:
             row, retry = field, None
     if not row:
-        pending_pages = any(r['status']!='complete' or can_retry_prices(r) for r in rows)
+        pending_pages = any(scheduled_at(r,state) is not None
+                            or scheduled_at(r,state,retry_prices=True) is not None for r in rows)
         state['status'] = 'backoff' if pending_pages or pending_fields else 'empty'
         return
     request = {'queue_id':row['id'],'budget_seconds':60,'idle_only':True,'retry_prices':retry is not None,

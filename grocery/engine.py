@@ -536,14 +536,14 @@ class Engine:
         """
         snapshot = self._get_snapshot(search_id)
         from .field_feedback import FieldFeedback
-        FieldFeedback(self.transport.runtime).decorate([o for r in snapshot.results for o in r.offers])
+        offers = [offer for result in snapshot.results if result.source not in EXCLUDED_SOURCES
+                  for offer in (result.offers + result.catalog_price_evidence if result.source == 'globus' else result.offers)
+                  if offer.sales_channel not in EXCLUDED_SALES_CHANNELS]
+        FieldFeedback(self.transport.runtime).decorate(offers)
         return {"search_id": search_id, "request": snapshot.request.model_dump(),
                 "snapshot_created_at": snapshot.created_at,
                 "scope": "raw_observed_catalog_prices_not_recommendations",
-                "offers": [offer.model_dump() for result in snapshot.results
-                           if result.source not in EXCLUDED_SOURCES
-                           for offer in result.offers
-                           if offer.sales_channel not in EXCLUDED_SALES_CHANNELS]}
+                "offers": [offer.model_dump() for offer in offers]}
 
     def get_search_result(self, search_id: str):
         snapshot = self._get_snapshot(search_id)

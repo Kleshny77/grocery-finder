@@ -25,9 +25,10 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
                             cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
                             bristol_cursor_scope, magnolia_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
+from .globus_queue import cursor_scope as globus_cursor_scope
 from .preferences import sales_scope_allowed
 
-SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab', 'amwine', 'fixprice')
+SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab', 'amwine', 'fixprice', 'globus')
 
 class ContinueRequest(BaseModel):
     source:str
@@ -52,7 +53,7 @@ def same_cursor(a,b):
             value += (state['am_category'],)
         if state['source']=='fixprice':
             value += fixprice_cursor_scope(state)
-        return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state)
+        return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state) + globus_cursor_scope(state)
     return identity(a)==identity(b)
 
 
@@ -152,6 +153,66 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
         return summary
 
 
+async def more_globus(engine, snapshot, search_id, request, state):
+    from .globus_continuation import read_category_cursor
+
+    queue = engine.catalog_queue
+    active = queue.current(snapshot.request, state)
+    if not active:
+        return {'status':'cursor_expired','pages_read':0,'search_id':search_id}
+    state = active['state']
+    if state.get('globus_in_menu') is False:
+        return {'status':'globus_category_not_in_menu','pages_read':0,'search_id':search_id}
+    if cursor_position(state,following=True) is None:
+        return {'status':'no_next_page','pages_read':0,'search_id':search_id}
+    pause = max(active.get('retry_after',0), queue.source_retry_after('globus'))
+    if pause > time.time():
+        return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
+    try:
+        result = await asyncio.wait_for(read_category_cursor(engine.transport,snapshot.request,state,
+                                        max_pages=request.max_pages),request.budget_seconds)
+    except asyncio.TimeoutError:
+        return {'status':'time_limit','pages_read':0,'search_id':search_id}
+    pages = result.browser_evidence.get('pagination') or []
+    if not pages:
+        reason = result.error_code or 'context_unverified'
+        if reason in {'globus_category_boundary_changed','globus_category_overlap'} and state.get('next_offset'):
+            updated = queue.restart_globus_category(snapshot.request,state)
+            return {'status':'index_restarted','pages_read':0,'search_id':search_id,
+                    'next_position':cursor_position(updated,following=True),'reason':reason}
+        evidence = result.browser_evidence.get('read_failure') or {}
+        if reason not in {'request_budget','time_limit','excluded_source'}:
+            checkpoint = {**state,'read_failure':evidence}
+            queue.record(snapshot.request,checkpoint,advance=True,pages_read=0,error=reason)
+        return {'status':reason,'pages_read':0,'search_id':search_id,
+                'retry_after':result.browser_evidence.get('retry_after'),
+                'failure_scope':result.browser_evidence.get('failure_scope'),'read_failure':evidence}
+    next_state, = pages
+    if not same_cursor(state,next_state) or not same_branch(Store.model_validate(next_state['store']),
+                                                           Store.model_validate(state['store'])):
+        return {'status':'context_unverified','pages_read':0,'search_id':search_id}
+    accepted = exact_branch_price_offers(next_state,result,set(processed_ids(next_state)))
+    result = result.model_copy(update={'catalog_price_evidence':accepted})
+    row = queue.record(snapshot.request,next_state,advance=True,pages_read=next_state['pages_read'],
+                       observation=(snapshot.request,result))
+    confirmed = row['state']
+    original = next(row for row in snapshot.results if row.source == 'globus')
+    earlier = original.browser_evidence.get('pagination',[])
+    same_generation = any(item.get('globus_generation') == confirmed['globus_generation'] for item in earlier)
+    prices = {reference_key(o):o for o in original.catalog_price_evidence if same_generation}
+    prices.update((reference_key(o),o) for o in accepted)
+    original.catalog_price_evidence = list(prices.values())
+    original.stores = result.stores
+    original.browser_evidence.update(branches=result.browser_evidence.get('branches',[]),
+                                     pagination=[item for item in earlier if not same_cursor(item, confirmed)]+[confirmed])
+    response = engine._comparison(snapshot.request,snapshot.results,search_id)
+    response['continuation'] = {'pages_read':next_state['pages_read'],'cursor':confirmed,
+        'stop_reason':result.error_code,'failure_scope':None,'yielded_after_page':False,
+        'exact_prices_on_pages':len(accepted),'next_position':cursor_position(confirmed,following=True),
+        'full_assortment_verified':False}
+    return response
+
+
 async def more(engine,search_id,request):
     async with engine.search_lock:
         snapshot=engine._get_snapshot(search_id)
@@ -163,6 +224,8 @@ async def more(engine,search_id,request):
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
         if len(states)>1:raise ValueError('Выберите также запрос query: в подборке несколько категорий.')
         state=dict(states[0]);pages=[];reason=None
+        if request.source == 'globus':
+            return await more_globus(engine,snapshot,search_id,request,state)
         listing_pages_read = 0
         dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'

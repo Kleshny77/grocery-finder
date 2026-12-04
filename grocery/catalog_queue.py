@@ -8,9 +8,13 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime
+from uuid import uuid4
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
+from .globus_queue import (SCOPE as GLOBUS_CATEGORY_SCOPE, cursor_scope as globus_cursor_scope,
+                           menu_projection as globus_menu_projection, status_cards as globus_status_cards,
+                           validate_batch as validate_globus_batch)
 from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAGE_SIZE as KB_PAGE_SIZE, usable_category_manifest
 from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNOLIA_CATEGORY_SCOPE,
                                  category_path as magnolia_category_path)
@@ -334,6 +338,7 @@ def exact_branch_price_offers(state, result, skus):
         return []
     bristol_category = bristol_cursor_scope(state)
     magnolia_category = magnolia_cursor_scope(state)
+    globus_category = globus_cursor_scope(state)
     store = state['store']
     if not normalized_address(store.get('address')) or state.get('winelab_locator_only'):
         return []
@@ -383,6 +388,18 @@ def exact_branch_price_offers(state, result, skus):
                     or offer.id != store['id'] + ':' + offer.catalog_product_id
                     or read.get('scope') != 'published_category' or read.get('category_path') != magnolia_category[1]
                     or state['page_url'] not in offer.evidence_urls):
+                continue
+        if globus_category:
+            from .providers import Globus
+            from .globus_catalog import CATEGORY_ROUTE
+            read = offer.metrics.get('catalog_read') or {}
+            observed = card_observed_time(offer.observed_at)
+            if (result.read_method != 'api' or offer.price_context_method != 'globus_guest_store_readback'
+                    or offer.id != offer.catalog_product_id or offer.requires_loyalty
+                    or read.get('scope') != 'published_category' or read.get('category_id') != globus_category[1]
+                    or read.get('category_path') != globus_category[2]
+                    or Globus.base + CATEGORY_ROUTE not in offer.evidence_urls
+                    or observed is None or not 0 <= state['read_at']-observed <= 300):
                 continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
@@ -685,6 +702,8 @@ def scheduled_at(row, state, *, retry_prices=False):
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
         return None
     cursor = row.get('state') or {}
+    if source == 'globus' and cursor.get('globus_in_menu') is False:
+        return None
     if source=='krasnoe_beloe' and cursor.get('kb_manifest_day')!=observation_day(time.time()):
         return None
     if source=='krasnoe_beloe' and cursor.get('scope')==KB_CATEGORY_SCOPE and not usable_category_manifest(cursor.get('kb_city_category')):
@@ -707,8 +726,10 @@ def queue_status(rows, state, clock):
     return {'ready':sum(due <= clock for due in page_times),
             'ready_price_retries':sum(due <= clock for due in price_times),
             'next_attempt_after':min((due for due in page_times+price_times if due > clock),default=None),
-            'pending':sum(row['status']=='pending' for row in rows),
-            'paused':sum(row['status']=='paused' for row in rows)}
+            'pending':sum(row['status']=='pending' and (row.get('state') or {}).get('globus_in_menu') is not False
+                          for row in rows),
+            'paused':sum(row['status']=='paused' and (row.get('state') or {}).get('globus_in_menu') is not False
+                         for row in rows)}
 
 
 def queue_by_source(rows):
@@ -719,7 +740,8 @@ def queue_by_source(rows):
         'source': source,
         'unique_catalog_ids_observed': len({sku for row in group for sku in row['seen_ids']}),
         'pages_read': sum(row['pages_read'] for row in group),
-        'unfinished_queries': sum(row['status'] != 'complete' for row in group),
+        'unfinished_queries': sum(row['status'] != 'complete' and (row.get('state') or {}).get('globus_in_menu') is not False
+                                  for row in group),
         'paused_queries': sum(row['status'] == 'paused' for row in group),
         'completed_queries_with_unresolved': sum(
             row['status'] == 'complete' and bool(row['unresolved_ids']) for row in group),
@@ -743,6 +765,8 @@ class CatalogQueue:
                 batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_source_pauses(
                 source TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS globus_menus(
+                store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
         self.path.chmod(0o600)
 
     @staticmethod
@@ -762,6 +786,9 @@ class CatalogQueue:
 
     @staticmethod
     def key(state,request,*,legacy=False):
+        if category := globus_cursor_scope(state):
+            context = ('globus', state['store']['id'], cursor_channel(state), *category)
+            return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()[:24]
         context=(state['source'],(state.get('store') or {}).get('id'),state.get('selected_address'),state['query'],request.location.model_dump())
         if not legacy:
             context+= (cursor_channel(state),)
@@ -843,6 +870,98 @@ class CatalogQueue:
                                'created':prior is None,'status':row['status']})
         return queued
 
+    def register_globus_categories(self, request, store, report, paths=None):
+        from .continuation import same_branch
+        from .globus_catalog import category_arguments
+        from .models import SearchRequest, Store
+
+        entries, fingerprint = globus_menu_projection(report)
+        read_at = card_observed_time(report.get('observed_at'))
+        stamp = time.time()
+        if (report.get('store_id') != store.id or not normalized_address(store.address)
+                or read_at is None or not 0 <= stamp - read_at <= 300):
+            raise ValueError('globus_navigation_unverified')
+        by_path = {category['path']:category for category in entries}
+        selected = (list(dict.fromkeys(category_arguments(path)['url'] for path in paths))
+                    if paths is not None else [category['path'] for category in entries
+                                               if category['read_scope'] == 'category_path'])
+        if any(path not in by_path for path in selected):
+            raise ValueError('globus_category_not_in_menu')
+        if any(by_path[path]['read_scope'] != 'category_path' for path in selected):
+            raise ValueError('globus_grouped_facet_unverified')
+        public_store = store.model_dump()
+        menu = {'store':public_store,'observed_at':report['observed_at'],'fingerprint':fingerprint,
+                'entries':entries,'category_revision_verified':False}
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute('SELECT data,observed FROM globus_menus WHERE store_id=?',(store.id,)).fetchone()
+            if saved and (saved[1] > read_at or not same_branch(Store.model_validate(json.loads(saved[0])['store']), store)):
+                raise ValueError('globus_navigation_context_changed')
+            existing = {}
+            for raw, in db.execute('''SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
+                AND json_extract(data,'$.state.store.id')=?''', (store.id,)):
+                row = json.loads(raw)
+                state = row['state']
+                if not same_branch(Store.model_validate(state['store']), store):
+                    raise ValueError('globus_navigation_context_changed')
+                existing[state['globus_category']['path']] = row
+            db.execute('INSERT OR REPLACE INTO globus_menus VALUES(?,?,?)',
+                       (store.id,json.dumps(menu,ensure_ascii=False),read_at))
+            for path, row in existing.items():
+                published = path in by_path and by_path[path]['read_scope'] == 'category_path'
+                if row['state'].get('globus_in_menu',True) != published:
+                    row['state']['globus_in_menu'] = published
+                    db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),row['id']))
+            queued = []
+            for path in selected:
+                category = by_path[path]
+                prior = existing.get(path)
+                if prior and (prior['status'] != 'complete' or stamp-prior['last_attempt'] < 86400):
+                    row = prior
+                else:
+                    query = SearchRequest(query='категория '+str(category['id']),location=request.location,sources=['globus'])
+                    state = {'source':'globus','store':public_store,'sales_channel':'direct','scope':GLOBUS_CATEGORY_SCOPE,
+                             'query':query.query,'globus_category':category,'globus_in_menu':True,
+                             'globus_generation':uuid4().hex,'offset':0,'next_offset':0,'product_ids':[],
+                             'seen_ids':[],'pages_read':0,'read_at':stamp}
+                    row = {'id':self.key(state,query),'source':'globus','state':state,'request':query.model_dump(),
+                           'read_day':observation_day(stamp),'seen_ids':[],'unique_products_read':0,'unresolved_ids':[],
+                           'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,'pages_read':0,
+                           'status':'pending','last_error':None,'retry_after':0,'last_attempt':stamp,
+                           'full_assortment_verified':False}
+                    db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',
+                               (row['id'],json.dumps(row,ensure_ascii=False),stamp))
+                queued.append({'id':category['id'],'path':path,'title':category['title'],'queue_id':row['id'],
+                               'created':prior is None,'status':row['status']})
+        return queued
+
+    def globus_menu_progress(self, store_id):
+        with closing(sqlite3.connect(self.path)) as db,db:
+            found = db.execute('SELECT data FROM globus_menus WHERE store_id=?',(store_id,)).fetchone()
+            if not found:
+                return None
+            menu = json.loads(found[0])
+            rows = {r['state']['globus_category']['path']:r for raw, in db.execute('''
+                SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
+                    AND json_extract(data,'$.state.store.id')=?''',(store_id,)) if (r := json.loads(raw))}
+        statuses = Counter()
+        union = set()
+        memberships = 0
+        for category in menu.pop('entries'):
+            if category['read_scope'] == 'grouped_facet':
+                statuses['grouped_facet_unverified'] += 1
+                continue
+            if row := rows.get(category['path']):
+                statuses[row['status']] += 1
+                ids = row['state'].get('seen_ids') or []
+                union.update(ids)
+                memberships += len(ids)
+            else:
+                statuses['not_queued'] += 1
+        return {**menu,'navigation_entries':sum(statuses.values()),'entry_statuses':dict(statuses),
+                'unique_catalog_skus_observed':len(union),'overlapping_memberships':memberships-len(union),
+                'full_assortment_verified':False}
+
     @staticmethod
     def _commit_batch(db, batch_id, stamp, *, depth=None, offers=(), observation=None):
         from .progress import current_job_id
@@ -920,8 +1039,11 @@ class CatalogQueue:
 
     def record(self,request,state,*,advance=False,pages_read=None,error=None,restart_index=False,
                offers=(),observation=None,catalog_result=None):
-        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine','fixprice'}:return
+        if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine','fixprice','globus'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
+            return
+        globus_category = globus_cursor_scope(state)
+        if globus_category and not advance:
             return
         bristol_category = bristol_cursor_scope(state)
         magnolia_category = magnolia_cursor_scope(state)
@@ -959,6 +1081,9 @@ class CatalogQueue:
             published_category = dict(state['magnolia_category'])
             if native_id := state.get('magnolia_native_category_id'):
                 published_category['native_category_id'] = native_id
+        elif globus_category:
+            published_category = dict(state['globus_category'])
+            published_category['generation'] = state['globus_generation']
         error=error or state.get('stop_reason')
         branch_prices = None
         branch_cards = None
@@ -966,11 +1091,11 @@ class CatalogQueue:
         city_depth = None
         if state['source']=='krasnoe_beloe' and not advance:
             city_depth = kb_city_category_depth(state, catalog_result, observed_at)
-        if state['source'] in {'bristol','winelab','amwine','fixprice'} or magnolia_category and pages_read:
+        if state['source'] in {'bristol','winelab','amwine','fixprice'} or (magnolia_category or globus_category) and pages_read:
             if state['source']=='amwine':
                 state = {**state, 'scope': 'category_then_branch_cards' if state.get('am_category') else
                          'suggestions_then_branch_cards'}
-            elif state['source'] != 'fixprice' and not (bristol_category or magnolia_category):
+            elif state['source'] != 'fixprice' and not (bristol_category or magnolia_category or globus_category):
                 state = {**state, 'scope': 'search_results'}
             result = observation[1] if observation else catalog_result
             if (state['source']=='amwine' and state.get('am_category') and state.get('am_listing_batch')
@@ -993,6 +1118,8 @@ class CatalogQueue:
                 branch_cards = winelab_stock_observations(state,result,articles,observed_at)
             elif state['source']=='fixprice' and state['scope']==FIXPRICE_CATEGORY_SCOPE:
                 branch_cards = fixprice_category_stock(state,result,articles,observed_at)
+            elif globus_category:
+                branch_cards = globus_status_cards(state,result,articles)
             gaps = {sku:state.get('unresolved_reasons',{}).get(sku,'price_evidence_missing')
                     for sku in articles-branch_prices.keys()}
             if state['source'] not in {'amwine','fixprice'} or pages_read:
@@ -1012,6 +1139,8 @@ class CatalogQueue:
             error = None
         position=cursor_position(state)
         identity = [key, observed_at, position, following, processed]
+        if globus_category:
+            identity.append(state['globus_generation'])
         if listing_batch is not None:
             identity.append(listing_batch)
         if city_depth is not None:
@@ -1053,11 +1182,17 @@ class CatalogQueue:
                 old={}
             if state['source']=='fixprice' and pages_read and not restart_index:
                 fixprice_progress(state,old.get('state'))
+            if globus_category and pages_read:
+                validate_globus_batch(state,old.get('state'),pages_read)
+                state.update(seen_ids=sorted(set(old['state']['seen_ids']) | set(processed)))
             if listing_batch is not None:
                 listing_batch = am_listing_progress(state, None if restart_index else old.get('state'))
             if state['source']=='amwine' and state.get('am_category'):
                 state.pop('am_listing_batch',None)
             same_day=old.get('read_day')==day and same_address and not restart_index
+            if globus_category:
+                same_day = bool(old and same_address and not restart_index
+                                and state['globus_generation'] == old['state']['globus_generation'])
             ids=set(old.get('seen_ids',[])) if same_day else set()
             if pages_read:
                 attempted={str(i) for i in processed if i not in (None,'','None')}
@@ -1078,18 +1213,19 @@ class CatalogQueue:
                                 reasons.pop(sku,None)
             total=state.get('total_index_hits')
             remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
-            if magnolia_category and total is not None:
+            if (magnolia_category or globus_category) and total is not None:
                 remaining = max(0, total - len(ids))
             if following is None and not error and isinstance(total,int):
                 remaining=0
             retry_after=stamp+CURSOR_FAILURE_COOLDOWN if error else 0
             if state['source']=='krasnoe_beloe' and error=='rate_limited':
                 retry_after=max(retry_after,state.get('kb_retry_after',0))
-            if state['source']=='magnolia' and error=='rate_limited':
+            if (state['source']=='magnolia' and error=='rate_limited'
+                    or globus_category and error in {'rate_limited','network_blocked','http_forbidden','needs_login'}):
                 publisher_retry = (state.get('read_failure') or {}).get('retry_after')
                 if type(publisher_retry) in (float, int) and math.isfinite(publisher_retry):
                     retry_after = max(retry_after, publisher_retry)
-                self._pause_source(db, 'magnolia', retry_after)
+                self._pause_source(db, state['source'], retry_after)
             row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
                  'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
                  'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'unresolved_reasons':reasons,'remaining_rows':remaining,
@@ -1165,6 +1301,13 @@ class CatalogQueue:
                                  published_category=published_category,
                                  variant_anchors=category_anchors(state.get('magnolia_category_boundary', []),
                                                                  state.get('magnolia_category_photo_urls')))
+                if globus_category:
+                    result = observation[1] if observation else catalog_result
+                    variants = (result.browser_evidence.get('globus_variants') or {}) if result else {}
+                    depth.update(pass_context=globus_category[2], published_category=published_category,
+                                 sku_categories={sku:[str(globus_category[1])] for sku in processed},
+                                 sku_card_observations=branch_cards,
+                                 variant_anchors={sku:variants[sku] for sku in processed if sku in variants})
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -1182,6 +1325,7 @@ class CatalogQueue:
                 DELETE FROM cursors WHERE id IN (
                     SELECT id FROM cursors
                     WHERE json_extract(data, '$.status')='complete'
+                      AND COALESCE(json_extract(data, '$.source'),'')!='globus'
                       AND COALESCE(json_array_length(data, '$.unresolved_ids'), 0)=0
                     ORDER BY updated DESC LIMIT -1 OFFSET 500
                 )
@@ -1194,6 +1338,13 @@ class CatalogQueue:
             # The committed page remains available to the maintenance process.
             pass
         return row
+
+    def restart_globus_category(self, request, state):
+        state = {**state,'globus_generation':uuid4().hex,'offset':0,'next_offset':0,'product_ids':[],
+                 'seen_ids':[],'pages_read':0,'read_at':time.time(),'total_index_hits':None}
+        for field in ('globus_head','globus_boundary','read_failure','stop_reason'):
+            state.pop(field,None)
+        return self.record(request,state,advance=True,pages_read=0,restart_index=True)['state']
 
     def restart_offset_index(self,request,state,total=None):
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],

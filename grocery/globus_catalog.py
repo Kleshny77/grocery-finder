@@ -1,7 +1,10 @@
 """Verify an official Globus category under a selected anonymous store context."""
 import asyncio
 from collections import Counter
+from email.utils import parsedate_to_datetime
+from math import isfinite
 import re
+import time
 import uuid
 
 import httpx
@@ -11,11 +14,12 @@ from .catalog_fields import catalog_field_coverage
 from .globus_availability import matching_storefront_status, storefront_availability
 from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .models import now
-from .normalize import assorted_product, clean
+from .normalize import assorted_product, clean, number
 from .preferences import sales_scope_allowed, source_policy
 from .product_links import globus_product_path
 from .product_media import image_url
 from .providers import Globus
+from .transport import NeedsLogin, NetworkBlocked
 
 CATEGORY_ROUTE = "catalog:product-list"
 PAGE_SIZE = 40
@@ -24,6 +28,7 @@ NAVIGATION_REQUESTS = 6
 NAVIGATION_ROUTE = "header"
 CATEGORY_PATH = re.compile(r"/catalog(?:/[a-z0-9-]+-[1-9][0-9]{0,11}){1,5}/?")
 SKU = re.compile(r"[A-Za-z0-9_]{1,48}")
+ACCESS_STOPS = {401: "needs_login", 403: "http_forbidden", 429: "rate_limited"}
 
 
 def category_arguments(path):
@@ -183,8 +188,14 @@ async def directory_store(transport, headers, store_id):
         raise ValueError("globus_store_not_verified")
     store = matches[0]
     address = clean(store["full_addr"]) if isinstance(store.get("full_addr"), str) else None
+    position = store.get("location")
+    latitude = number(position.get("latitude")) if isinstance(position, dict) else None
+    longitude = number(position.get("longitude")) if isinstance(position, dict) else None
+    coordinates = ({"store_latitude": latitude, "store_longitude": longitude}
+                   if latitude is not None and longitude is not None and -90 <= latitude <= 90 and -180 <= longitude <= 180
+                   else {})
     return {"store_name": clean(store["name"]), "store_address": address, "store_format":
-            "globus_lavka" if "лавка" in store["name"].casefold() else "hypermarket"}
+            "globus_lavka" if "лавка" in store["name"].casefold() else "hypermarket", **coordinates}
 
 
 def same_directory_store(selected, previous):
@@ -221,13 +232,29 @@ def navigation_nodes(response):
     return nodes, len(roots)
 
 
-async def inspect_navigation(transport, store_id):
+def category_http_error(error):
+    status = error.response.status_code
+    retry = error.response.headers.get("Retry-After")
+    code = ACCESS_STOPS.get(status, "rate_limited" if retry else "globus_source_unavailable")
+    details = {"error_code": code, "http_status": status}
+    if retry:
+        try:
+            clock = time.time()
+            stamp = clock + int(retry) if retry.isascii() and retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+            if isfinite(stamp) and stamp > clock:
+                details["retry_after"] = stamp
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+    return details
+
+
+async def inspect_navigation(transport, store_id, *, charge_parent=False):
     if not isinstance(store_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", store_id):
         raise ValueError("globus_store_id_invalid")
     if not source_policy("globus")["search_allowed"] or not sales_scope_allowed("globus", "direct"):
         return {"source": "globus", "status": "disabled", "error_code": "excluded_source"}
     globus = Globus(transport)
-    budget = Budget(NAVIGATION_REQUESTS)
+    budget = Budget(NAVIGATION_REQUESTS, parent=current_budget.get() if charge_parent else None)
     headers = {"X-App-Id": str(uuid.uuid4())}
     report = {"source": "globus", "scope": "selected_store_navigation", "store_id": store_id,
               "source_url": Globus.base + NAVIGATION_ROUTE, "selected_context_verified": False,
@@ -251,8 +278,14 @@ async def inspect_navigation(transport, store_id):
     except PermissionError:
         report["error_code"] = "globus_guest_context_unverified"
     except httpx.HTTPStatusError as exc:
-        report.update(error_code="globus_source_unavailable", http_status=exc.response.status_code)
-    except (TimeoutError, httpx.RequestError, BudgetExceeded):
+        report.update(category_http_error(exc))
+    except NetworkBlocked:
+        report["error_code"] = "network_blocked"
+    except NeedsLogin:
+        report["error_code"] = "needs_login"
+    except BudgetExceeded:
+        report["error_code"] = "request_budget"
+    except (TimeoutError, httpx.RequestError):
         report["error_code"] = "globus_source_unavailable"
     finally:
         current_budget.reset(token)
