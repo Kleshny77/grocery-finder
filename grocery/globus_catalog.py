@@ -1,0 +1,215 @@
+"""Verify an official Globus category under a selected anonymous store context."""
+import asyncio
+import re
+import uuid
+
+import httpx
+
+from .budget import Budget, BudgetExceeded, current_budget
+from .catalog_fields import catalog_field_coverage
+from .models import now
+from .normalize import clean
+from .preferences import sales_scope_allowed, source_policy
+from .product_media import image_url
+from .providers import Globus
+
+CATEGORY_ROUTE = "catalog:product-list"
+PAGE_SIZE = 40
+MAX_REQUESTS = 8
+CATEGORY_PATH = re.compile(r"/catalog(?:/[a-z0-9-]+-[1-9][0-9]{0,11}){1,5}/?")
+SKU = re.compile(r"[A-Za-z0-9_]{1,48}")
+
+
+def category_arguments(path):
+    if not isinstance(path, str) or not CATEGORY_PATH.fullmatch(path):
+        raise ValueError("globus_category_path_invalid")
+    path = path.rstrip("/") + "/"
+    return {"url": path, "category_id": int(path.rstrip("/").rsplit("-", 1)[1]), "sort": "default",
+            "include": ["category", "products"], "is_tag": False, "is_edlp": False}
+
+
+def inspect_product(row):
+    raw_sku = row.get("id")
+    sku = str(raw_sku) if type(raw_sku) in (str, int) else ""
+    if not SKU.fullmatch(sku) or sku == "0":
+        raise ValueError("globus_category_sku_unverified")
+    observation = {"sku": sku}
+    optional, required = row.get("name_optional"), row.get("name_required")
+    if isinstance(optional, str) and isinstance(required, str) and clean(optional) and clean(required):
+        observation.update(name=clean(f"{optional} {required}"), seller_variant=clean(required))
+        if url := Globus.product_image(row):
+            observation["photo_url"] = url
+    category = row.get("main_category_id")
+    if type(category) is int and category > 0:
+        observation["product_main_category_id"] = category
+    # One package or piece can be corroborated by the independently labelled display price.
+    if amount := Globus.package_display_price(row):
+        observation.update(display_price_rub=amount / 100, price_basis="package")
+        if ordinary := Globus.ordinary_package_price(row, amount):
+            observation["ordinary_price_rub"] = ordinary / 100
+            if ordinary > amount:
+                observation["display_price_requires_loyalty"] = True
+        else:
+            observation["price_conditions_unverified"] = True
+    return observation
+
+
+def valid_page(page, expected_page):
+    if not isinstance(page, dict):
+        raise ValueError("globus_category_page_unverified")
+    pager, products = page.get("pagination"), page.get("products")
+    if (not isinstance(pager, dict) or not isinstance(products, list)
+            or any(type(pager.get(key)) is not int for key in ("page", "per_page", "total", "total_page"))
+            or pager["page"] != expected_page or pager["per_page"] != PAGE_SIZE):
+        raise ValueError("globus_category_page_unverified")
+    total = pager["total"]
+    pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    if (total < 0 or pager["total_page"] != pages or not 1 <= expected_page <= max(pages, 1)
+            or len(products) != min(PAGE_SIZE, total - PAGE_SIZE * (expected_page - 1))):
+        raise ValueError("globus_category_page_unverified")
+    skus = [row.get("sku") if isinstance(row, dict) else None for row in products]
+    if any(not isinstance(sku, str) or not SKU.fullmatch(sku) or sku == "0" for sku in skus):
+        raise ValueError("globus_category_sku_unverified")
+    if len(set(skus)) != len(skus):
+        raise ValueError("globus_category_overlap")
+    return total, pages, skus
+
+
+def read_saved_pages(previous, store_id, arguments):
+    if previous is None:
+        return []
+    if (not isinstance(previous, dict) or previous.get("source") != "globus"
+            or previous.get("scope") != "selected_store_category" or previous.get("store_id") != store_id
+            or previous.get("source_url") != Globus.base + CATEGORY_ROUTE or previous.get("request") != arguments
+            or previous.get("selected_context_verified") is not True
+            or not isinstance(pages := previous.get("pages"), list) or not pages):
+        raise ValueError("globus_category_resume_unverified")
+    seen = set()
+    tallies = set()
+    for index, page in enumerate(pages, 1):
+        total, max_page, skus = valid_page(page, index)
+        if seen.intersection(skus) or not isinstance(page.get("observed_at"), str):
+            raise ValueError("globus_category_resume_unverified")
+        seen.update(skus)
+        tallies.add((total, max_page))
+    if len(tallies) != 1:
+        raise ValueError("globus_category_resume_unverified")
+    return list(pages)
+
+
+async def category_page(globus, headers, arguments, page):
+    response = await globus.t.json(globus.base + CATEGORY_ROUTE, method="POST", headers=headers,
+        json=arguments | {"pagination": {"per_page": PAGE_SIZE, "page": page}}, follow_redirects=False)
+    if not isinstance(response, dict) or response.get("errors") or not isinstance(data := response.get("data"), dict):
+        raise ValueError("globus_category_response_unverified")
+    category, products = data.get("category"), data.get("products")
+    if (not isinstance(category, dict) or type(category.get("id")) is not int or category["id"] != arguments["category_id"]
+            or not isinstance(category.get("name"), str) or not clean(category["name"])
+            or not isinstance(products, dict) or not isinstance(items := products.get("items"), list)
+            or not all(isinstance(item, dict) for item in items)):
+        raise ValueError("globus_category_response_unverified")
+    evidence = {"observed_at": now(), "category_name": clean(category["name"]),
+                "pagination": products.get("pagination"), "products": [inspect_product(item) for item in items]}
+    total, _, _ = valid_page(evidence, page)
+    returned_path = data.get("url")
+    # The source omits the URL for an empty category while still returning its exact ID and count.
+    if (not isinstance(returned_path, str) or (returned_path.rstrip("/") != arguments["url"].rstrip("/")
+            and not (returned_path == "" and total == 0))):
+        raise ValueError("globus_category_response_unverified")
+    return evidence
+
+
+def report(store_id, arguments, pages, budget, directory, error=None):
+    products = [item for page in pages for item in page["products"]]
+    total = pages[0]["pagination"]["total"] if pages else None
+    reached_end = bool(pages) and len(pages) == max(pages[0]["pagination"]["total_page"], 1)
+    result = {
+        "source": "globus", "store_id": store_id, "scope": "selected_store_category", "source_url": Globus.base + CATEGORY_ROUTE,
+        "request": arguments, "selected_context_verified": bool(pages), "store_format": directory.get("store_format"),
+        "store_name": directory.get("store_name"), "store_address": directory.get("store_address"),
+        "pages": pages, "request_budget": {"used": budget.used, "limit": budget.limit},
+        "status": "observed" if pages and error is None else "partial",
+        "published_category_read_complete": reached_end and len(products) == total,
+        "physical_shelf_verified": False,
+        "catalog_field_coverage": catalog_field_coverage((item["sku"] for item in products), reported_total=total,
+            price=(item["sku"] for item in products if item.get("ordinary_price_rub") is not None),
+            exact_name=(item["sku"] for item in products if item.get("name"))),
+        "display_prices_observed": sum("display_price_rub" in item for item in products),
+        "price_conditions_unverified": sum(item.get("price_conditions_unverified") is True for item in products),
+        "photo_url_candidates": sum(bool(image_url("globus", item.get("photo_url"))) for item in products),
+    }
+    return result | (error or {})
+
+
+async def inspect_category(transport, store_id, category_path, *, max_requests=8, previous=None):
+    if not isinstance(store_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", store_id):
+        raise ValueError("globus_store_id_invalid")
+    if not 6 <= max_requests <= MAX_REQUESTS:
+        raise ValueError("globus_category_budget_invalid")
+    arguments = category_arguments(category_path)
+    if not source_policy("globus")["search_allowed"] or not sales_scope_allowed("globus", "direct"):
+        return {"source": "globus", "status": "disabled", "error_code": "excluded_source"}
+    pages = read_saved_pages(previous, store_id, arguments)
+    budget = Budget(max_requests)
+    directory = {key: previous.get(key) for key in ("store_format", "store_name", "store_address")} if previous else {}
+    if pages and len(pages) == max(pages[-1]["pagination"]["total_page"], 1):
+        return report(store_id, arguments, pages, budget, directory)
+    if pages and max_requests < 7:
+        return report(store_id, arguments, pages, budget, directory, {"error_code": "request_budget"})
+    globus = Globus(transport)
+    headers = {"X-App-Id": str(uuid.uuid4())}
+    token = current_budget.set(budget)
+    staged = []
+    error = None
+    try:
+        async with asyncio.timeout(45):
+            location = await transport.json(Globus.base + "directories/stores", headers=headers, follow_redirects=False)
+            stores = (location.get("data") or {}).get("stores", [])
+            matches = [row for row in stores if isinstance(row, dict) and str(row.get("id")) == store_id]
+            if len(matches) != 1 or not isinstance(matches[0].get("name"), str) or not clean(matches[0]["name"]):
+                raise ValueError("globus_store_not_verified")
+            store = matches[0]
+            address = clean(store["full_addr"]) if isinstance(store.get("full_addr"), str) else None
+            selected = {"store_name": clean(store["name"]), "store_address": address, "store_format":
+                        "globus_lavka" if "лавка" in store["name"].casefold() else "hypermarket"}
+            if pages and (selected["store_name"] != directory["store_name"]
+                          or directory["store_address"] and address != directory["store_address"]):
+                raise ValueError("globus_category_branch_changed")
+            await globus.guest_context(headers, allow_new=True)
+            await globus.select_store_context(headers, store_id)
+            seen = set()
+            if pages:
+                # Product ordering and the retailer's counter must survive reopening the saved boundary.
+                prior = pages[-1]
+                anchor = await category_page(globus, headers, arguments, len(pages))
+                if valid_page(anchor, len(pages)) != valid_page(prior, len(pages)):
+                    raise ValueError("globus_category_boundary_changed")
+                seen.update(item["sku"] for page in pages for item in page["products"])
+            while budget.remaining() > 1:
+                number = len(pages) + len(staged) + 1
+                page = await category_page(globus, headers, arguments, number)
+                total, max_page, skus = valid_page(page, number)
+                first = pages[0] if pages else staged[0] if staged else page
+                if first["pagination"]["total"] != total or first["category_name"] != page["category_name"]:
+                    raise ValueError("globus_category_boundary_changed")
+                if seen.intersection(skus):
+                    raise ValueError("globus_category_overlap")
+                seen.update(skus)
+                staged.append(page)
+                if number == max(max_page, 1):
+                    break
+            await globus.confirm_store_context(headers, store_id)
+            pages.extend(staged)
+            directory = selected
+    except ValueError as exc:
+        reason = str(exc)
+        error = {"error_code": reason if re.fullmatch(r"globus_[a-z_]+", reason) else "globus_context_unverified"}
+    except PermissionError:
+        error = {"error_code": "globus_guest_context_unverified"}
+    except httpx.HTTPStatusError as exc:
+        error = {"error_code": "globus_source_unavailable", "http_status": exc.response.status_code}
+    except (TimeoutError, httpx.RequestError, BudgetExceeded):
+        error = {"error_code": "globus_source_unavailable"}
+    finally:
+        current_budget.reset(token)
+    return report(store_id, arguments, pages, budget, directory, error)
