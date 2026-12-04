@@ -13,14 +13,17 @@ import json
 import math
 import re
 
+import httpx
+
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
-from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_sku, retail_availability,
-                          selected_store, verify_selection)
-from .perekrestok_labels import observed_nutrition
+from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_photo_urls,
+                          product_sku, retail_availability, selected_store, verify_selection)
+from .perekrestok_labels import observed_nutrition, timestamp
 from .preferences import sales_scope_allowed, source_policy
+from .product_media import PHOTO_FORMATS, image_url, verify_photo
 from .ranking import normalized_address
 from .transport import NetworkBlocked
 
@@ -275,6 +278,7 @@ def category_label_queue(report, store_id):
     availability = set()
     excluded = set()
     windows = []
+    photos = {}
     for page in pages:
         if (not isinstance(page, dict) or not isinstance(rows := page.get("sku_rows"), list)
                 or len(rows) > CATEGORY_PAGE_SIZE or not isinstance(page.get("observed_at"), str)
@@ -312,14 +316,25 @@ def category_label_queue(report, store_id):
                     if sku in titles and titles[sku].casefold() != title.casefold():
                         raise ValueError("label_category_variant_ambiguous")
                     titles[sku] = title
+                    if field == "product_observations" and "photo_urls" in entry:
+                        urls = entry["photo_urls"]
+                        if (not isinstance(urls, list) or not 1 <= len(urls) <= 2
+                                or not all(image_url("perekrestok", url) for url in urls) or sku in photos):
+                            raise ValueError("category_photo_seed_unverified")
+                        photos[sku] = (urls[0], page["observed_at"])
         candidates.update((sku, titles[sku]) for sku in rows if sku in titles and sku not in excluded)
         windows.append((page["observed_at"], rows))
     identity = [str(store_id), normalized_address(store["address"]), sap, category, windows, list(candidates.items())]
+    if photos:
+        identity.append(sorted(photos.items()))
     fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    photo_url_counts = Counter(url for sku, (url, _) in photos.items() if sku in candidates)
     return {"store_id": str(store_id), "store_address": store["address"], "sap_id": sap, "category_id": category,
             "seed_fingerprint": fingerprint, "seed_observed_skus": len(seen), "excluded_skus": len(excluded),
             "candidates": candidates, "observed_skus": seen, "price_skus": priced - excluded,
-            "availability_skus": availability - excluded}
+            "availability_skus": availability - excluded,
+            "photo_candidates": {sku: photos[sku] for sku in candidates
+                                 if sku in photos and photo_url_counts[photos[sku][0]] == 1}}
 
 
 def label_checkpoint(attempt, queue, sku, name):
@@ -381,6 +396,25 @@ def category_label_resume(previous, queue):
             for (sku, name), attempt in zip(queue["candidates"].items(), attempts)]
 
 
+def category_photo_resume(previous, queue):
+    checks = previous.get("photo_checks", {}) if previous else {}
+    if not isinstance(checks, dict) or not checks.keys() <= queue["photo_candidates"].keys():
+        raise ValueError("category_photo_resume_unverified")
+    for sku, check in checks.items():
+        url, observed_at = queue["photo_candidates"][sku]
+        if (not isinstance(check, dict) or check.get("url") != url or check.get("observed_at") != observed_at
+                or not isinstance(check.get("checked_at"), str)
+                or timestamp(check["checked_at"]) < timestamp(observed_at)):
+            raise ValueError("category_photo_resume_unverified")
+        if check.get("state") == "working":
+            if (not isinstance(check.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", check["sha256"])
+                    or not isinstance(check.get("mime"), str) or check["mime"] not in PHOTO_FORMATS):
+                raise ValueError("category_photo_resume_unverified")
+        elif check.get("state") not in ("not_found", "invalid_image"):
+            raise ValueError("category_photo_resume_unverified")
+    return dict(checks)
+
+
 def label_queue_result(queue, attempts, new_requests=0):
     exact_names = set()
     nutrition = {}
@@ -398,10 +432,14 @@ def label_queue_result(queue, attempts, new_requests=0):
             if (label.basis == row.get("nutrition_basis") and label.basis in ("100g", "100ml")
                     and all(getattr(label, name) is not None for name in ("kcal", "protein", "fat", "carbs"))):
                 nutrition[sku] = label.basis
-    return {
+    photos = queue.get("photo_checks", {})
+    hashes = Counter(photo["sha256"] for photo in photos.values() if photo["state"] == "working")
+    working_photos = {sku for sku, photo in photos.items()
+                      if photo["state"] == "working" and hashes[photo["sha256"]] == 1}
+    result = {
         "source": "perekrestok", "sales_channel": "direct", "scope": "category_product_labels",
         "store_id": queue["store_id"], "category_id": queue["category_id"], "seed_fingerprint": queue["seed_fingerprint"],
-        "status": "observed" if new_requests or attempts else "partial",
+        "status": "observed" if new_requests or attempts or photos else "partial",
         "seed_observed_skus": queue["seed_observed_skus"], "eligible_skus": len(queue["candidates"]),
         "excluded_skus": queue["excluded_skus"],
         "missing_exact_variant": queue["seed_observed_skus"] - queue["excluded_skus"] - len(queue["candidates"]),
@@ -410,9 +448,41 @@ def label_queue_result(queue, attempts, new_requests=0):
         "complete_kbju_skus": sum(row.get("nutrition_complete") is True for row in attempts),
         "field_coverage": catalog_field_coverage(queue["observed_skus"], reported_total=None,
             price=queue["price_skus"], availability=queue["availability_skus"], nutrition=nutrition,
-            exact_name=exact_names, working_photo=()),
+            exact_name=exact_names, working_photo=working_photos),
         "attempts": attempts, "full_assortment_verified": False,
     }
+    if queue["photo_candidates"] or photos:
+        result.update(photo_checks=photos, photo_candidate_skus=len(queue["photo_candidates"]),
+                      pending_photo_skus=len(queue["photo_candidates"]) - len(photos))
+    return result
+
+
+async def read_category_photos(transport, queue, attempts, request_limit, seconds):
+    """Check only the CDN, keeping each confirmed label and each original feed timestamp."""
+    budget = Budget(request_limit)
+    token = current_budget.set(budget)
+    checks = queue["photo_checks"]
+    pending = [sku for sku in queue["photo_candidates"] if sku not in checks]
+    stop = {}
+    try:
+        async with asyncio.timeout(seconds):
+            for sku in pending[:request_limit]:
+                url, observed_at = queue["photo_candidates"][sku]
+                photo = await verify_photo(transport.http, "perekrestok", url)
+                if photo["state"] == "unverified":
+                    stop = {"error_code": "photo_read_unverified"}
+                    break
+                checks[sku] = photo | {"url": url, "observed_at": observed_at}
+    except httpx.HTTPStatusError as error:
+        stop = {"error_code": "photo_access_restricted", "http_status": error.response.status_code}
+        if retry := error.response.headers.get("Retry-After"):
+            stop["retry_after"] = retry
+    except (TimeoutError, httpx.TimeoutException):
+        stop = {"error_code": "photo_timeout"}
+    finally:
+        current_budget.reset(token)
+    return label_queue_result(queue, attempts) | {"request_budget": {"used": budget.used, "limit": request_limit}} | (
+        {"status": "partial"} | stop if stop else {})
 
 
 async def read_label_checkpoint(reader, queue, store, sap, candidates):
@@ -526,6 +596,9 @@ def category_product_evidence(items, sku_rows, store, observed_at, rejections):
         observation = {"sku": sku, "availability": availability, "price_rejection": next(iter(row_rejections), None)}
         if isinstance(title := item.get("title"), str) and 1 <= len(title) <= 500:
             observation["name"] = clean(title)
+            if amount_from_name(observation["name"])[0] is not None and "adult_excluded" not in row_rejections:
+                if urls := product_photo_urls(item.get("image")):
+                    observation["photo_urls"] = urls
         if availability != "unknown":
             observation.update(stock_observed_at=observed_at, stock_evidence="perekrestok_retail_feed_balance_state")
         retail_category = item.get("catalogPrimaryCategory")
@@ -665,7 +738,8 @@ async def read_category_summary(reader, store_id, category_id):
 
 
 async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6, category_id=None, previous=None,
-                          category_summary=False, product_id=None, expected_name=None, labels_from=None, labels_previous=None):
+                          category_summary=False, product_id=None, expected_name=None, labels_from=None, labels_previous=None,
+                          verify_photos=False):
     """Reuse the configured source policy, worker lock and normal failure backoff."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -691,12 +765,17 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
         raise ValueError("expected_name_requires_product_id")
     if labels_previous is not None and labels_from is None:
         raise ValueError("label_resume_requires_category_report")
+    if verify_photos and labels_from is None:
+        raise ValueError("photos_require_category_report")
     queue = None
     if labels_from is not None:
         if category_id is not None or product_id is not None:
             raise ValueError("category_labels_require_separate_request")
         queue = category_label_queue(labels_from, store_id)
         attempts = category_label_resume(labels_previous, queue)
+        queue["photo_checks"] = category_photo_resume(labels_previous, queue)
+        if verify_photos:
+            return await read_category_photos(transport, queue, attempts, max_requests, budget_seconds)
         initial_attempts = len(attempts)
         # Reserve one confirmation request per group in addition to selecting the branch once.
         groups, remainder = divmod(max(0, max_requests - LABEL_SELECTION_REQUESTS), LABEL_CHECKPOINT_SIZE + 1)

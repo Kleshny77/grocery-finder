@@ -13,7 +13,7 @@ from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, no
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
-from .product_media import attach_photo
+from .product_media import attach_photo, image_url
 
 BASE='https://www.perekrestok.ru'
 API=BASE+'/api/customer/1.4.1.0/'
@@ -172,6 +172,15 @@ def product_nutrition(data):
     return Nutrition(basis=basis,evidence=('Перекрёсток · '+' · '.join(evidence))[:2000],**nutrients)
 
 
+def product_photo_urls(image):
+    if not isinstance(image, dict):
+        return []
+    template = image.get("cropUrlTemplate")
+    scaled = template.replace("%s", "800x800", 1) if isinstance(template, str) else None
+    return list(dict.fromkeys(url for value in (scaled, image.get("publicUrl"))
+                              if (url := image_url("perekrestok", value))))
+
+
 def parse_product(row,store,stamp,*,rejections=None,prior=None):
     raw_master = row.get('masterData')
     md = raw_master if isinstance(raw_master, dict) else {}
@@ -209,11 +218,7 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
     if nutrition.basis!='unknown':
         offer.metrics['nutrition_observation']={'scope':'perekrestok_product_label','observed_at':stamp,
                                                 'source_url':API+'catalog/product/feed','cache_hit':False}
-    image=row.get('image') or {}
-    if isinstance(image,dict):
-        template=image.get('cropUrlTemplate')
-        scaled=template.replace('%s','800x800',1) if isinstance(template,str) else None
-        attach_photo(offer,md['plu'],clean(row['title']),[scaled,image.get('publicUrl')],stamp)
+    attach_photo(offer, md['plu'], offer.name, product_photo_urls(row.get('image')), stamp)
     return offer
 
 
