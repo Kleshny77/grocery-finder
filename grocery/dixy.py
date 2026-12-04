@@ -30,6 +30,7 @@ INDEX = "https://sort.diginetica.net/search"
 INDEX_PAGE_SIZE = 10
 INDEX_KEY = "97PGH0KXFA"  # Public site key, published in cdn.diginetica.net/2164/client.js.
 LIMIT_NOTE = "Постраничный поиск Дикси; цены перечитываются по точным артикулам для выбранного магазина. Индекс сети сам по себе не подтверждает цену или наличие."
+WEIGHT_UNITS = {'кг': 'kg', 'г': 'g', 'л': 'l', 'мл': 'ml'}
 
 
 def dixy_article_anchor(value):
@@ -167,6 +168,52 @@ def addressed_categories(store, products):
     return categories
 
 
+def weighted_card(row):
+    return any(clean(row.get(key)).casefold() in WEIGHT_UNITS for key in ('symbol', 'realSymbol'))
+
+
+def card_order_step(row):
+    unit = clean(row.get('symbol')).casefold()
+    if unit not in WEIGHT_UNITS or clean(row.get('realSymbol')).casefold() != unit:
+        return None
+    ratio, real_ratio = row.get('ratio'), row.get('realRatio')
+    if type(ratio) in (int, float) and type(real_ratio) in (int, float) and ratio == real_ratio and 0 < ratio < float('inf'):
+        return {'quantity':ratio, 'unit':WEIGHT_UNITS[unit]}
+    return None
+
+
+def card_nutrition(row):
+    from .dixy_detail_fields import dixy_nutrition
+
+    article = row.get('xml_id')
+    if article and linked_article(row) == article_code(article):
+        return dixy_nutrition(row.get('renderedProps'))
+    return None
+
+
+def addressed_card_observations(store, products):
+    """Keep independent fields even if the price is hidden or its unit is ambiguous."""
+    from .dixy_detail_fields import dixy_photo_urls
+
+    cards = {}
+    for row in products:
+        article = dixy_article_anchor({'id':row.get('_network_article'), 'name':row.get('title')})
+        address = card_store_address(row)
+        if article is None or not matches_article(row, article) or not same_address(address, store.address):
+            continue
+        can_buy = row.get('canBuy')
+        card = {'sku':article['id'], 'store_id':store.id, 'store_address':address, 'exact_name':article['name'],
+                'observed_at':row['_observed_at'], 'website_buyable':can_buy if type(can_buy) is bool else None}
+        if step := card_order_step(row):
+            card['order_step'] = step
+        if nutrition := card_nutrition(row):
+            card['nutrition'] = nutrition
+        if photos := dixy_photo_urls(row):
+            card['photo_candidates'] = photos[:6]
+        cards[article['id']] = card
+    return cards
+
+
 def article_failure(rows, exact, candidate, store):
     if not exact:
         article = article_code(candidate['id'])
@@ -191,7 +238,7 @@ def article_failure(rows, exact, candidate, store):
         return 'price_hidden'
     if (number(row.get('priceSimple')) or 0) <= 0:
         return 'numeric_price_missing'
-    if clean(row.get('symbol')).lower() in {'кг', 'г', 'л', 'мл'}:
+    if weighted_card(row):
         return 'weighted_price_unverified'
     return 'card_unverified'
 
@@ -388,6 +435,8 @@ class Dixy:
                     'unresolved_reasons': {sku:failures[sku] for sku in unresolved}, 'stop_reason': failed,
                     'index_observed_at': discovery['observed_at'],
                     'scope': 'network_index_then_store_article_prices'}
+                if not delivery:
+                    state['dixy_card_observations'] = addressed_card_observations(store, products)
                 if read_failure:
                     state['read_failure'] = read_failure
                     state['pages_read'] = int(bool(attempted))
@@ -408,7 +457,7 @@ class Dixy:
 
     @staticmethod
     def parse_offers(store, req, products, *, delivery=False, note=FALLBACK_NOTE, apply_query=True):
-        from .dixy_detail_fields import dixy_nutrition, dixy_photo_urls
+        from .dixy_detail_fields import dixy_photo_urls
         from .product_media import attach_photo
         offers, mismatches, weighted = [], 0, 0
         for raw in products[:req.per_source_limit] if apply_query else products:
@@ -419,7 +468,7 @@ class Dixy:
             product_id = raw.get("id")
             if raw.get("hidePrice") is True or not price or price <= 0 or not name or not product_id:
                 continue
-            if clean(raw.get("symbol")).lower() in ("кг", "г", "л", "мл"):
+            if weighted_card(raw):
                 # The meaning of priceSimple for variable-weight products
                 # has not been verified. Do not invent a price per kg.
                 weighted += 1
@@ -453,16 +502,13 @@ class Dixy:
             if amount is None and field_amount:
                 warnings.append("Масса нетто не указана в названии; техническое поле weight не используется для цены за кг.")
             badges = " ".join(clean(b.get("title")) for b in raw.get("badges", []) if isinstance(b, dict)).lower()
-            label = None
             metrics = {'catalog_read': evidence} if evidence else {}
-            article = raw.get('xml_id')
-            if raw.get('renderedProps') and article and linked_article(raw) == article_code(article):
-                label = dixy_nutrition(raw['renderedProps'])
-                if label is not None:
-                    label_url = urlsplit(urljoin(BASE, raw['url']))._replace(query='', fragment='').geturl()
-                    metrics['nutrition_observation'] = {'scope': 'general_product_detail',
-                                                        'observed_at': raw['_observed_at'], 'cache_hit': False,
-                                                        'source_url': label_url}
+            label = card_nutrition(raw)
+            if label is not None:
+                label_url = urlsplit(urljoin(BASE, raw['url']))._replace(query='', fragment='').geturl()
+                metrics['nutrition_observation'] = {'scope': 'general_product_detail',
+                                                    'observed_at': raw['_observed_at'], 'cache_hit': False,
+                                                    'source_url': label_url}
             offer = finalize_offer(Offer(
                 id=str(product_id), source=Dixy.id, name=name, price_rub=price,
                 regular_price_rub=number(raw.get("oldPriceSimple")) if raw.get("crossPrice") is not False else None,

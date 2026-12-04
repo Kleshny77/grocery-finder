@@ -79,7 +79,10 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
         if mode=='category_membership':
             product['section_id'] = '39' if i == 102 else '0' if i == 103 else '12'
             if i == 102:
-                product.update(symbol='кг', realSymbol='кг', ratio=0.7, recQuantum='0.7')
+                product.update(symbol='кг', realSymbol='кг', ratio=0.7, realRatio=0.7,
+                               recQuantum='0.7', canBuy=False)
+            if i == 103:
+                product['canBuy'] = 'true'
             if i == 112:
                 product['store']['storeAddress'] = 'Другой адрес'
         products = [product, dict(product, priceSimple='199.99')] if mode=='conflicting_prices' and i==102 else [product]
@@ -230,10 +233,25 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
         page, = first.browser_evidence['pagination']
         assert page['sku_categories']['102'] == ['39']
         assert page['unresolved_reasons']['102'] == 'weighted_price_unverified'
-        assert '102' not in {o.metrics['catalog_read']['network_index_article'] for o in first.offers}
+        assert '102' not in {o.metrics['catalog_read']['network_index_article']
+                             for o in (*first.offers, *first.catalog_price_evidence)}
+        cards = page['dixy_card_observations']
+        weighted = cards['102']
+        assert weighted['exact_name'] == row(102)['title']
+        assert weighted['website_buyable'] is False
+        assert weighted['order_step'] == {'quantity':0.7,'unit':'kg'}
+        assert datetime.fromisoformat(weighted['observed_at']).tzinfo is not None
+        assert not {'price', 'price_rub', 'price_basis', 'quantity', 'stock'} & weighted.keys()
+        assert cards['100']['website_buyable'] is True
+        assert cards['103'].get('website_buyable') is None
 
         sid = engine._save_snapshot(request,[first])
         await more(engine,sid,ContinueRequest(source='dixy',store_id='1'))
+        batches = {batch['depth']['offset']:batch['depth'] for batch in engine.catalog_queue.batches()}
+        assert batches[0]['sku_card_observations']['102'] == weighted
+        assert batches[0]['sku_price_gaps']['102'] == 'weighted_price_unverified'
+        assert '102' not in batches[0]['sku_prices']
+        assert '112' not in batches[10]['sku_card_observations']
         async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
             response = await client.get('/api/catalog-progress')
         assert response.status_code == 200
@@ -250,6 +268,11 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
         }
         assert progress['sku_price_observations'] == {
             'with_saved_price_evidence':18, 'without_saved_price_evidence':2,
+        }
+        assert progress['dixy_card_observations'] == {
+            'exact_cards':19, 'website_buyable':17, 'website_not_buyable':1,
+            'website_buyability_unknown':2, 'with_order_step':1, 'with_complete_nutrition':0,
+            'with_photo_candidate':0, 'physical_stock_verified':False,
         }
         assert not progress['full_assortment_verified']
     finally:

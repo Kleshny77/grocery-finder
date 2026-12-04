@@ -84,7 +84,7 @@ def test_dixy_public_fields_does_not_use_placeholder_or_detached_metadata_photos
 
 
 def test_dixy_catalog_keeps_exact_inline_label_and_its_own_scope():
-    from grocery.dixy import Dixy
+    from grocery.dixy import Dixy, addressed_card_observations
     from grocery.models import SearchRequest, Store
     from grocery.ranking import rank
 
@@ -104,6 +104,13 @@ def test_dixy_catalog_keeps_exact_inline_label_and_its_own_scope():
     assert matched.metrics['product_photo']['images'] == [f'https://dixy.ru{FRONT}']
     assert matched.stock is None and matched.availability == 'unknown'
     assert mismatched.nutrition.basis == 'unknown' and 'nutrition_observation' not in mismatched.metrics
+
+    weighted = {**result, '_network_article':ARTICLE, 'hidePrice':True, 'realSymbol':'кг'}
+    assert Dixy.parse_offers(store, req, [weighted])[0] == []
+    saved = addressed_card_observations(store, [weighted])[ARTICLE]
+    assert saved['nutrition'] == {'basis':'100g','kcal':121,'protein':16,'fat':0,'carbs':3}
+    assert saved['photo_candidates'] == [f'https://dixy.ru{FRONT}']
+    assert not addressed_card_observations(store, [{**weighted, 'xml_id':'2000154322'}])
 
     item, = rank([matched], req)['groups']['nearby_catalog']
     assert item.metrics['nutrition_observation']['scope'] == 'general_product_detail'
