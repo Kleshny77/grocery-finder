@@ -626,6 +626,8 @@ def install(app,engine,jobs):
             result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
                                       if sales_scope_allowed('perekrestok','direct') else None)
         if dixy_store_id is not None:
+            result['dixy_branch_coverage'] = [row for row in progress.dixy_branch_coverage(dixy_store_id)
+                                              if sales_scope_allowed('dixy',row['channel'])]
             result['dixy_price_retries'] = [row for row in progress.dixy_price_retries(dixy_store_id)
                                             if sales_scope_allowed('dixy',row['channel'])]
             result['dixy_card_retries'] = [row for row in progress.dixy_card_retries(dixy_store_id)

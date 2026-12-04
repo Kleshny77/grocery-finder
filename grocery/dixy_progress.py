@@ -1,5 +1,6 @@
 """Field evidence for the exact address cards observed during a Dixy pass."""
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from math import isfinite
 import re
 from urllib.parse import urljoin, urlsplit
@@ -12,6 +13,7 @@ from .dixy_detail_fields import dixy_photo_urls, preferred_nutrition
 from .dixy_field_store import DixyProductFields, current_field, explicit_label, product_key
 from .market import canonical_text
 from .normalize import amount_from_name
+from .ranking import normalized_address
 
 
 ANCHOR_SCOPE = 'network_index_then_store_article_prices'
@@ -26,7 +28,7 @@ def addressed_pass(row):
             and row.get('channel') in PRICE_CONTEXT)
 
 
-def address_field_anchors(row):
+def address_field_anchors(row, *, as_of=None):
     anchors = {}
     if not addressed_pass(row):
         return anchors
@@ -38,9 +40,10 @@ def address_field_anchors(row):
             continue
         price = evidence.get('price_rub')
         context = (evidence.get('sales_channel'),evidence.get('price_context_method'))
+        stamp = card_observed_time(evidence.get('observed_at'))
         if (context != PRICE_CONTEXT[row['channel']] or evidence.get('price_basis') != 'package'
                 or evidence.get('price_audience') != 'public' or type(price) not in (int,float)
-                or not isfinite(price) or price <= 0 or card_observed_time(evidence.get('observed_at')) is None
+                or not isfinite(price) or price <= 0 or stamp is None or as_of is not None and stamp > as_of
                 or not re.fullmatch(r'[0-9]+',str(evidence.get('id','')))
                 or not isinstance(evidence.get('name'),str) or not evidence['name'].strip()
                 or linked_article(evidence) != article_code(article)):
@@ -53,7 +56,8 @@ def address_field_anchors(row):
             continue
         title, product_id = evidence.get('exact_name'), evidence.get('product_id')
         stamp = card_observed_time(evidence.get('observed_at'))
-        if (stamp is None or evidence.get('sku') != article or evidence.get('store_id') != store_id
+        if (stamp is None or as_of is not None and stamp > as_of
+                or evidence.get('sku') != article or evidence.get('store_id') != store_id
                 or not same_address(evidence.get('store_address'),store['address'])
                 or not dixy_article_anchor({'id':article, 'name':title})
                 or not isinstance(product_id,str) or not re.fullmatch(r'[1-9][0-9]*',product_id)
@@ -112,7 +116,7 @@ def pass_field_coverage(runtime, rows, read_at):
     for row in rows:
         if not addressed_pass(row):
             continue
-        exact = [(key, anchor) for article,anchor in address_field_anchors(row).items()
+        exact = [(key, anchor) for article,anchor in address_field_anchors(row,as_of=read_at).items()
                  if (key := product_key(article,anchor['product_id'],anchor['title'],anchor['url']))]
         passes[row['key']] = exact
         keys.update(key for key,_ in exact)
@@ -135,3 +139,67 @@ def pass_field_coverage(runtime, rows, read_at):
         summaries[run] = catalog_field_coverage(verified,price=priced,exact_name=verified,nutrition=labels,
                                                 working_photo=distinct_photo_keys(photos))
     return summaries
+
+
+def branch_field_coverage(runtime, rows, read_at):
+    """Union exact variants from the saved search passes of each branch/channel."""
+    recent_cutoff = read_at-86400
+    website_names = {True:'buyable',False:'not_buyable',None:'unknown'}
+    groups = defaultdict(list)
+    for row in rows:
+        store = row['store']
+        address = normalized_address(store.get('address'))
+        if addressed_pass(row) and address:
+            groups[(str(store['id']),address,row['channel'])].append(row)
+
+    branches = []
+    for (_,_,channel), passes in sorted(groups.items()):
+        evidence = defaultdict(list)
+        for row in passes:
+            cards = row.get('sku_card_observations',{})
+            for article, anchor in address_field_anchors(row,as_of=read_at).items():
+                if key := product_key(article,anchor['product_id'],anchor['title'],anchor['url']):
+                    buyability = cards[article].get('website_buyable') if 'address_observed_at' in anchor else None
+                    evidence[key].append((anchor,buyability))
+        reusable = DixyProductFields(runtime).lookup_observations(evidence,read_at)
+        prices, labels, photos = {}, {}, {}
+        website, recent_website = Counter(), Counter()
+        for key, observations in evidence.items():
+            anchors = [anchor for anchor,_ in observations]
+            times = [card_observed_time(anchor['price_observed_at']) for anchor in anchors if 'price_observed_at' in anchor]
+            if times:
+                prices[key] = max(times)
+            dated_cards = [(card_observed_time(anchor['address_observed_at']),value if type(value) is bool else None)
+                           for anchor,value in observations if 'address_observed_at' in anchor]
+            latest = max((stamp for stamp,_ in dated_cards),default=None)
+            flags = {value for stamp,value in dated_cards if stamp == latest}
+            status = website_names[next(iter(flags))] if len(flags) == 1 else 'unknown'
+            website[status] += 1
+            recent_website[status if latest is not None and latest >= recent_cutoff else 'unknown'] += 1
+
+            saved_label, photo = reusable.get(key,(None,None))
+            label_anchors = [anchor for anchor in anchors if 'address_nutrition' in anchor]
+            anchor = max(label_anchors,key=lambda a:card_observed_time(a['address_observed_at']),default={})
+            label_time = card_observed_time(anchor.get('address_observed_at'))
+            if not any(card_observed_time(other['address_observed_at']) == label_time
+                       and other['address_nutrition'] != anchor['address_nutrition'] for other in label_anchors):
+                label, _ = exact_nutrition(anchor,saved_label,read_at)
+                if kbju_complete(label):
+                    labels[key] = label['basis']
+            if photo:
+                photos[key] = photo
+
+        latest_pass = max(passes,key=lambda row:row.get('last_observed_at',row['started_at']))
+        branches.append({
+            'channel':channel,'address':latest_pass['store']['address'],'queries':sorted({row['query'] for row in passes}),
+            'overlapping_memberships':sum(map(len,evidence.values()))-len(evidence),
+            'catalog_field_coverage':catalog_field_coverage(evidence,price=prices,exact_name=evidence,
+                nutrition=labels,working_photo=distinct_photo_keys(photos)),
+            'dated_price_last_24h':{'confirmed':sum(stamp>=recent_cutoff for stamp in prices.values()),
+                                   'total':len(evidence)},
+            'latest_dated_price_at':datetime.fromtimestamp(max(prices.values()),timezone.utc).isoformat() if prices else None,
+            'website_buyability':{key:website[key] for key in website_names.values()},
+            'website_buyability_last_24h':{key:recent_website[key] for key in website_names.values()},
+            'full_assortment_verified':False,
+        })
+    return branches
