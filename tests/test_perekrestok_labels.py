@@ -84,3 +84,14 @@ def test_labels_with_unverified_or_expired_evidence_do_not_enrich_prices(tmp_pat
     assert labels.apply(row) is row
     labels.path.write_text("invalid sqlite data")
     assert labels.apply(row) is row
+
+
+def test_native_label_applies_to_the_exact_pack_count(tmp_path):
+    labels = PerekrestokLabels(tmp_path)
+    title = "Киви, 3шт"
+    observation = detail() | {"title":title,"expected_name":title}
+    assert labels.publish([observation]) == 1
+    package = offer(name=title,amount=3,amount_unit="piece")
+    assert labels.apply(package).nutrition.protein == 16
+    changed = package.model_copy(update={"name":"Киви, 2шт","amount":2})
+    assert labels.apply(changed) is changed
