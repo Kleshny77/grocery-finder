@@ -488,8 +488,7 @@ def install(app,engine,jobs):
                                       expected_last_attempt=request.expected_last_attempt)
         from .wishlist import Wishlist
         from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible
-        from .perekrestok_progress import (category_cursor_scope as perekrestok_cursor_scope,
-                                           menu_candidate_cursor_scope, start_menu_candidate)
+        from .perekrestok_progress import menu_candidate_cursor_scope, start_menu_candidate
         from .background_maintenance import read_status
         from .progress import save_progress
         progress=current_progress.get()
@@ -506,14 +505,13 @@ def install(app,engine,jobs):
             if row is None:
                 return {'status':'cursor_expired'}
             following=cursor_position(row['state'],following=True)
+            origin_attempt = origin.get('last_attempt',origin.get('category_last_attempt'))
             if (following!=origin['position'] or (origin.get('globus_generation') is not None
                     and row['state'].get('globus_generation') != origin['globus_generation'])
-                    or (origin.get('category_last_attempt') is not None
-                        and row['last_attempt'] != origin['category_last_attempt'])):
-                if origin.get('category_last_attempt') is not None:
-                    queue.project_depth()
+                    or (origin_attempt is not None and row['last_attempt'] != origin_attempt)):
+                queue.project_depth()
                 return {'status':'cursor_already_advanced','next_position':following,
-                        'message':'Страница была сохранена до перезапуска. Очередь продолжится со следующей позиции.'}
+                        'message':'Версия прохода изменилась. Очередь продолжится с сохранённой позиции.'}
         elif request.queue_id:
             row=queue.get(request.queue_id)
         else:
@@ -530,18 +528,17 @@ def install(app,engine,jobs):
         candidate = menu_candidate_cursor_scope(state)
         if progress is not None and not origin:
             progress['catalog_origin']={'id':row['id'],'canonical_id':queue.key(state,req),
-                                        'position':cursor_position(state,following=True)}
+                                        'position':cursor_position(state,following=True),'last_attempt':row['last_attempt']}
             if row['source']=='globus':
                 progress['catalog_origin']['globus_generation'] = state['globus_generation']
-            if candidate or perekrestok_cursor_scope(state):
-                progress['catalog_origin']['category_last_attempt'] = row['last_attempt']
             if save:=save_progress.get():
                 save()
         if candidate:
             return await start_menu_candidate(engine,row,request.budget_seconds)
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
-            max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True))
+            max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True),
+            expected_last_attempt=row['last_attempt'])
     cursor_jobs=SearchJobs(run_cursor,capacity=1,storage_path=engine.transport.runtime/'cursor-jobs.sqlite3',
                            resume_model=QueueRequest,diagnostics_path=engine.transport.runtime/'cursor-job-errors.json')
     app.state.cursor_jobs=cursor_jobs

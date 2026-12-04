@@ -251,7 +251,7 @@ async def more_globus(engine, snapshot, search_id, request, state):
     return response
 
 
-async def more(engine,search_id,request):
+async def more(engine,search_id,request,*,expected_last_attempt=None):
     async with engine.search_lock:
         snapshot=engine._get_snapshot(search_id)
         if request.source not in SUPPORTED_SOURCES:return {'status':'not_supported','source':request.source,
@@ -262,6 +262,13 @@ async def more(engine,search_id,request):
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
         if len(states)>1:raise ValueError('Выберите также запрос query: в подборке несколько категорий.')
         state=dict(states[0]);pages=[];reason=None
+        saved = engine.catalog_queue.current(snapshot.request,state)
+        if expected_last_attempt is not None:
+            if not saved:
+                return {'status':'cursor_expired'}
+            if saved['last_attempt'] != expected_last_attempt:
+                engine.catalog_queue.project_depth()
+                return {'status':'cursor_already_advanced','next_position':cursor_position(saved['state'],following=True)}
         if request.source == 'globus':
             return await more_globus(engine,snapshot,search_id,request,state)
         if perekrestok_cursor_scope(state):
@@ -285,7 +292,7 @@ async def more(engine,search_id,request):
         packet_reader = winelab or amwine or fixprice
         local_budget_stops = {'request_budget','time_limit'}
         previous_day=observation_day(state.get('read_at',time.time()))
-        if saved:=engine.catalog_queue.current(snapshot.request,state):
+        if saved:
             if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
                 saved['state']=engine.catalog_queue.restart_offset_index(snapshot.request,saved['state'])
                 saved.update(retry_after=0,seen_ids=[])
