@@ -109,6 +109,56 @@ def test_x5_staged_fields_allow_same_card_time_and_survive_reopen(saved):
     assert summary['working_photo']==1 and summary['field_pending']==12
 
 
+@pytest.mark.parametrize('collision',['digest','url','both'])
+def test_x5_duplicate_photos_exclude_both_skus_but_keep_names_nutrition_and_retry_state(saved,collision):
+    queue,key,_ = saved
+    selected = queue.select_x5_details(key,3)
+    records = selected['records']
+    label = {'basis':'100g','kcal':80,'protein':0,'fat':0,'carbs':20}
+    first_url = 'https://catalog-images.x5static.net/product/first.jpeg'
+    before = untouched(queue)
+    for index,record in enumerate(records):
+        photo = {'state':'working','mime':'image/jpeg','checked_at':iso(time.time()),
+            'url':first_url if index==0 or index==1 and collision in {'url','both'}
+                  else f'https://catalog-images.x5static.net/product/{record["sku"]}.jpeg',
+            'sha256':'a'*64 if index==0 or index==1 and collision in {'digest','both'} else str(index+1)*64}
+        assert queue.save_x5_detail(key,selected['generation'],record,
+            detail(record,fields_checked=True,nutrition=label,photo=photo))
+        summary, = queue.x5_detail_progress()
+        if index==0:
+            assert summary['working_photo']==1
+    summary, = queue.x5_detail_progress(include_records=True)
+    assert summary['working_photo']==1  # Only the third, unrelated exact photo remains.
+    assert summary['verified_details']==13 and summary['pending']==0
+    assert summary['full_kbju']==3 and summary['field_pending']==summary['field_ready']==10
+    stored = {row['sku']:row for row in summary['records']}
+    for record in records:
+        assert stored[record['sku']]['detail']['verified_name']==record['name']
+        assert stored[record['sku']]['detail']['nutrition']['protein']==0
+        assert stored[record['sku']]['detail']['photo']['state']=='working'
+    assert untouched(queue)==before
+
+
+def test_x5_photo_collision_is_scoped_to_one_published_queue_set(saved):
+    queue,key,request = saved
+    first = queue.select_x5_details(key,1)
+    record, = first['records']
+    photo = {'state':'working','url':'https://catalog-images.x5static.net/product/shared.jpeg',
+             'mime':'image/jpeg','sha256':'a'*64,'checked_at':iso(time.time())}
+    assert queue.save_x5_detail(key,first['generation'],record,detail(record,fields_checked=True,photo=photo))
+    original = queue.get(key)
+    state = {**original['state'],'query':'другой поиск','read_at':time.time()}
+    other = queue.record(request.model_copy(update={'query':state['query']}),state,
+        catalog_result=SourceResult(source='pyaterochka',status='partial',
+            stores=[Store.model_validate(state['store'])]))
+    selected = queue.select_x5_details(other['id'],20)
+    different_sku = next(item for item in selected['records'] if item['sku']!=record['sku'])
+    assert queue.save_x5_detail(other['id'],selected['generation'],different_sku,
+        detail(different_sku,fields_checked=True,photo=photo))
+    summaries = queue.x5_detail_progress()
+    assert len(summaries)==2 and all(summary['working_photo']==1 for summary in summaries)
+
+
 def test_x5_failed_card_cools_down_without_refreshing_prior_verified_time(saved,monkeypatch):
     queue,key,_ = saved
     selected = queue.select_x5_details(key,20)

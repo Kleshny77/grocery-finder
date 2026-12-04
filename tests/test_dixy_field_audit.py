@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -10,8 +10,9 @@ import pytest
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.dixy_field_store import DixyProductFields
+from grocery.dixy_progress import exact_nutrition, pass_field_coverage
 from grocery.engine import Engine
-from grocery.models import now
+from grocery.models import Nutrition, now
 from tests.test_dixy_detail_fields import nutrition_block
 from tests.test_magnolia_category import category_api
 from tests.test_product_media import png
@@ -337,3 +338,58 @@ async def test_dixy_catalog_progress_counts_only_fields_of_its_exact_addressed_c
     finally:
         await engine.transport.close()
     assert len(sample.calls) == 4 and sample.ledger.read_bytes() == source_before
+
+
+@pytest.mark.asyncio
+async def test_dixy_new_audit_reuses_complete_public_fields_without_republishing_them(tmp_path, audit,
+                                                                                   mixed_field_archive):
+    sample = mixed_field_archive
+    args, unpriced = sample.args, sample.unpriced
+    _, anchors = audit.load_sample(args.runtime, args.store, args.query)
+    observed_at = now()
+    photo = {'state': 'working', 'url': sample.photo_url, 'checked_at': observed_at,
+             'mime': 'image/png', 'sha256': 'e' * 64}
+    label = {'basis': '100g', 'kcal': 90, 'protein': 1, 'fat': 0, 'carbs': 20}
+    observations = {unpriced: {'status': 'verified', 'observed_at': observed_at, 'nutrition': label,
+                               'identity': audit.identity(unpriced, anchors[unpriced]),
+                               'exact_name': anchors[unpriced]['title'], 'photo': photo}}
+    assert DixyProductFields(args.runtime).publish(anchors, observations) == 1
+    field_store = DixyProductFields(args.runtime).path
+    before = field_store.read_bytes()
+    args.reuse_verified = True
+    summary = await audit.run(args)
+    assert summary['reused_fields'] == 1 and summary['last_run']['requests'] == 2
+    assert summary['public_details_pending'] == 0
+    assert summary['catalog_fields']['nutrition']['confirmed'] == 3
+    assert summary['catalog_fields']['working_photo']['confirmed'] == 1
+    report = json.loads(args.report.read_bytes())
+    reused = report['reused_fields'][unpriced]
+    assert set(report['observations']) == {FIRST, SECOND}
+    assert reused['nutrition_observed_at'] == reused['photo']['checked_at'] == observed_at
+    assert set(sample.calls) == sample.accepted.keys() and field_store.read_bytes() == before
+    args.publish_to = tmp_path / 'service'
+    assert (await audit.run(args))['published'] == 2
+
+
+@pytest.mark.parametrize('new_label, confirmed', [({'basis':'100g','kcal':90},1), ({'basis':'100g','kcal':72},0),
+                                                   ({'basis':'100ml','kcal':90},0), ({'basis':'100g','fiber':3},0)])
+def test_dixy_new_partial_branch_label_controls_older_complete_label(tmp_path, new_label, confirmed):
+    read_at = datetime.now(timezone.utc)
+    observed_at = (read_at - timedelta(seconds=2)).isoformat()
+    saved_at = (read_at - timedelta(seconds=5)).isoformat()
+    title, url = 'Бананы спелые', f'https://dixy.ru/product/banany-spelye-{FIRST}/'
+    anchor = {'title': title, 'product_id': '91001', 'url': url}
+    label = {'basis': '100g', 'kcal': 90, 'protein': 1, 'fat': 0, 'carbs': 20}
+    card = {'sku': FIRST, 'exact_name': title, 'product_id': '91001', 'url': url, 'nutrition': new_label,
+            'observed_at': observed_at, 'store_id': STORE['id'], 'store_address': STORE['address']}
+    row = {'source': 'dixy', 'scope': 'network_index_then_store_article_prices', 'store': STORE,
+           'channel': 'dixy_http_store', 'key': 'exact_pass', 'ids': [FIRST], 'sku_card_observations': {FIRST: card}}
+    observed = {'identity': {'article': FIRST, 'product_id': '91001', 'source_url': url}, 'status': 'verified',
+                'exact_name': title, 'observed_at': saved_at, 'nutrition': label}
+    assert DixyProductFields(tmp_path).publish({FIRST: anchor}, {FIRST: observed}) == 1
+    fields = pass_field_coverage(tmp_path, [row], read_at.timestamp())['exact_pass']
+    assert fields['nutrition']['confirmed'] == confirmed
+    address = {'address_nutrition': new_label, 'address_observed_at': observed_at}
+    saved = (Nutrition(**label), saved_at)
+    assert exact_nutrition(address, saved, read_at.timestamp()) == ((label, saved_at) if confirmed
+                                                                  else (new_label, observed_at))

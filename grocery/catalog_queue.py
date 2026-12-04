@@ -1171,13 +1171,18 @@ class CatalogQueue:
                 from .deep_catalog import kbju_complete
                 from .product_media import verified_photo
                 details = [value['detail'] for value in active.values() if value['detail'] and value['detail']['state']=='verified']
+                # active has one record per SKU in this queue generation.
+                # Shared bytes or URLs do not corroborate either exact variant.
+                photos = [photo for detail in details if (photo:=verified_photo('pyaterochka',detail.get('photo')))]
+                photo_hashes = Counter(photo['sha256'] for photo in photos)
+                photo_urls = Counter(photo['url'] for photo in photos)
                 field_due = [due for value in active.values() if (due:=x5_field_due(value)) is not None]
                 summary = {'queue_id':row['id'],'store':row['state'].get('store'),'query':row['state']['query'],
                     'day':row.get('read_day'),'generation':generation,'scope':'addressed_search_index',
                     'index_skus':len(indexed),'usable_anchors':len(active),'verified_details':verified,
                     'pending':len(active)-verified,'index_without_anchor':len(indexed)-len(active),
                     'full_kbju':sum(kbju_complete(detail.get('nutrition')) for detail in details),
-                    'working_photo':sum(verified_photo('pyaterochka',detail.get('photo')) is not None for detail in details),
+                    'working_photo':sum(photo_hashes[photo['sha256']]==1 and photo_urls[photo['url']]==1 for photo in photos),
                     'field_pending':len(field_due),
                     'field_ready':sum(max(due,source_pause)<=time.time() for due in field_due),
                     'assortment_total':None,'full_assortment_verified':False}
