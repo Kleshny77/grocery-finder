@@ -34,10 +34,10 @@ from .discounts import checkout_prices
 
 
 def resolve_saved_offers(engine, values):
-    offers=[Offer.model_validate(value) for value in values]
-    if any(offer.source=='perekrestok' and offer.sales_channel=='direct' for offer in offers):
-        from .perekrestok_labels import PerekrestokLabels
-        offers=PerekrestokLabels(engine.transport.runtime).apply_offers(offers)
+    from .catalog_labels import LABEL_SCOPES, apply_product_labels
+    offers = [Offer.model_validate(value) for value in values]
+    if any(offer.source in LABEL_SCOPES and offer.sales_channel == "direct" for offer in offers):
+        return apply_product_labels(engine.transport.runtime, offers)
     return offers
 
 
@@ -173,11 +173,9 @@ def list_view(engine,list_id):
 
 
 def verified_nutrition(o,content):
+    from .catalog_labels import verified_label_origin
     from .models import Nutrition
-    origin=o.metrics.get('nutrition_observation') or {}
-    if (o.source=='perekrestok' and o.sales_channel=='direct' and o.nutrition.basis!='unknown' and isinstance(origin,dict)
-            and origin.get('scope') in {'general_product_detail','selected_store_product_detail','perekrestok_product_label'}
-            and origin.get('observed_at') and origin.get('source_url')):
+    if verified_label_origin(o):
         return o
     data=(content or {}).get('nutrition')
     if not data:
@@ -189,6 +187,7 @@ def verified_nutrition(o,content):
 
 
 def nutrition_summary(o,*,unit_rub=None):
+    from .catalog_labels import verified_label_origin
     n=o.nutrition
     same_basis=(n.basis,o.amount_unit) in {('100g','g'),('100ml','ml')}
     amount=o.edible_amount_g if n.mass_scope=='edible' else o.amount
@@ -204,8 +203,7 @@ def nutrition_summary(o,*,unit_rub=None):
             'price_per_g_protein_rub':per_protein,'price_per_ml_rub':round(price/volume,4) if volume else None,
             'comparable_basis':factor is not None,'fiber_status':'unknown' if n.fiber is None else 'observed',
             'note':'На упаковку считаем только при совпадении единиц этикетки и фасовки. Неизвестное значение не равно нулю.'}
-    origin=o.metrics.get('nutrition_observation')
-    if o.source=='perekrestok' and isinstance(origin,dict):
+    if origin := verified_label_origin(o):
         result['observation']={key:origin[key] for key in ('scope','observed_at','source_url','cache_hit') if key in origin}
     return result
 

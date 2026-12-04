@@ -10,6 +10,7 @@ from .catalog_fields import catalog_field_coverage
 from .models import now
 from .normalize import clean
 from .preferences import sales_scope_allowed, source_policy
+from .product_links import globus_product_path
 from .product_media import image_url
 from .providers import Globus
 
@@ -37,6 +38,8 @@ def inspect_product(row):
     optional, required = row.get("name_optional"), row.get("name_required")
     if isinstance(optional, str) and isinstance(required, str) and clean(optional) and clean(required):
         observation.update(name=clean(f"{optional} {required}"), seller_variant=clean(required))
+        if path := globus_product_path(row.get("url")):
+            observation["product_path"] = path
         if url := Globus.product_image(row):
             observation["photo_url"] = url
     category = row.get("main_category_id")
@@ -141,6 +144,23 @@ def report(store_id, arguments, pages, budget, directory, error=None):
     return result | (error or {})
 
 
+async def directory_store(transport, headers, store_id):
+    location = await transport.json(Globus.base + "directories/stores", headers=headers, follow_redirects=False)
+    stores = (location.get("data") or {}).get("stores", [])
+    matches = [row for row in stores if isinstance(row, dict) and str(row.get("id")) == store_id]
+    if len(matches) != 1 or not isinstance(matches[0].get("name"), str) or not clean(matches[0]["name"]):
+        raise ValueError("globus_store_not_verified")
+    store = matches[0]
+    address = clean(store["full_addr"]) if isinstance(store.get("full_addr"), str) else None
+    return {"store_name": clean(store["name"]), "store_address": address, "store_format":
+            "globus_lavka" if "лавка" in store["name"].casefold() else "hypermarket"}
+
+
+def same_directory_store(selected, previous):
+    return (selected["store_name"] == previous.get("store_name")
+            and (not previous.get("store_address") or selected["store_address"] == previous["store_address"]))
+
+
 async def inspect_category(transport, store_id, category_path, *, max_requests=8, previous=None):
     if not isinstance(store_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", store_id):
         raise ValueError("globus_store_id_invalid")
@@ -163,17 +183,8 @@ async def inspect_category(transport, store_id, category_path, *, max_requests=8
     error = None
     try:
         async with asyncio.timeout(45):
-            location = await transport.json(Globus.base + "directories/stores", headers=headers, follow_redirects=False)
-            stores = (location.get("data") or {}).get("stores", [])
-            matches = [row for row in stores if isinstance(row, dict) and str(row.get("id")) == store_id]
-            if len(matches) != 1 or not isinstance(matches[0].get("name"), str) or not clean(matches[0]["name"]):
-                raise ValueError("globus_store_not_verified")
-            store = matches[0]
-            address = clean(store["full_addr"]) if isinstance(store.get("full_addr"), str) else None
-            selected = {"store_name": clean(store["name"]), "store_address": address, "store_format":
-                        "globus_lavka" if "лавка" in store["name"].casefold() else "hypermarket"}
-            if pages and (selected["store_name"] != directory["store_name"]
-                          or directory["store_address"] and address != directory["store_address"]):
+            selected = await directory_store(transport, headers, store_id)
+            if pages and not same_directory_store(selected, directory):
                 raise ValueError("globus_category_branch_changed")
             await globus.guest_context(headers, allow_new=True)
             await globus.select_store_context(headers, store_id)
