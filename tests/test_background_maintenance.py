@@ -490,3 +490,195 @@ def test_x5_field_refusal_retains_publisher_backoff_without_price_events(tmp_pat
     assert state['source_paused_until']['pyaterochka']>=deadline
     assert state['last_batch']['journal_status']=='field_audit'
     assert state['last_batch']['new_deal_event_ids']==[] and state['last_batch']['price_rows']==0
+
+
+def perekrestok_label_cursor(generation='a'*64):
+    row = {**cursor('perekrestok','labels'),'status':'complete'}
+    row['state'].update(source='perekrestok',sales_channel='direct',store={'id':'998'},
+                        scope='selected_store_category_feed',perekrestok_category={
+                            'category_id':117,'selected_sap_id':'2017','generation':generation})
+    return row
+
+
+@pytest.mark.parametrize(('pause_kind','waiting'), [
+    ('none',True), ('plan',True), ('field',True), ('row',True), ('branch',True),
+    ('source',True), ('cursor',True), ('stale_plan',False), ('no_pending',False),
+    ('unfinished',False), ('menu_candidate',False), ('superseded',False), ('wrong_channel',False),
+])
+def test_perekrestok_label_selector_obeys_generation_scope_and_cooldowns(tmp_path, monkeypatch, pause_kind, waiting):
+    from grocery import background_maintenance as maintenance, perekrestok_field_audit
+
+    now = time.time()
+    row = perekrestok_label_cursor()
+    plan = {'generation':'a'*64,'pending':5,'retry_after':0}
+    state = {}
+    key = maintenance.field_work_key(row['id'],row['last_attempt'],plan['generation'])
+    if pause_kind == 'plan': plan['retry_after'] = now+100
+    elif pause_kind == 'field': state['field_attempts'] = {key:{'retry_after':now+100}}
+    elif pause_kind == 'row': row['retry_after'] = now+100
+    elif pause_kind == 'branch': state['branch_paused_until'] = {'perekrestok:998':now+100}
+    elif pause_kind == 'source': state['source_paused_until'] = {'perekrestok':now+100}
+    elif pause_kind == 'cursor': state['cursor_paused_until'] = {row['id']:now+100}
+    elif pause_kind == 'stale_plan': plan['generation'] = 'b'*64
+    elif pause_kind == 'no_pending': plan['pending'] = 0
+    elif pause_kind == 'unfinished': row['status'] = 'pending'
+    elif pause_kind == 'menu_candidate': row['state']['scope'] = 'perekrestok_menu_candidate'
+    elif pause_kind == 'superseded': row['state']['perekrestok_anchor_superseded'] = True
+    elif pause_kind == 'wrong_channel': row['state']['sales_channel'] = 'edadeal'
+
+    calls = []
+
+    def field_plan(runtime, candidate, *, now):
+        calls.append((runtime,candidate,now))
+        return plan
+
+    monkeypatch.setattr(perekrestok_field_audit,'field_plan',field_plan)
+    selected, pending = maintenance.select_field_audit(maintenance.CatalogProgress(tmp_path),[row],state,now=now)
+    assert selected == (row if pause_kind == 'none' else None)
+    assert pending is waiting
+    if pause_kind in {'unfinished','menu_candidate','superseded','wrong_channel'}:
+        assert not calls
+    else:
+        assert calls == [(tmp_path,row,now)]
+
+
+@pytest.mark.parametrize('first_delay', [0,100])
+def test_perekrestok_label_selector_considers_each_category_in_one_store(tmp_path, monkeypatch, first_delay):
+    from grocery import background_maintenance as maintenance, perekrestok_field_audit
+
+    now = time.time()
+    first = perekrestok_label_cursor()
+    second = perekrestok_label_cursor('b'*64)
+    second.update(id='another-category',last_attempt=first['last_attempt']-1)
+    second['state']['perekrestok_category']['category_id'] = 118
+    visited = []
+
+    def field_plan(runtime, row, *, now):
+        category = row['state']['perekrestok_category']
+        visited.append(category['category_id'])
+        if category['category_id'] == 117:
+            return {'generation':'a'*64,'pending':int(bool(first_delay)),
+                    'retry_after':now+first_delay if first_delay else 0}
+        return {'generation':'b'*64,'pending':5,'retry_after':0}
+
+    monkeypatch.setattr(perekrestok_field_audit,'field_plan',field_plan)
+    selected, pending = maintenance.select_field_audit(maintenance.CatalogProgress(tmp_path),
+                                                       [first,second],{},now=now)
+    assert selected == second and pending
+    assert visited == [117,118]
+
+
+@pytest.mark.parametrize('superseded', [False,True])
+def test_perekrestok_label_selector_does_not_read_conflicting_sap_for_same_section(tmp_path, monkeypatch, superseded):
+    from grocery import background_maintenance as maintenance, perekrestok_field_audit
+
+    current = perekrestok_label_cursor()
+    competing = perekrestok_label_cursor('b'*64)
+    competing.update(id='another-sap',last_attempt=current['last_attempt']+1)
+    competing['state']['perekrestok_category']['selected_sap_id'] = '3291'
+    competing['state']['perekrestok_anchor_superseded'] = superseded
+    visited = []
+
+    def field_plan(runtime, row, *, now):
+        visited.append(row['id'])
+        return {'generation':'a'*64,'pending':5,'retry_after':0}
+
+    monkeypatch.setattr(perekrestok_field_audit,'field_plan',field_plan)
+    selected, pending = maintenance.select_field_audit(maintenance.CatalogProgress(tmp_path),
+                                                       [current,competing],{},now=time.time())
+    assert (selected,pending) == ((current,True) if superseded else (None,False))
+    assert visited == ([current['id']] if superseded else [])
+
+
+def test_perekrestok_label_job_replays_same_start_and_records_fields_only(tmp_path, monkeypatch):
+    from grocery import background_maintenance as maintenance, perekrestok_field_audit
+
+    labels, pages = perekrestok_label_cursor(), cursor('dixy','pages')
+    monkeypatch.setattr(maintenance.CatalogQueue,'rows',lambda self:[labels,pages])
+    monkeypatch.setattr(perekrestok_field_audit,'field_plan',lambda *args,**kwargs:{
+        'generation':'a'*64,'pending':5,'retry_after':0})
+    posts, reads = [], []
+    result = {'status':'labels_audited','field_audit':{'checked':4,'pending':1},
+              'field_coverage':{'nutrition':{'confirmed':20,'total':99}},
+              'confirmed':4,'search_id':'must-not-republish','continuation':{'pages_read':10}}
+
+    def handle(request):
+        reads.append((request.method,request.url.path))
+        if request.url.path == '/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{
+                'perekrestok':{'field_audit_limit':'perekrestok_label_limit'}}})
+        if request.method == 'POST':
+            posts.append((request.headers['Idempotency-Key'],json.loads(request.content)))
+            if len(posts) == 1:
+                raise httpx.ReadTimeout('Job started, response lost',request=request)
+            return httpx.Response(200,json={'status':'running','job_id':'labels'})
+        assert request.url.path == maintenance.JOBS+'labels'
+        return httpx.Response(200,json=result)
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        assert maintenance.prepare_catalog_attempt(tmp_path,{})['request']['queue_id'] == 'pages'
+        with pytest.raises(httpx.ReadTimeout):
+            catalog_tick(tmp_path,client,{'batches_started':1},None)
+        state = read_status(tmp_path)
+        assert state['pending_start']['request'] == posts[0][1]
+        assert posts[0][1] == {'queue_id':'labels','budget_seconds':60,'idle_only':True,'retry_prices':False,
+                              'expected_last_attempt':labels['last_attempt'],'perekrestok_label_limit':4,
+                              'perekrestok_label_generation':'a'*64,'max_requests':8}
+        catalog_tick(tmp_path,client,state,None)
+
+    assert posts[0] == posts[1] and reads.count(('GET','/api/shopping-capabilities')) == 1
+    assert reads.count(('GET',maintenance.JOBS+'labels')) == 1
+    batch = read_status(tmp_path)['last_batch']
+    assert batch['reason'] == 'labels_audited' and batch['journal_status'] == 'field_audit'
+    assert batch['field_audit'] == result['field_audit'] and batch['field_coverage'] == result['field_coverage']
+    assert batch['perekrestok_label_generation'] == 'a'*64
+    assert batch['pages_read'] == batch['price_rows'] == 0 and not batch['new_deal_event_ids']
+
+
+def test_old_server_skips_perekrestok_label_mode_for_the_regular_turn(tmp_path, monkeypatch):
+    from grocery import background_maintenance as maintenance, perekrestok_field_audit
+
+    labels, pages = perekrestok_label_cursor(), cursor('dixy','pages')
+    monkeypatch.setattr(maintenance.CatalogQueue,'rows',lambda self:[labels,pages])
+    monkeypatch.setattr(perekrestok_field_audit,'field_plan',lambda *args,**kwargs:{
+        'generation':'a'*64,'pending':5,'retry_after':0})
+    posts = []
+
+    def handle(request):
+        if request.url.path == '/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{
+                'perekrestok':{'request_field':'perekrestok_category'}}})
+        if request.method == 'POST':
+            posts.append(json.loads(request.content))
+            return httpx.Response(200,json={'status':'running','job_id':'ordinary'})
+        assert request.url.path == maintenance.JOBS+'ordinary'
+        return httpx.Response(200,json={'status':'complete'})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        state = {'batches_started':1}
+        catalog_tick(tmp_path,client,state,None)
+
+    request, = posts
+    assert request['queue_id'] == 'pages' and 'perekrestok_label_limit' not in request
+    assert state['perekrestok_fields_unsupported_until'] > time.time()
+
+
+def test_perekrestok_label_branch_refusal_preserves_deadline_and_records_fields(tmp_path):
+    from grocery import background_maintenance as maintenance
+
+    deadline = time.time()+7200
+    active = {'job_id':'blocked','source':'perekrestok','store_id':'998','queue_id':'labels',
+              'perekrestok_label_limit':4,'perekrestok_label_generation':'a'*64,'field_work_key':'labels:gen'}
+    state = {'active_job':active}
+    result = {'status':'http_forbidden','failure_scope':'branch','retry_after':deadline,'field_audit':{'pending':5}}
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,json=result))) as client:
+        catalog_tick(tmp_path,client,state,None)
+
+    assert state['branch_paused_until']['perekrestok:998'] == deadline
+    assert state['cursor_paused_until']['labels'] == deadline
+    assert 'perekrestok' not in state.get('source_paused_until',{})
+    assert state['last_batch']['journal_status'] == 'field_audit'
+    assert state['last_batch']['field_audit'] == result['field_audit']
+    assert not state['last_batch']['new_deal_event_ids'] and state['last_batch']['price_rows'] == 0

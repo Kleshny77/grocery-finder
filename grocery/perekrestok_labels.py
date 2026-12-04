@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from .models import Nutrition
+from .deep_catalog import kbju_complete
 from .normalize import amount_from_name, clean
 from .perekrestok import API, retail_weight_unit
 from .ranking import normalized_address
@@ -120,7 +121,8 @@ def offer_identity(offer):
     return exact_offer_identity(offer) if offer.nutrition.basis == "unknown" else None
 
 
-def verified_label(found, identity, branch, read_at):
+def verified_label(found, identity, branch, read_at, *, require_complete=False):
+    branch_partial = None
     for key, scope in ((branch, "selected_store_product_detail"), ("", "general_product_detail")):
         saved = found.get((*identity,key))
         if saved is None:
@@ -129,9 +131,19 @@ def verified_label(found, identity, branch, read_at):
             observed_at, raw = saved
             if not read_at-LABEL_MAX_AGE <= timestamp(observed_at) <= read_at:
                 continue
-            nutrition = observed_nutrition(json.loads(raw))
+            data = json.loads(raw)
+            nutrition = observed_nutrition(data)
+            if require_complete and not kbju_complete(data):
+                if key == branch:
+                    branch_partial = nutrition
+                continue
         except (TypeError, ValueError):
             continue
+        if branch_partial:
+            known = branch_partial.model_dump(exclude_none=True)
+            candidate = nutrition.model_dump(exclude_none=True)
+            if any(known[field] != candidate[field] for field in known.keys() & candidate.keys()):
+                return None
         return nutrition, {"scope":scope, "observed_at":observed_at, "cache_hit":True,
                            "source_url":API + "catalog/product/plu" + identity[0]}
     return None
@@ -155,16 +167,58 @@ class PerekrestokLabels:
         if not records:
             return 0
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS labels(
-                sku TEXT NOT NULL, title TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
-                branch TEXT NOT NULL, observed_at TEXT NOT NULL, nutrition TEXT NOT NULL,
-                PRIMARY KEY (sku,title,amount,unit,branch))""")
-            return db.executemany("""INSERT INTO labels VALUES(?,?,?,?,?,?,?)
-                ON CONFLICT(sku,title,amount,unit,branch) DO UPDATE SET
-                    observed_at=excluded.observed_at, nutrition=excluded.nutrition
-                WHERE excluded.observed_at > labels.observed_at""", records).rowcount
+            return self._write(db, records)
 
-    def lookup(self, identities, read_at):
+    @staticmethod
+    def _write(db, records):
+        db.execute("""CREATE TABLE IF NOT EXISTS labels(
+            sku TEXT NOT NULL, title TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
+            branch TEXT NOT NULL, observed_at TEXT NOT NULL, nutrition TEXT NOT NULL,
+            PRIMARY KEY (sku,title,amount,unit,branch))""")
+        return db.executemany("""INSERT INTO labels VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(sku,title,amount,unit,branch) DO UPDATE SET
+                observed_at=excluded.observed_at, nutrition=excluded.nutrition
+            WHERE excluded.observed_at > labels.observed_at""", records).rowcount
+
+    def _audit_data(self, table, query, parameters):
+        if not self.path.is_file():
+            return []
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+            if db.execute('SELECT 1 FROM sqlite_master WHERE type=? AND name=?', ('table', table)).fetchone():
+                return db.execute(query, parameters).fetchall()
+        return []
+
+    def audit_receipt(self, job_id):
+        rows = self._audit_data('label_audit_receipts', 'SELECT data FROM label_audit_receipts WHERE id=?', (job_id,))
+        return json.loads(rows[0][0]) if rows else None
+
+    def audit_delays(self, branch, sap, now):
+        return {tuple(row[:4]): row[4] for row in self._audit_data('label_audit_attempts',
+            '''SELECT sku,title,amount,unit,retry_after FROM label_audit_attempts
+               WHERE branch=? AND sap=? AND retry_after>?''', (branch, sap, now))}
+
+    def save_audit(self, branch, sap, outcomes, records, job_id, result):
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''CREATE TABLE IF NOT EXISTS label_audit_attempts(
+                branch TEXT, sap TEXT, sku TEXT, title TEXT, amount REAL, unit TEXT,
+                observed_at TEXT, checked_at TEXT, outcome TEXT, retry_after REAL,
+                PRIMARY KEY (branch,sap,sku,title,amount,unit))''')
+            db.execute('CREATE TABLE IF NOT EXISTS label_audit_receipts(id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            if job_id and (found := db.execute('SELECT data FROM label_audit_receipts WHERE id=?', (job_id,)).fetchone()):
+                return json.loads(found[0])
+            written = self._write(db, records)
+            db.executemany('''INSERT INTO label_audit_attempts VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(branch,sap,sku,title,amount,unit) DO UPDATE SET observed_at=excluded.observed_at,
+                    checked_at=excluded.checked_at, outcome=excluded.outcome, retry_after=excluded.retry_after
+                WHERE excluded.observed_at>label_audit_attempts.observed_at''',
+                [(branch, sap, *outcome) for outcome in outcomes])
+            result['field_audit']['labels_written'] = written
+            if job_id:
+                db.execute('INSERT INTO label_audit_receipts VALUES(?,?)', (job_id, json.dumps(result)))
+            return result
+
+    def lookup(self, identities, read_at, *, strict=False):
         skus = list(dict.fromkeys(identity[0] for identity in identities if identity))
         if not skus or not self.path.is_file():
             return {}
@@ -179,6 +233,8 @@ class PerekrestokLabels:
                         WHERE sku IN ({placeholders}) AND observed_at >= ?""", (*window, lower_bound))
                     found.update((tuple(row[:5]), tuple(row[5:])) for row in rows)
         except (OSError, sqlite3.Error):
+            if strict:
+                raise
             # A missing/damaged index must not hide a currently observed offer.
             return {}
         return found
