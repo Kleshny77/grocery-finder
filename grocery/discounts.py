@@ -199,7 +199,7 @@ def discount_summary(groups, eligible_groups, limit):
             weight = offer.weight_promotion
             if offer.price_basis == 'kg' and weight and weight.price_rub_per_kg < offer.price_rub:
                 key += ('weight',weight.minimum_weight_g,weight.price_rub_per_kg,offer.requires_loyalty,
-                        offer.price_valid_until)
+                        offer.price_valid_until,offer.price_rub,max(offer.regular_price_rub or 0,offer.price_rub))
                 previous = conditional.get(key)
                 if previous is None or _distance(offer) < _distance(previous):
                     conditional[key] = offer
