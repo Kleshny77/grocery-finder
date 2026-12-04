@@ -5,6 +5,7 @@ import json
 import re
 
 from .globus_availability import matching_storefront_status
+from .globus_promotions import PROMOTION_SCOPE, promotion_group_identity, promotion_group_selectors
 
 
 SCOPE = 'published_product_category'
@@ -24,6 +25,12 @@ def cursor_scope(state):
     path = category_arguments(category.get('path'))
     if path['url'] != category['path'] or path['category_id'] != category['id']:
         raise ValueError('globus_category_context_unverified')
+    if category.get('scope') == PROMOTION_SCOPE:
+        node_id, title, parents, leaves = promotion_group_identity(category)
+        return (SCOPE, node_id, category['path'], PROMOTION_SCOPE, tuple(leaves), parents, title,
+                tuple((ancestor['id'], ancestor['title']) for ancestor in category['ancestor_categories']))
+    if GROUPED_ROOT in [category['id'], *category.get('parent_ids', ())]:
+        raise ValueError('globus_grouped_facet_unverified')
     return SCOPE, category['id'], category['path']
 
 
@@ -49,6 +56,9 @@ def menu_projection(report):
                         'parent_ids':node['parent_ids'], 'child_rows':node['child_rows'],
                         'read_scope':'grouped_facet' if GROUPED_ROOT in [node['id'], *node['parent_ids']]
                         else 'category_path'})
+    groups = {category['id']:category for category in promotion_group_selectors(entries)}
+    entries = [(groups[entry['id']] | {'read_scope':PROMOTION_SCOPE}) if entry['id'] in groups else entry
+               for entry in entries]
     signature = hashlib.sha256(json.dumps(sorted(entries, key=lambda entry: entry['id']),
                                           sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return entries, signature
@@ -87,6 +97,12 @@ def validate_batch(state, previous, pages_read):
     if (state.get('globus_head') != (previous.get('globus_head') if offset else ids[:PAGE_SIZE])
             or state.get('globus_boundary') != ids[(pages_read - 1) * PAGE_SIZE:]):
         reject()
+    if state['globus_category'].get('scope') == PROMOTION_SCOPE:
+        from .catalog_progress import card_observed_time
+        checked = card_observed_time(state.get('globus_filter_observed_at'))
+        if (type(state.get('globus_filter_total')) is not int or state['globus_filter_total'] != total
+                or checked is None or not 0 <= state['read_at'] - checked <= 300):
+            reject()
 
 
 def status_cards(state, result, ids):

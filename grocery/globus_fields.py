@@ -27,6 +27,7 @@ STORE_CONTEXT_REQUESTS = 5
 REQUEST_LIMIT = STORE_CONTEXT_REQUESTS + 2 * CHECKPOINT_SIZE
 VERIFIED_DETAILS = {'observed', 'label_missing'}
 SOURCE_STOPS = {'http_forbidden', 'rate_limited', 'needs_login', 'network_blocked'}
+DETAIL_RETRY = 'read_unverified'
 
 
 def _exact_names(row):
@@ -54,7 +55,7 @@ def field_anchors(row):
 
 
 def _pending(entry):
-    return not entry or entry['photo']['state'] == 'pending'
+    return not entry or entry['detail']['status'] == DETAIL_RETRY or entry['photo']['state'] == 'pending'
 
 
 def pending_field_skus(row):
@@ -63,8 +64,10 @@ def pending_field_skus(row):
                   key=lambda sku: fields.get(sku, {}).get('retry_attempt_at', ''))
 
 
-def _photo_counts(anchors):
-    return Counter(anchor['photo_url'] for anchor in anchors.values() if anchor['photo_url'])
+def _photo_counts(row):
+    variants = row.get('variant_anchors', {})
+    return Counter(url for sku in row['ids']
+                   if (url := image_url('globus', (variants.get(sku) or {}).get('photo_url'))))
 
 
 def _working_photo(photo, anchor):
@@ -91,7 +94,7 @@ def field_summary(row):
                 pass
         if _working_photo(entry['photo'], anchors[sku]):
             photos[sku] = entry['photo']
-    urls = _photo_counts(anchors)
+    urls = _photo_counts(row)
     hashes = Counter(photo['sha256'] for photo in photos.values())
     unique_photos = {sku for sku, photo in photos.items() if urls[photo['url']] == hashes[photo['sha256']] == 1}
     cards = row.get('sku_card_observations', {})
@@ -185,10 +188,11 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
             return _report(target, status='backoff', retry_after=pause)
 
         anchors = field_anchors(target)
-        urls = _photo_counts(anchors)
+        urls = _photo_counts(target)
         budget = Budget(REQUEST_LIMIT, parent=current_budget.get())
         detail_limit = max(0, budget.remaining() - STORE_CONTEXT_REQUESTS)
-        unread_details = [sku for sku in pending if sku not in target.get('sku_fields', {})]
+        fields = target.get('sku_fields', {})
+        unread_details = [sku for sku in pending if sku not in fields or fields[sku]['detail']['status'] == DETAIL_RETRY]
         details = unread_details[:detail_limit]
         token = current_budget.set(budget)
         stage = 'directory'
@@ -210,14 +214,27 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                     for sku in details:
                         anchor = anchors[sku]
                         stamp = target['variant_anchors'][sku].get('observed_at')
-                        staged[sku] = await read_product_label(reader, headers, store.id, sku,
-                            (anchor['name'], anchor['product_path'], stamp))
+                        try:
+                            staged[sku] = await read_product_label(reader, headers, store.id, sku,
+                                (anchor['name'], anchor['product_path'], stamp))
+                        except httpx.HTTPStatusError as error:
+                            failure = category_http_error(error)
+                            if failure['error_code'] in SOURCE_STOPS or 'Retry-After' in error.response.headers:
+                                raise
+                            staged[sku] = {'status': DETAIL_RETRY, 'observed_at': now(), **failure}
+                            break
+                        except (httpx.RequestError, ValueError):
+                            staged[sku] = {'status': DETAIL_RETRY, 'observed_at': now()}
+                            break
                     stage = 'context_after'
                     await reader.confirm_store_context(headers, store.id)
                     confirmed = now()
                     batch = {sku: {'variant_anchor': anchors[sku],
                         'detail': detail | {'selected_store_verified': True, 'context_checked_at': confirmed},
                         'photo': _initial_photo(detail, anchors[sku], urls)} for sku, detail in staged.items()}
+                    for sku, entry in batch.items():
+                        if entry['detail']['status'] == DETAIL_RETRY:
+                            entry['retry_attempt_at'] = entry['detail']['observed_at']
                     if not _save(progress, target, batch):
                         return {'status': 'catalog_generation_changed'}
 
@@ -242,6 +259,8 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                         return _report(target, stop_reason='photo_read_unverified')
                     if not _save(progress, target, {sku: dict(entry, photo=photo)}):
                         return {'status': 'catalog_generation_changed'}
+                if details and any(detail['status'] == DETAIL_RETRY for detail in staged.values()):
+                    return _report(target, stop_reason='category_detail_unavailable', read_failure={'stage': 'detail'})
                 if len(details) < len(unread_details):
                     return _report(target, stop_reason='request_budget')
         except BudgetExceeded:

@@ -401,6 +401,11 @@ def exact_branch_price_offers(state, result, skus):
                     or Globus.base + CATEGORY_ROUTE not in offer.evidence_urls
                     or observed is None or not 0 <= state['read_at']-observed <= 300):
                 continue
+            category = state['globus_category']
+            if (category.get('scope') == 'promotion_group'
+                    and (read.get('selection_scope') != 'promotion_group'
+                         or read.get('category_ids') != category['category_ids'])):
+                continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
                 or distance(*coords) > 30):
@@ -884,10 +889,10 @@ class CatalogQueue:
         by_path = {category['path']:category for category in entries}
         selected = (list(dict.fromkeys(category_arguments(path)['url'] for path in paths))
                     if paths is not None else [category['path'] for category in entries
-                                               if category['read_scope'] == 'category_path'])
+                                               if category['read_scope'] in {'category_path','promotion_group'}])
         if any(path not in by_path for path in selected):
             raise ValueError('globus_category_not_in_menu')
-        if any(by_path[path]['read_scope'] != 'category_path' for path in selected):
+        if any(by_path[path]['read_scope'] not in {'category_path','promotion_group'} for path in selected):
             raise ValueError('globus_grouped_facet_unverified')
         public_store = store.model_dump()
         menu = {'store':public_store,'observed_at':report['observed_at'],'fingerprint':fingerprint,
@@ -897,18 +902,21 @@ class CatalogQueue:
             saved = db.execute('SELECT data,observed FROM globus_menus WHERE store_id=?',(store.id,)).fetchone()
             if saved and (saved[1] > read_at or not same_branch(Store.model_validate(json.loads(saved[0])['store']), store)):
                 raise ValueError('globus_navigation_context_changed')
-            existing = {}
+            existing, all_existing = {}, []
             for raw, in db.execute('''SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
-                AND json_extract(data,'$.state.store.id')=?''', (store.id,)):
+                AND json_extract(data,'$.state.store.id')=? ORDER BY updated DESC,id DESC''', (store.id,)):
                 row = json.loads(raw)
                 state = row['state']
                 if not same_branch(Store.model_validate(state['store']), store):
                     raise ValueError('globus_navigation_context_changed')
-                existing[state['globus_category']['path']] = row
+                existing.setdefault(state['globus_category']['path'], row)
+                all_existing.append(row)
             db.execute('INSERT OR REPLACE INTO globus_menus VALUES(?,?,?)',
                        (store.id,json.dumps(menu,ensure_ascii=False),read_at))
-            for path, row in existing.items():
-                published = path in by_path and by_path[path]['read_scope'] == 'category_path'
+            for row in all_existing:
+                path = row['state']['globus_category']['path']
+                published = (path in by_path and by_path[path]['read_scope'] in {'category_path','promotion_group'}
+                             and row['state']['globus_category'] == by_path[path])
                 if row['state'].get('globus_in_menu',True) != published:
                     row['state']['globus_in_menu'] = published
                     db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),row['id']))
@@ -916,6 +924,8 @@ class CatalogQueue:
             for path in selected:
                 category = by_path[path]
                 prior = existing.get(path)
+                if prior and prior['state']['globus_category'] != category:
+                    prior = None
                 if prior and (prior['status'] != 'complete' or stamp-prior['last_attempt'] < 86400):
                     row = prior
                 else:
@@ -941,24 +951,36 @@ class CatalogQueue:
             if not found:
                 return None
             menu = json.loads(found[0])
-            rows = {r['state']['globus_category']['path']:r for raw, in db.execute('''
+            targets = {entry['path']:entry for entry in menu['entries']}
+            rows = {}
+            for raw, in db.execute('''
                 SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
-                    AND json_extract(data,'$.state.store.id')=?''',(store_id,)) if (r := json.loads(raw))}
+                    AND json_extract(data,'$.state.store.id')=? ORDER BY updated DESC,id DESC''',(store_id,)):
+                row = json.loads(raw)
+                state = row['state']
+                path = state['globus_category']['path']
+                if state.get('globus_in_menu') is not False and state['globus_category'] == targets.get(path):
+                    rows.setdefault(path,row)
         statuses = Counter()
+        scoped_statuses = {scope:Counter() for scope in ('category_path','promotion_group','grouped_facet')}
         union = set()
         memberships = 0
         for category in menu.pop('entries'):
             if category['read_scope'] == 'grouped_facet':
                 statuses['grouped_facet_unverified'] += 1
+                scoped_statuses['grouped_facet']['grouped_facet_unverified'] += 1
                 continue
             if row := rows.get(category['path']):
                 statuses[row['status']] += 1
+                scoped_statuses[category['read_scope']][row['status']] += 1
                 ids = row['state'].get('seen_ids') or []
                 union.update(ids)
                 memberships += len(ids)
             else:
                 statuses['not_queued'] += 1
+                scoped_statuses[category['read_scope']]['not_queued'] += 1
         return {**menu,'navigation_entries':sum(statuses.values()),'entry_statuses':dict(statuses),
+                'read_scope_statuses':{scope:dict(counts) for scope,counts in scoped_statuses.items()},
                 'unique_catalog_skus_observed':len(union),'overlapping_memberships':memberships-len(union),
                 'full_assortment_verified':False}
 

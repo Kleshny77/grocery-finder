@@ -9,7 +9,7 @@ import pytest
 from grocery.budget import consume
 from grocery.engine import Engine
 from grocery import globus_catalog
-from tests.test_globus_catalog import CatalogTransport, PATH
+from tests.test_globus_catalog import CatalogTransport, PATH, native_product
 from tests.test_magnolia_category import category_api
 
 
@@ -40,6 +40,51 @@ class GlobusQueueTransport(CatalogTransport):
                 full_addr=ADDRESS, location={"latitude": LOCATION["latitude"], "longitude": LOCATION["longitude"]},
             )
         return payload
+
+
+class PromotionQueueTransport(GlobusQueueTransport):
+    def __init__(self, total=45, *, filter_total=None, listing_total=None, wrong_ids=False,
+                 group_children=False, **kwargs):
+        super().__init__(total=total, **kwargs)
+        self.filter_total = total if filter_total is None else filter_total
+        self.listing_total = total if listing_total is None else listing_total
+        self.wrong_ids, self.group_children = wrong_ids, group_children
+        self.filter_reads = 0
+
+    async def json(self, url, *, method="GET", headers=None, json=None, **kwargs):
+        if url.endswith("/catalog/filters"):
+            consume();self.filter_reads += 1
+            assert self.selected and method == "POST" and kwargs["follow_redirects"] is False
+            assert json == {"category_id":20,"category_ids":[22 if self.group_children else 21]}
+            self.calls.append(("catalog/filters",method,deepcopy(json)))
+            target={"id":21,"name":"Скидки","is_checked":True,"count":self.filter_total,"categories":[]}
+            if self.group_children:
+                target["categories"]=[{"id":22,"name":"Подгруппа","is_checked":True,
+                                        "count":self.filter_total,"categories":[]}]
+            roots=[target]
+            if self.wrong_ids:
+                roots.append({"id":99,"name":"Другой фильтр","is_checked":True,"count":1,"categories":[]})
+            return {"data":{"categories":roots}}
+        if url.endswith("/catalog:product-list") and json.get("category_id") == 20:
+            consume()
+            assert self.selected and method == "POST" and kwargs["follow_redirects"] is False
+            number=json["pagination"]["page"]
+            assert json == {"url":PROMOTION_PATH,"category_id":20,
+                            "category_ids":[22 if self.group_children else 21],"sort":"default",
+                            "include":["category","products"],"is_tag":False,"is_edlp":False,
+                            "pagination":{"page":number,"per_page":40}}
+            self.calls.append(("catalog:product-list",method,deepcopy(json)))
+            self.list_pages.append(number)
+            products=[native_product(i) for i in range((number-1)*40,min(number*40,self.listing_total))]
+            for item in products:item["price_representation"]["style"]="regular"
+            return {"data":{"category":{"id":20,"name":"Акции"},"url":"",
+                            "products":{"items":products,"pagination":{"page":number,"per_page":40,
+                             "total":self.listing_total,"total_page":(self.listing_total+39)//40}}}}
+        result=await super().json(url,method=method,headers=headers,json=json,**kwargs)
+        if url.endswith("/header") and self.group_children:
+            result["data"]["menu"]["catalog"][1]["categories"][0]["categories"]=[
+                {"id":22,"name":"Подгруппа","url":PROMOTION_CHILD_PATH+"small-22/"}]
+        return result
 
 
 def storefront_states(page, data):
@@ -166,7 +211,7 @@ async def test_selected_branch_category_continues_after_engine_reopens(tmp_path,
             assert not saved["full_assortment_verified"]
             assert not saved["single_retailer_revision_verified"]
             assert ledger["globus_menu"]["unique_catalog_skus_observed"] == 45
-            assert ledger["globus_menu"]["entry_statuses"] == {"complete": 1, "grouped_facet_unverified": 2}
+            assert ledger["globus_menu"]["entry_statuses"] == {"complete": 1, "grouped_facet_unverified": 1, "not_queued": 1}
 
             prices = observed_prices(engine)
             assert len(prices) == 45
@@ -228,24 +273,131 @@ async def test_unverified_continuation_does_not_replace_published_evidence(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_grouped_promotion_categories_are_counted_but_not_queued(tmp_path):
+async def test_promotion_root_stays_unverified_but_resolved_groups_can_be_queued(tmp_path):
     transport = GlobusQueueTransport()
     engine = Engine(tmp_path)
     engine.transport.json = transport.json
     try:
         async with category_api(engine) as api:
-            rejected = await plan(api, paths=(PATH, PROMOTION_CHILD_PATH))
+            rejected = await plan(api, paths=(PATH, PROMOTION_PATH))
             assert rejected["status"] == "globus_grouped_facet_unverified"
             assert engine.catalog_queue.rows() == []
             assert (await progress(api))["globus_menu"] is None
 
             entire_menu = await plan(api, paths=None)
             assert entire_menu["status"] == "categories_queued"
-            assert [category["path"] for category in entire_menu["categories"]] == [PATH]
+            assert [category["path"] for category in entire_menu["categories"]] == [PATH, PROMOTION_CHILD_PATH]
             menu = (await progress(api))["globus_menu"]
             assert menu["navigation_entries"] == 3
-            assert menu["entry_statuses"] == {"pending": 1, "grouped_facet_unverified": 2}
+            assert menu["entry_statuses"] == {"pending": 2, "grouped_facet_unverified": 1}
             assert not menu["full_assortment_verified"]
             assert len(transport.calls) == 12 and transport.list_pages == []
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_group_packets_confirm_filter_and_totals_with_one_extra_request_per_packet(tmp_path):
+    queue_id=None
+    for offset,requests,expected_pages in [(0,7,[1]),(40,8,[1,2]),(80,9,[1,2,3])]:
+        transport=PromotionQueueTransport(total=85)
+        engine=Engine(tmp_path);engine.transport.json=transport.json
+        try:
+            async with category_api(engine) as api:
+                if offset==0:
+                    registered=await plan(api,paths=(PROMOTION_CHILD_PATH,))
+                    queue_id=registered["categories"][0]["queue_id"]
+                    old=engine.catalog_queue.get(queue_id)
+                    before=len(transport.calls)
+                    low=await submit(api,requests=6,queue_id=queue_id,expected_last_attempt=old["last_attempt"])
+                    assert low["status"]=="request_budget" and len(transport.calls)==before
+                row=engine.catalog_queue.get(queue_id)
+                before=len(transport.calls)
+                result=await submit(api,requests=requests,queue_id=queue_id,expected_last_attempt=row["last_attempt"])
+                assert result["request_budget"]["used"]==len(transport.calls)-before==requests
+                assert transport.filter_reads==1 and transport.list_pages==expected_pages
+                current=engine.catalog_queue.get(queue_id)
+                assert current["state"]["globus_category"]["scope"]=="promotion_group"
+                assert current["state"]["globus_category"]["category_ids"]==[21]
+                assert current["state"]["globus_filter_total"]==85
+                assert current["unique_products_read"]==min(offset+40,85)
+                ledger=await progress(api)
+                assert ledger["globus_menu"]["unique_catalog_skus_observed"]==min(offset+40,85)
+                assert ledger["globus_menu"]["read_scope_statuses"]["category_path"]=={"not_queued":1}
+                assert ledger["globus_menu"]["read_scope_statuses"]["grouped_facet"]=={"grouped_facet_unverified":1}
+                if offset==80:
+                    assert current["status"]=="complete" and len(observed_prices(engine))==85
+                    assert ledger["globus_menu"]["read_scope_statuses"]["promotion_group"]=={"complete":1}
+        finally:await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault",["ids","filter_total","listing_total"])
+@pytest.mark.parametrize("resumed",[False,True])
+async def test_unconfirmed_group_or_conflicting_total_never_advances_accepted_cursor(tmp_path,fault,resumed):
+    engine=Engine(tmp_path);initial=PromotionQueueTransport();engine.transport.json=initial.json
+    try:
+        async with category_api(engine) as api:
+            registered=await plan(api,paths=(PROMOTION_CHILD_PATH,));queue_id=registered["categories"][0]["queue_id"]
+            if resumed:
+                row=engine.catalog_queue.get(queue_id)
+                await submit(api,requests=7,queue_id=queue_id,expected_last_attempt=row["last_attempt"])
+            before=engine.catalog_queue.get(queue_id)
+            prices=observed_prices(engine)
+            changed=PromotionQueueTransport(wrong_ids=fault=="ids",filter_total=46 if fault=="filter_total" else 45,
+                                            listing_total=46 if fault=="listing_total" else 45)
+            engine.transport.json=changed.json
+            result=await submit(api,requests=8 if resumed else 7,queue_id=queue_id,
+                                expected_last_attempt=before["last_attempt"])
+            assert result["pages_read"]==0
+            assert result["status"]==("globus_promotion_filters_unverified" if fault=="ids" else "globus_promotion_total_changed")
+            after=engine.catalog_queue.get(queue_id)
+            for field in ("seen_ids","next_offset","globus_generation","total_index_hits"):
+                assert after["state"].get(field)==before["state"].get(field)
+            assert observed_prices(engine)==prices
+            assert changed.filter_reads==1
+            if fault=="ids":assert changed.list_pages==[]
+    finally:await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_after",[False,True])
+async def test_new_consistent_promotion_total_restarts_only_after_final_store_readback(tmp_path,wrong_after):
+    engine=Engine(tmp_path);engine.transport.json=PromotionQueueTransport().json
+    try:
+        async with category_api(engine) as api:
+            registered=await plan(api,paths=(PROMOTION_CHILD_PATH,));queue_id=registered["categories"][0]["queue_id"]
+            row=engine.catalog_queue.get(queue_id)
+            await submit(api,requests=7,queue_id=queue_id,expected_last_attempt=row["last_attempt"])
+            before=engine.catalog_queue.get(queue_id);prices=observed_prices(engine)
+            revision=PromotionQueueTransport(total=46,wrong_after=wrong_after);engine.transport.json=revision.json
+            result=await submit(api,requests=8,queue_id=queue_id,expected_last_attempt=before["last_attempt"])
+            assert revision.filter_reads==1 and revision.list_pages==[1]
+            after=engine.catalog_queue.get(queue_id)
+            if wrong_after:
+                assert result["status"]=="context_changed"
+                assert after["state"]["next_offset"]==40
+                assert after["state"]["globus_generation"]==before["state"]["globus_generation"]
+            else:
+                assert result["status"]=="index_restarted" and result["pages_read"]==0
+                assert after["state"]["next_offset"]==0 and after["state"]["seen_ids"]==[]
+                assert after["state"]["globus_generation"]!=before["state"]["globus_generation"]
+            assert observed_prices(engine)==prices
+    finally:await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_changed_terminal_selector_gets_a_new_cursor_without_old_menu_coverage(tmp_path):
+    engine=Engine(tmp_path);engine.transport.json=PromotionQueueTransport().json
+    try:
+        async with category_api(engine) as api:
+            first=await plan(api,paths=(PROMOTION_CHILD_PATH,));old_id=first["categories"][0]["queue_id"]
+            row=engine.catalog_queue.get(old_id)
+            await submit(api,requests=7,queue_id=old_id,expected_last_attempt=row["last_attempt"])
+            engine.transport.json=PromotionQueueTransport(group_children=True).json
+            second=await plan(api,paths=(PROMOTION_CHILD_PATH,));new_id=second["categories"][0]["queue_id"]
+            assert new_id!=old_id
+            assert engine.catalog_queue.get(old_id)["state"]["globus_in_menu"] is False
+            assert engine.catalog_queue.get(new_id)["state"]["globus_category"]["category_ids"]==[22]
+            assert (await progress(api))["globus_menu"]["unique_catalog_skus_observed"]==0
+    finally:await engine.transport.close()

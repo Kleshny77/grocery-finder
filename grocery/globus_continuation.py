@@ -12,7 +12,9 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .globus_availability import matching_storefront_status
 from .globus_catalog import (CATEGORY_ROUTE, MAX_REQUESTS, PAGE_SIZE, SKU, category_arguments,
                              category_http_error, category_page, valid_page)
-from .models import Offer, SearchRequest, SourceResult, Store
+from .globus_promotions import (PROMOTION_SCOPE, promotion_group_identity, read_promotion_filters,
+                                read_promotion_page)
+from .models import Offer, SearchRequest, SourceResult, Store, now
 from .normalize import assorted_product, clean, finalize_offer
 from .preferences import sales_scope_allowed, source_policy
 from .product_links import globus_product_path
@@ -41,6 +43,10 @@ def _cursor_inputs(state):
     title = category.get("title")
     if (type(category.get("id")) is not int or category["id"] != arguments["category_id"]
             or category["path"] != arguments["url"] or not isinstance(title, str) or not clean(title)):
+        raise ValueError("globus_category_resume_unverified")
+    if category.get("scope") == PROMOTION_SCOPE:
+        promotion_group_identity(category)
+    elif 20 in [category["id"], *category.get("parent_ids", ())]:
         raise ValueError("globus_category_resume_unverified")
     store = Store.model_validate(state.get("store"))
     if (not re.fullmatch(r"[1-9][0-9]{0,9}", store.id) or not normalized_address(store.address)
@@ -86,6 +92,8 @@ def _ordinary_offer(row, store, category, query, observed, availability):
     metrics = {"catalog_read": {"scope": "published_category", "category_id": category["id"],
                                 "category_path": category["path"],
                                 "match_query": clean(query).casefold().replace("ё", "е")}}
+    if category.get("scope") == PROMOTION_SCOPE:
+        metrics["catalog_read"].update(selection_scope=PROMOTION_SCOPE, category_ids=list(category["category_ids"]))
     if availability:
         metrics["catalog_availability"] = availability
     if basis == "kg" and row.get("weight_price") and not row.get("display_price_requires_loyalty"):
@@ -100,7 +108,7 @@ def _ordinary_offer(row, store, category, query, observed, availability):
     ))
 
 
-def _result(state, store, pages, total, offset, seen, head, boundary):
+def _result(state, store, pages, total, offset, seen, head, boundary, filter_observed_at=None):
     category = state["globus_category"]
     ids, prices, availability, variants = [], [], {}, {}
     for page in pages:
@@ -127,6 +135,8 @@ def _result(state, store, pages, total, offset, seen, head, boundary):
               "pages_read": len(pages), "globus_head": head, "globus_boundary": boundary,
               "unresolved_product_ids": sorted(set(ids) - {offer.id for offer in prices}),
               "read_at": datetime.fromisoformat(observed).timestamp(), "stop_reason": None}
+    if category.get("scope") == PROMOTION_SCOPE:
+        cursor.update(globus_filter_total=total, globus_filter_observed_at=filter_observed_at)
     for key in ("read_failure", "retry_after"):
         cursor.pop(key, None)
     branch = {"store_id": store.id, "address": store.address, "distance_m": store.distance_m,
@@ -152,13 +162,15 @@ async def read_category_cursor(transport, request: SearchRequest, state: dict, *
         return _failure("globus_category_resume_unverified", "checkpoint")
 
     first_page = offset // PAGE_SIZE + 1
+    category = state["globus_category"]
+    grouped = category.get("scope") == PROMOTION_SCOPE
     anchors = []
     if offset:
         anchors.append((1, head))
     if offset >= 2 * PAGE_SIZE:
         anchors.append((first_page - 1, boundary))
-    budget = Budget(MAX_REQUESTS, parent=current_budget.get())
-    if budget.remaining() < 6 + len(anchors):
+    budget = Budget(MAX_REQUESTS + int(grouped), parent=current_budget.get())
+    if budget.remaining() < 6 + len(anchors) + int(grouped):
         return _failure("request_budget", "checkpoint")
 
     reader = Globus(transport)
@@ -166,7 +178,12 @@ async def read_category_cursor(transport, request: SearchRequest, state: dict, *
     token = current_budget.set(budget)
     stage = "directory"
     pages = []
-    title = clean(state["globus_category"]["title"])
+    title = "Акции" if grouped else clean(category["title"])
+    filter_observed_at = None
+    async def read_page(number):
+        if grouped:
+            return await read_promotion_page(reader, headers, category, number, store.id)
+        return await category_page(reader, headers, arguments, number, store.id)
     try:
         async with asyncio.timeout(45):
             stores = await reader.read_directory(request, headers)
@@ -178,21 +195,40 @@ async def read_category_cursor(transport, request: SearchRequest, state: dict, *
             await reader.guest_context(headers, allow_new=True)
             await reader.select_store_context(headers, store.id)
 
+            if grouped:
+                stage = "filters"
+                filtered_total = await read_promotion_filters(reader, headers, category)
+                filter_observed_at = now()
+                if total is not None and filtered_total != total:
+                    # A new consistent revision may restart; a conflicting
+                    # filter/listing response must leave the accepted prefix intact.
+                    stage = "revision_page"
+                    candidate = await read_page(1)
+                    candidate_total, _, _ = valid_page(candidate, 1)
+                    if candidate_total != filtered_total or candidate["category_name"] != title:
+                        return _failure("globus_promotion_total_changed", stage)
+                    stage = "context_after"
+                    await reader.confirm_store_context(headers, store.id)
+                    return _failure("globus_category_boundary_changed", "revision")
+                total = filtered_total
+
             stage = "boundary"
             for number, expected in anchors:
-                page = await category_page(reader, headers, arguments, number, store.id)
+                page = await read_page(number)
                 observed_total, _, ordered = valid_page(page, number)
-                if observed_total != total or ordered != expected or page["category_name"] != title:
+                if observed_total != total:
+                    return _failure("globus_promotion_total_changed" if grouped else "globus_category_boundary_changed", stage)
+                if ordered != expected or page["category_name"] != title:
                     return _failure("globus_category_boundary_changed", stage)
 
             stage = "page"
             for number in range(first_page, first_page + max_pages):
                 if budget.remaining() <= 1:
                     break
-                page = await category_page(reader, headers, arguments, number, store.id)
+                page = await read_page(number)
                 observed_total, last_page, ordered = valid_page(page, number)
                 if page["category_name"] != title or total is not None and observed_total != total:
-                    return _failure("globus_category_boundary_changed", stage)
+                    return _failure("globus_promotion_total_changed" if grouped else "globus_category_boundary_changed", stage)
                 if seen.intersection(ordered):
                     return _failure("globus_category_overlap", stage)
                 total = observed_total
@@ -208,7 +244,7 @@ async def read_category_cursor(transport, request: SearchRequest, state: dict, *
             if not pages:
                 return _failure("request_budget", "page")
             await reader.confirm_store_context(headers, store.id)
-            return _result(state, selected, pages, total, offset, seen, head, boundary)
+            return _result(state, selected, pages, total, offset, seen, head, boundary, filter_observed_at)
     except httpx.HTTPStatusError as error:
         details = category_http_error(error)
         return _failure(details["error_code"], stage, http_status=details["http_status"],
