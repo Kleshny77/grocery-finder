@@ -423,6 +423,15 @@ class CatalogProgress:
                  'last_card_at':datetime.fromtimestamp(last,timezone.utc).isoformat()}
                 for channel,address,count,last in observations]
 
+    def dixy_branch_coverage(self, store_id):
+        from .dixy_progress import ANCHOR_SCOPE, branch_field_coverage
+
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = [json.loads(data) for data, in db.execute('''SELECT data FROM passes
+                WHERE json_extract(data,'$.source')='dixy' AND json_extract(data,'$.scope')=?
+                  AND json_extract(data,'$.store.id')=?''',(ANCHOR_SCOPE,store_id))]
+        return branch_field_coverage(self.path.parent,rows,time.time())
+
     def saved_magnolia_category(self, store_id, query, path):
         key = pass_key('magnolia',store_id,'direct',query,path)
         with closing(sqlite3.connect(self.path)) as db:
