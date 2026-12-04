@@ -88,6 +88,47 @@ def test_malformed_empty_catalog_is_not_no_matches():
 
 
 @pytest.mark.asyncio
+async def test_exact_native_start_saves_cards_for_requested_store_before_continuation(monkeypatch):
+    reader = DixyNative(SimpleNamespace())
+    calls = []
+
+    async def index(*args):
+        return {'products':[{'id':RAW['xml_id'],'name':RAW['title']}], 'offset':0, 'limit':10, 'total':2,
+                'observed_at':now()}
+
+    async def read(command):
+        calls.append(command)
+        if command['action'] == 'stores':
+            return {'items': [dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
+                                   properties={'balloonContentBody':ADDRESS}),
+                              dict(id='1291', geometry={'coordinates':[55.798111,37.728200]},
+                                   properties={'balloonContentBody':'Москва, Тестовая улица, д. 2'})]}
+        if command['action'] == 'select':
+            assert command == {'action':'select','store_id':'1523'}
+            return {'selection_sent':True}
+        assert command == {'action':'search','query':RAW['xml_id']}
+        return {'products':[deepcopy(RAW)]}
+
+    monkeypatch.setattr(Dixy, '_index', index)
+    monkeypatch.setattr(reader, 'read', read)
+    request = SearchRequest(query='молоко', sources=['dixy'], dixy_store_id='1523', location={
+        'latitude':55.797912, 'longitude':37.728153, 'radius_m':100,
+    })
+    result = await reader.read_catalog(request)
+    assert [entry['action'] for entry in calls] == ['stores','select','search']
+    verified, = [*result.offers, *result.catalog_price_evidence]
+    assert verified.store_context_verified and verified.store.id == '1523'
+    cursor, = result.browser_evidence['pagination']
+    assert cursor['next_offset'] == 1 and cursor['pages_read'] == 1
+    assert set(cursor['dixy_card_observations']) == {RAW['xml_id']}
+    assert result.browser_evidence['official_nearby_store_records'] == 2
+    calls.clear()
+    missing = await reader.read_catalog(request.model_copy(update={'dixy_store_id':'9999999'}))
+    assert missing.error_code == 'store_context_unverified' and not missing.stores and not missing.offers
+    assert calls == [{'action':'stores'}]
+
+
+@pytest.mark.asyncio
 async def test_native_ambiguous_store_stops_before_reading_prices(monkeypatch):
     reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
     req = SearchRequest(query='молоко', location={'latitude':55.797912,'longitude':37.728153,'radius_m':100})

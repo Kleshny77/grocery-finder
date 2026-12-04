@@ -31,6 +31,7 @@ INDEX_PAGE_SIZE = 10
 INDEX_KEY = "97PGH0KXFA"  # Public site key, published in cdn.diginetica.net/2164/client.js.
 LIMIT_NOTE = "Постраничный поиск Дикси; цены перечитываются по точным артикулам для выбранного магазина. Индекс сети сам по себе не подтверждает цену или наличие."
 WEIGHT_UNITS = {'кг': 'kg', 'г': 'g', 'л': 'l', 'мл': 'ml'}
+ACCESS_STOPS = {'access_check', 'needs_login', 'http_forbidden', 'rate_limited'}
 
 
 def dixy_article_anchor(value):
@@ -291,6 +292,29 @@ def read_failure_details(error, stage):
     return details
 
 
+def catalog_response(response):
+    response.raise_for_status()
+    if response.headers.get('Retry-After'):
+        raise httpx.HTTPStatusError('Чтение каталога Дикси приостановлено источником',
+                                   request=response.request, response=response)
+    return response
+
+
+def pause_access(queue, details):
+    if queue is not None and details and details.get('code') in ACCESS_STOPS:
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+
+        until = max(time.time() + CURSOR_FAILURE_COOLDOWN, details.get('retry_after', 0))
+        queue.pause_source('dixy', until)
+
+
+def requested_store_missing(store_id, *, method='api', directory_status=None):
+    return SourceResult(source='dixy', status='partial', read_method=method, truncated=True,
+                        error_code='store_context_unverified',
+                        browser_evidence={'selected_store_id':store_id, 'store_map_status':directory_status},
+                        message='Выбранный филиал Дикси не подтверждён официальным справочником в радиусе поиска.')
+
+
 def product_detail(text, product_id, article):
     """Read only the site's product initializer, not recommendations or metadata."""
     expected = article_code(article)
@@ -345,8 +369,7 @@ class Dixy:
         async with self._client() as client:
             response = await client.get(INDEX, params={'st': req.query, 'apiKey': INDEX_KEY,
                 'fullData': 'true', 'withSku': 'false', 'size': limit, 'offset': offset})
-            response.raise_for_status()
-            return index_page(response.json(), offset, limit)
+            return index_page(catalog_response(response).json(), offset, limit)
 
     async def index_boundary_matches(self, req, cursor):
         offset = cursor['next_offset']
@@ -370,7 +393,7 @@ class Dixy:
             note = LIMIT_NOTE if discovery is not None else FALLBACK_NOTE
             stage = 'store_session'
             try:
-                (await client.get("/")).raise_for_status()
+                catalog_response(await client.get("/"))
                 coords = (f"{req.location.latitude},{req.location.longitude}" if delivery
                           else f"{store.latitude},{store.longitude}")
                 stage = 'store_selection'
@@ -379,7 +402,7 @@ class Dixy:
                     "store_id": store.id, "coords": coords,
                     "address": req.location.address if delivery else store.address,
                 })
-                response.raise_for_status()
+                catalog_response(response)
                 # saveStore may return whitespace. The product response verifies the address.
                 stage = 'article'
                 for candidate in candidates:
@@ -387,8 +410,7 @@ class Dixy:
                     if attempted:
                         await asyncio.sleep(.25)
                     response = await client.get("/ajax/json.php", params=params)
-                    response.raise_for_status()
-                    data = response.json()
+                    data = catalog_response(response).json()
                     if not isinstance(data, dict):
                         raise ValueError('Дикси: неверный ответ артикула')
                     # The official no-match shape echoes the article and retains the template.
@@ -535,6 +557,9 @@ class Dixy:
         runtime = getattr(self.t, 'runtime', None)
         config_path = runtime / 'background-dixy.json' if runtime else None
         continuation = getattr(self, 'continuation_state', None)
+        target = req.dixy_store_id
+        if target and continuation and target != str(continuation['store']['id']):
+            return requested_store_missing(target)
         try:
             saved_discovery = dixy_retry_discovery(self.price_retry_anchors)
         except ValueError:
@@ -558,24 +583,30 @@ class Dixy:
                 reader.continuation_state = getattr(self, 'continuation_state', None)
                 reader.price_retry_ids = self.price_retry_ids
                 reader.price_retry_anchors = self.price_retry_anchors
-                return await reader.search(req)
+                result = await reader.search(req)
+                pause_access(queue, result.browser_evidence.get('read_failure'))
+                return result
         async with self._client() as client:
-            (await client.get("/")).raise_for_status()
-            response = await client.post("/ajax/ajax.php", data={"action": "getSelfPoints"})
-            response.raise_for_status()
+            try:
+                catalog_response(await client.get("/"))
+                response = catalog_response(await client.post("/ajax/ajax.php", data={"action": "getSelfPoints"}))
+            except httpx.HTTPStatusError as error:
+                details = read_failure_details(error, 'store_directory')
+                if details['code'] not in ACCESS_STOPS:
+                    raise
+                pause_access(queue, details)
+                return SourceResult(source=self.id, status='partial', truncated=True, error_code=details['code'],
+                    browser_evidence={'read_failure':details,'failure_scope':'source'},
+                    message='Источник приостановил чтение справочника филиалов Дикси.')
             raw_stores = response.json()
             if not isinstance(raw_stores, list):
                 raise ValueError("Дикси: неверный формат магазинов")
             all_stores = [store for raw in raw_stores if isinstance(raw, dict) and (store := self._store(raw, req))]
             pickup_ids = {store.id for store in all_stores}
             map_status = 'not_checked'
-            if req.catalog_only:
+            if req.catalog_only or target:
                 try:
-                    listing = await client.get(STORE_MAP)
-                    if listing.headers.get('Retry-After'):
-                        raise httpx.HTTPStatusError('Чтение карты Дикси приостановлено источником',
-                                                    request=listing.request, response=listing)
-                    listing.raise_for_status()
+                    listing = catalog_response(await client.get(STORE_MAP))
                     map_stores = listing.json()
                     if not isinstance(map_stores, list):
                         raise ValueError('Дикси: неверный формат карты магазинов')
@@ -584,9 +615,8 @@ class Dixy:
                     map_status = 'read'
                 except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
                     details = read_failure_details(error, 'store_map')
-                    if details['code'] in {'access_check', 'http_forbidden', 'rate_limited'}:
-                        if queue and details.get('retry_after'):
-                            queue.pause_source(self.id,details['retry_after'])
+                    if details['code'] in ACCESS_STOPS:
+                        pause_access(queue, details)
                         return SourceResult(source=self.id, status='partial', truncated=True,
                             error_code=details['code'],
                             browser_evidence={'read_failure': details, 'failure_scope': 'source'},
@@ -596,11 +626,14 @@ class Dixy:
             scoped_stores, ambiguous = split_store_contexts(all_stores)
             stores = [s for s in scoped_stores if s.distance_m <= req.location.radius_m]
             ambiguous = [s for s in ambiguous if s.distance_m <= req.location.radius_m]
+            if target:
+                stores = [s for s in stores if s.id == target]
+                ambiguous = [s for s in ambiguous if s.id == target]
             if continuation:
                 ambiguous = [s for s in ambiguous if s.id == str(continuation['store']['id'])]
             context_checks = [dict(store_id=s.id, address=s.address, state='context_mismatch',
                                    sales_channel='direct', observed_at=now()) for s in ambiguous]
-            delivery = (not stores and not ambiguous
+            delivery = (not target and not stores and not ambiguous
                         and (not continuation or cursor_channel(continuation)=='dixy_delivery_index'))
             if delivery:
                 response = await client.post("/ajax/ajax.php", data={
@@ -622,6 +655,8 @@ class Dixy:
                                     error_code='store_context_unverified',
                                     browser_evidence={'branches':context_checks, 'store_map_status':map_status},
                                     message='Адрес карточки не различает записи филиалов в официальном локаторе.')
+            if target:
+                return requested_store_missing(target, directory_status=map_status)
             return SourceResult(source=self.id, status="partial", stores=all_stores[:3],
                                 error_code='store_context_unverified' if continuation else None,
                                 truncated=True, browser_evidence={'store_map_status':map_status},
@@ -650,10 +685,11 @@ class Dixy:
                     browser_evidence={'pagination_restart_store_id':stores[0].id,
                                       'pagination_restart_total':discovery['total']})
         except (httpx.HTTPError, ValueError, BudgetExceeded) as error:
-            if continuation:
-                details = read_failure_details(error,'index')
-                code = details['code']
-                denied = code in {'access_check','http_forbidden','rate_limited'}
+            details = read_failure_details(error,'index')
+            code = details['code']
+            denied = code in ACCESS_STOPS
+            if denied or continuation or target:
+                pause_access(queue, details)
                 return SourceResult(source=self.id, status='partial',
                                     error_code=code if denied or code=='request_budget' else 'index_unverified',
                                     browser_evidence={'read_failure':details,
@@ -666,6 +702,8 @@ class Dixy:
             async with semaphore:
                 found, wrong, skipped, state, price_evidence = await self._offers(
                     store, req, delivery=delivery, discovery=discovery)
+                if target:
+                    found = [offer for offer in found if offer.store_context_verified]
                 if not delivery and store.id not in pickup_ids:
                     for offer in (*found, *price_evidence):
                         if offer.store_context_verified:
@@ -676,6 +714,7 @@ class Dixy:
         results = await asyncio.gather(*(read(s) for s in stores), return_exceptions=True)
         offers, failures, partial_reads, mismatches, weighted = [], 0, 0, 0, 0
         pagination, price_retry = [], None
+        access_failure = None
         catalog_price_evidence = []
         for result in results:
             if isinstance(result, BaseException):
@@ -686,6 +725,10 @@ class Dixy:
             found, wrong, skipped, state, price_evidence = result
             catalog_price_evidence.extend(price_evidence)
             if state:
+                failure_details = state.get('read_failure')
+                if failure_details and failure_details['code'] in ACCESS_STOPS:
+                    access_failure = failure_details
+                    pause_access(queue, access_failure)
                 if not price_retry_mode:
                     pagination.append(state)
                 else:
@@ -715,9 +758,11 @@ class Dixy:
             message += f" Весовые товары с непроверенной базой цены пропущены: {weighted}."
         return SourceResult(source=self.id, status="partial" if offers or failures < len(stores) else "error",
                             offers=offers, catalog_price_evidence=catalog_price_evidence,
+                            error_code=access_failure['code'] if access_failure and not offers else None,
                             stores=stores + ambiguous, truncated=True, message=message,
                             browser_evidence={"pagination": pagination, 'branches':context_checks, 'store_map_status':map_status,
                                               'price_retry':price_retry,
-                                              'failure_scope':'branch' if price_retry and price_retry['stop_reason'] else None,
+                                              'failure_scope':'source' if access_failure else ('branch' if price_retry and price_retry['stop_reason'] else None),
+                                              **({'read_failure':access_failure} if access_failure else {}),
                                               "catalog_scope": "saved_articles_with_store_prices" if saved_discovery is not None
                                               else "network_index_with_store_prices" if discovery is not None else "suggestions"})

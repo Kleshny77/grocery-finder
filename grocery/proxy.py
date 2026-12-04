@@ -13,7 +13,7 @@ from typing import Literal
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from .models import PyaterochkaStore, SearchLimit
+from .models import DixyStoreId, PyaterochkaStore, SearchLimit
 from .zones import location_for
 
 for logger_name in ("httpx", "httpcore"):
@@ -119,10 +119,12 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                            pyaterochka_store: PyaterochkaStore | None = None,
                            zone: Literal["home", "pokra"] = "home",
                            budget_seconds: int = 180, max_requests: int = 300,
-                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general") -> dict:
+                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general",
+                           dixy_store_id: DixyStoreId | None = None) -> dict:
     """Поиск продукта по цене, КБЖУ или вместе в выбранной зоне.
     Сначала подтверждённые предложения в 3 км, затем доставка. КБЖУ на 100 г/мл.
     pyaterochka_store="nearby" сравнивает все известные магазины сети в радиусе. Для выбора одного магазина передайте его код.
+    dixy_store_id ограничивает поиск «Дикси» одним филиалом в выбранном радиусе. Укажите dixy в sources.
     query — продукт, например «творог». nutrition: меньше калорий, больше белка и клетчатки.
     Неизвестная доставка не бесплатна; отсутствие клетчатки в данных не означает 0 г.
     Если поиск длится больше 15 секунд, ответ содержит job_id: продолжайте его
@@ -134,6 +136,8 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                "max_price_per_kg": max_price_per_kg, "exclude": exclude or [], "allow_loyalty": allow_loyalty,
                "quantity": quantity, "refresh": refresh, "verified_only": verified_only, "catalog_only": catalog_only, "pyaterochka_store": pyaterochka_store,
                "budget_seconds":budget_seconds,"max_requests":max_requests,"purpose":purpose}
+    if dixy_store_id is not None:
+        payload['dixy_store_id'] = dixy_store_id
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.post(BASE + "/api/search-jobs/start", json=payload)
         r.raise_for_status()

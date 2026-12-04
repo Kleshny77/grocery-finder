@@ -397,8 +397,11 @@ class Engine:
             return SourceResult(source=source, status="disabled", message=info["reason"])
         started = time.monotonic()
         loyalty = req.allow_loyalty if source == "globus" else None
+        exact_dixy = source == "dixy" and req.dixy_store_id is not None
         key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
                req.pyaterochka_store, tuple(req.exclude), loyalty)
+        if exact_dixy:
+            key += (req.dixy_store_id,)
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
@@ -409,7 +412,7 @@ class Engine:
                 return result
             try:
                 info = next((item for item in self.catalog if item["id"] == source), {})
-                if source == "pyaterochka" and req.pyaterochka_store:
+                if exact_dixy or (source == "pyaterochka" and req.pyaterochka_store):
                     result = await self._fetch_source(source, req)
                 elif source in self.pomerado.configured:
                     async with self.browser_search_lock:
@@ -453,12 +456,15 @@ class Engine:
             return result
 
     async def _fetch_source(self, source, req):
-        if source not in BROWSER_SEARCH_SOURCES or getattr(self.providers[source], "background_http", False):
-            return await asyncio.wait_for(self.providers[source].search(req), timeout=100)
+        provider = self.providers[source]
+        if source == "dixy" and req.dixy_store_id is not None and isinstance(provider, MultiCatalog):
+            provider = provider.direct
+        if source not in BROWSER_SEARCH_SOURCES or getattr(provider, "background_http", False):
+            return await asyncio.wait_for(provider.search(req), timeout=100)
         # Waiting for another browser does not consume this store's read timeout.
         async with self.browser_search_lock:
             try:
-                return await asyncio.wait_for(self.providers[source].search(req), timeout=100)
+                return await asyncio.wait_for(provider.search(req), timeout=100)
             finally:
                 await self.transport.release_source_browser(source)
 

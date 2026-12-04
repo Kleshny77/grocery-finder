@@ -7,7 +7,7 @@ from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, C
 from .budget import BudgetExceeded
 from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, addressed_card_observations, article_failure,
                    matches_article, price_retry_evidence, dixy_retry_discovery, dixy_unresolved_anchors,
-                   read_failure_details, same_address, split_store_contexts)
+                   read_failure_details, requested_store_missing, same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
 from .transport import NetworkBlocked
@@ -62,6 +62,10 @@ class DixyNative(BackgroundCatalogWorker):
         return {**evidence, 'read_failure': details}
 
     async def read_catalog(self, req):
+        target = req.dixy_store_id
+        continuation = self.continuation_state
+        if target and continuation and target != str(continuation['store']['id']):
+            return requested_store_missing(target, method='native_browser')
         try:
             saved_discovery = dixy_retry_discovery(self.price_retry_anchors)
         except ValueError:
@@ -88,13 +92,14 @@ class DixyNative(BackgroundCatalogWorker):
                             key=lambda s: s.distance_m)
         nearby_count = sum(s.distance_m <= req.location.radius_m for s in all_stores)
         target_ids = self.target_ids
+        if target:
+            target_ids = {target} if target_ids is None else set(target_ids) & {target}
         stores, ambiguous = split_store_contexts(all_stores)
         stores = [s for s in stores if s.distance_m <= req.location.radius_m]
         ambiguous = [s for s in ambiguous if s.distance_m <= req.location.radius_m]
         if target_ids is not None:
             stores = [s for s in stores if s.id in target_ids]
             ambiguous = [s for s in ambiguous if s.id in target_ids]
-        continuation = self.continuation_state
         if continuation:
             old = Store.model_validate(continuation['store'])
             ambiguous = [s for s in ambiguous if s.id == old.id]
@@ -111,6 +116,8 @@ class DixyNative(BackgroundCatalogWorker):
                 browser_evidence={'branches': [dict(store_id=s.id, address=s.address, state='context_mismatch',
                                                    sales_channel='dixy_web_store') for s in ambiguous]},
                 message='Адрес карточки не различает записи филиалов в официальном локаторе.')
+        if target and not stores:
+            return requested_store_missing(target, method='native_browser', directory_status='read')
         discovery = saved_discovery
         read_failure = None
         try:
@@ -128,12 +135,13 @@ class DixyNative(BackgroundCatalogWorker):
         if read_failure:
             code = read_failure['code']
             denied = code in {'needs_login', 'http_forbidden', 'rate_limited'}
-            if continuation or denied or code == 'request_budget':
+            if target or continuation or denied or code == 'request_budget':
                 return SourceResult(source=self.id, status='partial', truncated=True,
                                     error_code=code if denied or code == 'request_budget' else 'index_unverified',
                                     browser_evidence={'failure_scope': 'source' if denied else 'branch',
                                                       'read_failure': read_failure},
                                     message='Индекс Дикси не прочитан; продолжение не подтверждено.')
+        read_indexed_articles = discovery is not None and (continuation is not None or target is not None)
         branches = [dict(store_id=s.id, address=s.address, state='not_read') for s in stores]
         offers, pagination = [], []
         catalog_price_evidence = []
@@ -151,7 +159,7 @@ class DixyNative(BackgroundCatalogWorker):
             stage = 'store_selection'
             try:
                 await self.read({'action': 'select', 'store_id': store.id})
-                candidates = discovery['products'] if continuation or saved_discovery is not None else [None]
+                candidates = discovery['products'] if read_indexed_articles else [None]
                 if self.price_retry_ids is not None:
                     candidates = [row for row in candidates if str(row['id']) in self.price_retry_ids]
                 stage = 'article'
@@ -179,7 +187,7 @@ class DixyNative(BackgroundCatalogWorker):
                     read_failure['article_id'] = str(candidate['id'])
                 stop = read_failure['code']
                 branch['state'] = 'unavailable'
-            if continuation:
+            if read_indexed_articles:
                 found, wrong, weighted, unresolved, categories, price_evidence = Dixy.article_page_offers(
                     store, req, products, attempted, note=SCOPE, exact_retry=price_retry_mode)
             else:
@@ -204,17 +212,17 @@ class DixyNative(BackgroundCatalogWorker):
                 if stop:
                     price_retry['read_failure'] = read_failure
             elif discovery and (not stop or attempted):
-                end = discovery['offset'] + len(attempted) if continuation else 0
+                end = discovery['offset'] + len(attempted) if read_indexed_articles else 0
                 pagination.append(dict(source=self.id, store=store.model_dump(), query=req.query,
                     fulfillment='pickup', sales_channel='dixy_web_store', offset=discovery['offset'], limit=discovery['limit'],
                     next_offset=end if end < discovery['total'] else None,
                     total_index_hits=discovery['total'], product_ids=attempted,
                     unresolved_product_ids=unresolved, sku_categories=categories,
-                    dixy_card_observations=addressed_card_observations(store, products) if continuation else {},
+                    dixy_card_observations=addressed_card_observations(store, products) if read_indexed_articles else {},
                     dixy_article_anchors=dixy_unresolved_anchors(discovery, attempted, unresolved),
                     unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
-                    pages_read=int(bool(continuation))))
+                    pages_read=int(read_indexed_articles and (bool(attempted) or discovery['total'] == 0))))
                 if stop:
                     pagination[-1]['read_failure'] = read_failure
             if stop:
@@ -232,6 +240,7 @@ class DixyNative(BackgroundCatalogWorker):
                               'pagination': pagination, 'stop_reason': stop, 'failure_scope': 'branch' if stop else None,
                               'price_retry': price_retry, **({'read_failure': read_failure} if read_failure else {}),
                               'catalog_scope': 'saved_articles_with_store_prices' if saved_discovery is not None
+                              else 'network_index_with_store_prices' if read_indexed_articles
                               else 'suggestions_with_article_continuation'},
             message=SCOPE + f' Прочитано подключённых филиалов: {sum(b["state"] in {"offers", "no_matches"} for b in branches)} из {len(stores)}. '
                     f'В официальном локаторе записей в радиусе: {nearby_count}; остальные каталоги и дубли ещё не проверены этим способом.')

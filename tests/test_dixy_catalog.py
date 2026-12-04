@@ -13,6 +13,7 @@ from grocery.models import SearchRequest,SourceResult,Store
 from grocery.engine import Engine
 from grocery.continuation import ContinueRequest,more,retry_prices
 from grocery.catalog_progress import CatalogProgress
+from grocery.catalog_queue import CatalogQueue
 from grocery.eda import MultiCatalog
 from grocery.budget import Budget,BudgetExceeded,current_budget
 from grocery.transport import NetworkBlocked
@@ -101,6 +102,69 @@ async def test_all_index_articles_are_read_with_real_prices_and_pagination(monke
     assert not any('listing-json' in str(c.url) for c in calls)
     assert all(o.stock is None for o in r.offers)
     assert {o.metrics['catalog_read']['network_index_article'] for o in r.offers} == set(p['product_ids'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['selected','wrong_address','unknown','duplicate_address','access_pause'])
+async def test_http_exact_dixy_store_uses_only_the_official_requested_context(tmp_path, monkeypatch, case):
+    requested = '1604' if case != 'unknown' else '91604'
+    address = 'Москва, Чистопрудный бульвар, д. 1А'
+    other_address = 'Москва, ул. Покровка, д. 17 стр. 1'
+    calls = []
+
+    def store(store_id, location, title):
+        return {'id': store_id, 'geometry': {'coordinates': location}, 'properties': {'balloonContentBody': title}}
+
+    def handler(request):
+        if request.url.host == 'sort.diginetica.net':
+            calls.append('index')
+            return httpx.Response(200, json={'products': candidates()[:2], 'totalHits': 2})
+        if request.url.path == '/':
+            return httpx.Response(200)
+        if request.url.path == '/ajax/stores-json.php':
+            listed = [store('1604', [55.764613, 37.639899], address),
+                      store('1291', [55.759482, 37.646003], other_address)]
+            if case == 'duplicate_address':
+                listed.append(store('2222', [55.60, 37.44], address))
+            return httpx.Response(200, json=listed)
+        if request.method == 'POST':
+            fields = parse_qs(request.content.decode())
+            if fields['action'] == ['getSelfPoints']:
+                return httpx.Response(200, json=[])
+            assert fields['action'] == ['saveStore'] and fields['store_id'] == ['1604']
+            calls.append('select1604')
+            return httpx.Response(200)
+        sku = request.url.params['searchQuery']
+        calls.append(sku)
+        if case == 'access_pause' and sku == '101':
+            return httpx.Response(200, headers={'Retry-After':'1500'}, json={'products':[row(101,address)]})
+        return httpx.Response(200,json={'products':[row(int(sku), other_address if case=='wrong_address' else address)]})
+
+    monkeypatch.setattr(Dixy,'_client',lambda self:httpx.AsyncClient(base_url='https://dixy.ru',transport=httpx.MockTransport(handler)))
+    queue = CatalogQueue(tmp_path)
+    req = SearchRequest(query='творог', sources=['dixy'], dixy_store_id=requested, location={
+        'latitude':55.7605, 'longitude':37.645, 'radius_m':2000,
+    })
+    result = await Dixy(SimpleNamespace(runtime=tmp_path)).search(req)
+    if case in {'unknown','duplicate_address'}:
+        assert not calls and not result.offers and result.error_code == 'store_context_unverified'
+        return
+    assert calls == ['index','select1604','100','101']
+    assert [store.id for store in result.stores] == ['1604']
+    page, = result.browser_evidence['pagination']
+    if case == 'wrong_address':
+        assert not result.offers and not result.catalog_price_evidence
+        assert page['unresolved_reasons'] == {'100':'store_context_unverified','101':'store_context_unverified'}
+    else:
+        checked = ['100'] if case == 'access_pause' else ['100','101']
+        assert page['product_ids'] == checked
+        assert set(page['dixy_card_observations']) == set(checked)
+        assert all(offer.store.id == '1604' and offer.store_context_verified for offer in result.offers)
+    if case == 'access_pause':
+        assert page['next_offset'] == 1 and page['read_failure']['code'] == 'rate_limited'
+        assert queue.source_retry_after('dixy') > time.time() + 1400
+        retry = await Dixy(SimpleNamespace(runtime=tmp_path)).search(req)
+        assert retry.error_code == 'backoff' and calls == ['index','select1604','100','101']
 
 
 @pytest.mark.asyncio
