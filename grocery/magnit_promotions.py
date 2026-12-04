@@ -8,7 +8,24 @@ from .normalize import clean, number
 
 
 _TAG = re.compile(r'([1-9]\d?)\s*\+\s*([1-9]\d?) по карте', re.IGNORECASE)
+_MINIMUM_TAG = re.compile(r'от ([2-9]|[1-9]\d) шт\.? по карте', re.IGNORECASE)
 _NUMBERS = {2: 'два', 3: 'три', 4: 'четыре', 5: 'пять', 6: 'шесть'}
+
+
+def published_minimum_price(data):
+    """Keep the advertised pack price and minimum without establishing a single-pack price."""
+    promotion = data.get('promotion') or {}
+    if promotion.get('isPromotion') is not True or (data.get('weighted') or {}).get('isWeighted') is not False:
+        return None
+    labels = [clean(badge.get('text')) for badge in data.get('badges') or [] if isinstance(badge, dict)]
+    minimums = [(text, match) for text in labels if (match := _MINIMUM_TAG.fullmatch(text))]
+    price = data.get('price')
+    if len(minimums) != 1 or type(price) is not int or price <= 0:
+        return None
+    text, match = minimums[0]
+    minimum = int(match[1])
+    return {'condition':text, 'minimum_quantity':minimum, 'requires_loyalty':True,
+            'advertised_price_rub':price/100, 'minimum_total_rub':price*minimum/100}
 
 
 def magnit_bundle(data, *, verified=None, clock=None):

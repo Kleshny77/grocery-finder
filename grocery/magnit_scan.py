@@ -18,6 +18,7 @@ from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
 from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
+from .magnit_promotions import published_minimum_price
 from .offer_state import evidence_age
 from .transport import NetworkBlocked
 
@@ -161,6 +162,7 @@ def snapshot_row(raw, store, store_type, observed_at=None):
     category = raw.get('categoryId')
     if category is None and isinstance(raw.get('category'),dict):
         category = raw['category'].get('id')
+    quantity_price = published_minimum_price(raw) if result['status']=='quantity_required' else None
     return {'sku':sku,'name':(offer or {}).get('name') or result.get('product_name'),
             'price_state':result['status'],'offer':offer,
             'availability':result.get('availability', 'unknown'),
@@ -168,7 +170,8 @@ def snapshot_row(raw, store, store_type, observed_at=None):
             'stock_evidence':result.get('stock_evidence'),
             'known_nutrition':nutrition.get('basis') in {'100g','100ml'} and
                 any(nutrition.get(k) is not None for k in ('kcal','protein','fat','carbs','fiber')),
-            'category_ids':[str(category)] if isinstance(category,(int,str)) and str(category) else []}
+            'category_ids':[str(category)] if isinstance(category,(int,str)) and str(category) else [],
+            **({'published_quantity_price':quantity_price} if quantity_price else {})}
 
 
 def magnit_detail_observation(data, sku, listing_name, store, store_type):
