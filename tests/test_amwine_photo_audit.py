@@ -13,6 +13,7 @@ from grocery.engine import Engine
 from grocery.models import now
 from grocery.progress import current_job_id
 from tests.test_amwine_category import AmwineCategoryAPI, PRICE_SCOPE, category_request, saved_passes
+from tests.test_amwine_nutrition import entry, heading, page
 from tests.test_amwine_photos import FIRST_PHOTO, SECOND_PHOTO
 from tests.test_magnolia_category import category_api
 from tests.test_perekrestok_category_head import queue_request
@@ -227,5 +228,88 @@ async def test_amwine_recovery_rereads_only_missing_exact_cards(
                 })
                 assert verified['field_coverage']['working_photo'] == {'confirmed':1,'total':3}
                 assert saved_passes(tmp_path)[PRICE_SCOPE]['sku_prices'] == before['sku_prices']
+    finally:
+        await engine.transport.close()
+
+
+FULL_LABEL = page(entry(
+    heading('Пищевая ценность на 100 г', 'Белки — 45 г, жиры — 0,3 г, углеводы — 2 г')
+    + heading('Энергетическая ценность на 100 г', '745 кДж / 190 ккал')))
+PARTIAL_LABEL = page(entry('<p>Белки — 48 г, жиры — 7 г</p>'
+                          + heading('Энергетическая ценность на 100 г','255 ккал'),
+                          'Пищевая ценность на 100 г'))
+
+
+@pytest.mark.asyncio
+async def test_amwine_saves_visible_labels_in_normal_offer_and_catalog_progress(tmp_path, monkeypatch):
+    source = AmwineCategoryAPI()
+    source.card_prices['002'] = 0
+    source.card_availability['002'] = 'https://schema.org/OutOfStock'
+    source.card_detail_markup = {'001':PARTIAL_LABEL,'002':FULL_LABEL}
+    monkeypatch.setattr(amwine,'BudgetClient',source.client)
+    engine = Engine(tmp_path)
+    try:
+        token = current_budget.set(Budget(8))
+        try:
+            result = await engine.search(category_request())
+        finally:
+            current_budget.reset(token)
+        offers = {offer.metrics['catalog_read']['retailer_article']:offer
+                  for source_result in engine._get_snapshot(result['search_id']).results
+                  for offer in source_result.offers}
+        assert offers['001'].nutrition.kcal == 255 and offers['001'].nutrition.carbs is None
+        assert '002' not in offers
+        saved = saved_passes(tmp_path)[PRICE_SCOPE]['sku_card_observations']
+        assert saved['002']['nutrition'] == {'basis':'100g','kcal':190,'protein':45,'fat':.3,'carbs':2,
+                                           'evidence':saved['002']['url']}
+        assert saved['002']['nutrition_observed_at'] == saved['002']['observed_at']
+        assert saved['002']['published_availability'] == 'out_of_stock'
+        async with category_api(engine) as client:
+            rows = (await client.get('/api/catalog-progress')).raise_for_status().json()['passes']
+        branch, = (row for row in rows if row['source']=='amwine' and row['scope']==PRICE_SCOPE)
+        assert branch['catalog_field_coverage']['nutrition'] == {
+            'confirmed':1,'total':3,'bases':{'100g':1,'100ml':0}}
+        assert branch['catalog_field_coverage']['price']['confirmed'] == 2
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_amwine_nutrition_audit_uses_exact_legacy_cards_and_keeps_other_evidence(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    try:
+        row = await store_unchecked_cards(engine,monkeypatch)
+        record = saved_passes(tmp_path)[PRICE_SCOPE]
+        for card in record['sku_card_observations'].values():
+            card['nutrition_status'] = 'not_read'
+            card.pop('nutrition_observed_at')
+        with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db,db:
+            db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(record),record['key']))
+        source = AmwineCategoryAPI()
+        source.card_prices['002'] = 369
+        source.card_detail_markup = {'001':PARTIAL_LABEL,'002':FULL_LABEL,'003':FULL_LABEL}
+        source.card_failure = 'sku'
+        monkeypatch.setattr(amwine_photo_audit,'BudgetClient',source.client)
+        async with category_api(engine) as client:
+            audited = await queue_request(client,'amwine-nutrition-audit', {
+                'queue_id':row['id'],'expected_last_attempt':row['last_attempt'],
+                'amwine_nutrition_limit':4,'max_requests':6,
+            })
+        assert audited['status'] == 'nutrition_audited'
+        assert source.cards == ['001','002','003'] and audited['request_budget']['used'] == 5
+        assert audited['field_audit']['outcomes'] == {'001':'partial','002':'complete','003':'variant_changed'}
+        assert audited['field_coverage']['nutrition']['confirmed'] == 1
+        after = saved_passes(tmp_path)[PRICE_SCOPE]
+        assert {k:v for k,v in after.items() if k!='sku_card_observations'} == {
+            k:v for k,v in record.items() if k!='sku_card_observations'}
+        changed = {'nutrition','nutrition_basis','nutrition_status','nutrition_observed_at','nutrition_attempt'}
+        for sku, card in record['sku_card_observations'].items():
+            saved = after['sku_card_observations'][sku]
+            assert {k:v for k,v in saved.items() if k not in changed} == {
+                k:v for k,v in card.items() if k not in changed}
+        assert after['sku_card_observations']['002']['published_availability'] == 'out_of_stock'
+        assert after['sku_card_observations']['001']['nutrition'].get('carbs') is None
+        assert 'nutrition' not in after['sku_card_observations']['003']
+        assert not amwine_photo_audit.field_plan(CatalogProgress(tmp_path),row,now=time.time(),nutrition=True)['ready']
     finally:
         await engine.transport.close()

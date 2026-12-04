@@ -136,6 +136,7 @@ class QueueRequest(BaseModel):
     perekrestok_label_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{64}$')
     amwine_photo_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     amwine_photo_recover:bool=Field(default=False,strict=True)
+    amwine_nutrition_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -148,7 +149,7 @@ class QueueRequest(BaseModel):
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
-                       self.amwine_photo_limit is not None)
+                       self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None)
         if (self.perekrestok_category or self.perekrestok_menu) and (
                 self.perekrestok_category and self.perekrestok_menu
                 or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -177,11 +178,12 @@ class QueueRequest(BaseModel):
             raise ValueError('Для проверки КБЖУ «Перекрёстка» укажите лимит и поколение адресной выдачи.')
         if self.amwine_photo_recover and self.amwine_photo_limit is None:
             raise ValueError('Для поиска ссылок на фото «Ароматного мира» укажите лимит карточек.')
-        if self.amwine_photo_limit is not None:
+        if self.amwine_photo_limit is not None or self.amwine_nutrition_limit is not None:
             if (self.expected_last_attempt is None or not isfinite(self.expected_last_attempt)
                     or self.expected_last_attempt <= 0 or self.max_pages != 1 or self.max_requests < 1):
-                raise ValueError('Для проверки фото «Ароматного мира» укажите версию позиции очереди и бюджет проверки фото.')
-            self.max_requests = min(self.max_requests, 6 if self.amwine_photo_recover else 4)
+                raise ValueError('Для проверки полей «Ароматного мира» укажите версию позиции очереди и бюджет чтения.')
+            request_cap = 6 if self.amwine_photo_recover or self.amwine_nutrition_limit is not None else 4
+            self.max_requests = min(self.max_requests, request_cap)
         return self
 
     @model_serializer(mode='wrap')
@@ -216,6 +218,8 @@ class QueueRequest(BaseModel):
             payload.pop('amwine_photo_limit',None)
         if not self.amwine_photo_recover:
             payload.pop('amwine_photo_recover',None)
+        if self.amwine_nutrition_limit is None:
+            payload.pop('amwine_nutrition_limit',None)
         return payload
 
 
@@ -258,7 +262,8 @@ def install(app,engine,jobs):
                                                      'field_generation':'perekrestok_label_generation'},
                                       'amwine':{'endpoint':'/api/catalog-queue/continue',
                                                 'field_audit_limit':'amwine_photo_limit',
-                                                'field_audit_recover':'amwine_photo_recover'},
+                                                'field_audit_recover':'amwine_photo_recover',
+                                                'nutrition_audit_limit':'amwine_nutrition_limit'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
@@ -544,6 +549,10 @@ def install(app,engine,jobs):
             recovery = {'recover': True} if request.amwine_photo_recover else {}
             return await audit_photos(engine,request.queue_id,request.amwine_photo_limit,request.budget_seconds,
                 expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only,**recovery)
+        if request.amwine_nutrition_limit is not None:
+            from .amwine_photo_audit import audit_nutrition
+            return await audit_nutrition(engine,request.queue_id,request.amwine_nutrition_limit,request.budget_seconds,
+                expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)

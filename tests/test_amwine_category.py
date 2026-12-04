@@ -40,6 +40,7 @@ class AmwineCategoryAPI:
         self.cards = []
         self.card_prices = dict(PRICES)
         self.card_availability = {sku: 'https://schema.org/InStock' for sku in PRICES}
+        self.card_detail_markup = {}
         self.card_failure = None
         self.listing_failure = None
 
@@ -107,7 +108,8 @@ class AmwineCategoryAPI:
             sku = '004' if article == '003' and self.card_failure == 'sku' else article
             card = json.dumps({'@type': 'Product', 'sku': sku,
                                'name': f'{self.product_title} {article} 100 г', 'offers': terms})
-            return httpx.Response(200, text=card_context + f'<script type="application/ld+json">{card}</script>')
+            return httpx.Response(200, text=card_context + f'<script type="application/ld+json">{card}</script>'
+                                  + self.card_detail_markup.get(article,''))
 
         return BudgetClient(transport=httpx.MockTransport(handle), **options)
 
@@ -350,7 +352,7 @@ async def test_amwine_queue_persists_card_fields_separately_from_prices(
             assert observation['store_id'] == '9901' and observation['am_internal_id'] == '901'
             assert observation['url'] == f'https://amwine.ru/catalog/shokolad-{article}/'
             assert observation['published_availability'] == availability
-            assert observation['nutrition_basis'] == 'unknown' and observation['nutrition_status'] == 'not_read'
+            assert observation['nutrition_basis'] == 'unknown' and observation['nutrition_status'] == 'unconfirmed'
             assert observation['physical_stock_verified'] is False
             assert observation['name'] == f'Шоколад {article} 100 г'
 
@@ -373,7 +375,8 @@ async def test_amwine_queue_persists_card_fields_separately_from_prices(
         assert depth['card_observations'] == {
             'checked_for_availability': len(expected), 'seller_in_stock': 1,
             'seller_out_of_stock': 1, 'seller_limited': 0, 'seller_unknown': int(card_failure is None),
-            'nutrition_not_read': len(expected), 'physical_stock_verified': False,
+            'nutrition_not_read': 0, 'nutrition_partial': 0, 'nutrition_unconfirmed': len(expected),
+            'physical_stock_verified': False,
         }
     finally:
         await reopened.transport.close()
