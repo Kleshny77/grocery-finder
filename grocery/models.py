@@ -3,13 +3,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from .location_settings import ZONE_SETTINGS
 
 HOME = ZONE_SETTINGS['home']
 
 SearchLimit = Annotated[int, Field(ge=1, le=100, description="Количество разных товаров в выдаче: от 1 до 100.")]
 PyaterochkaStore = Annotated[str, Field(pattern=r'^(nearby|[A-Z0-9]{4})$', description='nearby или SAP-код филиала из результата поиска')]
+DixyStoreId = Annotated[str, Field(strict=True, pattern=r'^[1-9][0-9]{0,11}$',
+                                   description='ID филиала из официального справочника «Дикси»')]
 
 
 def now() -> str:
@@ -32,9 +34,12 @@ class SearchRequest(BaseModel):
     per_source_limit: int = Field(default=40, ge=10, le=100)
     sources: list[str] | None = None
     pyaterochka_store: PyaterochkaStore | None = None
+    dixy_store_id: DixyStoreId | None = None
 
     @model_validator(mode="after")
     def validate_exact_store(self):
+        if self.dixy_store_id and (self.pyaterochka_store or 'dixy' not in (self.sources or [])):
+            raise ValueError('Для выбора филиала «Дикси» добавьте dixy в sources и уберите выбор филиала «Пятёрочки».')
         if self.pyaterochka_store and self.sources not in (None, ["pyaterochka"]):
             raise ValueError("Для выбора конкретной Пятёрочки укажите только эту сеть.")
         if self.catalog_offset and (not self.pyaterochka_store or self.pyaterochka_store=='nearby'):
@@ -58,6 +63,14 @@ class SearchRequest(BaseModel):
     budget_seconds: int = Field(default=180, ge=10, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
     catalog_offset: int = Field(default=0, ge=0, le=10000)
+
+    @model_serializer(mode='wrap')
+    def serialize_request(self, handler):
+        payload = handler(self)
+        if self.dixy_store_id is None:
+            # Keep the fingerprint of saved searches created before this selector.
+            payload.pop('dixy_store_id', None)
+        return payload
 
 
 class DealsRequest(SearchRequest):

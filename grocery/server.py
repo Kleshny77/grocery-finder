@@ -20,7 +20,7 @@ from .background_catalog import validate_background_batch
 from .nearby import nearby_inventory, nearby_html
 from .coverage import coverage_inventory, coverage_html
 from .jobs import AttemptKey, SearchJobs
-from .models import PyaterochkaStore, Location, RecompareRequest, SearchLimit, SearchRequest, DealsRequest
+from .models import DixyStoreId, PyaterochkaStore, Location, RecompareRequest, SearchLimit, SearchRequest, DealsRequest
 from .deals import collect
 from .walking import walk, WalkRequest
 from .zones import ZONES, location_for
@@ -51,10 +51,12 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                            pyaterochka_store: PyaterochkaStore | None = None,
                            zone: Literal["home", "pokra"] = "home",
                            budget_seconds: int = 180, max_requests: int = 300,
-                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general") -> dict:
+                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general",
+                           dixy_store_id: DixyStoreId | None = None) -> dict:
     """Искать продукты в настроенной зоне; при наличии доступны адресные каталоги доставки.
 
     pyaterochka_store="nearby" сравнивает все известные магазины сети в радиусе. Для выбора одного магазина передайте его код.
+    dixy_store_id ограничивает поиск «Дикси» одним филиалом в выбранном радиусе. Укажите dixy в sources.
     query — название продукта, например «творог», «гречка», «куриная грудка».
     price — дешевле за кг/л; nutrition — меньше ккал, больше белка и клетчатки;
     balanced — цена + КБЖУ. Пределы КБЖУ — на 100 г/мл. Неизвестное не равно нулю.
@@ -67,7 +69,8 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                                            sources=sources, min_protein=min_protein, min_fiber=min_fiber, max_kcal=max_kcal,
                                            max_price_per_kg=max_price_per_kg, exclude=exclude or [], refresh=refresh,
                                            verified_only=verified_only, allow_loyalty=allow_loyalty, quantity=quantity, catalog_only=catalog_only, pyaterochka_store=pyaterochka_store,
-                                           budget_seconds=budget_seconds,max_requests=max_requests,purpose=purpose))
+                                           budget_seconds=budget_seconds,max_requests=max_requests,purpose=purpose,
+                                           dixy_store_id=dixy_store_id))
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
