@@ -368,7 +368,7 @@ class CatalogProgress:
                     AND json_extract(p.data,'$.source')='globus'
                     AND json_extract(p.data,'$.channel')='direct'
                     AND json_extract(p.data,'$.store.id')=?
-                    AND json_extract(f.data,'$.detail.status')='observed'
+                    AND json_extract(f.data,'$.detail.status') IN ('observed','label_missing')
                     AND json_extract(f.data,'$.photo.state')='working'
                     AND json_extract(f.data,'$.reused_from') IS NULL
                     AND NOT EXISTS (

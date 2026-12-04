@@ -42,10 +42,10 @@ def _identity(sku, name, path):
     return None
 
 
-def label_record(attempt, read_at):
+def verified_detail_identity(attempt, read_at):
     if (not isinstance(attempt, dict) or attempt.get("source") != "globus"
             or attempt.get("sales_channel") != "direct" or attempt.get("scope") != LABEL_SCOPE
-            or attempt.get("source_url") != LABEL_SOURCE_URL or attempt.get("status") != "observed"
+            or attempt.get("source_url") != LABEL_SOURCE_URL or attempt.get("status") not in {"observed","label_missing"}
             or attempt.get("selected_store_verified") is not True
             or not isinstance(store := attempt.get("selected_store_id"), str)
             or not re.fullmatch(r"[1-9][0-9]{0,11}", store)):
@@ -61,6 +61,15 @@ def label_record(attempt, read_at):
     checked = _timestamp(attempt["context_checked_at"])
     if not observed <= checked <= read_at:
         return None
+    return identity, observed
+
+
+def label_record(attempt, read_at):
+    if not isinstance(attempt, dict) or attempt.get("status") != "observed":
+        return None
+    if not (proof := verified_detail_identity(attempt, read_at)):
+        return None
+    identity, observed = proof
     label = validated_nutrition(attempt.get("nutrition"))
     return (*identity, attempt["observed_at"], _time_key(observed), label.model_dump_json(exclude_none=True))
 
