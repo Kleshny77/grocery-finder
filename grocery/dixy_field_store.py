@@ -9,6 +9,7 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 from .catalog_progress import card_observed_time
+from .deep_catalog import kbju_complete
 from .dixy import BASE, article_code, dixy_article_anchor, linked_article
 from .dixy_detail_fields import preferred_nutrition
 from .market import canonical_text
@@ -18,6 +19,7 @@ from .product_media import photo_binding, saved_photo, verified_photo
 
 
 LABEL_SCOPE = 'dixy_product_label'
+INLINE_LABEL_SCOPE = 'general_product_detail'
 FIELD_MAX_AGE = 30 * 24 * 60 * 60
 CHANNELS = frozenset({'direct', 'dixy_web_store'})
 
@@ -105,6 +107,47 @@ def audited_fields(article, anchor, observation, read_at):
             photo_time, json.dumps(photo) if photo else None)
 
 
+def label_entry(row, read_at):
+    if isinstance(row,dict) and current_field(row.get('stamp'),read_at) is not None:
+        if label := explicit_label(row.get('values')):
+            return label, row['stamp']
+    return None
+
+
+def saved_label(raw, read_at):
+    try:
+        row = json.loads(raw) if raw else None
+    except (ValueError,TypeError):
+        return None
+    if (latest := label_entry(row,read_at)) is None:
+        return None
+    prior = label_entry(row.get('compatible_full'),read_at)
+    if prior and card_observed_time(prior[1]) <= card_observed_time(latest[1]):
+        latest_values = latest[0].model_dump(exclude_none=True)
+        earlier_values = prior[0].model_dump(exclude_none=True)
+        if preferred_nutrition(latest_values,earlier_values) is earlier_values:
+            return prior
+    return latest
+
+
+def preserve_compatible_label(db, record, read_at):
+    *key, nutrition_time, nutrition, photo_time, photo = record
+    if nutrition is None:
+        return record
+    current = json.loads(nutrition)
+    if kbju_complete(current['values']):
+        return record
+    previous = db.execute('''SELECT nutrition FROM product_fields
+        WHERE (article,product_id,title,url)=(?,?,?,?) AND nutrition_time BETWEEN ? AND ?''',
+        (*key,read_at-FIELD_MAX_AGE,nutrition_time)).fetchone()
+    if previous and (earlier := saved_label(previous[0],read_at)):
+        prior_values = earlier[0].model_dump(exclude_none=True)
+        if preferred_nutrition(current['values'],prior_values) is prior_values:
+            current['compatible_full'] = {'stamp':earlier[1], 'values':prior_values}
+            return (*key,nutrition_time,json.dumps(current),photo_time,photo)
+    return record
+
+
 class DixyProductFields:
     def __init__(self, runtime):
         self.path = Path(runtime)/'dixy-product-fields.sqlite3'
@@ -117,11 +160,13 @@ class DixyProductFields:
             return 0
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with closing(sqlite3.connect(self.path,timeout=0.25)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
             self.path.chmod(0o600)
             db.execute('''CREATE TABLE IF NOT EXISTS product_fields (
                 article TEXT NOT NULL, product_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
                 nutrition_time REAL, nutrition TEXT, photo_time REAL, photo TEXT,
                 PRIMARY KEY (article, product_id, title, url))''')
+            rows = [preserve_compatible_label(db,record,read_at) for record in records]
             return db.executemany('''INSERT INTO product_fields VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT (article,product_id,title,url) DO UPDATE SET
                     nutrition_time=CASE WHEN excluded.nutrition_time>COALESCE(product_fields.nutrition_time,0)
@@ -133,7 +178,7 @@ class DixyProductFields:
                     photo=CASE WHEN excluded.photo_time>COALESCE(product_fields.photo_time,0)
                         THEN excluded.photo ELSE product_fields.photo END
                 WHERE excluded.nutrition_time>COALESCE(product_fields.nutrition_time,0)
-                    OR excluded.photo_time>COALESCE(product_fields.photo_time,0)''',records).rowcount
+                    OR excluded.photo_time>COALESCE(product_fields.photo_time,0)''',rows).rowcount
 
     def _lookup(self, keys, read_at):
         matches = {}
@@ -159,14 +204,7 @@ class DixyProductFields:
         found = self._lookup(list(dict.fromkeys(keys)),read_at)
         observations = {}
         for key,(raw_label,raw_photo) in found.items():
-            saved_label, photo = None, None
-            if raw_label:
-                try:
-                    stored = json.loads(raw_label)
-                    if current_field(stored['stamp'],read_at) is not None and (label := explicit_label(stored['values'])):
-                        saved_label = label, stored['stamp']
-                except (ValueError, KeyError, TypeError):
-                    pass
+            photo = None
             if raw_photo:
                 try:
                     proof = verified_photo('dixy',json.loads(raw_photo))
@@ -174,7 +212,7 @@ class DixyProductFields:
                         photo = proof
                 except (ValueError, TypeError):
                     pass
-            observations[key] = saved_label,photo
+            observations[key] = saved_label(raw_label,read_at),photo
         return observations
 
     def apply_offers(self, offers):
@@ -198,9 +236,16 @@ def apply_fields(offer, key, saved, read_at):
         metrics.pop('nutrition_observation')
 
     saved_label, photo = saved
-    if saved_label and (offer.nutrition.basis == 'unknown' or from_audit):
+    if saved_label:
         label, stamp = saved_label
-        if previous_label is None or card_observed_time(stamp) >= previous_label:
+        use_saved = offer.nutrition.basis == 'unknown' or from_audit
+        if (isinstance(source_label,dict) and source_label.get('scope') == INLINE_LABEL_SCOPE
+                and source_label.get('source_url') == key[3]
+                and current_field(source_label.get('observed_at'),read_at) is not None):
+            cached_values = label.model_dump(exclude_none=True)
+            inline_values = offer.nutrition.model_dump(exclude_none=True)
+            use_saved = preferred_nutrition(inline_values,cached_values) is cached_values
+        if use_saved and (previous_label is None or card_observed_time(stamp) >= previous_label):
             updates['nutrition'] = label
             metrics['nutrition_observation'] = {'scope':LABEL_SCOPE, 'observed_at':stamp,
                                                  'source_url':key[3], 'cache_hit':True}
