@@ -665,6 +665,9 @@ class Engine:
         if any(offer.source == "perekrestok" and offer.sales_channel == "direct" for offer in offers):
             from .perekrestok_photos import PerekrestokPhotos
             offers = PerekrestokPhotos(self.transport.runtime).apply_offers(offers)
+        if any(offer.source == "globus" and offer.sales_channel == "direct" for offer in offers):
+            from .globus_gallery import apply_gallery_photos
+            offers = apply_gallery_photos(self.transport.runtime,offers)
         if any(offer.source == "lenta" for offer in offers):
             from .catalog_labels import apply_lenta_fields
             offers = apply_lenta_fields(self.transport.runtime,offers)

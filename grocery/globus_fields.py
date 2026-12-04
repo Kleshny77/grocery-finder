@@ -12,6 +12,7 @@ import httpx
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .globus_catalog import SKU, category_http_error
+from .globus_gallery import gallery_photo
 from .globus_nutrition import CHECKPOINT_SIZE, complete_nutrition, read_product_label, validated_nutrition
 from .globus_queue import SCOPE
 from .models import SearchRequest, Store, now
@@ -94,11 +95,15 @@ def field_summary(row):
                     nutrition[sku] = validated_nutrition(label).basis
             except (TypeError, ValueError):
                 pass
-        if _working_photo(entry['photo'], anchors[sku]):
-            photos[sku] = entry['photo']
+        photo = entry['photo']
+        if _working_photo(photo,anchors[sku]) or gallery_photo(photo,anchors[sku],row['store']):
+            photos[sku] = photo
     urls = _photo_counts(row)
+    chosen = Counter(photo['url'] for photo in photos.values())
     hashes = Counter(photo['sha256'] for photo in photos.values())
-    unique_photos = {sku for sku, photo in photos.items() if urls[photo['url']] == hashes[photo['sha256']] == 1}
+    unique_photos = {sku for sku,photo in photos.items()
+                     if urls[photo['url']] == (0 if photo.get('gallery') else 1)
+                     and chosen[photo['url']] == hashes[photo['sha256']] == 1}
     cards = row.get('sku_card_observations', {})
     availability = (sku for sku, card in cards.items() if card.get('exact_variant') is True
                     and card.get('published_availability') in {'available', 'temporarily_unavailable', 'unavailable'})

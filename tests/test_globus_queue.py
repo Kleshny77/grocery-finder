@@ -469,3 +469,34 @@ async def test_globus_menu_passes_require_current_branch_generation_and_prefix(t
             assert "category_passes" not in queue.globus_menu_progress(STORE_ID)
     finally:
         await engine.transport.close()
+
+
+def test_globus_hierarchy_compares_direct_and_terminal_sections_without_substituting_a_sku_variant():
+    from grocery.globus_hierarchy import hierarchy_progress
+
+    def section(id, ancestors, children, scope='category_path'):
+        return {'id': id, 'title': str(id), 'parent_ids': ancestors, 'child_rows': children, 'read_scope': scope}
+
+    entries = [section(1, [], 2), section(2, [1], 2), section(3, [1], 0),
+               section(4, [1, 2], 0), section(5, [1, 2], 0), section(20, [], 0, 'promotion_group')]
+    single = ('100_ST', 'пирог 90 г', '/products/pie-100_ST/')
+    double = ('100_C00', 'пирог 2×90 г', '/products/pie-100_C00/')
+    different = ('100_ST', 'пирог 100 г', '/products/pie-100_ST/')
+    baguette = ('200_ST', 'багет 140 г', '/products/baguette-200_ST/')
+    evidence = {1:({single, double, baguette}, 1), 2:({single, double}, 2), 3:({baguette}, 3),
+                4:({single}, 4), 5:({different}, 5), 20:({single, double}, 6)}
+
+    root, inner = hierarchy_progress(entries,evidence)
+    assert root['direct_sections']['category_ids'] == [2,3]
+    assert root['direct_sections']['parent_only_count'] == 0
+    assert root['terminal_sections']['category_ids'] == [4,5,3]
+    assert root['terminal_sections']['parent_only_count'] == 1
+    assert root['terminal_sections']['parent_only_sku_sample'] == ['100_C00']
+    assert root['terminal_sections']['children_only_sku_sample'] == ['100_ST']
+    assert root['terminal_sections']['last_pass_completed_at'] == 5
+    assert inner['parent_id'] == 2 and not root['single_retailer_revision_verified']
+
+    only_direct, = hierarchy_progress(entries, {key:value for key,value in evidence.items() if key != 5})
+    assert 'direct_sections' in only_direct and 'terminal_sections' not in only_direct
+    incomplete_root, = hierarchy_progress(entries[:-2], evidence)
+    assert 'terminal_sections' not in incomplete_root

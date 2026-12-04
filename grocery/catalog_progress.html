@@ -175,6 +175,21 @@ function globusObservedTime(value){
  const date=new Date(typeof value==='number'?value*1000:value);
  return Number.isNaN(date.getTime())?'время не указано':date.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
 }
+function globusHierarchy(comparisons){
+ const rows=comparisons.flatMap(parent=>
+  [['Дочерние разделы',parent.direct_sections],['Конечные разделы',parent.terminal_sections]]
+   .filter(([,scope])=>scope).map(([label,scope])=>
+    '<tr><td>'+esc(parent.parent_title)+'<small>'+label+' · '+esc(scope.category_ids.length)+'</small></td>'
+    +'<td>'+esc(parent.parent_unique_exact_variants)+'</td><td>'+esc(scope.unique_exact_variants)+'</td>'
+    +'<td>'+esc(scope.parent_only_count)+'</td><td>'+esc(scope.children_only_count)+'</td>'
+    +'<td>'+esc(time(scope.last_pass_completed_at))+'</td></tr>')).join('');
+ if(!rows)return '';
+ return '<h3>Сверка товаров в разделах</h3>'
+  +'<p>Сравниваются завершённые проходы одного филиала. Единая версия витрины неизвестна.</p>'
+  +'<div class="scroll"><table><thead><tr><th>Раздел</th><th>В разделе</th><th>В подразделах</th>'
+  +'<th>Только в разделе</th><th>Только в подразделах</th><th>Последнее наблюдение</th>'
+  +'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
 function globusMenu(menu){
  if(!menu)return '';
  const store=menu.store||{},counts=menu.entry_statuses||{};
@@ -192,7 +207,7 @@ function globusMenu(menu){
   +'<p>Уникальных SKU в прочитанных разделах: '+esc(menu.unique_catalog_skus_observed)
   +'<small>Повторных включений SKU в разделы: '+esc(menu.overlapping_memberships)
   +'. Счётчики категорий не складываются в ассортимент магазина.</small>'
-  +'<small>Полнота ассортимента и наличие на физической полке не подтверждены.</small></p>';
+  +'<small>Полнота ассортимента и наличие на физической полке не подтверждены.</small></p>'+globusHierarchy(menu.category_hierarchy||[]);
 }
 function globusFields(x){
  if(x.source!=='globus')return '';
