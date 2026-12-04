@@ -134,6 +134,9 @@ class CatalogProgress:
                 store_id TEXT NOT NULL, address TEXT NOT NULL, channel TEXT NOT NULL, sku TEXT NOT NULL,
                 observed REAL NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(store_id,address,channel,sku))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
+                pass_key TEXT PRIMARY KEY, address TEXT NOT NULL, observed REAL NOT NULL,
+                snapshot TEXT NOT NULL, summary TEXT NOT NULL)''')
         self.path.chmod(0o600)
 
     def saved_pass(self, source, store_id, channel, query, context=None):
@@ -156,6 +159,27 @@ class CatalogProgress:
         if None in coordinates or distance(*coordinates) > 30:
             return None
         return state
+
+    def _archive_dixy_pass(self, db, row, replaced_at):
+        from .dixy_progress import addressed_pass, pass_field_coverage
+        from .ranking import normalized_address
+
+        observed_at = row.get('last_observed_at')
+        if (not addressed_pass(row) or row.get('accounting_version') != 2 or not row.get('ids')
+                or not observed_at or observed_at > replaced_at):
+            return
+        address = normalized_address(row['store'].get('address'))
+        if not address:
+            return
+        fields = pass_field_coverage(self.path.parent,[row],replaced_at)[row['key']]
+        summary = {'observed_at':observed_at,'replaced_at':replaced_at,'historical':True,
+                   'index_candidates_read':len(row['ids']),'search_index_total':row.get('total'),
+                   'catalog_field_coverage':fields,'full_assortment_verified':False}
+        db.execute('''INSERT INTO dixy_previous_passes VALUES (?,?,?,?,?)
+            ON CONFLICT(pass_key) DO UPDATE SET address=excluded.address, observed=excluded.observed,
+                snapshot=excluded.snapshot, summary=excluded.summary
+            WHERE excluded.observed > dixy_previous_passes.observed''',
+            (row['key'],address,observed_at,json.dumps(row,ensure_ascii=False),json.dumps(summary,ensure_ascii=False)))
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
@@ -197,6 +221,8 @@ class CatalogProgress:
                 and previous_category['generation'] == (published_category or {}).get('generation'))
             reset=(not old or (old['day']!=day and not same_globus_generation) or starts_at_zero or context_changed
                    or menu_changed or old.get('scope')!=scope or old.get('accounting_version')!=2)
+            if source=='dixy' and reset and old and not context_changed and old.get('scope')==scope:
+                self._archive_dixy_pass(db,old,stamp)
             r={'key':k,'source':source,'store':store,'channel':channel,'query':query,'day':day,'started_at':stamp,
                'ids':[],'pages':0,'starts_at_zero':starts_at_zero,'total':total,'scope':scope,'accounting_version':2,
                'last_complete_at':old.get('last_complete_at') if not (context_changed or menu_changed)
@@ -603,13 +629,16 @@ class CatalogProgress:
                 }, 'full_assortment_verified':False}
 
     def rows(self):
-        from .dixy_progress import pass_field_coverage as dixy_field_coverage
+        from .dixy_progress import addressed_pass, pass_field_coverage as dixy_field_coverage
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         from .globus_fields import field_summary as globus_field_summary
         from .magnolia_fields import field_summary
+        from .ranking import normalized_address
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('BEGIN')
             rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
+            previous_dixy = {key:(address,json.loads(summary)) for key,address,summary in db.execute(
+                'SELECT pass_key,address,summary FROM dixy_previous_passes')}
             fields = {}
             for key, sku, data in db.execute('''SELECT p.key,f.sku,f.data FROM passes p
                 JOIN magnolia_field_observations f ON f.pass_key=p.key
@@ -628,6 +657,10 @@ class CatalogProgress:
             from .perekrestok_progress import category_field_coverage
             perekrestok_fields = category_field_coverage(self.path.parent,category_rows,now)
         for r in rows:
+            if addressed_pass(r) and (previous := previous_dixy.get(r['key'])):
+                address, summary = previous
+                if address == normalized_address(r['store'].get('address')):
+                    r['previous_pass'] = summary
             if r['key'] in dixy_fields:
                 r['catalog_field_coverage'] = dixy_fields[r['key']]
             if r['key'] in perekrestok_fields:

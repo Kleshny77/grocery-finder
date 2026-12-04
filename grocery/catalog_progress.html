@@ -6,6 +6,7 @@
 a{color:#8cbff0}td,th{padding:10px;text-align:left;border-bottom:1px solid #405b49}small{display:block;color:#b0c2b6}
 table{width:100%;border-collapse:collapse}.scroll{overflow:auto}
 button{font:inherit;margin-top:8px;padding:4px 8px}
+.previous-pass{margin-top:8px}.previous-pass summary{cursor:pointer}
 </style>
 <a href="/wishlist/map">Карта магазинов</a>
 <h1>Что просмотрено в каталогах</h1>
@@ -142,8 +143,7 @@ function dixyCards(x){
   +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
   +' · остаток на полке неизвестен</small>';
 }
-function addressedFields(x){
- const fields=x.catalog_field_coverage;
+function addressedFields(x,fields=x.catalog_field_coverage){
  const isCategory=x.scope==='selected_store_category_feed';
  if((x.source!=='dixy'&&!isCategory)||!fields)return '';
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
@@ -154,6 +154,16 @@ function addressedFields(x){
   +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
   +'<small>Проверенное фото '+count('working_photo')+(isCategory?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
   +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>';
+}
+function previousDixyPass(x){
+ const previous=x.previous_pass;
+ if(x.source!=='dixy'||x.scope!=='network_index_then_store_article_prices'||previous?.historical!==true)return '';
+ const index=esc(previous.index_candidates_read)+' '+(previous.search_index_total==null
+  ?'кандидатов индекса · размер индекса неизвестен':'из '+esc(previous.search_index_total)+' кандидатов индекса');
+ return '<details class="previous-pass"><summary>Предыдущий проход</summary>'
+  +'<small>Наблюдение '+esc(time(previous.observed_at))+' · '+index+'</small>'
+  +'<small>Заменён '+esc(time(previous.replaced_at))+'</small>'
+  +addressedFields(x,previous.catalog_field_coverage??null)+'</details>';
 }
 function globusObservedTime(value){
  if(value==null||value==='')return 'время не указано';
@@ -266,7 +276,8 @@ async function load(){
    +dixyCards(x)
    +addressedFields(x)
    +globusFields(x)
-   +(x.percent!=null?'<small>'+x.percent+(x.scope==='network_index_then_store_article_prices'?'% индекса по запросу':'% прохода')+'</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
+   +(x.percent!=null?'<small>'+x.percent+(x.scope==='network_index_then_store_article_prices'?'% индекса по запросу':'% прохода')+'</small>':'')
+   +previousDixyPass(x)+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
    +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
