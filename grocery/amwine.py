@@ -173,9 +173,9 @@ class ListingPage(HTMLParser):
             self.article_depth += 1
             article,index_id = attrs.get("data-article"),attrs.get("data-id")
             if article is not None:
-                if not article.strip() or not index_id or self.card is not None:
+                if not index_id or not index_id.strip() or self.card is not None:
                     raise AmwineReadError("schema_changed")
-                self.card = (self.article_depth,article.strip(),index_id.strip(),set())
+                self.card = (self.article_depth,article.strip() or None,index_id.strip(),set())
         if tag=="a" and self.card is not None and (path := card_path(attrs.get("href"))):
             self.card[3].add(path)
 
@@ -259,6 +259,15 @@ def native_product_name(product, article):
     return name
 
 
+def published_article(product):
+    value = product.get("sku")
+    if type(value) is int:
+        return str(value) if value > 0 else None
+    if isinstance(value,str) and value == value.strip() and value and value.casefold() not in ("0","none","null"):
+        return value
+    return None
+
+
 def native_photo_candidate(product, name):
     raw_image = None if assorted_product(name) else product.get("image")
     for candidate_image in raw_image if isinstance(raw_image,list) else [raw_image]:
@@ -287,6 +296,32 @@ def native_card(product, candidate, store, internal_id, url, *, html=None, categ
     if candidate_url := native_photo_candidate(product,name):
         observation["photo_candidate"] = candidate_url
     return observation,native_offer(name,terms,observation,candidate,store,category=category,query=query)
+
+
+def read_exact_card(page, candidate, store, internal_id, url, *, category, query, taken_articles):
+    path = card_path(str(page.url))
+    if page.status_code in {404,410} and path == candidate["path"]:
+        return "card_missing"
+    page.raise_for_status()
+    if path != candidate["path"]:
+        raise AmwineReadError("product_context_unverified")
+    require_selected(page.text,store,internal_id)
+    if candidate["article"] is None:
+        # A native index ID locates the card. Only the publisher's SKU can identify its article.
+        try:
+            product = product_from_html(page.text)
+        except AmwineReadError:
+            return "card_article_not_published"
+        article = published_article(product)
+        name = product.get("name")
+        if article is None or not isinstance(name,str) or not clean(name):
+            return "card_article_not_published"
+        if article in taken_articles:
+            return "card_article_conflict"
+        candidate = candidate | {"article":article}
+    else:
+        product = product_from_html(page.text)
+    return native_card(product,candidate,store,internal_id,url,html=page.text,category=category,query=query)
 
 
 async def verify_card_photos(client, observations, priced):
@@ -396,8 +431,10 @@ class Amwine:
         verify_head = category in CATEGORY_HEADINGS
         head = checkpoint.get("am_listing_head")
         offset = len(rows)
-        seen_articles = {r["article"] for r in rows}
+        seen_articles = {r["article"] for r in rows if r["article"] is not None}
         seen_ids = {r["id"] for r in rows}
+        seen_paths = {r["path"] for r in rows}
+        unbound_paths = {r["path"] for r in rows if r["article"] is None}
         if first_page>1:
             if verify_head and not isinstance(head,list):
                 raise AmwineReadError("category_context_unverified")
@@ -406,10 +443,15 @@ class Amwine:
                 raise AmwineReadError("page_changed")
         for number in range(first_page,first_page+max_pages):
             page,count = await self.listing_page(client,store,internal_id,category,number)
-            articles = {r["article"] for r in page}
+            article_values = [r["article"] for r in page if r["article"] is not None]
+            articles = set(article_values)
             ids = {r["id"] for r in page}
+            paths = Counter(r["path"] for r in page)
+            page_unbound = {r["path"] for r in page if r["article"] is None}
             if ((total is not None and count!=total) or seen_articles.intersection(articles)
-                    or seen_ids.intersection(ids) or len(articles)!=len(page) or len(ids)!=len(page)
+                    or seen_ids.intersection(ids) or len(articles)!=len(article_values) or len(ids)!=len(page)
+                    or unbound_paths.intersection(paths) or page_unbound.intersection(seen_paths)
+                    or any(paths[path]!=1 for path in page_unbound)
                     or len(rows)+len(page)>count):
                 raise AmwineReadError("page_changed" if rows else "schema_changed")
             complete = len(rows)+len(page)==count
@@ -425,13 +467,16 @@ class Amwine:
             rows.extend(page)
             seen_articles.update(articles)
             seen_ids.update(ids)
+            seen_paths.update(paths)
+            unbound_paths.update(page_unbound)
             stamp = time.time()
+            slots = dict(rows_read=len(rows),rows_without_article=len(rows)-len(seen_articles),reported_rows=total)
             checkpoint.update(am_listing_rows=rows,am_listing_total=total,am_listing_boundary=page,
                 am_listing_next_page=None if complete else number+1,
                 am_manifest_day=checkpoint["am_manifest_day"] or observation_day(stamp),
                 am_listing_batch=dict(offset=offset,next_offset=None if complete else len(rows),
-                    total=total,complete=complete,ids=[r["article"] for r in rows[offset:]],
-                    pages_read=number-first_page+1,observed_at=stamp))
+                    total=total,complete=complete,ids=[r["article"] for r in rows[offset:] if r["article"] is not None],
+                    pages_read=number-first_page+1,observed_at=stamp,amwine_listing_slots=slots))
             if complete:
                 checkpoint.update(am_candidates=rows,total_index_hits=total,am_returned_candidates=total)
                 return rows
@@ -444,6 +489,8 @@ class Amwine:
         offset = checkpoint["next_offset"]
         candidates = checkpoint["am_candidates"]
         processed,priced,observations,gaps = [],[],[],{}
+        article_failures = dict(checkpoint.get("am_article_resolution_failures") or {})
+        attempted = 0
         stop = None
         try:
             budget = current_budget.get()
@@ -459,22 +506,31 @@ class Amwine:
                         candidates,count = await self.candidates(client,home.text,store,req)
                         checkpoint.update(am_candidates=candidates,total_index_hits=len(candidates),
                                           am_manifest_day=observation_day(time.time()),am_returned_candidates=count)
-                for candidate in (candidates or [])[offset:offset+limit]:
+                if candidates is not None:
+                    candidates = list(candidates)
+                    checkpoint["am_candidates"] = candidates
+                taken_articles = {item["article"] for item in candidates or [] if item["article"] is not None}
+                for position,candidate in enumerate((candidates or [])[offset:offset+limit],offset):
                     path = candidate["path"]
                     if card_path(path)!=path:
                         raise AmwineReadError("product_context_unverified")
                     url = BASE+path
                     page = await client.get(url)
                     article = candidate["article"]
-                    if page.status_code in {404,410} and card_path(str(page.url))==path:
-                        gaps[article] = "card_missing"
+                    observed = read_exact_card(page,candidate,store,internal_id,url,category=category,query=req.query,
+                                               taken_articles=taken_articles)
+                    attempted += 1
+                    if isinstance(observed,str):
+                        if article is None:
+                            article_failures[candidate["id"]] = observed
+                            continue
+                        gaps[article] = observed
                     else:
-                        page.raise_for_status()
-                        if card_path(str(page.url)) != path:
-                            raise AmwineReadError("product_context_unverified")
-                        require_selected(page.text,store,internal_id)
-                        observation,offer = native_card(product_from_html(page.text),candidate,store,internal_id,url,
-                                                        html=page.text,category=category,query=req.query)
+                        observation,offer = observed
+                        if article is None:
+                            article = observation["retailer_article"]
+                            candidates[position] = candidate | {"article":article}
+                            taken_articles.add(article)
                         observations.append(observation)
                         if offer is None:
                             gaps[article] = "numeric_price_missing"
@@ -487,20 +543,26 @@ class Amwine:
         except (ValueError,KeyError,TypeError,httpx.HTTPError) as error:
             stop = failure_code(error)
 
-        end = offset+len(processed)
+        end = offset+attempted
         finished = candidates is not None and end==len(candidates) and not stop
+        if category and candidates is not None:
+            checkpoint.update(am_article_resolution_failures=article_failures,
+                am_card_slots=dict(rows_read=end,rows_without_article=len(article_failures),reported_rows=len(candidates)))
         checkpoint.update(store=store.model_dump(),offset=offset,next_offset=None if finished else end,
-            pages_read=len(processed),product_ids=processed,unresolved_product_ids=sorted(gaps),
+            pages_read=attempted,product_ids=processed,unresolved_product_ids=sorted(gaps),
             unresolved_reasons=gaps,stop_reason=None if stop=="request_budget" else stop,read_at=time.time())
         visible = [offer for offer in priced if relevance(offer,req)]
         stale = sum(reason=="card_missing" for reason in gaps.values())
         verified_cards = len(observations)
-        branch = dict(store_id=store.id,address=store.address,offers=len(visible),checked_cards=len(processed),
+        listed = checkpoint.get("am_listing_rows",[])
+        branch = dict(store_id=store.id,address=store.address,offers=len(visible),checked_cards=attempted,
             stale_cards=stale,verified_product_cards=verified_cards,reason=stop,
             candidate_rows=checkpoint.get("am_returned_candidates"),saved_candidates=checkpoint["total_index_hits"],
-            listed_skus=len(checkpoint.get("am_listing_rows",[])) if category else None,
+            listed_skus=sum(item["article"] is not None for item in listed) if category else None,
+            listed_card_rows=len(listed) if category else None,
+            unresolved_article_slots=len(article_failures) if category else None,
             declared_category_skus=checkpoint.get("am_listing_total"),
-            state="offers" if visible else "unavailable" if (stop and stop!="request_budget" or gaps) else
+            state="offers" if visible else "unavailable" if (stop and stop!="request_budget" or gaps or article_failures) else
                   "no_matches" if finished else "not_checked")
         evidence = dict(branches=[branch],pagination=[checkpoint],card_observations=observations,stop_reason=stop,
                         verified_branch_count=int(verified_cards>0),

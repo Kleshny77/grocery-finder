@@ -69,6 +69,7 @@ def amwine_card_fields(row):
     prices = row.get('sku_prices', {})
     reported_total = row.get('total') if (
         row['scope'] == 'category_then_branch_cards' and row.get('starts_at_zero')
+        and not (row.get('amwine_card_slots') or {}).get('rows_without_article')
         and not row.get('total_changed') and not row.get('duplicate_or_invalid_ids')) else None
     photo_urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
     photos = {sku:card['photo'] for sku,card in cards.items() if card.get('photo')}
@@ -346,7 +347,8 @@ class CatalogProgress:
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
-               sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None):
+               sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None,
+               amwine_listing_slots=None,amwine_card_slots=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -355,6 +357,22 @@ class CatalogProgress:
         day=observation_day(stamp)
         starts_at_zero=offset in (0,[0,0])
         scope=scope or ('published_promotions' if channel=='edadeal' else 'search_results' if query else 'published_catalog')
+        slot_key = None
+        if amwine_listing_slots is not None or amwine_card_slots is not None:
+            listing = amwine_listing_slots is not None
+            slots = amwine_listing_slots if listing else amwine_card_slots
+            slot_key = 'amwine_listing_slots' if listing else 'amwine_card_slots'
+            if (source!='amwine' or channel!='direct' or scope != (
+                    'published_product_category' if listing else 'category_then_branch_cards')
+                    or listing and amwine_card_slots is not None
+                    or not isinstance(slots,dict) or set(slots)!={'rows_read','rows_without_article','reported_rows'}
+                    or any(type(value) is not int for value in slots.values())
+                    or not 0 <= slots['rows_without_article'] <= slots['rows_read'] <= slots['reported_rows']
+                    or type(total) is not int or slots['reported_rows'] != total
+                    or type(offset) is not int or not 0 <= offset <= slots['rows_read']
+                    or (next_offset is None and slots['rows_read'] != total)
+                    or (next_offset is not None and (type(next_offset) is not int or slots['rows_read'] != next_offset))):
+                raise ValueError('amwine_slot_progress_unverified')
         k=pass_key(source,store['id'],channel,query,pass_context)
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE');found=db.execute('SELECT data FROM passes WHERE key=?',(k,)).fetchone()
@@ -424,6 +442,13 @@ class CatalogProgress:
             if prior & ids or len(raw_ids)!=len(ids):
                 r['duplicate_or_invalid_ids']=True
             r['ids']=sorted(prior|ids)
+            if slot_key is not None:
+                previous_slots = old.get(slot_key) if not reset else None
+                if (previous_slots and (slots['rows_read'] < previous_slots['rows_read']
+                                       or slots['rows_without_article'] < previous_slots['rows_without_article'])
+                        or r['starts_at_zero'] and len(r['ids']) != slots['rows_read']-slots['rows_without_article']):
+                    raise ValueError('amwine_slot_progress_unverified')
+                r[slot_key] = slots
             if sku_categories is not None:
                 memberships = r.setdefault('sku_categories', {})
                 for sku in ids & sku_categories.keys():
@@ -462,8 +487,10 @@ class CatalogProgress:
             if elapsed and ids:r['seconds_per_row']=elapsed/len(ids)
             r['end_reached']=bool(complete and next_offset is None and not error)
             capped=channel=='edadeal' and (r['total'] or 0)>=PUBLISHED_WINDOW_LIMIT
+            slot_progress = r.get('amwine_listing_slots') or r.get('amwine_card_slots')
+            unidentified_slots = bool(slot_progress and slot_progress['rows_without_article'])
             r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
-                and not r.get('duplicate_or_invalid_ids') and not capped and r['total']==len(r['ids']))
+                and not r.get('duplicate_or_invalid_ids') and not capped and not unidentified_slots and r['total']==len(r['ids']))
             if r['complete']:r['last_complete_at']=stamp
             if previous_live is not None:
                 if not (r['end_reached'] and r['starts_at_zero'] and not r.get('duplicate_or_invalid_ids')):
@@ -472,7 +499,7 @@ class CatalogProgress:
                     return r
                 self._perekrestok_archive(db,previous_live,stamp)
                 db.execute('DELETE FROM perekrestok_category_refreshes WHERE pass_key=?',(k,))
-            if (r['end_reached'] and r['starts_at_zero'] and not capped
+            if (r['end_reached'] and r['starts_at_zero'] and not capped and not unidentified_slots
                     and not r.get('total_changed') and not r.get('duplicate_or_invalid_ids')):
                 observe_signal(db, source=source, store_id=store['id'], channel=channel, scope=scope,
                     series=k + ':' + normalized_address(store.get('address')), observed_at=datetime.fromtimestamp(stamp,timezone.utc).isoformat(), count=len(r['ids']))
@@ -1154,6 +1181,10 @@ class CatalogProgress:
                 r['remaining_description']='Остались страницы или карточки'
             elif r['complete']:
                 r['remaining_description']='Проход по этому источнику завершён'
+            elif (r.get('end_reached') and
+                  (slots := r.get('amwine_listing_slots') or r.get('amwine_card_slots')) and slots['rows_without_article']):
+                r['remaining_description']=f"Дошли до конца. Строк без подтверждённого артикула: {slots['rows_without_article']}"
+                r['deadline_status'] = 'source_omitted_rows'
             elif r.get('end_reached') and r.get('remaining_rows') and r.get('page_gaps'):
                 r['remaining_description']=f"Дошли до конца. Источник пропустил {r['remaining_rows']} строк в прочитанных окнах"
                 r['deadline_status'] = 'source_omitted_rows'

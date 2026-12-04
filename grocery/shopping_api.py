@@ -656,8 +656,9 @@ def install(app,engine,jobs):
         perekrestok_refreshes={}
         for row in rows:
             saved=row['state']
-            if (saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved)
-                    or row['status']=='complete' and not row.get('unresolved_ids')):
+            finished = (row['status']=='complete' and not row.get('unresolved_ids')
+                        and not saved.get('am_article_resolution_failures'))
+            if saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved) or finished:
                 continue
             retry=row.get('price_retry')
             if retry:
@@ -681,6 +682,10 @@ def install(app,engine,jobs):
                 'selected_address':saved.get('selected_address'),'channel':channel,
                 'query':saved['query'],'next_position':cursor_position(saved,following=True),
                 **({'published_category':saved['magnolia_category']} if saved.get('magnolia_category') else {}),
+                **({'amwine_next_listing_page':saved['am_listing_next_page']}
+                   if row['source']=='amwine' and saved.get('am_listing_next_page') is not None else {}),
+                **({'amwine_unresolved_articles':len(saved['am_article_resolution_failures'])}
+                   if saved.get('am_article_resolution_failures') else {}),
                 **({'category_candidate':candidate,'menu_observed_at':saved['menu_observed_at']} if candidate else {}),
                 'remaining_rows':row.get('remaining_rows'),'unresolved_products':len(row.get('unresolved_ids',[])),
                 'unresolved_products_from_prior_days':row['unresolved_products_from_prior_days'],

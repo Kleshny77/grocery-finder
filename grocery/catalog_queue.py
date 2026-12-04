@@ -527,7 +527,9 @@ def exact_branch_price_offers(state, result, skus):
             matches = [row for row in candidates if isinstance(row,dict) and row.get('article') == price_sku(offer)] \
                       if isinstance(candidates,list) else []
             if (len(matches) != 1 or str(matches[0].get('id')) != offer.catalog_product_id
-                    or offer.id != store['id'] + ':' + offer.catalog_product_id):
+                    or offer.id != store['id'] + ':' + offer.catalog_product_id
+                    or not isinstance(matches[0].get('path'),str)
+                    or offer.url != 'https://amwine.ru' + matches[0]['path']):
                 continue
         if source == 'fixprice':
             parts = offer.id.split(':')
@@ -616,6 +618,37 @@ def exact_branch_price_evidence(offers):
     return evidence
 
 
+def amwine_manifest_articles(rows):
+    from .amwine import card_path
+
+    if not isinstance(rows,list):
+        raise ValueError('am_listing_context_unverified')
+    articles, native_ids, unknown_paths = [], set(), set()
+    paths = Counter()
+    for row in rows:
+        if not isinstance(row,dict) or not {'id','article','path'} <= row.keys():
+            raise ValueError('am_listing_context_unverified')
+        native_id, article, path = row['id'],row['article'],row['path']
+        if (not isinstance(native_id,str) or not native_id or native_id.strip()!=native_id
+                or native_id in native_ids or not isinstance(path,str) or card_path(path)!=path
+                or article is not None and (not isinstance(article,str) or not article
+                                            or article=='None' or article.strip()!=article)):
+            raise ValueError('am_listing_context_unverified')
+        native_ids.add(native_id)
+        paths[path] += 1
+        if article is None:
+            unknown_paths.add(path)
+        else:
+            articles.append(article)
+    if len(set(articles)) != len(articles) or any(paths[path] != 1 for path in unknown_paths):
+        raise ValueError('am_listing_context_unverified')
+    return articles
+
+
+def amwine_slots(rows, articles, total):
+    return {'rows_read':rows,'rows_without_article':rows-articles,'reported_rows':total}
+
+
 def am_listing_progress(state, previous=None):
     """Validate the fresh category suffix, independently from the card cursor."""
     batch = state.get('am_listing_batch')
@@ -626,25 +659,80 @@ def am_listing_progress(state, previous=None):
     if (not state.get('am_category') or not isinstance(batch,dict)
             or not {'offset','next_offset','total','complete','ids','pages_read','observed_at'} <= batch.keys()
             or not isinstance(rows,list)
-            or not isinstance(old,list) or rows[:len(old)] != old
-            or not all(isinstance(row,dict) and isinstance(row.get('article'),str) and row['article'] for row in rows)):
+            or not isinstance(old,list) or rows[:len(old)] != old):
         raise ValueError('am_listing_context_unverified')
     ids, total = batch.get('ids'), batch.get('total')
+    articles = amwine_manifest_articles(rows)
+    slots = amwine_slots(len(rows), len(articles), total)
+    declared_slots = batch.get('amwine_listing_slots',slots)
     if (type(batch.get('offset')) is not int or batch['offset'] != len(old)
-            or not isinstance(ids,list) or ids != [row['article'] for row in rows[len(old):]]
-            or len({row['article'] for row in rows}) != len(rows)
+            or not isinstance(ids,list) or ids != [row['article'] for row in rows[len(old):] if row['article'] is not None]
             or type(total) is not int or total < len(rows) or state.get('am_listing_total') != total
             or old and previous.get('am_listing_total') != total
+            or declared_slots!=slots or any(type(value) is not int for value in declared_slots.values())
             or type(batch.get('complete')) is not bool
             or type(batch.get('pages_read')) is not int or batch['pages_read'] < 1
             or type(batch.get('observed_at')) not in {int,float} or not math.isfinite(batch['observed_at'])):
         raise ValueError('am_listing_window_unverified')
     if batch['complete']:
-        if batch.get('next_offset') is not None or len(rows) != total or state.get('am_candidates') != rows:
+        if batch.get('next_offset') is not None or len(rows) != total:
             raise ValueError('am_listing_tail_unverified')
-    elif type(batch.get('next_offset')) is not int or batch['next_offset'] != len(rows) or not ids:
+    elif type(batch.get('next_offset')) is not int or batch['next_offset'] != len(rows) or len(rows)==len(old):
         raise ValueError('am_listing_window_unverified')
-    return {key:batch[key] for key in ('offset','next_offset','total','complete','ids','pages_read','observed_at')}
+    return {key:batch[key] for key in ('offset','next_offset','total','complete','ids','pages_read','observed_at')} | {
+        'amwine_listing_slots':slots,
+    }
+
+
+def amwine_card_progress(state, previous, position, following, pages_read, processed, cards, *, listing_validated):
+    """Reconcile attempted manifest positions with branch-confirmed article identities."""
+    listed, candidates = state.get('am_listing_rows'),state.get('am_candidates')
+    total = state.get('am_listing_total')
+    if (type(total) is not int or not isinstance(listed,list) or not isinstance(candidates,list)
+            or total != len(listed) or total != len(candidates) or state.get('am_listing_next_page') is not None
+            or state.get('total_index_hits') != total or type(position) is not int or position < 0
+            or type(pages_read) is not int or pages_read < 0):
+        raise ValueError('am_listing_tail_unverified')
+    end = position+pages_read
+    before = (previous or {}).get('am_candidates')
+    if (end > total or (following is None and end != total)
+            or (following is not None and (type(following) is not int or following != end))
+            or position and (not previous or previous.get('next_offset') != position
+                             or previous.get('am_listing_rows') != listed or not isinstance(before,list)
+                             or candidates[:position] != before[:position])):
+        raise ValueError('am_card_window_unverified')
+
+    # Validate raw paths separately. A newly resolved row cannot mask an
+    # ambiguous path or native ID from the publisher's original list.
+    if not listing_validated:
+        amwine_manifest_articles(listed)
+    amwine_manifest_articles(candidates)
+    failures = state.get('am_article_resolution_failures',{})
+    if not isinstance(failures,dict):
+        raise ValueError('am_card_article_unverified')
+    resolved, unknown = [], set()
+    for index,(raw,card) in enumerate(zip(listed,candidates)):
+        article = card['article']
+        if (raw['id'] != card['id'] or raw['path'] != card['path']
+                or raw['article'] is not None and raw['article'] != article
+                or index >= end and raw['article'] != article):
+            raise ValueError('am_card_article_unverified')
+        if index < end and article is None:
+            unknown.add(raw['id'])
+        if position <= index < end and article is not None:
+            if raw['article'] is None and article not in (cards or {}):
+                raise ValueError('am_card_article_unverified')
+            resolved.append(article)
+    if (resolved != processed or set(failures) != unknown
+            or any(not isinstance(reason,str) or not reason.strip() for reason in failures.values())
+            or position and any(failures.get(key) != value
+                                for key,value in previous.get('am_article_resolution_failures',{}).items())):
+        raise ValueError('am_card_article_unverified')
+    slots = amwine_slots(end, end-len(unknown), total)
+    declared_slots = state.get('am_card_slots',slots)
+    if declared_slots!=slots or any(type(value) is not int for value in declared_slots.values()):
+        raise ValueError('am_card_window_unverified')
+    return slots
 
 
 def am_card_observations(state, result, skus, stamp):
@@ -2014,7 +2102,11 @@ class CatalogQueue:
                 state.update(seen_ids=sorted(set(old['state']['seen_ids']) | set(processed)))
             if listing_batch is not None:
                 listing_batch = am_listing_progress(state, None if restart_index else old.get('state'))
+            amwine_card_slots = None
             if state['source']=='amwine' and state.get('am_category'):
+                if pages_read or (listing_batch and listing_batch['complete']):
+                    amwine_card_slots = amwine_card_progress(state,old.get('state'),position,following,pages_read,
+                        processed,branch_cards,listing_validated=listing_batch is not None)
                 state.pop('am_listing_batch',None)
             same_day=old.get('read_day')==day and same_address and not restart_index
             if globus_category:
@@ -2107,14 +2199,12 @@ class CatalogQueue:
                         sku_categories={sku:[state['am_category']] for sku in event['ids']},
                         pass_context=json.dumps(context+['published_product_category'])))
                 if pages_read or restart_index:
-                    listed = state.get('am_listing_rows')
-                    card_total = (len(listed) if isinstance(listed,list) and state.get('am_candidates') == listed
-                                  and type(state.get('am_listing_total')) is int and state['am_listing_total'] == len(listed)
-                                  and state.get('am_listing_next_page') is None else None)
+                    card_total = amwine_card_slots['reported_rows'] if amwine_card_slots is not None else None
                     depths.append(dict(**common,scope='category_then_branch_cards',ids=processed,offset=position,
                         next_offset=following,total=card_total,complete=row['status']=='complete',pages_read=pages_read,
                         observed_at=observed_at,sku_prices=branch_prices or {},sku_price_gaps=state.get('unresolved_reasons',{}),
                         sku_categories={sku:[state['am_category']] for sku in processed},sku_card_observations=branch_cards,
+                        amwine_card_slots=amwine_card_slots,
                         pass_context=json.dumps(context+['category_then_branch_cards'])))
                 self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
                                    offers=offers,observation=observation)
@@ -2222,6 +2312,8 @@ class CatalogQueue:
                 state['winelab_next_page'] = 0
             elif state['source'] == 'amwine':
                 state.update(am_candidates=None,am_manifest_day=None,total_index_hits=None)
+                state.pop('am_card_slots',None)
+                state.pop('am_article_resolution_failures',None)
                 if state.get('am_category'):
                     state.update(am_listing_rows=[],am_listing_total=None,am_listing_next_page=1,am_listing_boundary=[])
                     state.pop('am_listing_batch',None)

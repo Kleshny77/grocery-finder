@@ -43,6 +43,9 @@ class AmwineCategoryAPI:
         self.category = category
         _, self.product_slug, self.product_title = CATEGORY_FIXTURES[category]
         self.first_page = ['001', '002']
+        self.last_page = ['003']
+        self.listing_slots = {}
+        self.card_skus = {}
         self.listings = []
         self.cards = []
         self.card_prices = dict(PRICES)
@@ -83,15 +86,11 @@ class AmwineCategoryAPI:
                 self.listings.append(page)
                 if page == 2 and self.listing_failure == 'forbidden':
                     return httpx.Response(403)
-                ids = self.first_page if page == 1 else ['003']
+                ids = self.first_page if page == 1 else self.last_page
                 if head_changed:
                     ids = ['001', '004']
-                articles = ''.join(
-                    f'<article data-id="{5100 + int(article)}" data-article="{article}">'
-                    f'<a href="/catalog/{self.product_slug}-{article}/">{self.product_title} {article}</a></article>'
-                    for article in ids
-                )
-                data = json.dumps({'listing': {'productsTotalCount': 3}})
+                articles = ''.join(self.listing_slot(article) for article in ids)
+                data = json.dumps({'listing': {'productsTotalCount': len(self.first_page)+len(self.last_page)}})
                 heading = CATEGORY_FIXTURES[path][0] if self.listing_failure != 'heading' else 'Шоколад'
                 if path != CATEGORY and page > 1:
                     suffix = page + 1 if self.listing_failure == 'heading_page' else page
@@ -115,12 +114,20 @@ class AmwineCategoryAPI:
             else:
                 card_context = context
             sku = '004' if article == '003' and self.card_failure == 'sku' else article
-            card = json.dumps({'@type': 'Product', 'sku': sku,
-                               'name': f'{self.product_title} {article} 100 г', 'offers': terms})
+            product = {'@type': 'Product', 'name': f'{self.product_title} {article} 100 г', 'offers': terms}
+            if (sku := self.card_skus.get(article,sku)) is not None:
+                product['sku'] = sku
+            card = json.dumps(product)
             return httpx.Response(200, text=card_context + f'<script type="application/ld+json">{card}</script>'
                                   + self.card_detail_markup.get(article,''))
 
         return BudgetClient(transport=httpx.MockTransport(handle), **options)
+
+    def listing_slot(self, article):
+        native_id, listed_article, hrefs = self.listing_slots.get(article,(
+            str(5100 + int(article)),article,[f'/catalog/{self.product_slug}-{article}/']))
+        links = ''.join(f'<a href="{href}">{self.product_title} {article}</a>' for href in hrefs)
+        return f'<article data-id="{native_id}" data-article="{listed_article}">{links}</article>'
 
 
 def saved_passes(runtime):
@@ -464,5 +471,143 @@ async def test_amwine_drinks_preserves_listing_cursor_on_context_or_access_failu
         repeated = await continue_category(engine, failed)
         assert repeated['status'] == 'backoff'
         assert api.listings == [1, 2] and api.cards == []
+    finally:
+        await engine.transport.close()
+
+
+async def amwine_scope_report(engine):
+    async with category_api(engine) as client:
+        report = (await client.get('/api/catalog-progress')).raise_for_status().json()
+    return {item['scope']:item for item in report['passes']
+            if item['source'] == 'amwine' and item['store']['id'] == '9901'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('published_sku','article'), [('003','003'), (990003,'990003')])
+async def test_amwine_blank_articles_resume_listing_and_need_exact_card_evidence(
+        tmp_path, monkeypatch, published_sku, article):
+    api = AmwineCategoryAPI(SOFT_DRINKS)
+    api.last_page = ['003','004']
+    api.listing_slots['003'] = ('5103','',['/catalog/sok-003/','/catalog/sok-003/'])
+    api.listing_slots['004'] = ('5104','  ',['/catalog/sok-004/'])
+    # The fourth card publishes a price and InStock without identifying the article.
+    api.card_skus.update({'003':published_sku,'004':None})
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    query = 'категория безалкогольные напитки'
+    initial = Engine(tmp_path)
+    try:
+        old = await start_amwine_category(initial, query, SOFT_DRINKS)
+        assert old['state']['am_listing_rows'] == [
+            {'id':'5101','article':'001','path':'/catalog/sok-001/'},
+            {'id':'5102','article':'002','path':'/catalog/sok-002/'},
+        ]
+        listing = saved_passes(tmp_path)[LISTING_SCOPE]
+        assert set(listing['ids']) == {'001','002'}
+        # Before slot diagnostics existed, accepted listing passes stored only SKU progress.
+        listing.pop('amwine_listing_slots',None)
+        with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db,db:
+            db.execute('UPDATE passes SET data = ? WHERE key = ?', (json.dumps(listing),listing['key']))
+    finally:
+        await initial.transport.close()
+
+    reopened = Engine(tmp_path)
+    try:
+        api.listings.clear()
+        await continue_category(reopened, old, max_requests=6)
+        staged = reopened.catalog_queue.get(old['id'])
+        assert api.listings == [1,2,1] and api.cards == []
+        assert staged['state']['am_listing_rows'] == old['state']['am_listing_rows'] + [
+            {'id':'5103','article':None,'path':'/catalog/sok-003/'},
+            {'id':'5104','article':None,'path':'/catalog/sok-004/'},
+        ]
+        assert saved_membership(tmp_path) == {'001','002'} and stored_prices(reopened) == []
+        report = await amwine_scope_report(reopened)
+        listing = report[LISTING_SCOPE]
+        assert listing['amwine_listing_slots'] == {'rows_read':4,'rows_without_article':2,'reported_rows':4}
+        assert listing['unique_products_read'] == 2 and not listing['complete']
+
+        result = await continue_category(reopened, staged)
+        cursor = reopened.catalog_queue.get(staged['id'])
+        assert api.listings == [1,2,1] and api.cards == ['001','002','003','004']
+        assert cursor['status'] == 'complete' and cursor['state']['next_offset'] is None
+        assert cursor['state']['am_listing_rows'] == staged['state']['am_listing_rows']
+        assert cursor['state']['am_candidates'][-2:] == [
+            {'id':'5103','article':article,'path':'/catalog/sok-003/'},
+            {'id':'5104','article':None,'path':'/catalog/sok-004/'},
+        ]
+        assert cursor['state']['am_article_resolution_failures'] == {'5104':'card_article_not_published'}
+        source, = reopened._get_snapshot(result['search_id']).results
+        offers = {item.metrics['catalog_read']['retailer_article']:item for item in source.offers}
+        assert set(offers) == {'001','002',article}
+        assert offers[article].id == '9901:5103' and offers[article].price_rub == PRICES['003']
+        assert offers[article].store.id == '9901' and offers[article].store_context_verified
+        assert stored_prices(reopened) == sorted((key(offer),offer.observed_at,offer.price_rub)
+                                                for offer in offers.values())
+        passes = saved_passes(tmp_path)
+        assert set(passes[LISTING_SCOPE]['ids']) == {'001','002'}
+        addressed = passes[PRICE_SCOPE]
+        assert set(addressed['ids']) == set(addressed['sku_prices']) == set(addressed['sku_card_observations']) == set(offers)
+        report = await amwine_scope_report(reopened)
+        assert report[PRICE_SCOPE]['amwine_card_slots'] == {'rows_read':4,'rows_without_article':1,'reported_rows':4}
+        assert report[PRICE_SCOPE]['unique_products_read'] == 3 and not report[PRICE_SCOPE]['complete']
+        assert all(not row['full_assortment_verified'] for row in report.values())
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('listing_slot', 'error'), [
+    (('','',['/catalog/sok-003/']), 'schema_changed'),
+    (('5103','',['/catalog/sok-003/','/catalog/sok-004/']), 'schema_changed'),
+    (('5101','',['/catalog/sok-003/']), 'page_changed'),
+    (('5103','',['/catalog/sok-001/']), 'page_changed'),
+], ids=['blank-native-id','ambiguous-path','duplicate-native-id','duplicate-path'])
+async def test_amwine_blank_listing_rows_require_unique_native_identity(tmp_path, monkeypatch, listing_slot, error):
+    api = AmwineCategoryAPI(SOFT_DRINKS)
+    api.listing_slots['003'] = listing_slot
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    engine = Engine(tmp_path)
+    try:
+        row = await start_amwine_category(engine, 'категория безалкогольные напитки', SOFT_DRINKS)
+        result = await continue_category(engine,row)
+        cursor = engine.catalog_queue.get(row['id'])
+        if error == 'page_changed':
+            assert result['status'] == 'index_restarted'
+        else:
+            assert cursor['last_error'] == error
+        assert api.cards == [] and '003' not in saved_membership(tmp_path)
+        assert stored_prices(engine) == []
+        assert not saved_passes(tmp_path).get(PRICE_SCOPE,{}).get('ids')
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bad_detail', ['claimed-later-article','different-branch'])
+async def test_amwine_unidentified_card_cannot_attach_price_to_other_article_or_branch(tmp_path, monkeypatch, bad_detail):
+    api = AmwineCategoryAPI(SOFT_DRINKS)
+    api.last_page = ['003','004']
+    api.listing_slots['003'] = ('5103','',['/catalog/sok-003/'])
+    if bad_detail == 'claimed-later-article':
+        api.card_skus['003'] = '004'
+    else:
+        api.card_failure = 'store'
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    engine = Engine(tmp_path)
+    try:
+        row = await start_amwine_category(engine, 'категория безалкогольные напитки', SOFT_DRINKS)
+        await continue_category(engine,row)
+        addressed = saved_passes(tmp_path)[PRICE_SCOPE]
+        cursor = engine.catalog_queue.get(row['id'])
+        if bad_detail == 'claimed-later-article':
+            assert set(addressed['sku_prices']) == {'001','002','004'}
+            assert addressed['sku_card_observations']['004']['native_product_id'] == '5104'
+            assert cursor['state']['am_article_resolution_failures'] == {'5103':'card_article_conflict'}
+        else:
+            assert set(addressed['sku_prices']) == {'001','002'}
+            assert cursor['last_error'] == 'store_context_unverified'
+            assert cursor['state']['next_offset'] == 2
+        assert not {'5103','003'} & set(addressed['ids'])
+        assert {price for _,_,price in stored_prices(engine)} <= {99,109,139}
     finally:
         await engine.transport.close()

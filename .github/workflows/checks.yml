@@ -59,7 +59,7 @@ jobs:
           tests/test_bristol.py tests/test_bristol_resume.py tests/test_bristol_menu_progress.py tests/test_bristol_children.py
           tests/test_winelab.py tests/test_winelab_resume.py
           tests/test_amwine.py tests/test_amwine_resume.py tests/test_amwine_category.py tests/test_amwine_photos.py
-          tests/test_amwine_photo_audit.py tests/test_amwine_photo_wiring.py tests/test_amwine_nutrition.py
+          tests/test_amwine_photo_audit.py tests/test_amwine_photo_wiring.py tests/test_amwine_nutrition.py tests/test_amwine_queue_slots.py
           tests/test_globus_delivery.py tests/test_globus_catalog.py tests/test_globus_nutrition.py
           tests/test_globus_label_store.py tests/test_globus_label_routes.py tests/test_globus_weight_prices.py tests/test_globus_selected.py
           tests/test_globus_weight_routes.py tests/test_globus_queue.py tests/test_globus_fields.py tests/test_globus_promotions.py

@@ -551,7 +551,12 @@ async def more(engine,search_id,request,*,expected_last_attempt=None):
                     break
                 observed=processed_ids(next_state)
                 seen=set(state.get('seen_ids',processed_ids(state))) if same_day else set()
-                if isinstance(position,int) and following is not None and following!=position+len(observed):
+                read_rows = next_state['pages_read'] if amwine else len(observed)
+                if amwine and (len(observed)>read_rows or (following is None and type(next_total) is int
+                                                         and position+read_rows!=next_total)):
+                    reason='pagination_gap'
+                    break
+                if isinstance(position,int) and following is not None and following!=position+read_rows:
                     reason='pagination_gap'
                     break
                 if seen.intersection(observed) or len(set(observed))!=len(observed):
