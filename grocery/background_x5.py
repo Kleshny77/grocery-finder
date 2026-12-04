@@ -134,7 +134,10 @@ class BackgroundX5(PyaterochkaScoped):
             raise ValueError("Некорректный ответ API X5")
         data = raw["data"]
         if '/products/' in url and isinstance(data, dict):
-            data['_published_label_basis'] = raw.get('published_label_basis')
+            product = data.get('data')
+            if not isinstance(product, dict):
+                product = data
+            product['_published_label_basis'] = raw.get('published_label_basis')
         return data
 
     async def close(self):

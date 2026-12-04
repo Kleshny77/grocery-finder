@@ -13,6 +13,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from .catalog_labels import attach_x5_label_origin
+from .market import canonical_text
 from .normalize import radius_bounds
 from .models import Nutrition, Offer, QuantityPromotion, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
@@ -288,10 +290,12 @@ class ScopedX5Catalog(X5Read):
             try:
                 async with semaphore:
                     detail = await self.get(detail_url, mode="store", include_restrict="true")
+                detail_observed_at = now()
+                envelope_conflicts = conflicting_store(detail, store.id)
                 if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
                     detail = detail["data"]
                 detail_id = detail.get("plu") or detail.get("id") if isinstance(detail, dict) else None
-                if str(detail_id) != product_id or conflicting_store(detail, store.id):
+                if str(detail_id) != product_id or envelope_conflicts or conflicting_store(detail, store.id):
                     result.store_context_verified = False
                     result.warnings.append("Подробная карточка вернула другой товар или магазин.")
                 else:
@@ -304,6 +308,7 @@ class ScopedX5Catalog(X5Read):
                     latest_price = ordinary_price(detail.get("prices"))
                     if latest_price is not None and latest_price > 0:
                         result.price_rub = latest_price
+                        result.observed_at = detail_observed_at
                         sale = single_item_sale(detail.get('prices'))
                         result.regular_price_rub = sale[1] if sale else None
                     elif isinstance(detail.get('prices'), list):
@@ -321,10 +326,12 @@ class ScopedX5Catalog(X5Read):
                     result.nutrition = native_nutrition(detail)
                     if isinstance(detail.get('composition'), str):
                         result.ingredients = clean(detail['composition']) or None
-                        result.ingredients_observed_at = now() if result.ingredients else None
-                    result.observed_at = now()
+                        result.ingredients_observed_at = detail_observed_at if result.ingredients else None
                     result = finalize_offer(result)
-                    attach_photo(result,detail_id,title,x5_image_urls(detail),result.observed_at)
+                    detail_name = clean(detail.get("name") or detail.get("title"))
+                    if detail_name and canonical_text(package_title(detail_name, detail)) == canonical_text(title):
+                        attach_x5_label_origin(result, detail.get('_published_label_basis'), detail_url, detail_observed_at)
+                    attach_photo(result,detail_id,title,x5_image_urls(detail),detail_observed_at)
             except Exception:
                 result.warnings.append("Подробная карточка не получена; использованы цена и наличие текущего поиска. КБЖУ неизвестны.")
             if not result.store_context_verified:
