@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .access import access_failure
 from .models import Nutrition, Offer, SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean, finalize_offer, number, nutrition_from_text
+from .product_media import image_url
 from .ranking import relevance
 
 
@@ -199,6 +200,19 @@ def widget_nutrition(data: dict) -> Nutrition:
     return Nutrition()
 
 
+def product_images(data, expected_id):
+    galleries = list(widgets(data, "webGallery"))
+    if any(str(gallery.get("sku")) != expected_id for gallery in galleries):
+        return []
+    images = []
+    for gallery in galleries:
+        images.append(gallery.get("coverImage"))
+        entries = gallery.get("images")
+        if isinstance(entries, list):
+            images.extend(entry.get("src") for entry in entries if isinstance(entry, dict))
+    return list(dict.fromkeys(url for value in images if (url := image_url("ozon_fresh", value))))[:10]
+
+
 def parse_product(data: dict, expected_id: str) -> dict | None:
     """Use explicit ordinary-bank price and availability from a matching SKU."""
     declared = set()
@@ -246,6 +260,7 @@ def parse_product(data: dict, expected_id: str) -> dict | None:
             "bank_price_rub": card, 'ingredients': next((v for k,v in characteristics if k.lower().strip() == 'состав'), None),
             "regular_price": regular, "requires_loyalty": ordinary is None,
             "available": availability,
+            "images": product_images(data, str(expected_id)),
             "nutrition": nutrition}
 
 

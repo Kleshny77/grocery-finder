@@ -22,6 +22,7 @@ PHOTO_HOSTS = {
     'dixy': {'dixy.ru'},
     'magnolia': {'shop.mgnl.ru'},
     'globus': {'image.globus.ru'},
+    'ozon_fresh': {'ir.ozone.ru'},
 }
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000

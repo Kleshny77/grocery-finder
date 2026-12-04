@@ -27,6 +27,23 @@ def test_bank_price_requires_loyalty_only_when_ordinary_price_missing():
     assert parse_product(product_page(), "999999999") is None
 
 
+@pytest.mark.parametrize("gallery_sku", ["123456789", "123456788", None])
+def test_native_gallery_supplies_only_images_of_the_exact_product(gallery_sku):
+    detail = product_page()
+    cover = "https://ir.ozone.ru/s3/cover.webp"
+    back = "https://ir.ozone.ru/s3/back.webp"
+    detail["widgetStates"]["webGallery-1"] = json.dumps({
+        "sku": gallery_sku, "coverImage": cover, "images": [
+            {"src": cover, "alt": "Творог 5% 200 г"},
+            {"src": "https://other.invalid/image.webp"}, {"src": back},
+        ],
+    })
+    detail["widgetStates"]["webListPhotos-1"] = json.dumps({"images": [{"src": "https://ir.ozone.ru/s3/review.webp"}]})
+    item = parse_product(detail, "123456789")
+    assert item["price"] == 129.99
+    assert item.get("images") == ([cover, back] if gallery_sku == "123456789" else [])
+
+
 def test_currency_ranges_and_per_weight_price_do_not_become_package_price():
     assert money({"price": {"text": "1 299,90 ₽"}}) == 1299.90
     assert all(money(x) is None for x in ("от 100 ₽", "100–150 ₽", "100 ₽/кг", "100 ₽ / 100 г", "100 ₽ за 0,5 л", "$100", "100"))
