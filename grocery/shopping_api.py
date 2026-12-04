@@ -81,6 +81,7 @@ class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
     globus_categories:GlobusCategoryPlan|None=None
+    globus_discovery:bool=False
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     globus_field_limit:int|None=Field(default=None,ge=1,le=4)
     globus_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
@@ -95,6 +96,10 @@ class QueueRequest(BaseModel):
     @model_validator(mode='after')
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None)
+        if self.globus_discovery and (self.globus_categories or self.magnolia_categories
+                or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
+                or self.expected_last_attempt is not None or any(field_modes)):
+            raise ValueError('Автоматический поиск разделов «Глобуса» запускается отдельной операцией очереди.')
         if self.globus_categories and (self.magnolia_categories or self.queue_id is not None or self.retry_prices
                                        or self.repair_price_evidence or self.expected_last_attempt is not None
                                        or any(field_modes)):
@@ -119,6 +124,8 @@ class QueueRequest(BaseModel):
             payload.pop('magnolia_categories',None)
         if self.globus_categories is None:
             payload.pop('globus_categories',None)
+        if not self.globus_discovery:
+            payload.pop('globus_discovery',None)
         if self.magnolia_field_limit is None:
             payload.pop('magnolia_field_limit',None)
         if self.globus_field_limit is None:
@@ -158,6 +165,7 @@ def install(app,engine,jobs):
             'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
+                                                'discovery_field':'globus_discovery',
                                                 'max_explicit_paths':12,'omitted_paths':'all_supported_menu_paths',
                                                 'read_scopes':['category_path','promotion_group'],
                                                 'field_audit_limit':'globus_field_limit'}},
@@ -387,6 +395,9 @@ def install(app,engine,jobs):
     async def run_cursor(request):
         from .continuation import retry_prices
         from .progress import current_progress
+        if request.globus_discovery:
+            from .globus_discovery import discover_globus_categories
+            return await discover_globus_categories(engine,idle_only=request.idle_only)
         if request.magnolia_categories:
             return await queue_magnolia_categories(request.magnolia_categories)
         if request.globus_categories:

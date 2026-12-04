@@ -19,6 +19,7 @@ from .coverage import branch_groups
 from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
+from .globus_catalog import NAVIGATION_REQUESTS as GLOBUS_NAVIGATION_REQUESTS
 from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
 from .globus_queue import cursor_scope as globus_cursor_scope
 from .magnolia_fields import catalogue_field_target, pending_field_skus
@@ -38,6 +39,7 @@ FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
 MAGNIT_SCAN_INTERVAL = 15 * 60
+GLOBUS_DISCOVERY_INTERVAL = 24 * 3600
 RETAILER_BLOCKS = {'access_check', 'captcha', 'http_forbidden', 'rate_limited', 'network_blocked', 'needs_login',
                    'disabled', 'cooldown', 'catalog_layout_unverified', 'needs_setup'}
 JOBS = '/api/catalog-queue/jobs/'
@@ -244,6 +246,9 @@ def finish_catalog_job(runtime, client, state, ledger):
     active = state['active_job']
     first = get(client, JOBS + active['job_id'])
     result = wait_job(client, first, JOBS, 65)
+    if active.get('kind') == 'globus_discovery':
+        state.pop('active_job')
+        return finish_globus_discovery(runtime, state, result)
     field_audit = active.get('magnolia_field_limit') or active.get('globus_field_limit')
     page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
@@ -306,11 +311,52 @@ def finish_catalog_job(runtime, client, state, ledger):
     save_status(runtime, state)
 
 
+def finish_globus_discovery(runtime, state, result):
+    clock = time.time()
+    status = result.get('status') or 'no_job_started'
+    retry_after = result.get('retry_after', 0)
+    if type(retry_after) not in (int,float) or not math.isfinite(retry_after):
+        retry_after = 0
+    remaining = result.get('remaining_due', 0)
+    if status in RETAILER_BLOCKS:
+        paused = state.setdefault('source_paused_until', {})
+        deadline = max(clock + PROBE_COOLDOWN, retry_after, paused.get('globus', 0))
+        paused['globus'] = deadline
+    elif result.get('failure_scope') == 'branch' and result.get('store_id'):
+        key = branch_key({'source':'globus','store_id':result['store_id']})
+        paused = state.setdefault('branch_paused_until', {})
+        paused[key] = max(clock + JOB_FAILURE_COOLDOWN, retry_after, paused.get(key, 0))
+        deadline = clock + INTERVAL_SECONDS if remaining > 1 else paused[key]
+    elif status in {'busy','backoff'}:
+        deadline = max(clock + INTERVAL_SECONDS, retry_after)
+    elif status in {'categories_queued','discovery_current','no_nearby_stores'}:
+        deadline = clock + (INTERVAL_SECONDS if remaining > 0 else GLOBUS_DISCOVERY_INTERVAL)
+        if status == 'discovery_current' and type(next_due := result.get('next_due_at')) in (int,float):
+            deadline = max(clock + INTERVAL_SECONDS, min(deadline, next_due))
+    else:
+        deadline = clock + JOB_FAILURE_COOLDOWN
+    state['globus_discovery'] = {
+        'finished_at': clock, 'next_attempt_at': deadline, 'status': status,
+        'store_id': result.get('store_id'),'scoped_branch_count': result.get('scoped_branch_count',0),
+        'remaining_due': remaining,'categories_queued': len(result.get('categories') or ()),
+        'request_budget': result.get('request_budget'),
+    }
+    state['status'] = status
+    save_status(runtime, state)
+
+
 def prepare_catalog_attempt(runtime, state):
-    rows = CatalogQueue(runtime).rows()
     clock = time.time()
     for key in ('source_paused_until', 'cursor_paused_until', 'branch_paused_until'):
         state[key] = {identity: until for identity, until in state.get(key, {}).items() if until > clock}
+    if ((runtime / 'location.json').is_file() and source_policy('globus')['scheduled_discovery']
+            and sales_scope_allowed('globus','direct')
+            and not state['source_paused_until'].get('globus')
+            and state.get('globus_discovery', {}).get('next_attempt_at', 0) <= clock):
+        return {'attempt_key': uuid.uuid4().hex, 'kind':'globus_discovery', 'source':'globus', 'created_at':clock,
+                'request': {'globus_discovery':True,'idle_only':True,'budget_seconds':45,
+                            'max_requests':GLOBUS_NAVIGATION_REQUESTS+1}}
+    rows = CatalogQueue(runtime).rows()
     branches = load_journal(runtime / 'coverage-observations.json')['branches']
     row = select_cursor(rows, state['source_paused_until'], branches,
                         now=clock, cursor_cooldowns=state['cursor_paused_until'],
@@ -346,21 +392,40 @@ def prepare_catalog_attempt(runtime, state):
             'created_at': clock}
 
 
+def supports_globus_discovery(client):
+    response = client.get('/api/shopping-capabilities')
+    if response.status_code == 404:
+        return False
+    capabilities = response.raise_for_status().json()
+    catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities, dict) else None
+    globus = catalog.get('globus') if isinstance(catalog, dict) else None
+    return isinstance(globus, dict) and globus.get('discovery_field') == 'globus_discovery'
+
+
 def catalog_tick(runtime, client, state, ledger):
     if state.get('active_job'):
         return finish_catalog_job(runtime, client, state, ledger)
-    attempt = state.get('pending_start')
+    attempt = state.get('pending_start') or prepare_catalog_attempt(runtime, state)
     if not attempt:
+        return
+    if attempt.get('kind') == 'globus_discovery' and not supports_globus_discovery(client):
+        state.pop('pending_start', None)
+        finish_globus_discovery(runtime, state, {'status':'globus_discovery_unsupported'})
         attempt = prepare_catalog_attempt(runtime, state)
         if not attempt:
+            state['status'] = 'globus_discovery_unsupported'
             return
+    if not state.get('pending_start'):
         state['pending_start'] = attempt
         state['status'] = 'starting'
         save_status(runtime, state)
+    discovery = attempt.get('kind') == 'globus_discovery'
     response = client.post('/api/catalog-queue/continue', json=attempt['request'],
                            headers={'Idempotency-Key': attempt['attempt_key']})
     if response.status_code in {409, 422}:
         state.pop('pending_start', None)
+        if discovery:
+            return finish_globus_discovery(runtime, state, {'status':'start_rejected'})
         state.setdefault('cursor_paused_until', {})[attempt['request']['queue_id']] = time.time() + JOB_FAILURE_COOLDOWN
         state.update(status='start_rejected', error=f'HTTP {response.status_code}')
         save_status(runtime, state)
@@ -368,8 +433,18 @@ def catalog_tick(runtime, client, state, ledger):
     start = response.raise_for_status().json()
     if not start.get('job_id'):
         state.pop('pending_start', None)
+        if discovery:
+            return finish_globus_discovery(runtime,state,start)
         state['status'] = start.get('status', 'no_job_started')
         return
+    if discovery:
+        state['active_job'] = {'job_id':start['job_id'],'kind':'globus_discovery',
+                               'source':attempt['source'],'started_at':attempt['created_at']}
+        state.pop('pending_start')
+        state['status'] = 'running'
+        state.setdefault('source_last_attempts', {})['globus'] = attempt['created_at']
+        save_status(runtime, state)
+        return finish_catalog_job(runtime,client,state,ledger)
     state['active_job'] = {'job_id': start['job_id'], 'queue_id': attempt['request']['queue_id'],
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
