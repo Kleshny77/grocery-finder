@@ -77,9 +77,12 @@ class GlobusCategoryPlan(BaseModel):
     paths:list[Annotated[str,Field(min_length=1,max_length=256)]]|None=Field(default=None,min_length=1,max_length=12)
 
 
-class PerekrestokCategoryStart(BaseModel):
+class PerekrestokMenuRead(BaseModel):
     model_config=ConfigDict(extra='forbid')
     store_id:str=Field(pattern=r'^[1-9][0-9]{0,11}$')
+
+
+class PerekrestokCategoryStart(PerekrestokMenuRead):
     category_id:int=Field(strict=True,ge=1,le=999999999999)
 
 
@@ -88,6 +91,7 @@ class QueueRequest(BaseModel):
     magnolia_categories:MagnoliaCategoryPlan|None=None
     globus_categories:GlobusCategoryPlan|None=None
     perekrestok_category:PerekrestokCategoryStart|None=None
+    perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     globus_field_limit:int|None=Field(default=None,ge=1,le=4)
@@ -106,10 +110,12 @@ class QueueRequest(BaseModel):
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None)
-        if self.perekrestok_category and (self.magnolia_categories or self.globus_categories or self.globus_discovery
+        if (self.perekrestok_category or self.perekrestok_menu) and (
+                self.perekrestok_category and self.perekrestok_menu
+                or self.magnolia_categories or self.globus_categories or self.globus_discovery
                 or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
                 or self.expected_last_attempt is not None or any(field_modes) or self.max_pages != 1):
-            raise ValueError('Первую страницу раздела «Перекрёстка» запустите отдельной операцией очереди.')
+            raise ValueError('Запустите чтение меню или первой страницы «Перекрёстка» отдельной операцией очереди.')
         if self.globus_discovery and (self.globus_categories or self.magnolia_categories
                 or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
                 or self.expected_last_attempt is not None or any(field_modes)):
@@ -142,6 +148,8 @@ class QueueRequest(BaseModel):
             payload.pop('globus_categories',None)
         if self.perekrestok_category is None:
             payload.pop('perekrestok_category',None)
+        if self.perekrestok_menu is None:
+            payload.pop('perekrestok_menu',None)
         if not self.globus_discovery:
             payload.pop('globus_discovery',None)
         if self.magnolia_field_limit is None:
@@ -187,7 +195,8 @@ def install(app,engine,jobs):
                                                      'field_audit_limit':'x5_field_limit',
                                                      'field_generation':'x5_field_generation'},
                                       'perekrestok':{'endpoint':'/api/catalog-queue/continue',
-                                                     'request_field':'perekrestok_category'},
+                                                     'request_field':'perekrestok_category',
+                                                     'menu_field':'perekrestok_menu'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
@@ -424,6 +433,9 @@ def install(app,engine,jobs):
         if request.perekrestok_category:
             from .perekrestok_progress import start_category
             return await start_category(engine,request.perekrestok_category,request.budget_seconds)
+        if request.perekrestok_menu:
+            from .perekrestok_menu import discover_categories
+            return await discover_categories(engine,request.perekrestok_menu,request.budget_seconds)
         if request.globus_discovery:
             from .globus_discovery import discover_globus_categories
             return await discover_globus_categories(engine,idle_only=request.idle_only)
@@ -460,8 +472,9 @@ def install(app,engine,jobs):
             return await retry_prices(engine,request.queue_id,request.budget_seconds,
                                       repair_evidence=request.repair_price_evidence)
         from .wishlist import Wishlist
-        from .catalog_queue import cursor_in_sales_scope, cursor_position
-        from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
+        from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible
+        from .perekrestok_progress import (category_cursor_scope as perekrestok_cursor_scope,
+                                           menu_candidate_cursor_scope, start_menu_candidate)
         from .background_maintenance import read_status
         from .progress import save_progress
         progress=current_progress.get()
@@ -482,6 +495,8 @@ def install(app,engine,jobs):
                     and row['state'].get('globus_generation') != origin['globus_generation'])
                     or (origin.get('category_last_attempt') is not None
                         and row['last_attempt'] != origin['category_last_attempt'])):
+                if origin.get('category_last_attempt') is not None:
+                    queue.project_depth()
                 return {'status':'cursor_already_advanced','next_position':following,
                         'message':'Страница была сохранена до перезапуска. Очередь продолжится со следующей позиции.'}
         elif request.queue_id:
@@ -493,17 +508,22 @@ def install(app,engine,jobs):
         if not row:return {'status':'no_pending_pages'}
         if not cursor_in_sales_scope(row):
             return {'status':'excluded_channel', 'message':'Канал сохранён в истории и исключён из чтения.'}
+        if not perekrestok_cursor_eligible(row['state']):
+            return {'status':'category_not_in_latest_menu'}
         if row.get('retry_after',0)>time.time():return {'status':'backoff','retry_after':row['retry_after']}
         req=SearchRequest.model_validate(row['request']);state=row['state']
+        candidate = menu_candidate_cursor_scope(state)
         if progress is not None and not origin:
             progress['catalog_origin']={'id':row['id'],'canonical_id':queue.key(state,req),
                                         'position':cursor_position(state,following=True)}
             if row['source']=='globus':
                 progress['catalog_origin']['globus_generation'] = state['globus_generation']
-            if perekrestok_cursor_scope(state):
+            if candidate or perekrestok_cursor_scope(state):
                 progress['catalog_origin']['category_last_attempt'] = row['last_attempt']
             if save:=save_progress.get():
                 save()
+        if candidate:
+            return await start_menu_candidate(engine,row,request.budget_seconds)
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
             max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True))
@@ -519,15 +539,16 @@ def install(app,engine,jobs):
     @router.get('/catalog-progress')
     async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
                                globus_store_id: str | None = None, dixy_store_id: str | None = None,
-                               pyaterochka_store_id: str | None = None):
+                               pyaterochka_store_id: str | None = None, perekrestok_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
         from .coverage_journal import load_journal
         from .catalog_progress import CatalogProgress
         from .catalog_queue import (DIXY_STORE_CHANNELS, can_retry_prices, cursor_channel, cursor_in_sales_scope,
-                                    cursor_position, price_retry_backoff, queue_by_source, queue_status as count_queue,
-                                    scheduled_at)
+                                    cursor_position, perekrestok_cursor_eligible, price_retry_backoff, queue_by_source,
+                                    queue_status as count_queue, scheduled_at)
+        from .perekrestok_progress import menu_candidate_cursor_scope
         from .preferences import sales_scope_allowed
         saved_rows=engine.catalog_queue.rows()
         rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
@@ -537,7 +558,8 @@ def install(app,engine,jobs):
         pending=[]
         for row in rows:
             saved=row['state']
-            if saved.get('globus_in_menu') is False or row['status']=='complete' and not row.get('unresolved_ids'):
+            if (saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved)
+                    or row['status']=='complete' and not row.get('unresolved_ids')):
                 continue
             retry=row.get('price_retry')
             if retry:
@@ -553,10 +575,12 @@ def install(app,engine,jobs):
             if not sales_scope_allowed(row['source'], price.get('sales_channel')):
                 price = {}
             next_attempt = scheduled_at(row, background, retry_prices=row['status']=='complete')
+            candidate = saved['perekrestok_category'] if menu_candidate_cursor_scope(saved) else None
             pending.append({'source':row['source'],'store':saved.get('store'),
                 'selected_address':saved.get('selected_address'),'channel':channel,
                 'query':saved['query'],'next_position':cursor_position(saved,following=True),
                 **({'published_category':saved['magnolia_category']} if saved.get('magnolia_category') else {}),
+                **({'category_candidate':candidate,'menu_observed_at':saved['menu_observed_at']} if candidate else {}),
                 'remaining_rows':row.get('remaining_rows'),'unresolved_products':len(row.get('unresolved_ids',[])),
                 'unresolved_products_from_prior_days':row['unresolved_products_from_prior_days'],
                 'unresolved_price_reasons':dict(Counter(row['unresolved_reasons'].get(sku,'reason_not_recorded')
@@ -565,7 +589,7 @@ def install(app,engine,jobs):
                 'status':row['status'],'last_error':row.get('last_error'),'last_attempt':row['last_attempt'],
                 'last_stop_reason':row.get('last_error') or saved.get('stop_reason'),
                 'last_read_failure':saved.get('read_failure'),
-                'last_price_at':price.get('observed_at'),'next_attempt_after':next_attempt or None})
+                'last_price_at':None if candidate else price.get('observed_at'),'next_attempt_after':next_attempt or None})
         last_tick = background.get('last_tick_at')
         progress=CatalogProgress(runtime)
         saved_passes=progress.rows()
@@ -586,6 +610,9 @@ def install(app,engine,jobs):
             result['bristol_menu']=progress.bristol_menu_progress(bristol_store_id) if sales_scope_allowed('bristol','direct') else None
         if globus_store_id is not None:
             result['globus_menu']=engine.catalog_queue.globus_menu_progress(globus_store_id) if sales_scope_allowed('globus','direct') else None
+        if perekrestok_store_id is not None:
+            result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
+                                      if sales_scope_allowed('perekrestok','direct') else None)
         if dixy_store_id is not None:
             result['dixy_price_retries'] = [row for row in progress.dixy_price_retries(dixy_store_id)
                                             if sales_scope_allowed('dixy',row['channel'])]

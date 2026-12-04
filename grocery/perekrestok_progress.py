@@ -7,6 +7,7 @@ import math
 import re
 import time
 from urllib.parse import urlsplit
+from types import SimpleNamespace
 
 from .catalog_fields import catalog_field_coverage
 from .catalog_progress import CatalogProgress, card_observed_time, observation_day
@@ -17,11 +18,19 @@ from .perekrestok_catalog import (CATEGORY_PAGE_SIZE, category_label_queue, save
 
 SOURCE = 'perekrestok'
 SCOPE = 'selected_store_category_feed'
+MENU_CANDIDATE_SCOPE = 'perekrestok_menu_candidate'
 STOCK_EVIDENCE = 'perekrestok_retail_feed_balance_state'
 
 
 def category_cursor_scope(state):
     if state.get('source') == SOURCE and state.get('scope') == SCOPE:
+        category = state['perekrestok_category']
+        return SCOPE, category['selected_sap_id'], category['category_id']
+    return ()
+
+
+def menu_candidate_cursor_scope(state):
+    if state.get('source')==SOURCE and state.get('scope')==MENU_CANDIDATE_SCOPE:
         category = state['perekrestok_category']
         return SCOPE, category['selected_sap_id'], category['category_id']
     return ()
@@ -257,7 +266,31 @@ def started_category_response(row, status):
             'next_position':state['next_offset'],'full_assortment_verified':False}
 
 
-async def start_category(engine, plan, budget_seconds):
+def catalog_read_failure(engine, store_id, report):
+    from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+
+    queue = engine.catalog_queue
+    reason = report.get('error_code') or ('worker_unconfigured' if report.get('status')=='disabled' else 'context_unverified')
+    scope = report.get('failure_scope')
+    retry_after = time.time()+CURSOR_FAILURE_COOLDOWN
+    if reason=='cooldown':
+        return {'status':'backoff','retry_after':category_access_pause(engine,store_id) or None}
+    if report.get('status')=='network_blocked' and scope!='branch' and reason not in {'timeout','request_budget'}:
+        queue.pause_source(SOURCE,retry_after)
+        return {'status':reason,'retry_after':retry_after,'failure_scope':'source'}
+    if save_branch_access_pause(queue,store_id,report,retry_after):
+        return {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
+    return {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}
+
+
+async def start_menu_candidate(engine, row, budget_seconds):
+    state = row['state']
+    plan = SimpleNamespace(store_id=state['store']['id'],category_id=state['perekrestok_category']['category_id'])
+    return await start_category(engine,plan,budget_seconds,expected_candidate=row)
+
+
+async def start_category(engine, plan, budget_seconds, *, expected_candidate=None):
+    from .background_maintenance import read_status
     from .budget import current_budget
     from .catalog_queue import CURSOR_FAILURE_COOLDOWN
     from .perekrestok_catalog import inspect_catalog, source_enabled
@@ -269,39 +302,50 @@ async def start_category(engine, plan, budget_seconds):
     max_requests = 6
     queue = engine.catalog_queue
     async with engine.search_lock:
-        existing = queue.perekrestok_category(plan.store_id,plan.category_id)
+        candidate = queue.perekrestok_menu_candidate(plan.store_id,plan.category_id)
+        if expected_candidate and candidate!=expected_candidate:
+            queue.project_depth()
+            return result | {'status':'cursor_already_advanced'}
+        menu = queue.perekrestok_menu(plan.store_id)
+        sap = menu['selected_sap_id'] if menu else None
+        existing = queue.perekrestok_category(plan.store_id,plan.category_id,sap=sap)
         if existing:
             queue.project_depth()
             return started_category_response(existing,'already_started')
         pause = category_access_pause(engine,plan.store_id)
+        if candidate:
+            background = read_status(engine.transport.runtime)
+            pause = max(pause,candidate['retry_after'],background.get('cursor_paused_until',{}).get(candidate['id'],0))
         if pause > time.time():
             return result | {'status':'backoff','retry_after':pause}
         if (budget := current_budget.get()) and budget.remaining()<max_requests:
             return result | {'status':'request_budget'}
         report = await inspect_catalog(engine.transport,plan.store_id,category_id=plan.category_id,
                                        max_requests=max_requests,budget_seconds=min(60,budget_seconds))
-        if report.get('status')=='observed':
-            if report.get('request_filter')!={'category':plan.category_id}:
-                return result | {'status':'context_unverified'}
+        if report.get('status')=='observed' and report.get('request_filter')=={'category':plan.category_id}:
             try:
                 state,depth = category_batch(report,plan.store_id)
-                row = queue.save_perekrestok_category(category_request(state),state,depth,require_unstarted=True)
+                if menu:
+                    from .continuation import same_branch
+                    if (state['perekrestok_category']['selected_sap_id']!=sap
+                            or not same_branch(Store.model_validate(state['store']),Store.model_validate(menu['store']))):
+                        raise ValueError('perekrestok_menu_branch_changed')
+                row = queue.save_perekrestok_category(category_request(state),state,depth,require_unstarted=True,
+                                                     expected_candidate=candidate,menu=menu)
             except ValueError:
-                return result | {'status':'context_unverified'}
-            queue.project_depth()
-            return started_category_response(row,'started' if row['state']==state else 'already_started')
-        reason = report.get('error_code') or ('worker_unconfigured' if report.get('status')=='disabled' else 'context_unverified')
-        scope = report.get('failure_scope')
-        retry_after = time.time()+CURSOR_FAILURE_COOLDOWN
-        if reason=='cooldown':
-            pause = category_access_pause(engine,plan.store_id)
-            return result | {'status':'backoff','retry_after':pause or None}
-        if report.get('status')=='network_blocked' and scope!='branch' and reason not in {'timeout','request_budget'}:
-            queue.pause_source(SOURCE,retry_after)
-            return result | {'status':reason,'retry_after':retry_after,'failure_scope':'source'}
-        if save_branch_access_pause(queue,plan.store_id,report,retry_after):
-            return result | {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
-        return result | {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}
+                report = {'status':'partial','error_code':'context_unverified'}
+            else:
+                queue.project_depth()
+                if row is None or not category_cursor_scope(row['state']):
+                    return result | {'status':'cursor_already_advanced'}
+                return started_category_response(row,'started' if row['state']==state else 'already_started')
+        failure = catalog_read_failure(engine,plan.store_id,report)
+        if candidate and failure['status'] not in {'request_budget','time_limit','backoff','excluded_source'}:
+            retry_after = failure.get('retry_after') or time.time()+CURSOR_FAILURE_COOLDOWN
+            if not queue.pause_perekrestok_menu_candidate(candidate,failure['status'],retry_after):
+                return result | {'status':'cursor_already_advanced'}
+            failure['retry_after'] = retry_after
+        return result | failure
 
 
 async def continue_category(engine, snapshot, search_id, request, state):
@@ -315,6 +359,8 @@ async def continue_category(engine, snapshot, search_id, request, state):
         return {**result,'status':'cursor_expired'}
     if active['state'] != state:
         return {**result,'status':'cursor_already_advanced'}
+    if state.get('perekrestok_anchor_superseded'):
+        return {**result,'status':'category_not_in_latest_menu'}
     if state['next_offset'] is None:
         return {**result,'status':'no_next_page'}
     store_id = state['store']['id']
