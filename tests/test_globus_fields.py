@@ -121,7 +121,8 @@ def saved_fields(engine, row):
 
 class GlobusReuseTransport(GlobusFieldsTransport):
     def __init__(self, change=None, *, target=False):
-        super().__init__(total=2 if change == "shared_photo" else 1, wrong_package=change == "package")
+        super().__init__(total=2 if change in {"shared_photo", "reusable_later"} else 1,
+                         wrong_package=change == "package")
         self.change = change
         self.store_id = OTHER_STORE if change == "store" else STORE_ID
         self.target = target
@@ -129,6 +130,9 @@ class GlobusReuseTransport(GlobusFieldsTransport):
             self.price = 19990
 
     def product_fields(self, page, data):
+        if self.change == "reusable_later":
+            earlier, later = data["products"]["items"]
+            earlier["id"], later["id"] = "1000", "10000"
         super().product_fields(page, data)
         first = data["products"]["items"][0]
         if self.target:
@@ -242,6 +246,42 @@ async def test_globus_reuses_fields_with_original_timestamps(tmp_path, snapshot_
                      if item["published_category"]["path"] == OTHER_CATEGORY)
         assert saved["catalog_field_coverage"] == fields
         assert saved["physical_shelf_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_globus_prioritizes_later_reusable_fields_then_resumes_earlier_sku(tmp_path, snapshot_clock):
+    source, original = await seed_field_source(tmp_path)
+    snapshot_clock[0] += 60
+    target = GlobusReuseTransport("reusable_later", target=True)
+    async with local_api(tmp_path, target) as (engine, api):
+        row = await catalogue(api, engine, category=OTHER_CATEGORY)
+        ledger = CatalogProgress(engine.transport.runtime)
+        before = ledger.saved_globus_category(row["state"])
+        assert before["ids"] == ["1000", "10000"] and not before["sku_fields"]
+        prices = all_price_observations(engine)
+        calls = len(target.calls)
+
+        reused = await audit(api, row, requests=1, limit=1)
+        assert reused["status"] == "field_audit_pending"
+        assert reused["field_audit"]["reused_from_other_category"] == 1
+        assert reused["field_audit"]["pending"] == 1
+        assert reused["request_budget"]["used"] == 0 and len(target.calls) == calls
+        assert not target.pdp_skus and not target.images
+        saved = saved_fields(engine, row)
+        assert saved == {"10000": {**original, "reused_from": {
+            "source_category_id": 117, "source_generation": source["state"]["globus_generation"],
+        }}}
+
+        continued = await audit(api, row, requests=7, limit=1)
+        assert continued["status"] == "field_audit_complete" and continued["request_budget"]["used"] == 7
+        assert target.pdp_skus == target.images == ["1000"]
+        after = ledger.saved_globus_category(row["state"])
+        assert set(after["sku_fields"]) == {"1000", "10000"}
+        assert after["sku_fields"]["10000"] == saved["10000"]
+        assert {k: v for k, v in after.items() if k != "sku_fields"} == {
+            k: v for k, v in before.items() if k != "sku_fields"
+        }
+        assert all_price_observations(engine) == prices
 
 
 @pytest.mark.asyncio

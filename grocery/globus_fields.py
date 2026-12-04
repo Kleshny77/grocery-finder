@@ -137,7 +137,7 @@ def _initial_photo(detail, anchor, urls):
     return {'state': 'ambiguous_shared' if urls[url] > 1 else 'pending'}
 
 
-def _reusable_observations(progress, target, pending, anchors, urls):
+def _reusable_observations(progress, target, pending, anchors, urls, limit):
     from .catalog_progress import card_observed_time
     from .continuation import same_branch
     from .globus_label_store import verified_detail_identity
@@ -182,6 +182,8 @@ def _reusable_observations(progress, target, pending, anchors, urls):
         reused[sku] = {'variant_anchor': anchors[sku], 'detail': detail, 'photo': photo,
                        'reused_from': {'source_category_id': source['published_category']['id'],
                                        'source_generation': source['published_category']['generation']}}
+        if len(reused) == limit:
+            break
     return reused
 
 
@@ -231,18 +233,21 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                 return {'status': 'catalog_generation_changed'}
             if save := save_progress.get():
                 save()
-        pending = pending_field_skus(target)[:min(limit, CHECKPOINT_SIZE)]
+        checkpoint_size = min(limit, CHECKPOINT_SIZE)
+        pending = pending_field_skus(target)
         if not pending:
             return _report(target)
 
         anchors = field_anchors(target)
         urls = _photo_counts(target)
-        if reused := _reusable_observations(progress, target, pending, anchors, urls):
+        # Use the checkpoint for exact saved observations before requesting new cards.
+        reused = _reusable_observations(progress, target, pending, anchors, urls, checkpoint_size)
+        if reused:
             if not _save(progress, target, reused):
                 return {'status': 'catalog_generation_changed'}
-            pending = [sku for sku in pending if sku not in reused]
-            if not pending:
-                return _report(target)
+        pending = [sku for sku in pending if sku not in reused][:checkpoint_size - len(reused)]
+        if not pending:
+            return _report(target)
         pause = max(queue.source_retry_after('globus'), row.get('retry_after', 0))
         if pause > time.time():
             return _report(target, status='backoff', retry_after=pause)
