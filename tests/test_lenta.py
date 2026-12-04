@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from grocery.lenta import Lenta, directory_groups, match_hub, parse_product, parse_product_detail
-from grocery.models import SearchRequest, SourceResult, now
+from grocery.models import SearchRequest, SourceResult, Store, now
 from grocery.selected_refresh import LentaSelected, refresh
 from grocery.transport import NetworkBlocked
 
@@ -41,6 +41,77 @@ def test_price_context_units_and_loyalty_stay_explicit():
     assert parse_product(dict(raw, features={'isWeight':True}), store, now(), REQ.query) is None
     assert parse_product(dict(raw, saleLimit={'minSaleQuantity':2}), store, now(), REQ.query) is None
     assert parse_product(dict(raw, prices={'price':10000, 'isQuantPrice':True}), store, now(), REQ.query) is None
+
+
+@pytest.fixture
+def weighted_lenta_item():
+    # Sanitized list and exact-card observations for SKU 516648 in branch 326.
+    store = Store(id='326', name='Лента', address='Москва, Измайловский проезд, 3, стр. 2')
+    return store, {
+        'id': 516648, 'storeId': 326, 'name': 'Сыр КИПРИНО Томленое молоко 50%, без змж, весовой',
+        'weight': {'gross': 300, 'net': 300, 'package': ''}, 'count': 34,
+        'prices': {'cost': 112499, 'price': 33750, 'costRegular': 147369, 'priceRegular': 44211,
+                   'isLoyaltyCardPrice': True, 'isPromoactionPrice': True},
+    }
+
+
+@pytest.mark.parametrize('exact', [False, True], ids=['listing', 'exact_card'])
+def test_lenta_accepts_correlated_weighted_price_with_separate_estimate(weighted_lenta_item, exact):
+    store, raw = weighted_lenta_item
+    observed_at = now()
+    if exact:
+        raw['features'] = {'isWeight': True}
+        raw['saleLimit'] = {'foldQuantity': 1, 'maxSaleQuantity': 34, 'minSaleQuantity': 1}
+        offer = parse_product_detail(raw, store, observed_at, 'молоко')
+        assert offer.price_context_method == 'lenta_exact_item_store_readback'
+    else:
+        raw['isWeight'] = True
+        offer = parse_product(raw, store, observed_at, 'молоко', offset=40, limit=40)
+
+    assert offer.store.id == '326' and offer.store_context_verified
+    assert offer.id == offer.catalog_product_id == '516648'
+    assert offer.name == raw['name'] and offer.observed_at == observed_at
+    assert offer.sales_channel == 'lenta_online_pickup' and offer.requires_loyalty
+    assert offer.price_basis == 'kg' and offer.amount is None
+    assert offer.price_rub == offer.unit_price == 1124.99 and offer.unit_price_unit == 'kg'
+    assert offer.regular_price_rub == 1473.69
+    weight = offer.metrics['weight_price']
+    assert (weight['display_price_rub'], weight['display_mass_g']) == (1124.99, 1000)
+    assert (weight['estimated_piece_rub'], weight['estimated_piece_g']) == (337.50, 300)
+    assert offer.stock is None and offer.availability == 'unknown'
+
+
+def test_lenta_weighted_rounding_allows_half_kopeck_without_an_unpublished_regular_price(weighted_lenta_item):
+    store, raw = weighted_lenta_item
+    raw.update(isWeight=True, weight={'net': 250}, prices={'cost': 112498, 'price': 28125})
+    offer = parse_product(raw, store, now(), 'молоко')
+    assert offer.price_basis == 'kg' and offer.price_rub == 1124.98
+    assert offer.regular_price_rub is None
+    assert offer.metrics['weight_price']['estimated_piece_rub'] == 281.25
+
+
+@pytest.mark.parametrize('changes', [
+    pytest.param({'storeId': 999}, id='foreign_store'),
+    pytest.param({'prices': {'price': 33751}}, id='wrong_portion'),
+    pytest.param({'prices': {'priceRegular': 44212}}, id='wrong_regular_portion'),
+    pytest.param({'prices': {'priceRegular': None}}, id='missing_regular_pair'),
+    pytest.param({'weight': {'gross': 300}}, id='only_gross_weight'),
+    pytest.param({'weight': {'net': 1000}, 'prices': {'price': 112499, 'priceRegular': 147369}},
+                 id='indistinguishable_kg_and_portion'),
+    pytest.param({'weight': {'net': 999}, 'prices': {'cost': 100, 'price': 100,
+                                                   'costRegular': None, 'priceRegular': None}},
+                 id='indistinguishable_amounts_after_rounding'),
+    pytest.param({'prices': {'cost': 112499.1}}, id='noninteger_cost'),
+    pytest.param({'features': {'isWeight': False}}, id='conflicting_weight_flag'),
+    pytest.param({'saleLimit': {'minSaleQuantity': 2}}, id='quantity_terms'),
+])
+def test_lenta_rejects_weighted_price_without_exact_branch_and_basis(weighted_lenta_item, changes):
+    store, raw = weighted_lenta_item
+    raw['isWeight'] = True
+    prices = raw['prices'] | changes.get('prices', {})
+    raw.update(changes, prices=prices)
+    assert parse_product(raw, store, now(), 'молоко') is None
+    assert parse_product_detail(raw, store, now(), 'молоко') is None
 
 
 @pytest.mark.parametrize('field', ['large', 'pathLarge', 'pathOriginal'])
