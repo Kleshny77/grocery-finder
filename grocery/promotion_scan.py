@@ -270,7 +270,7 @@ def install(app, engine):
         if not path.is_file():
             raise HTTPException(404, 'Снимок не найден')
         try:
-            return link_listing_fields(CatalogSnapshots(path, read_only=True), snapshot_id, request.donor_snapshot_id)
+            return link_listing_fields(CatalogSnapshots(path), snapshot_id, request.donor_snapshot_id)
         except ValueError as error:
             raise HTTPException(404 if str(error) == 'snapshot_unknown' else 422, str(error)) from None
 

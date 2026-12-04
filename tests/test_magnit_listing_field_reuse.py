@@ -180,3 +180,17 @@ async def test_magnit_does_not_keep_linked_nutrition_after_donor_conflict(tmp_pa
         'donor_snapshot_id':donor,'exact_name':1,'nutrition':0,'photo':1}
     assert manifest['field_coverage']['nutrition']['confirmed']==0
     assert snapshots.pages(target)==original_pages
+
+
+@pytest.mark.asyncio
+async def test_reuse_missing_snapshot_in_progress_only_database(tmp_path):
+    CatalogProgress(tmp_path)
+    app = FastAPI()
+    jobs = install(app, SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path)))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.post('/api/catalog-snapshots/' + 'a' * 32 + '/field-reuse',
+                                         json={'donor_snapshot_id': 'b' * 32})
+        assert response.status_code == 404
+    finally:
+        await jobs.close()
