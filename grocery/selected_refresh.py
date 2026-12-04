@@ -362,7 +362,17 @@ async def read_dixy(transport, old, request):
     return offer
 
 
-async def read_magnolia(transport, pairs, results):
+def _magnolia_access_refused(error):
+    return (isinstance(error,httpx.HTTPStatusError)
+            and (error.response.status_code in {401,403,429} or 'Retry-After' in error.response.headers))
+
+
+async def _magnolia_access_response(response):
+    if response.status_code in {401,403,429} or 'Retry-After' in response.headers:
+        raise httpx.HTTPStatusError('Magnolia refused catalog access',request=response.request,response=response)
+
+
+async def read_magnolia(transport, pairs, results, *, access_stopped=False):
     by_store = {}
     for i, old in pairs:
         path = product_path(old.url)
@@ -375,12 +385,24 @@ async def read_magnolia(transport, pairs, results):
             continue
         by_store.setdefault(old.store.id, []).append((i, old, path))
 
+    def stop_pending():
+        for group in by_store.values():
+            for i, _, _ in group:
+                results.setdefault(i,(None,'network_blocked'))
+
+    if access_stopped:
+        stop_pending()
+        return
     reader = Magnolia(transport)
     for group in by_store.values():
         async with reader.client() as client:
+            client.event_hooks.setdefault('response',[]).append(_magnolia_access_response)
             try:
                 region = await select_pickup(client, group[0][1].store)
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError) as error:
+                if _magnolia_access_refused(error):
+                    stop_pending()
+                    return
                 for i, _, _ in group:
                     results[i] = (None, 'unconfirmed')
                 continue
@@ -408,15 +430,17 @@ async def read_magnolia(transport, pairs, results):
                     response.raise_for_status()
                     if not product_path(str(response.url)):
                         raise ValueError('Wrong product page')
-                    offer = parse_selected_product(response.text, old, now(), region=region)
-                    if offer:
-                        offer.url = str(response.url.copy_with(query=None,fragment=None))
+                    canonical_url = str(response.url.copy_with(query=None,fragment=None))
+                    offer = parse_selected_product(response.text,old.model_copy(update={'url':canonical_url}),now(),region=region)
                     results[i] = (offer,status)
-                except (httpx.HTTPError, ValueError):
+                except (httpx.HTTPError, ValueError) as error:
+                    if _magnolia_access_refused(error):
+                        stop_pending()
+                        return
                     results[i] = (None,status)
 
 
-async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,magnolia_access_stopped=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -459,7 +483,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
                         for i, _ in pairs:
                             results.setdefault(i, (None, failure.status))
                 elif source=='magnolia':
-                    await read_magnolia(engine.transport, pairs, results)
+                    await read_magnolia(engine.transport,pairs,results,access_stopped=magnolia_access_stopped)
                 elif source=='perekrestok':
                     from .perekrestok import Perekrestok
                     reader = Perekrestok(engine.transport)
@@ -572,12 +596,17 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
     start=asyncio.get_running_loop().time();output=[]
+    magnolia_access_stopped=False
     for offset in range(0,len(items),20):
         remaining=budget_seconds-(asyncio.get_running_loop().time()-start)
         chunk=items[offset:offset+20]
         if remaining<=0:
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
-        else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining))['items']
+        else:
+            options={'magnolia_access_stopped':True} if magnolia_access_stopped else {}
+            rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,**options))['items']
+        if any(r['old']['source']=='magnolia' and r['status']=='network_blocked' for r in rows):
+            magnolia_access_stopped=True
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)

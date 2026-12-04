@@ -1,6 +1,7 @@
 """Read the native Magnolia pickup catalog with a separate session per shop."""
 import asyncio
 import json
+from math import isfinite
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -9,6 +10,7 @@ import httpx
 from .budget import BudgetClient,BudgetExceeded
 from .models import Nutrition,Offer,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
+from .product_media import attach_photo
 from .ranking import relevance
 
 BASE='https://shop.mgnl.ru'
@@ -86,7 +88,7 @@ class ProductPage(HTMLParser):
         if tag == 'h1':
             self.read_title = True
         if tag == 'img' and 'm-pgal__img' in classes and attrs.get('src') and attrs.get('alt'):
-            self.images.append((attrs['alt'],urljoin(BASE,attrs['src'])))
+            self.images.append((attrs['alt'], attrs['src']))
         if self.buy_depth and 'm-price__now' in classes:
             self.price_visible = True
         if self.buy_depth and tag == 'span':
@@ -109,26 +111,57 @@ class ProductPage(HTMLParser):
 
 
 def nutrition_label(text, url):
-    section = re.search(r'<section[^>]*class="m-pdp-facts__nutri"[^>]*>(.*?)</section>',text,re.S)
-    if not section:
+    sections = re.findall(r'<section[^>]*class="m-pdp-facts__nutri"[^>]*>(.*?)</section>', text, re.S)
+    if len(sections) != 1:
         return Nutrition()
-    heading = re.search(r'<h2[^>]*>(.*?)</h2>',section[1],re.S)
-    basis = re.search(r'на\s+100\s*(г|мл)\b',clean(heading[1]),re.I) if heading else None
-    fields = {'ккал':'kcal','белки':'protein','жиры':'fat','углеводы':'carbs','клетчатка':'fiber'}
-    values = {}
+    section, = sections
+    heading = re.search(r'<h2[^>]*>(.*?)</h2>', section, re.S)
+    basis = re.search(r'на\s+100\s*(г|мл)\b', clean(heading[1]), re.I) if heading else None
     if not basis:
         return Nutrition()
+    label_basis = '100g' if basis[1].casefold() == 'г' else '100ml'
+    fields = {'ккал': 'kcal', 'белки': 'protein', 'жиры': 'fat', 'углеводы': 'carbs', 'клетчатка': 'fiber'}
     pattern = r'<span class="m-nutri__value">(.*?)</span>\s*<span class="m-nutri__label">(.*?)</span>'
-    for raw, label in re.findall(pattern,section[1],re.S):
-        value = number(clean(raw))
-        if (key:=fields.get(clean(label).casefold())) and value is not None and value>=0:
-            if key in values:return Nutrition()
-            values[key] = value
-    return Nutrition(basis='100g' if basis[1].casefold()=='г' else '100ml',evidence=url,**values) if values else Nutrition()
+    values, ranges, seen = {}, {}, set()
+    decimal = r'(?:[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?'
+    for raw, label in re.findall(pattern, section, re.S):
+        key = fields.get(clean(label).casefold())
+        if key is None:
+            continue
+        if key in seen:
+            return Nutrition()
+        seen.add(key)
+        unit = 'ккал' if key == 'kcal' else 'г'
+        value = re.fullmatch(rf'({decimal})(?:\s*[-–—]\s*({decimal}))?(?:\s*{unit})?', clean(raw).casefold())
+        if value is None:
+            continue
+        lower_text, upper_text = value.groups()
+        lower = float(lower_text.replace(' ', '').replace(',', '.'))
+        upper = float(upper_text.replace(' ', '').replace(',', '.')) if upper_text else lower
+        if not (isfinite(lower) and isfinite(upper) and lower <= upper):
+            continue
+        if label_basis == '100g' and upper > (900 if key == 'kcal' else 100):
+            continue
+        if lower == upper:
+            values[key] = lower
+        else:
+            ranges[key] = [lower, upper]
+    if not values and not ranges:
+        return Nutrition()
+    return Nutrition(basis=label_basis, evidence=url, ranges=ranges, **values)
+
+
+def matching_photo_urls(images, title):
+    for alt, src in images:
+        if clean(alt) != title:
+            continue
+        try:
+            yield urljoin(BASE, src)
+        except ValueError:
+            continue
 
 
 def parse_selected_product(text, old, stamp, *, region=None):
-    from .product_media import attach_photo
     validate_context(text, old.store, region)
     page = ProductPage()
     page.feed(text)
@@ -142,15 +175,25 @@ def parse_selected_product(text, old, stamp, *, region=None):
     if not name or not basis or price is None or price <= 0:
         return None
     unavailable = 'is-out' in buy.get('class', '').split() and number(buy.get('data-max')) == 0
+    label = nutrition_label(text, old.url)
+    metrics = {}
+    if label.basis != 'unknown':
+        metrics['nutrition_observation'] = {'scope': 'selected_store_product_detail', 'source_url': old.url,
+                                            'observed_at': stamp, 'cache_hit': False}
     offer = finalize_offer(old.model_copy(update={
         'name':name, 'price_basis':basis, 'amount':None, 'amount_unit':'unknown',
         'price_rub':price, 'regular_price_rub':regular if regular and regular > price else None,
         'requires_loyalty':False, 'quantity_promotion':None, 'applied_min_quantity':None,
-        'store_context_verified':True, 'stock':None, 'availability':'unavailable' if unavailable else 'unknown',
-        'observed_at':stamp, 'cache_hit':False, 'metrics':{}, 'nutrition':nutrition_label(text,old.url),
+        'price_is_reference_only':False, 'price_audience':'public', 'price_valid_until':None, 'price_condition':None,
+        'single_price_rub':None, 'single_requires_loyalty':None, 'bank_price_rub':None, 'bank_price_condition':None,
+        'store_context_verified':True, 'price_context_method':'magnolia_exact_pickup_card',
+        'evidence_urls':list(dict.fromkeys([old.url, *old.evidence_urls])) if old.url else old.evidence_urls,
+        'stock':None, 'availability':'unavailable' if unavailable else 'unknown',
+        'stock_observed_at':stamp if unavailable else None,
+        'stock_evidence':'magnolia_pickup_card_unavailable' if unavailable else None,
+        'observed_at':stamp, 'cache_hit':False, 'metrics':metrics, 'nutrition':label,
     }))
-    attach_photo(offer,old.catalog_product_id,name,
-                 [url for title,url in page.images if clean(title)==name],stamp)
+    attach_photo(offer, old.catalog_product_id, name, matching_photo_urls(page.images, name), stamp)
     return offer
 
 
@@ -161,9 +204,14 @@ class Cards(HTMLParser):
         return self.next_links[0] if self.next_links else None
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
-        if tag=='article' and a.get('data-m-product'):self.current={**a,'name':''}
-        if self.current is not None and tag=='a' and 'm-card__title' in (a.get('class') or '').split():
-            self.title=True;self.current['url']=a.get('href','')
+        if tag=='article' and a.get('data-m-product'):self.current={**a,'name':'', 'images':[]}
+        if self.current is not None:
+            classes = (a.get('class') or '').split()
+            if tag == 'a' and 'm-card__title' in classes:
+                self.title = True
+                self.current['url'] = a.get('href','')
+            if tag == 'img' and 'm-card__img' in classes and a.get('alt') and a.get('src'):
+                self.current['images'].append((a['alt'], a['src']))
         if (tag=='link' and a.get('rel')=='next') or (tag=='a' and a.get('aria-label')=='Следующая страница'):
             self.next_links.append(a.get('href'))
     def handle_data(self,data):
@@ -195,12 +243,16 @@ def parse_card(row,store,stamp):
     if unit not in {'шт','кг','л'} or price is None or price<=0 or not row.get('name'):return None
     # Whole-package display prices only; ratio is an order step, not a package weight.
     path=product_path(row.get('url'))
-    return finalize_offer(Offer(id=store.id+':'+row['data-m-product'],source='magnolia',sales_channel='direct',
+    offer = finalize_offer(Offer(id=store.id+':'+row['data-m-product'],source='magnolia',sales_channel='direct',
         catalog_product_id=row['data-m-product'],name=clean(row['name']),price_rub=price,
         price_basis={'шт':'package','кг':'kg','л':'liter'}[unit],store=store,store_context_verified=True,
         fulfillment='pickup',availability='unknown',observed_at=stamp,url=BASE+path if path else None,
         evidence_urls=[BASE+'/catalog/',BASE+SELECTOR+'delivery.php',BASE+SELECTOR+'regionality.php'],
         warnings=['Прямой каталог самовывоза выбранного филиала. Кассовая цена и физический остаток не проверялись.']))
+    if path:
+        attach_photo(offer, offer.catalog_product_id, offer.name,
+                     matching_photo_urls(row.get('images', ()), offer.name), stamp)
+    return offer
 
 
 def search_page_matches(url, query, page):

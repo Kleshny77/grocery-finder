@@ -41,6 +41,16 @@ def test_pickup_card_revalidates_branch_product_and_ignores_recommendation_price
     assert fresh.price_rub == 99.99 and fresh.regular_price_rub == 499.99
     assert fresh.availability == 'unavailable' and fresh.stock is None
     assert fresh.id == old.id and fresh.sales_channel == old.sales_channel
+    assert fresh.stock_observed_at == fresh.observed_at
+    assert fresh.stock_evidence == 'magnolia_pickup_card_unavailable'
+    previous = old.model_copy(update={'stock': 3, 'stock_observed_at': '2026-01-01T10:00:00+00:00',
+        'stock_evidence': 'older_catalog', 'price_valid_until': '2026-01-01T10:00:00+00:00',
+        'single_price_rub': 42, 'single_requires_loyalty': True, 'price_condition': 'previous promotion'})
+    current = parse_selected_product(page.replace('data-max="0" class="is-out"', 'data-max="5"'), previous, now())
+    assert current.availability == 'unknown'
+    assert current.stock is None and current.stock_observed_at is None and current.stock_evidence is None
+    assert current.price_valid_until is None and current.price_condition is None
+    assert current.single_price_rub is None and current.single_requires_loyalty is None
     assert parse_selected_product(page.replace('data-m-product="76183"', 'data-m-product="1"'), old, now()) is None
     with pytest.raises(ValueError):
         parse_selected_product(page.replace('"id":9', '"id":128'), old, now())
@@ -72,6 +82,34 @@ def test_native_magnolia_photo_and_nutrition_are_bound_to_product_and_label_basi
     assert result.nutrition.fiber is None
     assert result.metrics['product_photo']['images']==[BASE+'/upload/iblock/test.webp']
     assert parse_selected_product(page.replace('на 100&nbsp;г','на порцию'),old,now()).nutrition.basis=='unknown'
+
+    ranged = parse_selected_product(page.replace('340,8', '60–67'), old, now())
+    assert ranged.nutrition.basis == '100g'
+    assert ranged.nutrition.kcal is None and ranged.nutrition.ranges == {'kcal': [60, 67]}
+    assert ranged.nutrition.fat is None
+    wrong_unit = parse_selected_product(page.replace('340,8', '60 кДж'), old, now())
+    assert wrong_unit.nutrition.kcal is None
+    for implausible in ('2 180', '2180'):
+        inconsistent = parse_selected_product(page.replace('340,8', implausible), old, now())
+        assert inconsistent.nutrition.kcal is None and inconsistent.nutrition.protein == 8.6
+
+
+def test_catalog_keeps_only_the_thumbnail_of_the_exact_magnolia_package():
+    store = Store(id='185', name='Магнолия')
+    parser = Cards()
+    suffix = '/upload/resize_cache/iblock/test/400_400_1/milk.webp'
+    parser.feed(f'''
+      <article data-m-product="11249" data-price="95.99" data-measure="шт">
+        <img class="m-card__img" alt="Молоко 900 мл" src="{suffix}">
+        <img class="m-card__img" alt="Молоко 900 мл" src="https://[broken/image.webp">
+        <img class="m-card__img" alt="Молоко 900 мл" src="https://other.example{suffix}">
+        <img class="m-card__img" alt="Молоко 2 л" src="/upload/iblock/test/different.webp">
+        <a class="m-card__title" href="/catalog/milk/">Молоко 900 мл</a>
+      </article>
+    ''')
+    offer = parse_card(parser.cards[0], store, now())
+    assert offer.amount == 900 and offer.amount_unit == 'ml'
+    assert offer.metrics['product_photo']['images'] == [BASE + suffix]
 
 
 @pytest.mark.asyncio

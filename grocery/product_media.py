@@ -94,7 +94,9 @@ def image_url(source, url):
         return None
     try:
         p=urlsplit(url)
-        if source in {'dixy','magnolia'} and not p.path.startswith('/upload/iblock/'):
+        if source == 'dixy' and not p.path.startswith('/upload/iblock/'):
+            return None
+        if source == 'magnolia' and not p.path.startswith(('/upload/iblock/', '/upload/resize_cache/iblock/')):
             return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):
