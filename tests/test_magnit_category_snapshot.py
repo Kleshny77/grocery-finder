@@ -186,12 +186,83 @@ async def test_magnit_photo_coverage_requires_opt_in_and_verified_exact_variant(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('condition, unit_minor, total_price', [
-    ('1 + 1 по карте', 501, 10.01),
-    ('от 2 шт по карте', 3999, 79.98),
+async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fields(tmp_path, monkeypatch):
+    exact_sku = '1003'
+    nutrition = {'basis':'100g','kcal':172,'protein':12.8,'fat':13.1,'carbs':0.5}
+    label = {'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах','parameters':[
+        {'name':'Ккал','value':172}, {'name':'Белки','value':12.8},
+        {'name':'Жиры','value':13.1}, {'name':'Углеводы','value':0.5}]}
+    photo_url = 'https://images-foodtech.magnit.ru/fixture/eggs.webp'
+    card_requests, photo_requests = [], []
+
+    class MixedVariants(MagnitCategoryAPI):
+        async def read(self, url, **kwargs):
+            path = urlsplit(url).path
+            if path.startswith('/webgate/v2/goods/') and '/stores/' in path:
+                consume()
+                sku = path.split('/')[-3]
+                card_requests.append(sku)
+                assert sku == exact_sku
+                return {'id':sku,'name':f'Яйца {sku} 10 шт','storeCode':STORE.id,'categories':[115651],
+                        'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1',
+                        'details':[label], 'gallery':[{'type':'IMAGE','url':photo_url}]}
+            result = await super().read(url, **kwargs)
+            if path == '/webgate/v2/goods/search':
+                for row in result['items'][:2]:
+                    row['name'] += ' в ассортименте'
+                    row['details'] = [label]
+            return result
+
+    async def verify(client, source, requested_url):
+        photo_requests.append(requested_url)
+        return {'state':'working','url':requested_url,'mime':'image/webp','sha256':'b'*64,'checked_at':now()}
+
+    monkeypatch.setattr('grocery.magnit_scan.verify_photo', verify)
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with scan_client(tmp_path, MixedVariants(), http=SimpleNamespace()) as client:
+        sid = (await submit_snapshot(client, BODY))['snapshot']['id']
+        listing = ledger.page(sid,0)
+        published_page, published_row = ledger.latest_listing(sid,FIRST_SKU)
+        stamp = now()
+        legacy_name = listing['rows'][0]['name']
+        ledger.record_detail(sid,FIRST_SKU,{'state':'verified','verified_name':legacy_name,'nutrition':nutrition,
+            'photo_observation':{'state':'working','url':photo_url,'mime':'image/webp','sha256':'a'*64,
+                                 'checked_at':stamp}},stamp)
+        saved = ledger.details(sid,FIRST_SKU)
+        url = f'/api/catalog-snapshots/{sid}'
+        report = (await client.get(url)).raise_for_status().json()
+        trace = (await client.get(url, params={'sku':FIRST_SKU})).raise_for_status().json()
+        run = {**BODY,'snapshot_id':sid}
+        gallery = await submit_snapshot(client,{**run,'snapshot_gallery_photo':{'sku':FIRST_SKU,'position':1}})
+        enriched = await submit_snapshot(client,{**run,'snapshot_detail_limit':1,'snapshot_verify_photos':True})
+
+    assert trace['variant_state'] == 'assortment_unspecified' and trace['name'] == legacy_name
+    assert trace['freshness']['price']['observed_at'] == published_page['observed_at']
+    assert trace['freshness']['stock']['observed_at'] == published_row['stock_observed_at']
+    for field in ('verified_name','nutrition','photo_observation'):
+        assert field not in trace['detail_observation']
+    assert gallery['stop_reason'] == 'gallery_sku_not_eligible_in_snapshot'
+    assert card_requests == [exact_sku] and photo_requests == [photo_url]
+    assert enriched['details_attempted'] == 1
+    for key in ('exact_name','working_photo','nutrition','complete_card'):
+        assert report['field_coverage'][key]['confirmed'] == 0
+        assert enriched['snapshot']['field_coverage'][key]['confirmed'] == 1
+    for key in ('assortment','price','availability'):
+        assert report['field_coverage'][key]['confirmed'] == 40
+        assert enriched['snapshot']['field_coverage'][key] == report['field_coverage'][key]
+    assert ledger.details(sid,FIRST_SKU) == saved and ledger.page(sid,0) == listing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('condition, unit_minor, total_price, assorted', [
+    ('1 + 1 по карте', 501, 10.01, False),
+    ('от 2 шт по карте', 3999, 79.98, False),
+    ('от 2 шт по карте', 3999, 79.98, True),
 ])
-async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_path, condition, unit_minor, total_price):
+async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_path, condition, unit_minor,
+                                                                      total_price, assorted):
     detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+    title = f'Яйца {FIRST_SKU} 10 шт' + (' в ассортименте' if assorted else '')
     end = datetime.now(timezone.utc) + timedelta(days=1)
 
     class Upstream(MagnitCategoryAPI):
@@ -204,9 +275,10 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
             if path == '/webgate/v2/goods/search':
                 data['items'] = data['items'][:1]
                 data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
-                data['items'][0].update(price=unit_minor, weighted={'isWeighted': False},
+                data['items'][0].update(name=title, price=unit_minor, weighted={'isWeighted': False},
                                         promotion={'isPromotion': True}, badges=[{'text': condition}])
             if path == detail_path:
+                data['name'] = title
                 data['details'] = [{'type': 'nutritionFactsType', 'name': 'Пищевая ценность в 100 граммах',
                                     'parameters': [{'name': name, 'value': value} for name, value in (
                                         ('ккал', 125), ('Белки', 10), ('Жиры', 8), ('Углеводы', 0))]}]
@@ -228,10 +300,10 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
         ledger = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
         listing = ledger.pages(sid)
         ledger.record_detail(sid, FIRST_SKU, {
-            'state': 'verified', 'verified_name': f'Яйца {FIRST_SKU} 10 шт',
+            'state': 'verified', 'verified_name': title,
         }, (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
         assert initial['conditional_price_coverage'] == {'confirmed': 0, 'total': 1, 'stale': 0, 'expired': 0}
-        request = {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1}
+        request = {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1, 'snapshot_verify_photos': assorted}
         audited = await submit_snapshot(client, request)
         assert audited['details_attempted'] == 1
         manifest_path = f'/api/catalog-snapshots/{sid}'
@@ -242,10 +314,10 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
         assert quote['condition'] == condition and quote['minimum_quantity'] == 2 and quote['requires_loyalty']
         assert quote['advertised_price_rub'] == unit_minor / 100 and quote['minimum_total_rub'] == total_price
         assert quote['freshness']['state'] == 'fresh'
-        assert quote['freshness']['observed_at'] == trace['detail_observation']['name_observed_at']
+        assert quote['freshness']['observed_at'] == trace['detail_observation']['conditional_price_checked_at']
         assert trace['state'] == 'no_comparable_price'
         assert manifest['conditional_price_coverage'] == {'confirmed': 1, 'total': 1, 'stale': 0, 'expired': 0}
-        assert manifest['field_coverage']['nutrition']['confirmed'] == 1
+        assert manifest['field_coverage']['nutrition']['confirmed'] == int(not assorted)
         assert manifest['field_coverage']['price'] == manifest['field_coverage']['complete_card'] == {'confirmed': 0, 'total': 1}
         assert ledger.pages(sid) == listing
         assert ledger.manifest(sid, clock=end + timedelta(seconds=1))['conditional_price_coverage'] == {

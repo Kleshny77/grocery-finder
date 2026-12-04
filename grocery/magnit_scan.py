@@ -12,7 +12,7 @@ from .providers import Magnit,extract_nutrition,store_model,magnit_regular_price
 from .discounts import checkout_prices
 from .live_product import parse_branch
 from .market import canonical_text
-from .normalize import clean
+from .normalize import assorted_product, clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
@@ -226,7 +226,7 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
 
     categories = data.get('categories')
     ids = sorted({str(value) for value in categories if type(value) is int and value > 0}) if isinstance(categories,list) else []
-    details = data.get('details')
+    details = None if assorted_product(listing_name) else data.get('details')
     labels = [extract_nutrition(block) for block in (details if isinstance(details,list) else [])
               if isinstance(block,dict) and block.get('type') == 'nutritionFactsType']
     labels = [label.model_dump(exclude_none=True,exclude={'evidence'}) for label in labels
@@ -307,7 +307,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     target_result = None
     if target:
         listing = snapshots.latest_listing(ident,target.sku)
-        if not listing or listing[1]['price_state']=='excluded_adult' or not listing[1].get('name'):
+        if (not listing or listing[1]['price_state']=='excluded_adult' or not listing[1].get('name')
+                or assorted_product(listing[1]['name'])):
             return {'status':'error','source':'magnit','stop_reason':'gallery_sku_not_eligible_in_snapshot'}
         candidates = {target.sku:listing[1]['name']}
         quantity_skus = set()
@@ -318,17 +319,21 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
                                                  verify_photos=verify_photos, quantity_skus=quantity_skus)
         saved_details = snapshots.details(ident) if verify_photos else {}
-    eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
+    quantity_to_check = {sku for sku in quantity_skus if request.snapshot_retry_details
+                         or not saved_details.get(sku,{}).get('conditional_price_checked_at')}
+    eligible = ((sku,name) for sku, name in candidates.items()
+                if re.fullmatch(r'[0-9]{2,14}',sku) and (sku in quantity_to_check or not assorted_product(name)))
     for sku, name in islice(eligible,1 if target else request.snapshot_detail_limit):
+        assorted = assorted_product(name)
         budget = current_budget.get()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (budget and not budget.remaining()):
             stop = 'budget'
             break
         detail = saved_details.get(sku)
-        check_quantity = sku in quantity_skus and (
-            request.snapshot_retry_details or not (detail or {}).get('conditional_price_checked_at'))
-        if detail and not check_quantity and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
+        check_quantity = sku in quantity_to_check
+        if (detail and not assorted and not check_quantity
+                and not (request.snapshot_retry_details and detail_needs_card_retry(detail))):
             gallery = saved_photo_gallery(detail,name)
             if (target and gallery and len(gallery['urls'])>=target.position
                     and detail.get('last_attempt_state')=='verified'):
@@ -371,11 +376,11 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             evidence = {'state':'card_read_failed','last_failure_reason':stop}
         stamp = now()
         urls = []
-        if evidence['state']=='verified' and isinstance(data.get('gallery'),list):
+        if evidence['state']=='verified' and not assorted and isinstance(data.get('gallery'),list):
             urls = list(dict.fromkeys(url for candidate in gallery_urls(data)
                                      if (url:=image_url('magnit',candidate))))
             evidence['photo_gallery'] = {'urls':urls,'observed_at':stamp}
-        if verify_photos:
+        if verify_photos and not assorted:
             photo = {'state':'unverified','checked_at':stamp}
             if evidence['state'] == 'verified':
                 photo, stop = await read_gallery_photo(reader.t.http,urls[:2],deadline)
