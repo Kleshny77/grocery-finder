@@ -46,7 +46,7 @@ def original_offer(channel="direct", **changes):
     return Offer(**(values | changes))
 
 
-def publish(runtime, offer, *, days=1):
+def publish(runtime, offer, *, days=1, nutrition=NUTRITION, address_label=None):
     observed_at = stamp(days)
     photo_checked = (datetime.fromisoformat(observed_at) + timedelta(minutes=2)).astimezone(timezone.utc).isoformat()
     photo = {"state": "working", "url": PHOTO, "mime": "image/webp", "sha256": "a" * 64, "checked_at": photo_checked}
@@ -54,10 +54,12 @@ def publish(runtime, offer, *, days=1):
                          "address_observed_at": offer.observed_at, "price_observed_at": offer.observed_at}}
     if days > 10:
         anchors[ARTICLE]["address_observed_at"] = anchors[ARTICLE]["price_observed_at"] = stamp(days + 1)
+    if address_label is not None:
+        anchors[ARTICLE]["address_nutrition"] = address_label.model_dump(exclude_none=True)
     observations = {ARTICLE: {
         "identity": {"article": ARTICLE, "product_id": PRODUCT_ID, "source_url": URL},
         "exact_name": TITLE, "status": "verified", "observed_at": observed_at,
-        "nutrition": NUTRITION.model_dump(exclude_none=True), "photo": photo,
+        "nutrition": nutrition.model_dump(exclude_none=True), "photo": photo,
     }}
     return DixyProductFields(runtime).publish(anchors, observations), observed_at, photo
 
@@ -91,6 +93,22 @@ def assert_trade_unchanged(current, original):
     assert current.model_dump(exclude=ignored) == original.model_dump(exclude=ignored)
     assert {key: value for key, value in current.metrics.items()
             if key not in {"nutrition_observation", "product_photo"}} == original.metrics
+
+
+def test_dixy_publishes_a_contradictory_new_label_without_filling_it_from_older_values(tmp_path):
+    original = original_offer()
+    store = DixyProductFields(tmp_path)
+    assert publish(tmp_path, original, days=2)[0] == 1
+    before, = store.apply_offers([original])
+    assert before.nutrition == NUTRITION
+
+    partial = Nutrition(basis="100g", kcal=100)
+    saved, label_stamp, _ = publish(tmp_path, original, nutrition=partial, address_label=NUTRITION)
+    assert saved == 1
+    after, = store.apply_offers([before])
+    assert after.nutrition == partial
+    assert after.metrics["nutrition_observation"]["observed_at"] == label_stamp
+    assert_trade_unchanged(after, original)
 
 
 @pytest.mark.asyncio

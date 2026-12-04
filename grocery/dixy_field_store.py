@@ -9,8 +9,8 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 from .catalog_progress import card_observed_time
-from .deep_catalog import kbju_complete
 from .dixy import BASE, article_code, dixy_article_anchor, linked_article
+from .dixy_detail_fields import preferred_nutrition
 from .market import canonical_text
 from .models import Nutrition
 from .normalize import amount_from_name, assorted_product, clean
@@ -51,6 +51,17 @@ def current_field(stamp, read_at):
     return observed if observed is not None and 0 <= read_at-observed <= FIELD_MAX_AGE else None
 
 
+def explicit_label(values):
+    if not isinstance(values,dict) or values.get('basis') not in ('100g','100ml'):
+        return None
+    keys = ('kcal','protein','fat','carbs','fiber')
+    nutrients = {key:values[key] for key in keys if values.get(key) is not None}
+    if not nutrients or any(type(value) not in (int,float) or not isfinite(value) or value<0
+                            for value in nutrients.values()):
+        return None
+    return Nutrition(basis=values['basis'],**nutrients)
+
+
 def audited_fields(article, anchor, observation, read_at):
     if not isinstance(anchor,dict) or not isinstance(observation,dict):
         return None
@@ -72,20 +83,14 @@ def audited_fields(article, anchor, observation, read_at):
     if observed is None or not earliest <= observed <= read_at or not (public or addressed):
         return None
 
-    label = observation.get('nutrition') if public else None
-    if not kbju_complete(label) and address_stamp:
-        label, origin = anchor.get('address_nutrition'), address_stamp
-    nutrition_time = current_field(origin,read_at) if kbju_complete(label) else None
-    nutrition = None
-    if nutrition_time is not None:
-        values = {field:label[field] for field in ('basis','kcal','protein','fat','carbs')}
-        fiber = label.get('fiber')
-        if type(fiber) in (float,int) and isfinite(fiber) and fiber >= 0:
-            values['fiber'] = fiber
-        try:
-            nutrition = {'stamp':origin, 'values':Nutrition.model_validate(values,strict=True).model_dump(exclude_none=True)}
-        except ValueError:
-            nutrition_time = None
+    address_label = anchor.get('address_nutrition') if address_stamp else None
+    public_label = observation.get('nutrition') if public else None
+    label = preferred_nutrition(public_label,address_label)
+    if label is not None and label is address_label:
+        origin = address_stamp
+    parsed = explicit_label(label)
+    nutrition_time = current_field(origin,read_at) if parsed is not None else None
+    nutrition = {'stamp':origin, 'values':parsed.model_dump(exclude_none=True)} if nutrition_time is not None else None
 
     photo = verified_photo('dixy',observation.get('photo'))
     photo_time = current_field(photo['checked_at'],read_at) if photo else None
@@ -175,8 +180,9 @@ def apply_fields(offer, key, saved, read_at):
         try:
             stored = json.loads(raw_nutrition)
             stamp = current_field(stored['stamp'],read_at)
-            if stamp is not None and (previous_label is None or stamp >= previous_label) and kbju_complete(stored['values']):
-                updates['nutrition'] = Nutrition.model_validate(stored['values'],strict=True)
+            label = explicit_label(stored['values'])
+            if stamp is not None and (previous_label is None or stamp >= previous_label) and label is not None:
+                updates['nutrition'] = label
                 metrics['nutrition_observation'] = {'scope':LABEL_SCOPE, 'observed_at':stored['stamp'],
                                                      'source_url':key[3], 'cache_hit':True}
         except (ValueError, KeyError, TypeError):

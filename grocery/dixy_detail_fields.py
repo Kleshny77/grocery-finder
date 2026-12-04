@@ -7,6 +7,7 @@ import math
 import re
 from urllib.parse import urljoin, urlsplit
 
+from .deep_catalog import kbju_complete
 from .dixy import BASE, product_detail
 from .market import canonical_text
 from .normalize import amount_from_name, clean
@@ -113,6 +114,17 @@ def dixy_nutrition(markup):
             return None
         tables.append({'basis': '100g' if basis[1].casefold() == 'г' else '100ml', **values})
     return tables[0] if tables and all(table == tables[0] for table in tables) else None
+
+
+def preferred_nutrition(public, address):
+    """Reuse a full address label only if a later partial label agrees with it."""
+    if kbju_complete(public) or not kbju_complete(address):
+        return public
+    if public is None or (isinstance(public,dict) and public.get('basis') == address['basis']
+                          and all(value == address[field] for field,value in public.items()
+                                  if value is not None and address.get(field) is not None)):
+        return address
+    return public
 
 
 def _photo(value):
