@@ -92,6 +92,7 @@ def _without_unresolved_variant_fields(offer):
 class GlobusLabels:
     def __init__(self, runtime):
         self.path = Path(runtime) / "globus-labels.sqlite3"
+        self.progress_path = self.path.with_name("catalog-progress.sqlite3")
 
     def publish(self, attempts):
         if not isinstance(attempts, (list, tuple)):
@@ -123,26 +124,57 @@ class GlobusLabels:
         except (OSError, sqlite3.Error):
             return 0
 
+    def _queued_labels(self, skus, lower_key, read_at):
+        labels = {}
+        if not self.progress_path.is_file():
+            return labels
+        try:
+            with closing(sqlite3.connect(self.progress_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                for start in range(0, len(skus), 200):
+                    window = skus[start:start + 200]
+                    placeholders = ",".join("?" for _ in window)
+                    rows = db.execute(f"""SELECT f.sku,f.data FROM globus_field_observations f
+                        JOIN passes p ON f.pass_key=p.key
+                        AND f.generation=json_extract(p.data,'$.published_category.generation')
+                        WHERE f.sku IN ({placeholders}) AND json_extract(p.data,'$.source')='globus'""",window)
+                    for sku, data in rows:
+                        try:
+                            record = _record(json.loads(data)["detail"], read_at)
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if record and record[0] == sku and record[4] >= lower_key:
+                            identity, label = record[:3], record[3:]
+                            if label[1] > (labels.get(identity) or ("", ""))[1]:
+                                labels[identity] = label
+        except (OSError, sqlite3.Error):
+            pass
+        return labels
+
     def apply_offers(self, offers):
         offers = [_without_unresolved_variant_fields(offer) for offer in offers]
         identities = [_offer_identity(offer) for offer in offers]
         skus = list(dict.fromkeys(identity[0] for identity in identities if identity))
-        if not skus or not self.path.is_file():
+        if not skus:
             return offers
         read_at = datetime.now(timezone.utc)
         lower = read_at - LABEL_MAX_AGE
-        try:
-            with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-                found = {}
-                for start in range(0, len(skus), 200):
-                    window = skus[start:start + 200]
-                    placeholders = ",".join("?" for _ in window)
-                    rows = db.execute(f"""SELECT sku,title,product_path,observed_at,observed_utc,nutrition
-                        FROM labels WHERE sku IN ({placeholders}) AND observed_utc >= ? AND observed_utc <= ?""",
-                        (*window, _time_key(lower), _time_key(read_at)))
-                    found.update((tuple(row[:3]), tuple(row[3:])) for row in rows)
-        except (OSError, sqlite3.Error):
-            return offers
+        lower_key = _time_key(lower)
+        found = self._queued_labels(skus, lower_key, read_at)
+        if self.path.is_file():
+            try:
+                with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                    for start in range(0, len(skus), 200):
+                        window = skus[start:start + 200]
+                        placeholders = ",".join("?" for _ in window)
+                        rows = db.execute(f"""SELECT sku,title,product_path,observed_at,observed_utc,nutrition
+                            FROM labels WHERE sku IN ({placeholders}) AND observed_utc >= ? AND observed_utc <= ?""",
+                            (*window, lower_key, _time_key(read_at)))
+                        for row in rows:
+                            identity, label = tuple(row[:3]), tuple(row[3:])
+                            if label[1] > (found.get(identity) or ("", ""))[1]:
+                                found[identity] = label
+            except (OSError, sqlite3.Error):
+                pass
         updated = []
         for offer, identity in zip(offers, identities, strict=True):
             saved = found.get(identity)

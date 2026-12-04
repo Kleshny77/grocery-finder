@@ -126,6 +126,10 @@ class CatalogProgress:
             db.execute('''CREATE TABLE IF NOT EXISTS magnolia_field_observations (
                 pass_key TEXT NOT NULL, generation REAL NOT NULL, sku TEXT NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(pass_key, generation, sku))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS globus_field_observations (
+                pass_key TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(pass_key, generation, sku))''')
+            db.execute('CREATE INDEX IF NOT EXISTS globus_field_sku ON globus_field_observations(sku)')
         self.path.chmod(0o600)
 
     def saved_boundary(self, source, store, channel, query, offset):
@@ -324,6 +328,60 @@ class CatalogProgress:
                        (*identity,json.dumps(fields,ensure_ascii=False)))
             return True
 
+    def saved_globus_category(self, state):
+        from .continuation import same_branch
+        from .globus_queue import cursor_scope
+        from .models import Store
+
+        if not cursor_scope(state) or state.get('globus_in_menu') is False:
+            return None
+        category = state['globus_category']
+        store = Store.model_validate(state['store'])
+        key = pass_key('globus',store.id,'direct',state['query'],category['path'])
+        generation = state['globus_generation']
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN')
+            found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+            if not found:
+                return None
+            row = json.loads(found[0])
+            published = row.get('published_category') or {}
+            if (published != {**category,'generation':generation}
+                    or not same_branch(Store.model_validate(row['store']),store)
+                    or set(row['ids']) != set(state['seen_ids'])):
+                return None
+            row['sku_fields'] = {sku:json.loads(data) for sku,data in db.execute('''
+                SELECT sku,data FROM globus_field_observations WHERE pass_key=? AND generation=?
+            ''',(key,generation))}
+            return row
+
+    def record_globus_fields(self, target, observations):
+        from .globus_fields import field_anchors
+
+        key = target['key']
+        generation = target['published_category']['generation']
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM passes WHERE key=?',(key,)).fetchone()
+            if not found:
+                return False
+            row = json.loads(found[0])
+            if (row['store'] != target['store'] or row['ids'] != target['ids']
+                    or row.get('published_category') != target['published_category']):
+                return False
+            anchors = field_anchors(row)
+            placeholders = ','.join('?' for _ in observations)
+            saved = dict(db.execute(f'''SELECT sku,data FROM globus_field_observations
+                WHERE pass_key=? AND generation=? AND sku IN ({placeholders})''',(key,generation,*observations)))
+            for sku, fields in observations.items():
+                if (sku not in anchors or fields.get('variant_anchor') != anchors[sku]
+                        or (json.loads(saved[sku]) if sku in saved else None) != target['sku_fields'].get(sku)):
+                    return False
+            db.executemany('INSERT OR REPLACE INTO globus_field_observations VALUES(?,?,?,?)',
+                           [(key,generation,sku,json.dumps(fields,ensure_ascii=False))
+                            for sku,fields in observations.items()])
+            return True
+
     def fixprice_menu_progress(self, store_id, pfm=None, *, now=None):
         """Count completed leaves of the latest verified pickup menu for this branch."""
         from .ranking import normalized_address
@@ -480,7 +538,7 @@ class CatalogProgress:
 
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
-        from .catalog_fields import catalog_field_coverage
+        from .globus_fields import field_summary as globus_field_summary
         from .magnolia_fields import field_summary
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('BEGIN')
@@ -490,6 +548,11 @@ class CatalogProgress:
                 JOIN magnolia_field_observations f ON f.pass_key=p.key
                 AND f.generation=json_extract(p.data,'$.started_at')'''):
                 fields.setdefault(key,{})[sku] = json.loads(data)
+            for key, sku, data in db.execute('''SELECT p.key,f.sku,f.data FROM passes p
+                JOIN globus_field_observations f ON f.pass_key=p.key
+                AND f.generation=json_extract(p.data,'$.published_category.generation')
+                WHERE json_extract(p.data,'$.source')='globus' '''):
+                fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         for r in rows:
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
@@ -498,14 +561,13 @@ class CatalogProgress:
                 r.pop('variant_anchors',None)
                 r.pop('sku_fields',None)
             if r['source']=='globus' and r.get('published_category'):
-                variants = r.pop('variant_anchors',{})
-                exact_names = {sku for sku, variant in variants.items() if variant.get('exact_variant') is True}
+                r['sku_fields'] = fields.get(r['key'],{})
+                r.update(globus_field_summary(r))
+                r.pop('variant_anchors',None)
+                r.pop('sku_fields',None)
                 cards = r.pop('sku_card_observations',{})
                 r['catalog_availability_counts'] = dict(Counter(card['published_availability'] for card in cards.values()))
                 r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
-                r['catalog_field_coverage'] = catalog_field_coverage(r['ids'], reported_total=r.get('total'),
-                    price=r.get('sku_prices',{}), exact_name=exact_names,
-                    availability=(sku for sku, card in cards.items() if card.get('exact_variant')))
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
