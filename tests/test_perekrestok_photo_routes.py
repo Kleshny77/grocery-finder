@@ -169,3 +169,19 @@ async def test_verified_photo_does_not_replace_a_new_url_or_confirm_the_wrong_pa
         assert calls == ["perekrestok"]
     finally:
         await engine.transport.close()
+
+
+def test_saved_photo_loses_expired_proof_when_local_index_is_missing(tmp_path):
+    photo_store = PerekrestokPhotos(tmp_path)
+    original = retailer_offer(photo_queue_seed())
+    proof = {'state': 'working', 'url': PHOTO, 'mime': 'image/png',
+             'sha256': 'a'*64, 'checked_at': minutes_ago(31*24*60)}
+    original.metrics['product_photo']['verification'] = proof
+    expected = original.metrics['product_photo'].copy()
+    expected.pop('verification')
+
+    projected, = photo_store.apply_offers([original])
+    assert projected.metrics['product_photo'] == expected
+    assert projected.model_dump(exclude={'metrics'}) == original.model_dump(exclude={'metrics'})
+    assert original.metrics['product_photo']['verification'] == proof
+    assert not photo_store.path.exists()
