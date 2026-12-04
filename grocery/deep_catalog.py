@@ -435,6 +435,7 @@ class CatalogSnapshots:
         return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
+                **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
                 'detail_observation':self.details(ident,sku).get(sku),
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',

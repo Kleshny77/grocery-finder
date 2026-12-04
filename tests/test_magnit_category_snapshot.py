@@ -23,6 +23,7 @@ MILK = {'id': 64048, 'title': 'Молоко'}
 DAIRY = {'id': 63963, 'title': 'Молочный прилавок'}
 SCOPE = 'published_product_category'
 FIRST_SKU = '1001'
+CONDITIONAL_SKU = '1041'
 BODY = {'source': 'magnit', 'store_ids': [STORE.id], 'record_snapshot': True, 'max_pages': 1,
         'snapshot_category_id': EGGS['id'], 'max_requests': 10, 'budget_seconds': 25,
         'location': {'source': 'test', 'address': STORE.address, 'latitude': STORE.latitude,
@@ -65,11 +66,15 @@ class MagnitCategoryAPI:
         branch = '999' if offset and self.bad_tail == 'foreign-branch' else STORE.id
         category = MILK if offset and self.bad_tail == 'foreign-echo' else EGGS
         price = 99999 if self.resumed and offset == 0 else 12000
+        items = [{'id': str(sku), 'name': f'Яйца {sku} 10 шт', 'price': price, 'quantity': 3,
+                  'storeCode': branch, 'catalogType': '1'}
+                 for sku in range(1001 + offset, 1001 + min(41, offset + 40))]
+        if offset == 40:
+            items[0].update(price=8999, weighted={'isWeighted': False}, promotion={'isPromotion': True},
+                            badges=[{'text': 'от 2 шт по карте'}])
         return {'category': category, 'offerCategoryIds': [115651], 'pagination': {
                     **page, 'hasMore': offset == 0, 'nextOffset': 40 if offset == 0 else None, 'totalCount': 41},
-                'items': [{'id': str(sku), 'name': f'Яйца {sku} 10 шт', 'price': price, 'quantity': 3,
-                           'storeCode': branch, 'catalogType': '1'}
-                          for sku in range(1001 + offset, 1001 + min(41, offset + 40))]}
+                'items': items}
 
 
 @asynccontextmanager
@@ -145,12 +150,19 @@ async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_r
             assert category['declared_count_matched'] is False and reopened.page(sid, 40) is None
         else:
             assert resumed['stop_reason'] is None
-            assert manifest['pages'] == 2 and manifest['unique_skus'] == manifest['verified_priced_skus'] == 41
+            assert manifest['pages'] == 2 and manifest['unique_skus'] == 41 and manifest['verified_priced_skus'] == 40
             assert manifest['reached_tail'] and manifest['next_unread_offset'] is None
             assert category['observed_unique_skus'] == 41 and category['head_rechecked'] is True
             assert category['declared_count_matched'] is True
             tail = reopened.page(sid, 40)
             assert tail['category_echo'] == EGGS and tail['category_head_replay']
+            conditional = (await client.get(f'/api/catalog-snapshots/{sid}',
+                                            params={'sku': CONDITIONAL_SKU})).raise_for_status().json()
+            assert conditional['state'] == 'no_comparable_price'
+            assert conditional['published_quantity_price'] == {
+                'condition': 'от 2 шт по карте', 'minimum_quantity': 2, 'requires_loyalty': True,
+                'advertised_price_rub': 89.99, 'minimum_total_rub': 179.98,
+            }
             enriched = await submit_snapshot(client, {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1})
             assert enriched.get('stop_reason') is None and enriched.get('details_attempted') == 1, enriched
             trace = (await client.get(f'/api/catalog-snapshots/{sid}', params={'sku': FIRST_SKU})).raise_for_status().json()
