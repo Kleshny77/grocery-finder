@@ -1,5 +1,6 @@
 """Verify an official Globus category under a selected anonymous store context."""
 import asyncio
+from collections import Counter
 import re
 import uuid
 
@@ -7,6 +8,7 @@ import httpx
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
+from .globus_availability import matching_storefront_status, storefront_availability
 from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .models import now
 from .normalize import assorted_product, clean
@@ -32,12 +34,15 @@ def category_arguments(path):
             "include": ["category", "products"], "is_tag": False, "is_edlp": False}
 
 
-def inspect_product(row):
+def inspect_product(row, *, store_id=None, observed_at=None):
     raw_sku = row.get("id")
     sku = str(raw_sku) if type(raw_sku) in (str, int) else ""
     if not SKU.fullmatch(sku) or sku == "0":
         raise ValueError("globus_category_sku_unverified")
     observation = {"sku": sku}
+    if store_id and observed_at:
+        if status := storefront_availability(row, sku=sku, store_id=store_id, stamp=observed_at):
+            observation["catalog_availability"] = status
     optional, required = row.get("name_optional"), row.get("name_required")
     if isinstance(optional, str) and isinstance(required, str) and clean(optional) and clean(required):
         observation.update(name=clean(f"{optional} {required}"), seller_variant=clean(required))
@@ -109,7 +114,7 @@ def read_saved_pages(previous, store_id, arguments):
     return list(pages)
 
 
-async def category_page(globus, headers, arguments, page):
+async def category_page(globus, headers, arguments, page, store_id):
     response = await globus.t.json(globus.base + CATEGORY_ROUTE, method="POST", headers=headers,
         json=arguments | {"pagination": {"per_page": PAGE_SIZE, "page": page}}, follow_redirects=False)
     if not isinstance(response, dict) or response.get("errors") or not isinstance(data := response.get("data"), dict):
@@ -120,8 +125,10 @@ async def category_page(globus, headers, arguments, page):
             or not isinstance(products, dict) or not isinstance(items := products.get("items"), list)
             or not all(isinstance(item, dict) for item in items)):
         raise ValueError("globus_category_response_unverified")
-    evidence = {"observed_at": now(), "category_name": clean(category["name"]),
-                "pagination": products.get("pagination"), "products": [inspect_product(item) for item in items]}
+    observed_at = now()
+    evidence = {"observed_at": observed_at, "category_name": clean(category["name"]),
+                "pagination": products.get("pagination"),
+                "products": [inspect_product(item, store_id=store_id, observed_at=observed_at) for item in items]}
     total, _, _ = valid_page(evidence, page)
     returned_path = data.get("url")
     # The source omits the URL for an empty category while still returning its exact ID and count.
@@ -131,9 +138,20 @@ async def category_page(globus, headers, arguments, page):
     return evidence
 
 
+def category_statuses(pages, store_id):
+    for page in pages:
+        for item in page["products"]:
+            value = item.get("catalog_availability")
+            state = matching_storefront_status(value, sku=item["sku"], store_id=store_id)
+            if state and value["observed_at"] == page["observed_at"]:
+                yield item["sku"], state
+
+
 def report(store_id, arguments, pages, budget, directory, error=None):
     products = [item for page in pages for item in page["products"]]
     unresolved = {item["sku"] for item in products if assorted_product(item.get("name"))}
+    exact_names = {item["sku"] for item in products if item.get("name") and item["sku"] not in unresolved}
+    availability = dict(category_statuses(pages, store_id))
     total = pages[0]["pagination"]["total"] if pages else None
     reached_end = bool(pages) and len(pages) == max(pages[0]["pagination"]["total_page"], 1)
     result = {
@@ -146,7 +164,8 @@ def report(store_id, arguments, pages, budget, directory, error=None):
         "physical_shelf_verified": False,
         "catalog_field_coverage": catalog_field_coverage((item["sku"] for item in products), reported_total=total,
             price=(item["sku"] for item in products if item.get("ordinary_price_rub") is not None),
-            exact_name=(item["sku"] for item in products if item.get("name") and item["sku"] not in unresolved)),
+            availability=availability.keys() & exact_names, exact_name=exact_names),
+        "catalog_availability_counts": dict(Counter(availability.values())) | {"unknown": len(products) - len(availability)},
         "unresolved_variant_skus": sorted(unresolved),
         "display_prices_observed": sum("display_price_rub" in item for item in products),
         "price_conditions_unverified": sum(item.get("price_conditions_unverified") is True for item in products),
@@ -271,13 +290,13 @@ async def inspect_category(transport, store_id, category_path, *, max_requests=8
             if pages:
                 # Product ordering and the retailer's counter must survive reopening the saved boundary.
                 prior = pages[-1]
-                anchor = await category_page(globus, headers, arguments, len(pages))
+                anchor = await category_page(globus, headers, arguments, len(pages), store_id)
                 if valid_page(anchor, len(pages)) != valid_page(prior, len(pages)):
                     raise ValueError("globus_category_boundary_changed")
                 seen.update(item["sku"] for page in pages for item in page["products"])
             while budget.remaining() > 1:
                 number = len(pages) + len(staged) + 1
-                page = await category_page(globus, headers, arguments, number)
+                page = await category_page(globus, headers, arguments, number, store_id)
                 total, max_page, skus = valid_page(page, number)
                 first = pages[0] if pages else staged[0] if staged else page
                 if first["pagination"]["total"] != total or first["category_name"] != page["category_name"]:

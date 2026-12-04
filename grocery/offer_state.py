@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from math import isfinite
 from .discounts import checkout_prices
+from .globus_availability import EVIDENCE, ORDER_UNAVAILABLE, SCOPE, matching_storefront_status
 
 
 def evidence_age(stamp, *, as_of=None):
@@ -28,9 +29,38 @@ FAILED_CHECKS = READ_FAILURES.keys() | {
 }
 
 
+def catalog_availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
+    store = (offer.get('store') or {}).get('id')
+    if (offer.get('source') != 'globus' or offer.get('sales_channel') != 'direct'
+            or not offer.get('store_context_verified') or not store):
+        return None
+    sku = offer.get('catalog_product_id') or offer.get('id')
+    value = (offer.get('metrics') or {}).get('catalog_availability')
+    state = matching_storefront_status(value, sku=sku, store_id=store)
+    if not state:
+        return None
+    stamp = value['observed_at']
+    fresh = check_status not in FAILED_CHECKS and fresh_observation(
+        stamp, as_of=as_of, max_age=max_age, cached=offer.get('cache_hit', False))
+    labels = {'available': 'Доступен в онлайн-витрине филиала',
+              'temporarily_unavailable': 'Временно недоступен в онлайн-витрине филиала',
+              'unavailable': 'Недоступен в онлайн-витрине филиала'}
+    return {'state': state, 'scope': SCOPE, 'evidence': EVIDENCE, 'state_id': value['state_id'],
+            'sku': sku, 'store_id': store, 'observed_at': stamp, 'fresh': fresh,
+            'label': labels[state] if fresh else 'Прошлая проверка онлайн-витрины: ' + labels[state].lower(),
+            'physical_stock_verified': False}
+
+
+def catalog_order_unavailable(status):
+    return bool(status and status['fresh'] and status['state'] in ORDER_UNAVAILABLE)
+
+
 def availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
     state = offer.get('availability', 'unknown')
     quantity = offer.get('stock')
+    if offer.get('source') == 'globus' and quantity is None and not offer.get('stock_evidence'):
+        # Older Globus snapshots promoted a storefront flag into the general stock state.
+        state = 'unknown'
     valid_quantity = type(quantity) in {int, float} and isfinite(quantity) and quantity >= 0
     scoped = bool(
         (offer.get('store_context_verified') and (offer.get('store') or {}).get('id'))
@@ -73,8 +103,11 @@ def observation(offer, check_status='not_checked', attempted_at=None, max_age=30
     else:state='fresh'
     labels={'fresh':'Свежая цена каталога со скидкой','no_discount':'Свежая цена каталога; скидка не указана','stale':'Старое наблюдение',
             'price_unconfirmed':'Действующая цена не подтверждена','unread':'Не удалось прочитать; наличие неизвестно','unavailable':'Каталог явно сообщает об отсутствии','not_checked':'Ещё не проверялось'}
-    return {'state':state,'label':READ_FAILURES.get(check_status, labels[state]),
+    result = {'state':state,'label':READ_FAILURES.get(check_status, labels[state]),
             'price_fresh':fresh and payable and not failed and not explicit_absence,
             'availability_observation':stock,'price_observed_at':o.get('observed_at'),'attempted_at':attempted_at,
             'age_seconds':int(age) if age is not None and age>=0 else None,
             'discount_confirmed':state=='fresh','physical_stock_guaranteed':False}
+    if catalog := catalog_availability_observation(o, check_status, as_of=as_of, max_age=max_age):
+        result['catalog_availability'] = catalog
+    return result

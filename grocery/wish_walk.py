@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .wishlist import key_of, matches_selected_deal
 from .discounts import checkout_prices
+from .offer_state import catalog_availability_observation, catalog_order_unavailable
 
 
 def product(o):
@@ -31,6 +32,8 @@ def routes(data, choices):
         if fresh and fresh['observed_at'] > o['observed_at']:
             o = {**o, **fresh, 'photo': o.get('photo'), 'uid': o['uid']}
         if o.get('availability') == 'unavailable' or o.get('stock') == 0:
+            continue
+        if catalog_order_unavailable(catalog_availability_observation(o)):
             continue
         if not (0 < o['price_rub'] <= (o.get('regular_price_rub') or 0) / 2):
             continue

@@ -7,7 +7,7 @@ from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
 from .normalize import amount_from_name, clean, finalize_offer
 from .discounts import (apply_quantity_promotion, checkout_prices, discount_summary, distinct_offers,
                         legacy_globus_weight_price, price_is_current)
-from .offer_state import availability_observation
+from .offer_state import availability_observation, catalog_availability_observation, catalog_order_unavailable
 from .product_identity import listing_sku
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query, sweet_potato_substitution
 
@@ -148,6 +148,8 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     for key in ('field_feedback', 'catalog_read', 'nutrition_observation', 'weight_price'):
         if offer.metrics.get(key):
             out[key] = offer.metrics[key]
+    if catalog := catalog_availability_observation(offer.model_dump()):
+        out['catalog_availability'] = catalog
     from .product_media import saved_photo
     if photo := saved_photo(offer):
         out['product_photo'] = photo
@@ -200,7 +202,11 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
         ):
             excluded += 1
             continue
-        stock = availability_observation(o.model_dump())
+        payload = o.model_dump()
+        stock = availability_observation(payload)
+        if catalog_order_unavailable(catalog_availability_observation(payload)):
+            excluded += 1
+            continue
         matches = relevance(o, request)
         substitution = False
         if check_substitutions and not matches:

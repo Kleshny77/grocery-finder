@@ -156,6 +156,7 @@ def distinct_offers(ordered_offers, limit):
                 'observed_at': offer.observed_at, 'cache_hit': offer.cache_hit,
                 'availability': offer.availability, 'stock': offer.stock,
                 'availability_observation': offer.metrics.get('availability_observation'),
+                'catalog_availability': offer.metrics.get('catalog_availability'),
                 'url': offer.url,
             })
         selected.metrics['store_prices'] = list(branches.values())

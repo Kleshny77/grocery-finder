@@ -14,7 +14,7 @@ from .purchase_mode import purchase_mode_issue
 from .selected_refresh import context_equal, read_magnit, same_variant
 from .wishlist import matches_selected_deal
 from .discounts import checkout_prices
-from .offer_state import fresh_observation
+from .offer_state import catalog_order_unavailable, fresh_observation
 
 REASONS = {
     'in_store_price_required': 'Для покупки в зале нет цены нужного канала',
@@ -26,6 +26,7 @@ REASONS = {
     'catalog_not_reproduced': 'В поиске филиала не удалось подтвердить точный товар',
     'catalog_check_failed': 'Перепроверка каталога не завершилась',
     'catalog_insufficient_stock': 'Каталог сообщает об отсутствии или меньшем количестве',
+    'catalog_order_unavailable': 'Онлайн-витрина филиала сообщает, что товар недоступен',
     'selected_terms_changed': 'Условия изменились после выбора',
     'no_discount': 'Скидка не подтверждена',
     'quantity_condition_not_met': 'Для скидки нужно больше упаковок',
@@ -53,10 +54,13 @@ def item_issue(item, mode, *, discounts_only):
         return 'store_not_verified'
     if item['observation'].get('state') == 'unavailable':
         return 'catalog_insufficient_stock'
+    if catalog_order_unavailable(item['observation'].get('catalog_availability')):
+        return 'catalog_order_unavailable'
     from .discounts import legacy_globus_weight_price
     if not item['price_fresh'] or offer.get('price_is_reference_only') or legacy_globus_weight_price(offer):
         return 'needs_refresh'
-    if offer.get('availability') == 'unavailable' or (offer.get('stock') is not None and offer['stock'] < item['quantity']):
+    if ((offer.get('source') != 'globus' and offer.get('availability') == 'unavailable')
+            or (offer.get('stock') is not None and offer['stock'] < item['quantity'])):
         return 'catalog_insufficient_stock'
     quote = item.get('purchase_quote') or checkout_prices(offer,item['quantity'])
     if quote['total_rub'] is None:

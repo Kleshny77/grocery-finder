@@ -19,7 +19,7 @@ from .discounts import checkout_prices
 from .normalize import finalize_offer
 from .walking import FOOT_ROUTER
 from .zones import location_for
-from .offer_state import observation
+from .offer_state import catalog_order_unavailable, observation
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
@@ -248,7 +248,9 @@ class ShoppingState:
             item['field_feedback']=feedback.for_offer(o,states)
             item['shelf_assessment']=shelf_assessment(o)
             item['route_issue']=route_item_issue(o,item['field_feedback'],affected,as_of)
-            item['recommendation_eligible']=item['price_fresh'] and not (item['field_feedback'] or {}).get('blocks_recommendation')
+            item['recommendation_eligible']=(item['price_fresh']
+                and not catalog_order_unavailable(item['observation'].get('catalog_availability'))
+                and not (item['field_feedback'] or {}).get('blocks_recommendation'))
         blocked={x['id'] for x in data['items'] if x['route_issue']}
         route_ids={x['id'] for p in (data.get('route') or {}).get('plans',[]) for s in p.get('stops',[]) for x in s.get('items',[])}
         data['route_blocked_by_feedback']=bool(blocked & route_ids)

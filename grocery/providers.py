@@ -17,6 +17,7 @@ from .transport import NeedsLogin, Transport
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
 from .product_links import magnit_product_url, live_magnit_url
 from .product_media import attach_photo,gallery_urls,image_url
+from .globus_availability import storefront_availability
 from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .dixy import Dixy
 from .lavka_http import LavkaHttp
@@ -820,8 +821,10 @@ class Globus(Provider):
                       observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
                                                            self.base + "catalog/search:result"],
                       price_basis="kg" if weighted else "package",
-                      fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
+                      fulfillment="pickup" if near else "catalog",
                       url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
+            if status := storefront_availability(p, sku=o.catalog_product_id, store_id=store.id, stamp=observed):
+                o.metrics["catalog_availability"] = status
             if weighted:
                 o.metrics["weight_price"] = weight_price_details(p, displayed, grams, price)
             if assorted_product(name):

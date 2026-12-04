@@ -295,10 +295,15 @@ def product_details(search_id: str, source: str, offer_id: str):
         offer = items[0]
         if offer.source in LABEL_SCOPES and offer.sales_channel == "direct":
             offer = apply_product_labels(engine.transport.runtime, [offer])[0]
-        return {'product': offer.model_dump(), 'ingredients_status': 'observed' if offer.ingredients else 'unknown',
+        from .offer_state import catalog_availability_observation
+        product = offer.model_dump()
+        result = {'product': product, 'ingredients_status': 'observed' if offer.ingredients else 'unknown',
                 'reviews_status': evidence['status'] if evidence else 'not_requested',
                 'reviews': evidence.get('reviews', []) if evidence else [], 'review_evidence': evidence,
                 'note': 'Состав показан только при наличии в источнике. Отзывы читаются отдельно по запросу; цена не доказывает качество.'}
+        if status := catalog_availability_observation(product):
+            result['catalog_availability'] = status
+        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
 

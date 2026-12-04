@@ -153,6 +153,29 @@ async def test_assorted_listing_counts_towards_published_rows_without_exact_titl
 
 
 @pytest.mark.asyncio
+async def test_catalogue_status_outlives_price_rejection_and_excludes_unresolved_variants():
+    def set_states(_page, data):
+        products = data["products"]["items"]
+        products[0].update(state_id=1, active=True, price=0, quantity=0, quantity_max=99)
+        products[1].update(state_id=2, active=False)
+        products[2].update(state_id=4, active=True)
+        products[3].update(state_id=1, name_optional="Чай в ассортименте")
+
+    report = await catalog.inspect_category(CatalogTransport(4, mutate=set_states), "5017", PATH)
+    page, = report["pages"]
+    first, second, conflict, assorted = page["products"]
+    proof = first["catalog_availability"]
+    assert proof["state"] == "available" and proof["observed_at"] == page["observed_at"]
+    assert proof["store_id"] == "5017" and proof["sku"] == first["sku"]
+    assert proof["physical_stock_verified"] is False and "ordinary_price_rub" not in first
+    assert second["catalog_availability"]["state"] == "temporarily_unavailable"
+    assert "catalog_availability" not in conflict and assorted["catalog_availability"]["state"] == "available"
+    assert report["catalog_availability_counts"] == {"available": 2, "temporarily_unavailable": 1, "unknown": 1}
+    assert report["catalog_field_coverage"]["availability"] == {"confirmed": 2, "total": 4}
+    assert report["physical_shelf_verified"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("total,url,category_id,accepted", [
     (0, "", 117, True),
     (0, "/catalog/foreign-117/", 117, False),
