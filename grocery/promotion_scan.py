@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .budget import current_budget
-from .catalog_category_audit import CatalogCategoryAuditRequest, reconcile_category
+from .catalog_category_audit import CatalogCategoryAuditRequest, SnapshotId, reconcile_category
 from .edadeal import EdadealStoreReader, BRANCHES, RETAILER
 from .jobs import AttemptKey, SearchJobs
 from .models import SearchRequest, SourceResult, Store, now
@@ -21,6 +21,11 @@ from .normalize import distance
 NAMES = {'dixy': 'Дикси', 'perekrestok': 'Перекрёсток', 'pyaterochka': 'Пятёрочка',
          'chizhik': 'Чижик', 'yarche': 'Ярче!', 'avoska': 'Авоська',
          'avokado': 'Авокадо', 'dobryninsky': 'Добрынинский', 'bristol': 'Бристоль'}
+
+
+class SnapshotFieldReuseRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    donor_snapshot_id: SnapshotId
 
 
 class SnapshotGalleryPhoto(BaseModel):
@@ -256,6 +261,18 @@ def install(app, engine):
         options = dict(price_max_age_seconds=price_max_age_seconds, stock_max_age_seconds=stock_max_age_seconds)
         reading = snapshots.trace(snapshot_id, sku, query, **options) if sku else snapshots.manifest(snapshot_id, **options)
         return reading | CatalogGenerations(snapshots).status(snapshot_id, sku)
+
+    @app.post('/api/catalog-snapshots/{snapshot_id}/field-reuse')
+    def field_reuse(snapshot_id: SnapshotId, request: SnapshotFieldReuseRequest):
+        from .magnit_listing_fields import link_listing_fields
+
+        path = engine.transport.runtime / 'catalog-progress.sqlite3'
+        if not path.is_file():
+            raise HTTPException(404, 'Снимок не найден')
+        try:
+            return link_listing_fields(CatalogSnapshots(path, read_only=True), snapshot_id, request.donor_snapshot_id)
+        except ValueError as error:
+            raise HTTPException(404 if str(error) == 'snapshot_unknown' else 422, str(error)) from None
 
     @app.post('/api/catalog-category-audits')
     def category_audit(request: CatalogCategoryAuditRequest):

@@ -192,7 +192,11 @@ def snapshot_row(raw, store, store_type, observed_at=None):
     if category is None and isinstance(raw.get('category'),dict):
         category = raw['category'].get('id')
     quantity_price = published_minimum_price(raw) if result['status']=='quantity_required' else None
+    published_gallery = gallery_urls(raw)
+    photos = ([url for candidate in published_gallery if (url := image_url('magnit', candidate))]
+              if result.get('product_name') and published_gallery and image_url('magnit', published_gallery[0]) else [])
     return {'sku':sku,'name':(offer or {}).get('name') or result.get('product_name'),
+            **({'listing_photo_urls': list(dict.fromkeys(photos))[:10]} if photos else {}),
             'price_state':result['status'],'offer':offer,
             'availability':result.get('availability', 'unknown'),
             'stock_observed_at':result.get('stock_observed_at'),
@@ -319,6 +323,10 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
                                                  verify_photos=verify_photos, quantity_skus=quantity_skus)
         saved_details = snapshots.details(ident) if verify_photos else {}
+        if not request.snapshot_retry_details:
+            from .magnit_listing_fields import prioritize_listing_details
+
+            candidates = prioritize_listing_details(snapshots, ident, candidates, quantity_skus, verify_photos)
     quantity_to_check = {sku for sku in quantity_skus if request.snapshot_retry_details
                          or not saved_details.get(sku,{}).get('conditional_price_checked_at')}
     eligible = ((sku,name) for sku, name in candidates.items()

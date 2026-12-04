@@ -306,7 +306,7 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
     elif kbju_complete(listed):
         catalog = {'source':'catalog_listing','values':listed,'observed_at':page['observed_at']}
     elif (parent_nutrition := inherited.get('nutrition')) and kbju_complete(parent_nutrition.get('value')):
-        catalog = {'source':'catalog_parent','values':parent_nutrition['value'],
+        catalog = {'source':parent_nutrition.get('source', 'catalog_parent'),'values':parent_nutrition['value'],
                    'observed_at':parent_nutrition.get('observed_at')}
     if catalog and not all(nutrition_agrees(catalog['values'],other) for other in (direct,listed)):
         return {'state':'conflicting'}
@@ -685,7 +685,7 @@ class CatalogSnapshots:
 
     def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
                  stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
-        from .catalog_category_fields import reuse_summary, reused_category_fields
+        from .catalog_category_fields import reuse_summary, snapshot_field_evidence
 
         context = self.context(ident)
         pages = self.pages(ident)
@@ -766,7 +766,7 @@ class CatalogSnapshots:
         package_conflicts = 0
         package_identities = 0
         package_identity_conflicts = 0
-        parent, reused = reused_category_fields(self, ident, context,
+        provenance, reused = snapshot_field_evidence(self, ident, context,
             {sku: row for sku, (_, row) in newest.items()}, details, clock)
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
@@ -845,7 +845,7 @@ class CatalogSnapshots:
                 'complete_card':{'confirmed':len(resolved_nutrition.keys() & priced & stock & exact_names & photos),
                                  'total':len(ids)},
             },
-            **({'reused_variant_evidence': reuse_summary(parent, reused)} if parent else {}),
+            **({'reused_variant_evidence': reuse_summary(provenance, reused)} if provenance else {}),
             'pictured_package_identity_coverage':{'confirmed':package_identities,'total':len(ids),
                 'total_basis':'observed_skus','conflicting_skus':package_identity_conflicts},
             'pictured_package_nutrition_coverage':{'confirmed':sum(package_comparisons.values()),
@@ -875,7 +875,7 @@ class CatalogSnapshots:
 
     def trace(self, ident, sku, query=None, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
               stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
-        from .catalog_category_fields import reused_category_fields
+        from .catalog_category_fields import snapshot_field_evidence
 
         clock = clock or datetime.now(timezone.utc)
         policy = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
@@ -887,7 +887,7 @@ class CatalogSnapshots:
                                                        price_max_age_seconds, stock_max_age_seconds)}
         page,row=record
         detail = self.details(ident,sku).get(sku)
-        parent, reused = reused_category_fields(self, ident, context, {sku: row}, {sku: detail}, clock)
+        provenance, reused = snapshot_field_evidence(self, ident, context, {sku: row}, {sku: detail}, clock)
         package_projection = pictured_package_evidence(context['source'],row,detail or {},
                                                         self.package_labels(ident,sku).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
@@ -924,7 +924,7 @@ class CatalogSnapshots:
                 **({'verified_quantity_price':conditional} if conditional else {}),
                 **package_projection,
                 'nutrition_evidence':resolved,
-                **({'reused_variant_evidence': {'parent_snapshot_id': parent, **reused[sku]}}
+                **({'reused_variant_evidence': (provenance | reused[sku])}
                    if not assorted and sku in reused else {}),
                 **({'variant_state':'assortment_unspecified'} if assorted else {}),
                 'detail_observation':detail,
