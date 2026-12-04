@@ -571,6 +571,7 @@ async def test_reviewed_package_label_updates_branch_progress_and_search(tmp_pat
     from grocery.catalog_labels import apply_product_labels, verified_label_origin
     from grocery.globus_package_labels import publish_package_label
     from grocery.models import now
+    from grocery.product_media import attach_photo
 
     transport = GlobusReuseTransport('partial_label')
     async with local_api(tmp_path, transport) as (engine, api):
@@ -581,6 +582,8 @@ async def test_reviewed_package_label_updates_branch_progress_and_search(tmp_pat
         target = CatalogProgress(tmp_path).saved_globus_category(row['state'])
         entry = target['sku_fields'][sku]
         search_offer = Offer.model_validate(target['sku_prices'][sku])
+        preview = entry['variant_anchor']['photo_url']
+        attach_photo(search_offer, sku, TITLE, [preview], search_offer.observed_at)
         original = apply_product_labels(tmp_path, [search_offer])[0]
         assert original.nutrition.protein == 16 and original.nutrition.carbs is None
         url = image_url('99900')
@@ -594,7 +597,8 @@ async def test_reviewed_package_label_updates_branch_progress_and_search(tmp_pat
         report = {'source': 'globus', 'store_id': STORE_ID, 'store_context_rechecked': True,
                   'generation': row['state']['globus_generation'], 'category_id': 117,
                   'reviewed_package_label': review,
-                  'details': {sku: entry['detail'] | {'media_urls': {'images': [url]}, 'retailer_barcodes': ['80310334']}}}
+                  'details': {sku: entry['detail'] | {'media_urls': {'images': [preview, url]},
+                                                    'retailer_barcodes': ['80310334']}}}
         with pytest.raises(ValueError, match='globus_package_context_unverified'):
             publish_package_label(tmp_path, row['id'], report | {'generation': 'expired'}, image)
         assert publish_package_label(tmp_path, row['id'], report, image) == 1
@@ -611,11 +615,26 @@ async def test_reviewed_package_label_updates_branch_progress_and_search(tmp_pat
         assert updated.price_rub == original.price_rub and updated.observed_at == original.observed_at
         assert apply_product_labels(tmp_path, [updated])[0] == updated
 
+        changed = updated.model_copy(deep=True)
+        attach_photo(changed, sku, TITLE, [image_url('88888')], changed.observed_at)
+        refreshed, = apply_product_labels(tmp_path, [changed])
+        assert refreshed.nutrition.carbs is None
+
+        child = await catalogue(api, engine, category=OTHER_CATEGORY)
+        reused = await audit(api, child, requests=1, limit=1)
+        assert reused['catalog_field_coverage']['nutrition']['confirmed'] == 1
+        assert reused['request_budget']['used'] == 0
         alternative = review | {'nutrition': review['nutrition'] | {'carbs': 7}}
-        assert publish_package_label(tmp_path, row['id'], report | {'reviewed_package_label': alternative}, image) == 1
-        saved, = (await progress(api))['passes']
-        assert saved['catalog_field_coverage']['nutrition']['confirmed'] == 0
-        assert saved['field_audit']['nutrition_evidence']['conflicts'] == 1
+        child_report = report | {'reviewed_package_label': alternative, 'category_id': 118,
+                                 'generation': child['state']['globus_generation']}
+        assert publish_package_label(tmp_path, child['id'], child_report, image) == 1
+        passes = (await progress(api))['passes']
+        assert len(passes) == 2
+        for saved in passes:
+            assert saved['catalog_field_coverage']['nutrition']['confirmed'] == 0
+            assert saved['field_audit']['nutrition_evidence']['conflicts'] == 1
+        repeated = await audit(api, row, requests=1, limit=1)
+        assert repeated['catalog_field_coverage']['nutrition']['confirmed'] == 0
         conflict, = apply_product_labels(tmp_path, [updated])
         assert conflict.nutrition.carbs is None and verified_label_origin(conflict) is None
         assert conflict.metrics['nutrition_evidence']['state'] == 'conflicting'

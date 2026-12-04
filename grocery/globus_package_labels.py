@@ -56,7 +56,9 @@ def package_evidence(detail, anchor, store, observed):
         return None
     photo = verified_photo('globus', proof.get('photo'))
     images = proof.get('retailer_images')
-    if not photo or not isinstance(images, list) or photo['url'] not in images:
+    preview = anchor.get('photo_url')
+    if (not photo or not preview or proof.get('listing_preview_url') != preview
+            or not isinstance(images, list) or photo['url'] not in images or preview not in images):
         return None
     pdp_at = card_observed_time(proof.get('pdp_observed_at'))
     photo_at = card_observed_time(photo['checked_at'])
@@ -82,18 +84,33 @@ def effective_package_nutrition(detail, proof):
     return proof['nutrition']
 
 
-def resolved_package_label(detail, anchor, store, observed):
-    proof = package_evidence(detail, anchor, store, observed)
+def consensus(entries, detail):
+    if not entries:
+        return None, detail.get('nutrition')
+    proof, agreed = entries[0]
     nutrition = effective_package_nutrition(detail, proof)
-    if proof and nutrition:
-        for alternative in detail.get('package_label_alternatives', ()):
-            if (package_evidence(detail | {'package_label': alternative}, anchor, store, observed)
-                    and any(alternative['nutrition'][key] != nutrition[key] for key in NUTRIENTS)):
-                return proof, None
-        reread = proof.get('retailer_nutrition')
-        if reread and effective_package_nutrition({'nutrition': reread}, proof) is None:
-            return proof, None
+    if (not agreed or not nutrition or any(
+            other['barcode'] != proof['barcode'] or values != agreed for other, values in entries)):
+        return proof, None
     return proof, nutrition
+
+
+def resolved_package_label(detail, anchor, store, observed):
+    candidates = []
+    for candidate in (detail.get('package_label'), *detail.get('package_label_alternatives', ())):
+        if not (proof := package_evidence(detail | {'package_label': candidate}, anchor, store, observed)):
+            continue
+        agreed = effective_package_nutrition(detail, proof)
+        if proof.get('retailer_nutrition') and not effective_package_nutrition(
+                {'nutrition': proof['retailer_nutrition']}, proof):
+            agreed = None
+        candidates.append((proof, agreed))
+    return consensus(candidates, detail)
+
+
+def package_key(anchor, store):
+    return (anchor['sku'], anchor['name'].casefold(), anchor['product_path'], anchor.get('photo_url'),
+            store['id'], normalized_address(store['address']))
 
 
 def publish_package_label(runtime, queue_id, report, image, *, additional_queues=()):
@@ -134,6 +151,7 @@ def publish_package_label(runtime, queue_id, report, image, *, additional_queues
         'store_id': store['id'], 'store_address': normalized_address(store['address']),
         'barcode': review['gtin'], 'retailer_barcodes': exact['retailer_barcodes'],
         'retailer_images': exact['media_urls']['images'], 'pdp_observed_at': exact['observed_at'],
+        'listing_preview_url': anchor['photo_url'],
         'photo': photo, 'package_g': review['package_g'], 'nutrition': review['nutrition'],
         'retailer_nutrition': exact.get('nutrition'),
     }
@@ -152,7 +170,7 @@ def publish_package_label(runtime, queue_id, report, image, *, additional_queues
         updated = detail | {'package_label': proof}
         if not package_evidence(updated, current_anchor, current['store'], observed):
             raise ValueError('globus_package_variant_unverified')
-        if existing and existing['nutrition'] != proof['nutrition']:
+        if existing and (existing['barcode'] != proof['barcode'] or existing['nutrition'] != proof['nutrition']):
             alternatives = detail.get('package_label_alternatives', [])
             if proof not in alternatives:
                 updated = detail | {'package_label_alternatives': [*alternatives, proof]}
@@ -164,12 +182,16 @@ def publish_package_label(runtime, queue_id, report, image, *, additional_queues
 
 
 def _identity(offer):
+    from .globus_gallery import remove_projection
+    from .product_media import saved_photo
+
     if (offer.source != 'globus' or offer.sales_channel != 'direct' or not offer.store_context_verified
             or offer.fulfillment != 'pickup' or not offer.store):
         return None
     sku = offer.catalog_product_id or offer.id
-    if package_matches(offer, sku, offer.name):
-        return sku, offer.name.casefold(), globus_product_path(offer.url), offer.store.id, normalized_address(offer.store.address)
+    if package_matches(offer, sku, offer.name) and (photo := saved_photo(remove_projection(offer))):
+        return package_key({'sku': sku, 'name': offer.name, 'product_path': globus_product_path(offer.url),
+                            'photo_url': photo['images'][0]}, offer.store.model_dump())
     return None
 
 
@@ -188,14 +210,11 @@ def _restore(offer):
 def _project(offer, entries):
     if not entries:
         return offer
-    proof, nutrition = entries[0]
-    if offer.gtin and offer.gtin_verified and offer.gtin.zfill(14) != proof['barcode'].zfill(14):
-        return offer
     native = offer.nutrition.model_dump(exclude_none=True)
     has_native = any(key in native or key in native.get('ranges', {}) for key in NUTRIENTS)
-    if (any(other['barcode'] != proof['barcode'] or values != nutrition for other, values in entries)
-            or has_native and effective_package_nutrition({'nutrition': native}, proof) is None):
-        nutrition = None
+    proof, nutrition = consensus(entries, {'nutrition': native if has_native else None})
+    if offer.gtin and offer.gtin_verified and offer.gtin.zfill(14) != proof['barcode'].zfill(14):
+        return offer
     old_metrics = offer.metrics
     original = {'nutrition': native}
     for key in ('nutrition_observation', 'nutrition_evidence'):
@@ -213,13 +232,10 @@ def _project(offer, entries):
     return offer.model_copy(update={'nutrition': validated_nutrition(nutrition), 'metrics': metrics})
 
 
-def apply_package_labels(runtime, offers):
-    offers = [_restore(offer) for offer in offers]
-    identities = [_identity(offer) for offer in offers]
-    skus = sorted({key[0] for key in identities if key})
+def read_package_labels(runtime, skus=None):
     path = Path(runtime) / 'catalog-progress.sqlite3'
-    if not skus or not path.is_file():
-        return offers
+    if (skus is not None and not skus) or not path.is_file():
+        return {}
     matches = {}
     observed = time.time()
     try:
@@ -227,21 +243,26 @@ def apply_package_labels(runtime, offers):
             rows = db.execute('''SELECT f.data,json_extract(p.data,'$.store') FROM globus_field_observations f
                 JOIN passes p ON f.pass_key=p.key
                   AND f.generation=json_extract(p.data,'$.published_category.generation')
-                WHERE f.sku IN (SELECT value FROM json_each(?))
+                WHERE (?1 IS NULL OR f.sku IN (SELECT value FROM json_each(?1)))
                   AND json_extract(p.data,'$.source')='globus' AND json_extract(p.data,'$.channel')='direct'
                   AND json_extract(f.data,'$.detail.package_label') IS NOT NULL
                 ORDER BY julianday(json_extract(f.data,'$.detail.package_label.photo.checked_at')) DESC''',
-                (json.dumps(skus),))
+                (json.dumps(list(skus)) if skus is not None else None,))
             for raw, store_data in rows:
                 entry, store = json.loads(raw), json.loads(store_data)
                 anchor = entry['variant_anchor']
                 proof, nutrition = resolved_package_label(entry['detail'], anchor, store, observed)
                 if proof:
-                    key = (anchor['sku'], anchor['name'].casefold(), anchor['product_path'],
-                           store['id'], normalized_address(store['address']))
-                    matches.setdefault(key, []).append((proof, nutrition))
+                    matches.setdefault(package_key(anchor, store), []).append((proof, nutrition))
     except (OSError, sqlite3.Error):
-        return offers
+        return {}
+    return matches
+
+
+def apply_package_labels(runtime, offers):
+    offers = [_restore(offer) for offer in offers]
+    identities = [_identity(offer) for offer in offers]
+    matches = read_package_labels(runtime, {key[0] for key in identities if key})
     return [_project(offer, matches.get(identity)) for offer, identity in zip(offers, identities, strict=True)]
 
 

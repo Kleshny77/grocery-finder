@@ -14,7 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .globus_catalog import SKU, category_http_error
 from .globus_gallery import gallery_photo
 from .globus_nutrition import CHECKPOINT_SIZE, complete_nutrition, read_product_label, validated_nutrition
-from .globus_package_labels import resolved_package_label
+from .globus_package_labels import consensus, package_key, read_package_labels
 from .globus_queue import SCOPE
 from .models import SearchRequest, Store, now
 from .normalize import assorted_product, clean
@@ -80,7 +80,7 @@ def _working_photo(photo, anchor):
             and re.fullmatch(r'[a-f0-9]{64}', photo['sha256']) is not None)
 
 
-def field_summary(row):
+def field_summary(row, package_labels):
     anchors = field_anchors(row)
     observations = row.get('sku_fields', {})
     checked = {sku: entry for sku, entry in observations.items() if sku in anchors
@@ -90,10 +90,9 @@ def field_summary(row):
     nutrition = {}
     photos = {}
     label_counts = Counter()
-    observed = time.time()
     for sku, entry in verified.items():
         detail = entry['detail']
-        proof, label = resolved_package_label(detail, anchors[sku], row['store'], observed)
+        proof, label = consensus(package_labels.get(package_key(anchors[sku], row['store'])), detail)
         try:
             native = detail.get('nutrition')
             native_basis = (validated_nutrition(native).basis if native and complete_nutrition(native) else None)
@@ -217,8 +216,8 @@ def _reusable_observations(progress, target, pending, anchors, urls, limit):
     return reused
 
 
-def _report(target, *, status=None, **extra):
-    summary = field_summary(target)
+def _report(target, progress, *, status=None, **extra):
+    summary = field_summary(target, read_package_labels(progress.path.parent, target['ids']))
     audit = summary['field_audit']
     if status is None:
         status = ('field_audit_pending' if audit['pending'] else
@@ -266,7 +265,7 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
         checkpoint_size = min(limit, CHECKPOINT_SIZE)
         pending = pending_field_skus(target)
         if not pending:
-            return _report(target)
+            return _report(target, progress)
 
         anchors = field_anchors(target)
         urls = _photo_counts(target)
@@ -277,10 +276,10 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                 return {'status': 'catalog_generation_changed'}
         pending = [sku for sku in pending if sku not in reused][:checkpoint_size - len(reused)]
         if not pending:
-            return _report(target)
+            return _report(target, progress)
         pause = max(queue.source_retry_after('globus'), row.get('retry_after', 0))
         if pause > time.time():
-            return _report(target, status='backoff', retry_after=pause)
+            return _report(target, progress, status='backoff', retry_after=pause)
 
         budget = Budget(REQUEST_LIMIT, parent=current_budget.get())
         detail_limit = max(0, budget.remaining() - STORE_CONTEXT_REQUESTS)
@@ -298,7 +297,7 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                     request = SearchRequest.model_validate(row['request'])
                     matches = [item for item in await reader.read_directory(request, headers) if item.id == store.id]
                     if len(matches) != 1 or not same_branch(matches[0], store):
-                        return _report(target, status='context_unverified', read_failure={'stage': stage})
+                        return _report(target, progress, status='context_unverified', read_failure={'stage': stage})
                     stage = 'context_before'
                     await reader.guest_context(headers, allow_new=True)
                     await reader.select_store_context(headers, store.id)
@@ -349,37 +348,37 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
                     if photo['state'] == 'unverified':
                         if not _save(progress, target, {sku: dict(entry, retry_attempt_at=photo['checked_at'])}):
                             return {'status': 'catalog_generation_changed'}
-                        return _report(target, stop_reason='photo_read_unverified')
+                        return _report(target, progress, stop_reason='photo_read_unverified')
                     if not _save(progress, target, {sku: dict(entry, photo=photo)}):
                         return {'status': 'catalog_generation_changed'}
                 if details and any(detail['status'] == DETAIL_RETRY for detail in staged.values()):
-                    return _report(target, stop_reason='category_detail_unavailable', read_failure={'stage': 'detail'})
+                    return _report(target, progress, stop_reason='category_detail_unavailable', read_failure={'stage': 'detail'})
                 if len(details) < len(unread_details):
-                    return _report(target, stop_reason='request_budget')
+                    return _report(target, progress, stop_reason='request_budget')
         except BudgetExceeded:
-            return _report(target, stop_reason='request_budget')
+            return _report(target, progress, stop_reason='request_budget')
         except httpx.HTTPStatusError as error:
             failure = category_http_error(error)
             code = failure['error_code']
             if code in SOURCE_STOPS:
                 pause = max(time.time() + CURSOR_FAILURE_COOLDOWN, failure.get('retry_after', 0))
                 queue.pause_source('globus', pause)
-                return _report(target, status=code, failure_scope='source', retry_after=pause,
+                return _report(target, progress, status=code, failure_scope='source', retry_after=pause,
                     read_failure={'stage': stage, **failure, 'retry_after': pause})
-            return _report(target, stop_reason='category_detail_unavailable',
+            return _report(target, progress, stop_reason='category_detail_unavailable',
                            read_failure={'stage': stage, **failure})
         except (NeedsLogin, NetworkBlocked) as error:
             code = 'needs_login' if isinstance(error, NeedsLogin) else 'network_blocked'
             pause = time.time() + CURSOR_FAILURE_COOLDOWN
             queue.pause_source('globus', pause)
-            return _report(target, status=code, failure_scope='source', retry_after=pause,
+            return _report(target, progress, status=code, failure_scope='source', retry_after=pause,
                            read_failure={'stage': stage, 'error_code': code, 'retry_after': pause})
         except (TimeoutError, httpx.RequestError):
-            return _report(target, stop_reason='photo_read_unverified' if stage == 'photo'
+            return _report(target, progress, stop_reason='photo_read_unverified' if stage == 'photo'
                            else 'category_detail_unavailable', read_failure={'stage': stage})
         except (PermissionError, ValueError):
-            return _report(target, status='context_unverified' if stage.startswith('context') or stage == 'directory'
+            return _report(target, progress, status='context_unverified' if stage.startswith('context') or stage == 'directory'
                            else 'category_detail_unavailable', read_failure={'stage': stage})
         finally:
             current_budget.reset(token)
-        return _report(target)
+        return _report(target, progress)

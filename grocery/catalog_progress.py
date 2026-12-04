@@ -777,6 +777,7 @@ class CatalogProgress:
         from .dixy_progress import addressed_pass, pass_field_coverage as dixy_field_coverage
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         from .globus_fields import field_summary as globus_field_summary
+        from .globus_package_labels import read_package_labels
         from .magnolia_fields import field_summary
         from .ranking import normalized_address
         with closing(sqlite3.connect(self.path)) as db:
@@ -796,6 +797,7 @@ class CatalogProgress:
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
+        globus_packages = read_package_labels(self.path.parent) if any(r['source']=='globus' for r in rows) else {}
         category_rows = [r for r in rows if r['source']=='perekrestok' and r.get('scope')=='selected_store_category_feed']
         perekrestok_fields = {}
         if category_rows:
@@ -824,7 +826,7 @@ class CatalogProgress:
                 r.pop('sku_fields',None)
             if r['source']=='globus' and r.get('published_category'):
                 r['sku_fields'] = fields.get(r['key'],{})
-                r.update(globus_field_summary(r))
+                r.update(globus_field_summary(r, globus_packages))
                 r.pop('variant_anchors',None)
                 r.pop('sku_fields',None)
                 cards = r.pop('sku_card_observations',{})
