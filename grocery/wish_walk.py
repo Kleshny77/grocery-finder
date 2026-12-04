@@ -8,6 +8,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .wishlist import key_of, matches_selected_deal
+from .discounts import checkout_prices
 
 
 def product(o):
@@ -23,6 +24,7 @@ def routes(data, choices):
         if row.get('current'):
             latest[key_of(row['current'])] = row['current']
     groups = defaultdict(list)
+    purchase_totals = {}
     for row in data['quotes']:
         o = row
         fresh = latest.get(key_of(o))
@@ -32,8 +34,12 @@ def routes(data, choices):
             continue
         if not (0 < o['price_rub'] <= (o.get('regular_price_rub') or 0) / 2):
             continue
+        quote = checkout_prices(o, 1)
+        if quote['total_rub'] is None:
+            continue
         if any(matches_selected_deal(base, o) for base in selected[product(o)]):
             groups[row['stop']].append(o)
+            purchase_totals[id(o)] = quote['total_rub']
     matrix = data['matrix']
     @lru_cache(None)
     def path(group, end):
@@ -51,11 +57,11 @@ def routes(data, choices):
             for i in order:
                 for o in groups[i]:
                     prior = items.get(o['uid'])
-                    if prior is None or o['price_rub'] < prior[1]['price_rub']:
+                    if prior is None or purchase_totals[id(o)] < purchase_totals[id(prior[1])]:
                         items[o['uid']] = (i,o)
             if len({i for i,_ in items.values()}) != n: continue
             new = sum(o['source']=='magnit' and o['id'] in data['today'] for _,o in items.values())
-            cash = round(sum(o['price_rub'] for _,o in items.values()), 2)
+            cash = round(sum(purchase_totals[id(o)] for _,o in items.values()), 2)
             coords = [data['coords'][i] for i in (0,*order,0)]
             for mode,limit in [('short',2000),('main',4800),('long',6500)]:
                 if metres > limit: continue

@@ -17,6 +17,7 @@ from .transport import NeedsLogin, Transport
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
 from .product_links import magnit_product_url, live_magnit_url
 from .product_media import attach_photo,gallery_urls,image_url
+from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .dixy import Dixy
 from .lavka_http import LavkaHttp
 from .x5 import PyaterochkaScoped
@@ -757,11 +758,12 @@ class Globus(Provider):
         return isinstance(display, dict) and display.get("style") == "special" and display.get("comments") == ["без карты"]
 
     @classmethod
-    def ordinary_package_price(cls, row, displayed):
+    def ordinary_display_price(cls, row, displayed):
         if displayed is None:
             return None
         display = row["price_representation"]
-        if (row.get("promotions") == [] and display.get("additional_value") is None
+        if (display.get("style") in (None, "regular", "special") and row.get("promotions") == []
+                and display.get("additional_value") is None
                 and display.get("comments") == [] and not display.get("chips_text") and row.get("cost") is None):
             return displayed
         # The storefront places "без карты" under this secondary amount.
@@ -790,34 +792,39 @@ class Globus(Provider):
             price = number(p.get("price"))
             if not price or price <= 0 or p.get("id") is None or p["id"] in seen:
                 continue
-            loyalty = False
-            ordinary = None
+            weighted = has_weight_fields(p)
+            weight = weight_display(p) if weighted else None
+            if weighted and weight is None:
+                # The product rate is unknown when the seller's weight and price fields conflict.
+                continue
+            displayed, grams = weight if weight else (self.package_display_price(p), None)
             display = p.get("price_representation")
-            reference = False
-            if self.explicit_no_card(display):
-                ordinary = self.ordinary_package_price(p, self.package_display_price(p))
+            has_card_offer = self.explicit_no_card(display)
+            ordinary = self.ordinary_display_price(p, displayed)
+            loyalty = has_card_offer and req.allow_loyalty
+            if has_card_offer:
                 if ordinary is None:
                     continue
-                loyalty = req.allow_loyalty
                 if not loyalty:
                     price = ordinary
-            elif isinstance(display, dict):
-                reference = (display.get("additional_value") is not None or bool(display.get("comments"))
-                             or bool(display.get("chips_text")) or bool(p.get("promotions")))
+            reference = isinstance(display, dict) and ordinary is None
             seen.add(p["id"])
             name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
-            unit_text = clean(p.get("unit_price_text"))
-            o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price / 100, store=store,
+            price_rub = rubles_per_kg(price, grams) if weighted else price / 100
+            regular_rub = (rubles_per_kg(ordinary, grams) if weighted else ordinary / 100) if loyalty else None
+            o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price_rub, store=store,
                       store_context_verified=True, price_context_method="globus_guest_store_readback",
-                      requires_loyalty=loyalty, price_condition="По карте" if loyalty else "Без карты" if ordinary else None,
+                      requires_loyalty=loyalty, price_condition="По карте" if loyalty else "Без карты" if has_card_offer else None,
                       price_is_reference_only=reference,
-                      regular_price_rub=ordinary / 100 if loyalty else None,
+                      regular_price_rub=regular_rub,
                       observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
                                                            self.base + "catalog/search:result"],
-                      price_basis="kg" if "кг" in unit_text.lower() and "100" not in unit_text else "package",
+                      price_basis="kg" if weighted else "package",
                       fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
                       url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
             o.nutrition = extract_nutrition(p)
+            if weighted:
+                o.metrics["weight_price"] = weight_price_details(p, displayed, grams, price)
             if url := self.product_image(p):
                 attach_photo(o, o.catalog_product_id, o.name, [url], observed)
             if reference:

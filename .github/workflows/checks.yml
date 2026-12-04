@@ -49,7 +49,8 @@ jobs:
           tests/test_winelab.py tests/test_winelab_resume.py
           tests/test_amwine.py tests/test_amwine_resume.py tests/test_amwine_category.py
           tests/test_globus_delivery.py tests/test_globus_catalog.py tests/test_globus_nutrition.py
-          tests/test_globus_label_store.py tests/test_globus_label_routes.py tests/test_spar_monetka_okey.py tests/test_spar_browser_gate.py
+          tests/test_globus_label_store.py tests/test_globus_label_routes.py tests/test_globus_weight_prices.py
+          tests/test_globus_weight_routes.py tests/test_spar_monetka_okey.py tests/test_spar_browser_gate.py
           tests/test_spar_selected_search.py tests/test_kuper.py tests/test_samokat.py
           tests/test_coverage_inventory.py tests/test_avokado_directory.py tests/test_coverage_journal.py tests/test_deal_watch.py
           tests/test_wishlist_map.py tests/test_edadeal_store.py

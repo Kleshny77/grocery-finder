@@ -145,7 +145,7 @@ def test_globus_package_prices_use_kopeks_and_explicit_no_card_label():
     row=card_product()
     assert Globus.package_display_price(row)==36999
     assert Globus.explicit_no_card(row['price_representation']) is True
-    assert Globus.ordinary_package_price(row,Globus.package_display_price(row))==38999
+    assert Globus.ordinary_display_price(row,Globus.package_display_price(row))==38999
 
 
 @pytest.mark.parametrize('changes',[
@@ -156,7 +156,7 @@ def test_globus_package_prices_use_kopeks_and_explicit_no_card_label():
 def test_globus_package_display_price_rejects_non_single_package_amounts(changes):
     row=card_product();row.update(changes)
     assert Globus.package_display_price(row) is None
-    assert Globus.ordinary_package_price(row,Globus.package_display_price(row)) is None
+    assert Globus.ordinary_display_price(row,Globus.package_display_price(row)) is None
 
 
 def test_globus_package_display_price_requires_matching_displayed_amount():
@@ -167,7 +167,7 @@ def test_globus_package_display_price_requires_matching_displayed_amount():
 def test_globus_unconditional_package_price_does_not_need_a_card():
     row=card_product();row.update(promotions=[],cost=None)
     row['price_representation'].update(style='regular',additional_value=None,comments=[])
-    assert Globus.ordinary_package_price(row,Globus.package_display_price(row))==36999
+    assert Globus.ordinary_display_price(row,Globus.package_display_price(row))==36999
 
 
 @pytest.mark.parametrize('display',[
@@ -187,7 +187,7 @@ def test_globus_explicit_no_card_requires_the_published_unambiguous_style(displa
 def test_globus_ordinary_price_rejects_unconfirmed_secondary_amount(extra,cost,chips):
     row=card_product();row['cost']=cost
     row['price_representation'].update(additional_value=extra,chips_text=chips)
-    assert Globus.ordinary_package_price(row,Globus.package_display_price(row)) is None
+    assert Globus.ordinary_display_price(row,Globus.package_display_price(row)) is None
 
 
 @pytest.mark.parametrize('allow_loyalty,expected_price,condition,regular',[

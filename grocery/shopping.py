@@ -297,11 +297,23 @@ def package_cost(o, need, request):
         quote = checkout_prices(o.model_dump(), 1, allow_loyalty=request.allow_loyalty)
         if need.unit != weight_unit or quote['unit_rub'] is None:
             return None
-        total = Decimal(str(quote['unit_rub'])) * Decimal(str(need.amount)) / 1000
+        requested = Decimal(str(need.amount))
+        purchased = requested
+        if o.source == "globus":
+            weight = o.metrics.get("weight_price")
+            if not isinstance(weight, dict):
+                return None
+            minimum, step = weight.get("minimum_order_g"), weight.get("order_step_g")
+            if not (type(minimum) is int and minimum > 0 and type(step) is int and step > 0):
+                return None
+            extra = max(requested - minimum, Decimal(0))
+            increments = (extra / step).to_integral_value(rounding=ROUND_CEILING)
+            purchased = minimum + increments * step
+        total = Decimal(str(quote['unit_rub'])) * purchased / 1000
         return {'offer':price_row(o),'packages':None,'price_per_package_rub':None,
                 'total_rub':float(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
                 'comparable_unit_price_rub':quote['unit_rub'],'comparison_unit':o.price_basis,
-                'purchased_amount':need.amount,'extra_amount':0,'requested_amount':need.amount,
+                'purchased_amount':float(purchased),'extra_amount':float(purchased - requested),'requested_amount':need.amount,
                 'unit':need.unit,'promotion_condition':o.price_condition,
                 'requires_loyalty':quote['requires_loyalty'],'stock_guaranteed':False}
     pack_unit = 'piece' if o.price_basis == 'piece' else o.amount_unit
