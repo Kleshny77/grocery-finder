@@ -66,8 +66,17 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
     # that set can depend on the till and are left undisclosed.
     unknown_quantity = bool(eligible and bundle_total is not None and quantity > conditional['minimum'])
     eligible_single = single if single_current and (allow_loyalty or not single_card) else None
+    weight_promotion = offer.get('weight_promotion')
+    weight_conditional = None
+    if (offer.get('price_basis') == 'kg' and eligible_single is not None
+            and weight_promotion and 0 < weight_promotion['price_rub_per_kg'] < eligible_single):
+        weight_conditional = {'unit_rub':weight_promotion['price_rub_per_kg'],
+                              'minimum_weight_g':weight_promotion['minimum_weight_g'],
+                              'condition':weight_promotion['condition'],'requires_loyalty':single_card}
     payable = conditional['unit_rub'] if applies else None if unknown_quantity else eligible_single
     best = conditional['unit_rub'] if eligible else eligible_single
+    if weight_conditional:
+        best = weight_conditional['unit_rub']
     reference = max(regular or 0, single or 0)
 
     def percent(value):
@@ -91,6 +100,8 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
                                'eligible':eligible_single is not None})
     if conditional:
         options.append(rate | conditional | {'kind':'multi_buy','valid_until':expiry,'eligible':eligible})
+    if weight_conditional:
+        options.append(rate | weight_conditional | {'kind':'weight_threshold','valid_until':single_expiry,'eligible':True})
     if regular is not None and regular != single:
         options.append(rate | {'kind':'crossed_out_reference','unit_rub':regular,'eligible':False,
                                'valid_until':None,'condition':None})
@@ -102,6 +113,8 @@ def checkout_prices(offer, quantity, *, allow_loyalty=True, at=None):
             'best_discount_percent':percent(best),'actual_discount_percent':percent(payable),
             'reference_rub':reference or None,'price_options':options,
             'requires_loyalty':conditional['requires_loyalty'] if applies else single_card}
+    if weight_conditional:
+        result['weight_conditional'] = weight_conditional
     if legacy_weight:
         result.update(weighted_rate_unverified=True, reference_rub=None, price_options=[])
     return result
@@ -183,6 +196,13 @@ def discount_summary(groups, eligible_groups, limit):
                 previous = conditional.get(key)
                 if previous is None or _distance(offer) < _distance(previous):
                     conditional[key] = offer
+            weight = offer.weight_promotion
+            if offer.price_basis == 'kg' and weight and weight.price_rub_per_kg < offer.price_rub:
+                key += ('weight',weight.minimum_weight_g,weight.price_rub_per_kg,offer.requires_loyalty,
+                        offer.price_valid_until)
+                previous = conditional.get(key)
+                if previous is None or _distance(offer) < _distance(previous):
+                    conditional[key] = offer
     discounts = []
     for offers in products.values():
         # Choose the lower payable price, not the branch with the largest old price.
@@ -202,15 +222,15 @@ def discount_summary(groups, eligible_groups, limit):
     conditional_rows = []
     for offer in conditional.values():
         prices = checkout_prices(offer.model_dump(),1)
-        if not prices['conditional']:
+        if not (prices['conditional'] or prices.get('weight_conditional')):
             continue
         conditional_rows.append({**offer.model_dump(),
             'conditional_discount_percent': prices['best_discount_percent'],
-            'minimum_purchase_rub': prices['conditional']['minimum_total_rub']})
+            'minimum_purchase_rub': prices['conditional']['minimum_total_rub'] if prices['conditional'] else None})
     conditional_rows.sort(key=lambda o: -o['conditional_discount_percent'])
     return {'discount_offers': discounts[:limit], 'distinct_discount_count': len(discounts),
             'discount_offers_by_source': {source:[o for o in discounts if o['source'] == source][:min(limit, 10)]
                                           for source in sorted({o['source'] for o in discounts})},
             'conditional_discount_offers': conditional_rows[:limit],
             'conditional_discount_count': len(conditional_rows),
-            'discount_note': 'Процент рассчитан от зачёркнутой цены продавца, для акции от нескольких упаковок при её отсутствии — от цены одной упаковки. В сравнении суммы покупки учитывается выбранное количество.'}
+            'discount_note': 'Процент рассчитан от зачёркнутой цены продавца. При её отсутствии для условной акции используется обычная ставка. В сравнении суммы покупки учитывается выбранное количество.'}

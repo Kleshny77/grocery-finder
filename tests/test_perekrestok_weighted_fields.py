@@ -11,10 +11,13 @@ from grocery.budget import BudgetClient
 from grocery.catalog_labels import apply_product_labels
 from grocery.discounts import checkout_prices
 from grocery.engine import Engine
+from grocery.models import SearchRequest
 from grocery.perekrestok import parse_product
 from grocery.perekrestok_labels import PerekrestokLabels, exact_offer_identity
 from grocery.perekrestok_photos import PerekrestokPhotos
 from grocery.perekrestok_progress import category_variant_identity, import_category_pass
+from grocery.ranking import rank
+from grocery.shopping import Need, Reference, package_cost
 from tests.test_magnolia_category import category_api
 from tests.test_perekrestok_labels import minutes_ago
 from tests.test_perekrestok_native import BANANAS, STORE, CatalogTreeReader, label_queue_seed, tiny_product_photo
@@ -30,6 +33,55 @@ def weighted_row():
     row = deepcopy(BANANAS)
     row.update(title=TITLE, image={"publicUrl": PHOTO}, balanceState="few")
     return row
+
+
+def published_weight_promotion():
+    row = weighted_row()
+    row["title"] = "Апельсины Навелин"
+    row["masterData"].update(plu="55655",slug="apelsiny",quantum=600,quantumStep=600)
+    row["priceTag"].update(price=21999,discountMinimumAmount=1000,unitPriceWithConditionalDiscount=19139,
+                           discountCondition={"minQuantity":1000,"discountPercent":13,
+                                              "finalUnitPrice":19139,"basePriceType":"price"},
+                           labels=[{"text":"-13% от 1 кг."}])
+    return row
+
+
+def test_published_weight_promotion_appears_in_search_without_guessing_a_total():
+    row = published_weight_promotion()
+    offer = parse_product(row,STORE.model_copy(update={"distance_m":500}),minutes_ago(2))
+    assert offer.price_rub == 219.99 and offer.price_basis == "kg" and offer.amount is None
+    assert offer.quantity_promotion is None and offer.weight_promotion.minimum_weight_g == 1000
+    assert offer.weight_promotion.price_rub_per_kg == 191.39
+    quote = checkout_prices(offer.model_dump(),3)
+    assert quote["unit_rub"] == 219.99 and quote["best_unit_rub"] == 191.39
+    assert quote["weight_conditional"]["minimum_weight_g"] == 1000
+    assert quote["conditional"] is None and quote["total_rub"] is None and not quote["applies"]
+    assert [option["kind"] for option in quote["price_options"]] == ["ordinary","weight_threshold"]
+    assert checkout_prices(offer.model_dump() | {"price_is_reference_only":True},1).get("weight_conditional") is None
+    request = SearchRequest(query="апельсины",sources=["perekrestok"])
+    result = rank([offer],request)
+    deal, = result["conditional_discount_offers"]
+    assert deal["conditional_discount_percent"] == 13 and deal["minimum_purchase_rub"] is None
+    assert deal["weight_promotion"]["price_rub_per_kg"] == 191.39
+    need = Need(reference=Reference(source=offer.source,offer_id=offer.id,store_id=offer.store.id),
+                unit="g",amount=1000)
+    assert package_cost(offer,need,request) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"labels":[]},
+    {"labels":[{"text":"-13% от 2 кг."}]},
+    {"labels":[{"text":"-12% от 1 кг."}]},
+    {"labels":[{"text":"-13% от 1 кг. по карте"}]},
+    {"unitPriceWithConditionalDiscount":19000},
+    {"pricePerQuantum":13200},
+])
+def test_ambiguous_weight_terms_do_not_supply_a_comparable_price(changes):
+    row = published_weight_promotion()
+    row["priceTag"].update(changes)
+    rejections = Counter()
+    assert parse_product(row,STORE,minutes_ago(2),rejections=rejections) is None
+    assert sum(rejections.values()) == 1
 
 
 def category_report(row, stamp):

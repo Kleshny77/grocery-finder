@@ -782,7 +782,9 @@ def test_category_records_stock_and_raw_terms_when_a_price_is_unconfirmed():
     row["balanceState"] = "none"
     row["catalogPrimaryCategory"] = {"id": 117}
     row["priceTag"].update(discountMinimumAmount=2, unitPriceWithConditionalDiscount=9999,
-                           discountCondition={"code": "private-fixture-sentinel"})
+                           discountCondition={"code": "private-fixture-sentinel"},
+                           labels=[{"text": " При покупке от 2 кг ", "code": "private-fixture-sentinel"},
+                                   {"text": "а" * 161}, {"text": {"secret": "private-fixture-sentinel"}}])
     stamp = "2026-12-03T15:22:30Z"
     rejections = Counter()
     offers, observations = catalog.category_product_evidence([row], ["4274867"], STORE, stamp, rejections)
@@ -794,6 +796,7 @@ def test_category_records_stock_and_raw_terms_when_a_price_is_unconfirmed():
         "price_rejection": "quantity_terms_unconfirmed",
         "source_price_fields": {"price": 14499, "grossPrice": 19499, "discountMinimumAmount": 2,
                                 "unitPriceWithConditionalDiscount": 9999},
+        "source_price_label_texts": ["При покупке от 2 кг"],
         "discount_condition_shape": {"root_type": "object", "fields": {"code": "string"}, "fields_truncated": False},
         "source_quantity_condition": {},
     }]

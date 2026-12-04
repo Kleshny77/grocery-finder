@@ -116,6 +116,21 @@ def test_changed_sale_clears_only_confirmed_matching_choice(tmp_path):
  assert len(s.selected())==1
 
 
+def test_weight_promotion_selection_tracks_changed_weight_threshold(tmp_path):
+ from grocery.models import now
+ state = Wishlist(tmp_path)
+ offer = offers()[0] | {'name':'Яблоки тестовые','price_rub':100,'price_basis':'kg',
+                       'amount':None,'amount_unit':'unknown','observed_at':now(),'store_context_verified':True,
+                       'weight_promotion':{'price_rub_per_kg':90,'minimum_weight_g':1000,'condition':'От 1 кг'}}
+ key = key_of(offer)
+ state.register('weight',[offer],'Скидки')
+ choice = state.set_choice(key,'wishlist',0,report_id='weight')
+ assert state.update_check(key,offer,'refreshed',now(),choice['version']) == 'refreshed'
+ changed = offer | {'weight_promotion':offer['weight_promotion'] | {'minimum_weight_g':2000,'condition':'От 2 кг'}}
+ assert state.update_check(key,changed,'refreshed',now(),choice['version']) == 'archived_terms_changed'
+ assert not state.selected()
+
+
 def test_multibuy_selection_requires_the_same_price_quantity_and_card(tmp_path):
  from grocery.models import now
 

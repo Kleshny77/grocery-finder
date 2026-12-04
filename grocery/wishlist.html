@@ -7,7 +7,21 @@
 const $=s=>document.querySelector(s),esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),money=x=>x==null?'—':Number(x).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽',time=x=>x?new Date(x).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'Ещё не проверялось';
 function priceBasis(o,q=null,value=o?.price_rub){if(q?.weighted_rate_unverified)return null;const options=(q?.price_options||o?.price_options||[]).filter(p=>p.unit_rub===value&&['kg','liter'].includes(p.price_basis));return options.length&&options.every(p=>p.price_basis===options[0].price_basis)?options[0].price_basis:o?.price_basis;}
 function priceMoney(o,value=o?.price_rub,q=null){const basis=priceBasis(o,q,value);return money(value)+(basis==='kg'?' / кг':basis==='liter'?' / л':'');}
-function weightPriceNote(o){const w=o?.source==='globus'?o.metrics?.weight_price:null;if(!w)return '';const valid=n=>typeof n==='number'&&Number.isFinite(n)&&n>0,rows=[];if(valid(w.display_price_rub)&&valid(w.display_mass_g))rows.push('На сайте: '+money(w.display_price_rub)+' / '+w.display_mass_g.toLocaleString('ru-RU')+' г');if(valid(w.estimated_piece_rub)&&valid(w.estimated_piece_g))rows.push('≈ '+money(w.estimated_piece_rub)+' за '+w.estimated_piece_g.toLocaleString('ru-RU')+' г'+(['шт','уп'].includes(w.estimated_piece_unit)?' (1 '+w.estimated_piece_unit+'; вес приблизительный)':' (вес приблизительный)'));if(valid(w.estimated_piece_rub)&&valid(w.estimated_piece_g)&&Number.isInteger(w.minimum_pieces)&&w.minimum_pieces>1)rows.push('Минимум '+w.minimum_pieces+' '+(['шт','уп'].includes(w.estimated_piece_unit)?w.estimated_piece_unit:'шт'));return rows.map(text=>'<small>'+esc(text)+'</small>').join('');}
+function weightPriceNote(o){
+  const promo=o?.weight_promotion;
+  const valid=n=>typeof n==='number'&&Number.isFinite(n)&&n>0;
+  if(o?.price_basis==='kg'&&!o.price_is_reference_only&&valid(promo?.price_rub_per_kg)&&valid(promo.minimum_weight_g)){
+    const kg=(promo.minimum_weight_g/1000).toLocaleString('ru-RU',{maximumFractionDigits:3});
+    return '<small>'+esc(priceMoney(o,promo.price_rub_per_kg)+' от '+kg+' кг')+'</small>';
+  }
+  const w=o?.source==='globus'?o.metrics?.weight_price:null;
+  if(!w)return '';
+  const rows=[];
+  if(valid(w.display_price_rub)&&valid(w.display_mass_g))rows.push('На сайте: '+money(w.display_price_rub)+' / '+w.display_mass_g.toLocaleString('ru-RU')+' г');
+  if(valid(w.estimated_piece_rub)&&valid(w.estimated_piece_g))rows.push('≈ '+money(w.estimated_piece_rub)+' за '+w.estimated_piece_g.toLocaleString('ru-RU')+' г'+(['шт','уп'].includes(w.estimated_piece_unit)?' (1 '+w.estimated_piece_unit+'; вес приблизительный)':' (вес приблизительный)'));
+  if(valid(w.estimated_piece_rub)&&valid(w.estimated_piece_g)&&Number.isInteger(w.minimum_pieces)&&w.minimum_pieces>1)rows.push('Минимум '+w.minimum_pieces+' '+(['шт','уп'].includes(w.estimated_piece_unit)?w.estimated_piece_unit:'шт'));
+  return rows.map(text=>'<small>'+esc(text)+'</small>').join('');
+}
 let data=null;
 fetch('/api/notifications',{cache:'no-store'}).then(r=>r.json()).then(d=>{$('#notificationLink').textContent='Уведомления: '+d.event_count+' непрочитанных'+(d.delivery_checks?.some(x=>x.delivery_state==='user_reported_not_seen')?' · доставка в чат не подтверждена':'')}).catch(()=>{});
 function catalogAvailability(status){if(!status||typeof status.label!=='string')return '';const date=status.observed_at?new Date(status.observed_at):null,time=date&&!Number.isNaN(date.getTime())?date.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':null;return '<small class="muted">'+esc(status.label)+(time?'<br>Время статуса: '+esc(time):'')+'</small>';}

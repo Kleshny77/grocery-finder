@@ -19,7 +19,7 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
-from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_photo_urls,
+from .perekrestok import (API, Perekrestok, parse_product, price_label_texts, product_categories, product_nutrition, product_photo_urls,
                           product_sku, retail_availability, retail_basis, retail_weight_unit, selected_store, verify_selection)
 from .perekrestok_labels import detail_sale_basis_verified, observed_nutrition, timestamp
 from .preferences import sales_scope_allowed, source_policy
@@ -639,7 +639,7 @@ def category_product_evidence(items, sku_rows, store, observed_at, rejections):
     observations = []
     fields = {"catalog_product_id", "name", "url", "price_rub", "price_basis", "regular_price_rub",
               "amount", "amount_unit", "observed_at", "availability", "stock_observed_at", "stock_evidence",
-              "quantity_promotion"}
+              "quantity_promotion","weight_promotion"}
     for item, sku in zip(items, sku_rows, strict=True):
         row_rejections = Counter()
         offer = parse_product(item, store, observed_at, rejections=row_rejections)
@@ -667,13 +667,15 @@ def category_product_evidence(items, sku_rows, store, observed_at, rejections):
         if isinstance(retail_category, dict) and type(retail_category.get("id")) in (str,int):
             observation["catalog_primary_category_id"] = str(retail_category["id"])
         tag = item.get("priceTag")
-        has_quantity_terms = (offer is not None and offer.quantity_promotion is not None
+        has_quantity_terms = (offer is not None and (offer.quantity_promotion is not None or offer.weight_promotion is not None)
                               or "quantity_terms_unconfirmed" in row_rejections)
         if has_quantity_terms and isinstance(tag, dict):
             observation["source_price_fields"] = {
                 field: tag[field] for field in sorted(PRICE_TERM_FIELDS & tag.keys())
                 if tag[field] is None or type(tag[field]) is int or (type(tag[field]) is float and math.isfinite(tag[field]))
             }
+            if isinstance(tag.get("labels"),list):
+                observation["source_price_label_texts"] = price_label_texts(tag)
             condition = tag.get("discountCondition")
             observation["discount_condition_shape"] = response_shape(condition)
             if isinstance(condition, dict):

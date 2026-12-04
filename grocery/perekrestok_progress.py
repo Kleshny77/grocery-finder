@@ -81,7 +81,7 @@ def category_price(quote, stamp):
             or not re.fullmatch(r'/cat/[0-9]+/p/[^/]+-' + sku,link.path)):
         return None
     fields = {'catalog_product_id','name','url','price_rub','price_basis','regular_price_rub',
-              'amount','amount_unit','observed_at','quantity_promotion'}
+              'amount','amount_unit','observed_at','quantity_promotion','weight_promotion'}
     return {key:quote[key] for key in fields if key in quote}
 
 

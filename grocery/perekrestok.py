@@ -9,7 +9,7 @@ import re
 import time
 
 from .background_x5 import BackgroundX5
-from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, now
+from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, WeightPromotion, now
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
@@ -19,6 +19,8 @@ BASE='https://www.perekrestok.ru'
 API=BASE+'/api/customer/1.4.1.0/'
 MAX_CATALOG_REQUESTS=25
 QUANTITY_TERMS = {'basePriceType','discountPercent','finalUnitPrice','minQuantity'}
+WEIGHT_BADGE = re.compile(r'[-−]\s*([0-9]{1,2}(?:[.,][0-9]{1,2})?)\s*%\s+от\s+'
+                          r'([0-9]{1,3}(?:[.,][0-9]{1,3})?)\s*кг\.?',re.I)
 
 def prioritize_branches(points, req, journal):
     """Rotate bounded reads so the far end of the radius is not starved."""
@@ -100,6 +102,39 @@ def retail_quantity_promotion(tag, basis):
                              condition=f'При покупке от {minimum} шт.')
 
 
+def price_label_texts(tag):
+    labels = tag.get('labels')
+    if not isinstance(labels,list):
+        return []
+    return [clean(text) for label in labels[:8] if isinstance(label,dict)
+            and isinstance(text := label.get('text'),str) and 1 <= len(text) <= 160 and clean(text)]
+
+
+def retail_weight_promotion(tag):
+    condition = tag.get('discountCondition')
+    labels = tag.get('labels')
+    if (not isinstance(condition,dict) or condition.keys() != QUANTITY_TERMS
+            or condition['basePriceType'] != 'price' or not isinstance(labels,list) or len(labels) != 1):
+        return None
+    text = price_label_texts(tag)
+    if len(text) != 1 or not (badge := WEIGHT_BADGE.fullmatch(text[0])):
+        return None
+    minimum, percent, reduced = (condition[key] for key in ('minQuantity','discountPercent','finalUnitPrice'))
+    single, threshold, repeated = (tag.get(key) for key in ('price','discountMinimumAmount','unitPriceWithConditionalDiscount'))
+    if (type(minimum) is not int or minimum <= 0 or type(threshold) is not int or minimum != threshold
+            or type(percent) not in (int,float) or not 0 < percent < 100
+            or type(single) is not int or type(reduced) is not int or not 0 < reduced < single
+            or type(repeated) is not int or repeated != reduced):
+        return None
+    badge_percent, badge_kg = (Decimal(value.replace(',','.')) for value in badge.groups())
+    if badge_percent != Decimal(str(percent)) or badge_kg * 1000 != minimum:
+        return None
+    derived = (single * (100 - badge_percent) / 100).quantize(Decimal(1),rounding=ROUND_HALF_UP)
+    if derived != reduced:
+        return None
+    return WeightPromotion(price_rub_per_kg=reduced/100,minimum_weight_g=minimum,condition=text[0])
+
+
 def retail_price(row, md):
     tag = row.get('priceTag')
     if not product_sku(row) or not md.get('slug') or not clean(row.get('title')):
@@ -116,14 +151,15 @@ def retail_price(row, md):
     basis = retail_basis(md)
     promotion = None
     if quantity is None or not 0 <= quantity <= 1:
-        promotion = retail_quantity_promotion(tag,basis)
+        promotion = retail_weight_promotion(tag) if basis == 'kg' else retail_quantity_promotion(tag,basis)
         if promotion is None:
             return None, 'quantity_terms_unconfirmed'
     gross = number(tag.get('grossPrice'))
     if basis is None:
         return None, 'sale_unit_unverified'
     # A separate portion quote or condition needs its own contract.
-    if basis == 'kg' and (type(tag.get('price')) is not int or quantity != 0 or tag.get('discountCondition')
+    if basis == 'kg' and (type(tag.get('price')) is not int
+                         or (promotion is None and (quantity != 0 or tag.get('discountCondition')))
                          or tag.get('pricePerQuantum') is not None or tag.get('grossPricePerQuantum') is not None):
         return None, 'weighted_rate_unverified'
     return (basis, price, gross, promotion), None
@@ -214,7 +250,9 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
         warning = 'Розничный каталог выбранного магазина; точный остаток этой выдачей не сообщён.'
     offer=finalize_offer(Offer(id=store.id+':'+str(md['plu']),catalog_product_id=str(md['plu']),
         source='perekrestok',name=clean(row['title']),price_rub=price,price_basis=basis,
-        regular_price_rub=regular,price_is_reference_only=quote is None,quantity_promotion=promotion,
+        regular_price_rub=regular,price_is_reference_only=quote is None,
+        quantity_promotion=promotion if isinstance(promotion,QuantityPromotion) else None,
+        weight_promotion=promotion if isinstance(promotion,WeightPromotion) else None,
         nutrition=nutrition,
         url=BASE+'/cat/'+str((row.get('primaryCategory') or {}).get('id',0))+'/p/'+md['slug']+'-'+str(md['plu']),
         store=store,store_context_verified=True,fulfillment='pickup',observed_at=price_stamp,

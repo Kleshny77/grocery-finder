@@ -597,7 +597,8 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             'current':new.model_dump() if new else None,
             'price_change_rub':round(new.price_rub-old.price_rub,2)
                 if new and not new.price_is_reference_only and not old.price_is_reference_only else None,
-            'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
+            'terms_changed':bool(new and any(getattr(old,key)!=getattr(new,key)
+                for key in ('requires_loyalty','quantity_promotion','weight_promotion'))),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
             'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
     from .catalog_labels import apply_product_labels, supports_product_fields

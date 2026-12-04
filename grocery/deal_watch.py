@@ -145,7 +145,8 @@ def price_changes(before, after, *, at=None):
         changes.append('price')
     if observed_discount(before) != discount(after, at=at):
         changes.append('discount')
-    if (before.get('requires_loyalty'), before.get('quantity_promotion')) != (after.get('requires_loyalty'), after.get('quantity_promotion')):
+    if any(before.get(field) != after.get(field)
+           for field in ('requires_loyalty','quantity_promotion','weight_promotion')):
         changes.append('conditions')
     return changes
 
