@@ -22,6 +22,14 @@ from tests.test_magnolia_category import category_api
 
 CATEGORY = '/catalog/product/konditerskie_izdeliya/shokolad/'
 SNACKS = '/catalog/product/sneki/'
+PRODUCTS = '/catalog/product/'
+SOFT_DRINKS = '/catalog/voda_i_soki/'
+CATEGORY_FIXTURES = {
+    CATEGORY: ('Шоколад', 'shokolad', 'Шоколад'),
+    SNACKS: ('Снеки', 'suhariki', 'Сухарики'),
+    PRODUCTS: ('Продукты', 'sok', 'Сок'),
+    SOFT_DRINKS: ('Безалкогольные напитки', 'sok', 'Сок'),
+}
 PRICES = {'001': 99, '002': 109, '003': 119, '004': 139}
 LISTING_SCOPE = 'published_product_category'
 PRICE_SCOPE = 'category_then_branch_cards'
@@ -33,8 +41,7 @@ class AmwineCategoryAPI:
 
     def __init__(self, category=CATEGORY):
         self.category = category
-        self.product_slug = 'shokolad' if category == CATEGORY else 'suhariki'
-        self.product_title = 'Шоколад' if category == CATEGORY else 'Сухарики'
+        _, self.product_slug, self.product_title = CATEGORY_FIXTURES[category]
         self.first_page = ['001', '002']
         self.listings = []
         self.cards = []
@@ -74,6 +81,8 @@ class AmwineCategoryAPI:
                     return httpx.Response(302, headers={'Location': CATEGORY})
                 head_changed = self.listing_failure == 'head_changed' and page == 1 and 2 in self.listings
                 self.listings.append(page)
+                if page == 2 and self.listing_failure == 'forbidden':
+                    return httpx.Response(403)
                 ids = self.first_page if page == 1 else ['003']
                 if head_changed:
                     ids = ['001', '004']
@@ -83,8 +92,8 @@ class AmwineCategoryAPI:
                     for article in ids
                 )
                 data = json.dumps({'listing': {'productsTotalCount': 3}})
-                heading = 'Снеки' if path == SNACKS and self.listing_failure != 'heading' else 'Шоколад'
-                if path == SNACKS and page > 1:
+                heading = CATEGORY_FIXTURES[path][0] if self.listing_failure != 'heading' else 'Шоколад'
+                if path != CATEGORY and page > 1:
                     suffix = page + 1 if self.listing_failure == 'heading_page' else page
                     heading += f'. Страница {suffix}'
                 listing_context = context
@@ -380,3 +389,80 @@ async def test_amwine_queue_persists_card_fields_separately_from_prices(
         }
     finally:
         await reopened.transport.close()
+
+
+async def start_amwine_category(engine, query, path):
+    token = current_budget.set(Budget(4))
+    try:
+        response = await engine.search(category_request(query))
+        source, = engine._get_snapshot(response['search_id']).results
+        assert source.error_code == 'request_budget'
+        assert source.offers == []
+    finally:
+        current_budget.reset(token)
+    row, = [item for item in engine.catalog_queue.rows() if item['state'].get('am_category') == path]
+    assert row['state']['am_listing_next_page'] == 2
+    return row
+
+
+@pytest.mark.asyncio
+async def test_amwine_published_food_and_drink_roots_keep_separate_overlapping_evidence(tmp_path, monkeypatch):
+    categories = {PRODUCTS: 'категория продукты', SOFT_DRINKS: 'категория безалкогольные напитки'}
+    engine = Engine(tmp_path)
+    try:
+        for path, query in categories.items():
+            api = AmwineCategoryAPI(path)
+            monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+            row = await start_amwine_category(engine, query, path)
+            assert api.listings == [1] and api.cards == []
+            api.listings.clear()
+
+            result = await continue_category(engine, row)
+            assert api.listings == [1, 2, 1] and api.cards == ['001', '002', '003']
+            assert engine.catalog_queue.get(row['id'])['status'] == 'complete'
+            source, = engine._get_snapshot(result['search_id']).results
+            assert {offer.metrics['catalog_read']['category_path'] for offer in source.offers} == {path}
+            assert {offer.store.id for offer in source.offers} == {'9901'}
+
+        progress = CatalogProgress(tmp_path)
+        articles = {}
+        for path, query in categories.items():
+            listing = progress.saved_pass('amwine', '9901', 'direct', query, json.dumps(['901',path,LISTING_SCOPE]))
+            assert listing['end_reached'] and listing['total'] == 3
+            assert listing['sku_categories'] == {sku:[path] for sku in ('001','002','003')}
+            articles[path] = set(listing['ids'])
+        assert articles[PRODUCTS] == articles[SOFT_DRINKS] == {'001','002','003'}
+
+        async with category_api(engine) as client:
+            report = (await client.get('/api/catalog-progress')).raise_for_status().json()
+        amwine_passes = [item for item in report['passes'] if item['source'] == 'amwine']
+        assert sorted((item['query'],item['scope']) for item in amwine_passes) == sorted(
+            (query,scope) for query in categories.values() for scope in (LISTING_SCOPE,PRICE_SCOPE))
+        assert all(not item['full_assortment_verified'] for item in amwine_passes)
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('failure', 'error'), [
+    ('heading_page', 'category_context_unverified'),
+    ('forbidden', 'http_forbidden'),
+])
+async def test_amwine_drinks_preserves_listing_cursor_on_context_or_access_failure(tmp_path, monkeypatch, failure, error):
+    api = AmwineCategoryAPI(SOFT_DRINKS)
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    engine = Engine(tmp_path)
+    try:
+        row = await start_amwine_category(engine, 'категория безалкогольные напитки', SOFT_DRINKS)
+        api.listings.clear()
+        api.listing_failure = failure
+        await continue_category(engine, row)
+        failed = engine.catalog_queue.get(row['id'])
+        assert failed['last_error'] == error and failed['state']['am_listing_next_page'] == 2
+        assert api.listings == [1, 2] and api.cards == []
+        assert saved_membership(tmp_path) == {'001','002'} and stored_prices(engine) == []
+        repeated = await continue_category(engine, failed)
+        assert repeated['status'] == 'backoff'
+        assert api.listings == [1, 2] and api.cards == []
+    finally:
+        await engine.transport.close()
