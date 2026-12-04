@@ -16,7 +16,7 @@ from .normalize import amount_from_name, clean, convert_amount, distance, finali
 from .transport import NeedsLogin, Transport
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
 from .product_links import magnit_product_url, live_magnit_url
-from .product_media import attach_photo,gallery_urls
+from .product_media import attach_photo,gallery_urls,image_url
 from .dixy import Dixy
 from .lavka_http import LavkaHttp
 from .x5 import PyaterochkaScoped
@@ -723,17 +723,59 @@ class Globus(Provider):
             # alone cannot establish either delivery availability or rejection.
             return False
 
-    async def read_store(self, req, headers, store, rejected):
-        # Context mutation is limited to an anonymous device; it never changes an account/cart.
-        await self.t.json(self.base + "context", method="PATCH", headers=headers, json={"context": {"purchase_method": 1, "store_id": int(store.id)}})
-        before = await self.guest_context(headers)
-        if before.get("purchase_method") != 1 or str(before.get("store_id")) != store.id:
+    async def confirm_store_context(self, headers, store_id):
+        context = await self.guest_context(headers)
+        if type(context.get("purchase_method")) is not int or context["purchase_method"] != 1 or str(context.get("store_id")) != store_id:
             raise ValueError("Глобус выбрал другой каталог")
+
+    async def select_store_context(self, headers, store_id):
+        # This context belongs to a verified anonymous device only.
+        await self.t.json(self.base + "context", method="PATCH", headers=headers,
+            json={"context": {"purchase_method": 1, "store_id": int(store_id)}}, follow_redirects=False)
+        await self.confirm_store_context(headers, store_id)
+
+    @staticmethod
+    def product_image(product):
+        preview = product.get("preview_image")
+        return image_url("globus", preview.get("url")) if isinstance(preview, dict) else None
+
+    @staticmethod
+    def package_display_price(row):
+        amount = row.get("price")
+        unit = row.get("unit_basket_text")
+        display = row.get("price_representation")
+        if (row.get("package_type") == "piece" and unit in ("шт", "уп") and row.get("unit_price_text") == f"1 {unit}"
+                and all(type(row.get(field)) is int and row[field] == 1 for field in ("basket_min_volume", "basket_step"))
+                and type(amount) is int and amount > 0 and type(row.get("order_price")) is int
+                and isinstance(display, dict) and type(display.get("main_value")) is int
+                and amount == row["order_price"] == display["main_value"]):
+            return amount
+        return None
+
+    @staticmethod
+    def explicit_no_card(display):
+        return isinstance(display, dict) and display.get("style") == "special" and display.get("comments") == ["без карты"]
+
+    @classmethod
+    def ordinary_package_price(cls, row, displayed):
+        if displayed is None:
+            return None
+        display = row["price_representation"]
+        if (row.get("promotions") == [] and display.get("additional_value") is None
+                and display.get("comments") == [] and not display.get("chips_text") and row.get("cost") is None):
+            return displayed
+        # The storefront places "без карты" under this secondary amount.
+        extra = display.get("additional_value")
+        if (cls.explicit_no_card(display) and not display.get("chips_text")
+                and type(extra) is int and extra > displayed and type(row.get("cost")) is int and row["cost"] == extra):
+            return extra
+        return None
+
+    async def read_store(self, req, headers, store, rejected):
+        await self.select_store_context(headers, store.id)
         d = await self.t.json(self.base + "catalog/search:result", method="POST", headers=headers, json={"query": req.query, "sort": "price_asc", "include": ["products"], "pagination": {"per_page": req.per_source_limit, "page": 1}})
         observed = now()
-        after = await self.guest_context(headers)
-        if after.get("purchase_method") != 1 or str(after.get("store_id")) != store.id:
-            raise ValueError("Контекст каталога Глобус сменился во время чтения")
+        await self.confirm_store_context(headers, store.id)
         products = (d.get("data") or {}).get("products") or {}
         rows = products.get("items")
         if d.get("errors") or not isinstance(rows, list):
@@ -748,17 +790,38 @@ class Globus(Provider):
             price = number(p.get("price"))
             if not price or price <= 0 or p.get("id") is None or p["id"] in seen:
                 continue
+            loyalty = False
+            ordinary = None
+            display = p.get("price_representation")
+            reference = False
+            if self.explicit_no_card(display):
+                ordinary = self.ordinary_package_price(p, self.package_display_price(p))
+                if ordinary is None:
+                    continue
+                loyalty = req.allow_loyalty
+                if not loyalty:
+                    price = ordinary
+            elif isinstance(display, dict):
+                reference = (display.get("additional_value") is not None or bool(display.get("comments"))
+                             or bool(display.get("chips_text")) or bool(p.get("promotions")))
             seen.add(p["id"])
             name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
             unit_text = clean(p.get("unit_price_text"))
             o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price / 100, store=store,
                       store_context_verified=True, price_context_method="globus_guest_store_readback",
+                      requires_loyalty=loyalty, price_condition="По карте" if loyalty else "Без карты" if ordinary else None,
+                      price_is_reference_only=reference,
+                      regular_price_rub=ordinary / 100 if loyalty else None,
                       observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
                                                            self.base + "catalog/search:result"],
                       price_basis="kg" if "кг" in unit_text.lower() and "100" not in unit_text else "package",
                       fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
                       url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
             o.nutrition = extract_nutrition(p)
+            if url := self.product_image(p):
+                attach_photo(o, o.catalog_product_id, o.name, [url], observed)
+            if reference:
+                o.warnings.append("Витрина не подтвердила обычную цену и условия покупки.")
             if not near:
                 o.warnings.append("Магазин за пределами радиуса. Собственная доставка Глобуса на дом недоступна по ответу сервиса." if rejected else "Магазин за пределами радиуса. Доставка по адресу не подтверждена.")
             offers.append(finalize_offer(o))
