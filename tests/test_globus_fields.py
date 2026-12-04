@@ -168,6 +168,8 @@ class GlobusReuseTransport(GlobusFieldsTransport):
             result["data"]["context"]["store_id"] = int(self.store_id)
         elif url.endswith("/catalog/pdp") and self.change == "partial_label":
             result["data"]["product"]["food_energy"] = {"protein": ENERGY["protein"]}
+        elif url.endswith("/catalog/pdp") and self.change == "label_missing":
+            result["data"]["product"].pop("food_energy")
         return result
 
 
@@ -243,11 +245,11 @@ async def test_globus_reuses_fields_with_original_timestamps(tmp_path, snapshot_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["store", "package", "product_path", "photo", "expired", "partial_label"])
-async def test_globus_only_reuses_fresh_complete_fields_for_the_same_exact_anchor(tmp_path, snapshot_clock, change):
-    _, original = await seed_field_source(tmp_path, change if change == "partial_label" else None)
+@pytest.mark.parametrize("change", ["store", "package", "product_path", "photo", "expired"])
+async def test_globus_only_reuses_fresh_fields_for_the_same_exact_anchor(tmp_path, snapshot_clock, change):
+    _, original = await seed_field_source(tmp_path)
     snapshot_clock[0] += 86401 if change == "expired" else 60
-    target = GlobusReuseTransport(change if change != "partial_label" else None, target=True)
+    target = GlobusReuseTransport(change, target=True)
     async with local_api(tmp_path, target) as (engine, api):
         row = await catalogue(api, engine, category=OTHER_CATEGORY, store_id=target.store_id)
         prices = all_price_observations(engine)
@@ -260,6 +262,42 @@ async def test_globus_only_reuses_fresh_complete_fields_for_the_same_exact_ancho
         assert current["photo"]["checked_at"] > original["photo"]["checked_at"]
         assert result["catalog_field_coverage"]["nutrition"]["confirmed"] == 1
         assert result["catalog_field_coverage"]["price"]["confirmed"] == 1
+        assert all_price_observations(engine) == prices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_label", "detail_status"),
+    [("partial_label", "observed"), ("label_missing", "label_missing")],
+)
+async def test_globus_reuses_verified_photo_without_complete_nutrition(tmp_path, snapshot_clock,
+                                                                       source_label, detail_status):
+    source, original = await seed_field_source(tmp_path, source_label)
+    assert original["detail"]["status"] == detail_status and original["photo"]["state"] == "working"
+    if source_label == "partial_label":
+        assert original["detail"]["nutrition"]["protein"] == ENERGY["protein"]
+        assert "kcal" not in original["detail"]["nutrition"]
+    else:
+        assert "nutrition" not in original["detail"]
+    snapshot_clock[0] += 3600
+    target = GlobusReuseTransport(target=True)
+    async with local_api(tmp_path, target) as (engine, api):
+        row = await catalogue(api, engine, category=OTHER_CATEGORY)
+        calls = len(target.calls)
+        prices = all_price_observations(engine)
+        result = await audit(api, row, requests=1, limit=1)
+        assert result["status"] == "field_audit_complete" and result["request_budget"]["used"] == 0
+        assert len(target.calls) == calls and not target.pdp_skus and not target.images
+        assert result["field_audit"]["reused_from_other_category"] == 1
+        fields = result["catalog_field_coverage"]
+        assert fields["working_photo"] == {"confirmed": 1, "total": 1}
+        assert fields["nutrition"] == {"confirmed": 0, "total": 1, "bases": {"100g": 0, "100ml": 0}}
+        preserved = saved_fields(engine, row)["10000"]
+        assert preserved["reused_from"] == {
+            "source_category_id": 117, "source_generation": source["state"]["globus_generation"],
+        }
+        assert preserved["detail"] == original["detail"]
+        assert preserved["photo"] == original["photo"]
         assert all_price_observations(engine) == prices
 
 

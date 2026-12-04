@@ -140,7 +140,7 @@ def _initial_photo(detail, anchor, urls):
 def _reusable_observations(progress, target, pending, anchors, urls):
     from .catalog_progress import card_observed_time
     from .continuation import same_branch
-    from .globus_label_store import label_record
+    from .globus_label_store import verified_detail_identity
 
     target_store = Store.model_validate(target['store'])
     clock = datetime.fromtimestamp(time.time(), timezone.utc)
@@ -169,7 +169,11 @@ def _reusable_observations(progress, target, pending, anchors, urls):
         if detail_time is None or photo_time is None or not earliest <= detail_time <= photo_time <= latest:
             continue
         try:
-            if not (label_record(detail, clock) and complete_nutrition(detail['nutrition'])):
+            if not verified_detail_identity(detail, clock):
+                continue
+            if detail['status'] == 'observed':
+                validated_nutrition(detail.get('nutrition'))
+            elif 'nutrition' in detail:
                 continue
         except (KeyError, TypeError, ValueError):
             continue
