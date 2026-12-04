@@ -35,6 +35,7 @@ class MagnitCategoryAPI:
         self.bad_tail = bad_tail
         self.resumed = False
         self.pages = []
+        self.add_child = False
 
     async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
         consume()
@@ -46,9 +47,12 @@ class MagnitCategoryAPI:
                                'coordinates': {'latitude': STORE.latitude, 'longitude': STORE.longitude}}]}
         if path == f'/webgate/v3/categories/store/{STORE.id}':
             assert method == 'GET' and params == {'storetype': '1', 'catalogtype': '1'}
+            eggs = {'id': EGGS['id'], 'name': EGGS['title'], 'seoCode': 'yaytsa', 'catalogType': '1'}
+            if self.add_child:
+                eggs['children'] = [{'id': 64049, 'name': 'Куриные яйца', 'catalogType': '1'}]
             return {'items': [{'id': DAIRY['id'], 'name': DAIRY['title'], 'seoCode': 'molochnyy-prilavok',
                                'catalogType': '1', 'children': [
-                                   {'id': EGGS['id'], 'name': EGGS['title'], 'seoCode': 'yaytsa', 'catalogType': '1'},
+                                   eggs,
                                    {'id': MILK['id'], 'name': MILK['title'], 'seoCode': 'moloko', 'catalogType': '1'},
                                ]}]}
         if path == f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}':
@@ -121,7 +125,7 @@ async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_r
         assert first['level'] == SCOPE and first['unique_skus'] == 40
         assert first['reported_total'] == 41 and first['next_unread_offset'] == 40
         assert first['category_listing']['declared_count_matched'] is False
-        assert ledger.context(sid)['category'] == {**EGGS, 'path': [DAIRY, EGGS]}
+        assert ledger.context(sid)['category'] == {**EGGS, 'path': [DAIRY, EGGS], 'child_ids': []}
         original_page = ledger.page(sid, 0)
         assert original_page['category_echo'] == EGGS
 
@@ -168,3 +172,39 @@ async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_r
             trace = (await client.get(f'/api/catalog-snapshots/{sid}', params={'sku': FIRST_SKU})).raise_for_status().json()
             assert trace['detail_observation']['category_ids'] == ['115651']
             assert '115651' not in trace['listing_category_ids']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy',[False,True])
+async def test_magnit_snapshot_resume_only_compares_child_ids_when_previously_observed(tmp_path,monkeypatch,legacy):
+    from grocery.magnit_scan import current_category
+
+    upstream = MagnitCategoryAPI(bad_tail=None)
+    if legacy:
+        async def old_category(*args):
+            category = await current_category(*args)
+            category.pop('child_ids')
+            return category
+
+        with monkeypatch.context() as legacy_patch:
+            legacy_patch.setattr('grocery.magnit_scan.current_category',old_category)
+            async with scan_client(tmp_path,upstream) as client:
+                initial = await submit_snapshot(client,BODY)
+    else:
+        async with scan_client(tmp_path,upstream) as client:
+            initial = await submit_snapshot(client,BODY)
+
+    ident = initial['snapshot']['id']
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    context = ledger.context(ident)
+    first_page = ledger.page(ident,0)
+    upstream.add_child = True
+    async with scan_client(tmp_path,upstream) as client:
+        resumed = await submit_snapshot(client,{**BODY,'snapshot_id':ident,'page_offset':40})
+    assert ledger.context(ident)==context and ledger.page(ident,0)==first_page
+    if legacy:
+        assert resumed['snapshot']['category_listing']['declared_count_matched']
+        assert 'child_ids' not in resumed['snapshot']['category_listing']
+    else:
+        assert resumed['stop_reason']=='snapshot_context_changed' and upstream.pages==[0]
+        assert ledger.page(ident,40) is None

@@ -38,7 +38,7 @@ async def current_category(reader, store, store_type, category_id):
     if not isinstance(roots, list):
         raise ValueError('category_context_mismatch')
     pending = [(node, []) for node in roots]
-    seen, selected = set(), None
+    seen, selected, selected_children = set(), None, None
     while pending:
         node, path = pending.pop()
         if not isinstance(node, dict) or str(node.get('catalogType')) != '1':
@@ -55,9 +55,12 @@ async def current_category(reader, store, store_type, category_id):
         path = [*path, {'id':ident,'title':title}]
         if ident == category_id:
             selected = {'id':ident,'title':title,'path':path}
+            selected_children = children
         pending.extend((child, path) for child in children)
     if selected is None:
         raise ValueError('category_context_mismatch')
+    # Every child has passed the same strict node checks before this is exposed.
+    selected['child_ids'] = sorted(int(child['id']) for child in selected_children)
     return selected
 
 
@@ -288,8 +291,13 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             if remaining <= 0 or budget and not budget.remaining():
                 return {'status':'complete','stop_reason':'budget','source':'magnit'}
             category = await asyncio.wait_for(current_category(reader,store,store_type,category_id),remaining)
-            if context is not None and context['category'] != category:
-                raise ValueError('snapshot_context_changed')
+            if context is not None:
+                previous_category = context['category']
+                if (any(previous_category.get(key) != category[key] for key in ('id','title','path'))
+                        or 'child_ids' in previous_category and previous_category['child_ids'] != category['child_ids']):
+                    raise ValueError('snapshot_context_changed')
+                if 'child_ids' not in previous_category:
+                    category = {key:value for key,value in category.items() if key != 'child_ids'}
         except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as error:
             reason = str(error) if isinstance(error,ValueError) else type(error).__name__
             return {'status':'error','stop_reason':reason,'source':'magnit'}
