@@ -427,6 +427,7 @@ def install(app,engine,jobs):
                                       repair_evidence=request.repair_price_evidence)
         from .wishlist import Wishlist
         from .catalog_queue import cursor_in_sales_scope, cursor_position
+        from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
         from .background_maintenance import read_status
         from .progress import save_progress
         progress=current_progress.get()
@@ -443,8 +444,10 @@ def install(app,engine,jobs):
             if row is None:
                 return {'status':'cursor_expired'}
             following=cursor_position(row['state'],following=True)
-            if following!=origin['position'] or (origin.get('globus_generation') is not None
-                    and row['state'].get('globus_generation') != origin['globus_generation']):
+            if (following!=origin['position'] or (origin.get('globus_generation') is not None
+                    and row['state'].get('globus_generation') != origin['globus_generation'])
+                    or (origin.get('category_last_attempt') is not None
+                        and row['last_attempt'] != origin['category_last_attempt'])):
                 return {'status':'cursor_already_advanced','next_position':following,
                         'message':'Страница была сохранена до перезапуска. Очередь продолжится со следующей позиции.'}
         elif request.queue_id:
@@ -463,6 +466,8 @@ def install(app,engine,jobs):
                                         'position':cursor_position(state,following=True)}
             if row['source']=='globus':
                 progress['catalog_origin']['globus_generation'] = state['globus_generation']
+            if perekrestok_cursor_scope(state):
+                progress['catalog_origin']['category_last_attempt'] = row['last_attempt']
             if save:=save_progress.get():
                 save()
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])

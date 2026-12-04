@@ -9,7 +9,8 @@ Pass the previous output using --labels-resume to continue the same window.
 With --verify-photos, check images from the same feed without opening the catalog.
 With --publish-labels-to, persist verified labels in an explicit service runtime.
 With --publish-photos-to, publish saved photo proofs without creating a transport.
-With --publish-category-to, record a saved category feed without creating a transport.
+With --publish-category-to, record a saved category feed and queue any next page
+without opening a transport.
 """
 import argparse
 import asyncio

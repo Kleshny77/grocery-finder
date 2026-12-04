@@ -9,9 +9,9 @@ import time
 from urllib.parse import urlsplit
 
 from .catalog_fields import catalog_field_coverage
-from .catalog_progress import CatalogProgress, card_observed_time
-from .models import Store
-from .perekrestok_catalog import CATEGORY_PAGE_SIZE, category_label_queue
+from .catalog_progress import CatalogProgress, card_observed_time, observation_day
+from .models import Location, SearchRequest, Store
+from .perekrestok_catalog import CATEGORY_PAGE_SIZE, category_label_queue, saved_category_boundary
 
 
 SOURCE = 'perekrestok'
@@ -19,16 +19,30 @@ SCOPE = 'selected_store_category_feed'
 STOCK_EVIDENCE = 'perekrestok_retail_feed_balance_state'
 
 
-def category_windows(report, queue, read_at):
+def category_cursor_scope(state):
+    if state.get('source') == SOURCE and state.get('scope') == SCOPE:
+        category = state['perekrestok_category']
+        return SCOPE, category['selected_sap_id'], category['category_id']
+    return ()
+
+
+def category_windows(report, queue, read_at, previous=None):
     if (report.get('request_filter') != {'category':queue['category_id']}
             or report.get('read_method') != 'native_browser'
-            or report.get('checked_boundary_page') is not None or report.get('prior_sku_ids', [])
             or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}',queue['sap_id'])):
         raise ValueError('category_progress_context_unverified')
+    start = 1
+    boundary_page, prior = None, set()
+    if previous:
+        boundary_page, _, prior = saved_category_boundary(previous, queue['store_id'], queue['category_id'])
+        start = boundary_page + 1
+    if (report.get('checked_boundary_page') != boundary_page or report.get('prior_sku_ids', []) != sorted(prior)
+            or prior.intersection(queue['observed_skus'])):
+        raise ValueError('category_progress_boundary_unverified')
     windows = []
     previous_stamp = 0
     has_next = True
-    for number,page in enumerate(report['pages'],1):
+    for number,page in enumerate(report['pages'],start):
         pager = page.get('paginator')
         size = len(page['sku_rows'])
         stamp = card_observed_time(page['observed_at'])
@@ -105,29 +119,151 @@ def category_items(report, queue):
     return memberships, prices, cards, variants
 
 
-def import_category_pass(runtime, report, store_id):
+def previous_category_report(state):
+    category = state['perekrestok_category']
+    page = category['windows'][-1]['page']
+    ordered = state['category_boundary']
+    return {
+        'source':SOURCE, 'scope':SCOPE, 'sales_channel':'direct', 'status':'observed',
+        'selected_store':state['store'], 'selected_store_verified':True,
+        'selected_sap_id':category['selected_sap_id'], 'request_filter':category['request_filter'],
+        'checked_boundary_page':page-1 if page>1 else None,
+        'prior_sku_ids':sorted(set(state['category_seen_ids'])-set(ordered)),
+        'pages':[{'page':page,'sku_rows':ordered,'overlap_with_previous_pages':0,
+                  'paginator':{'current':page,'step':CATEGORY_PAGE_SIZE,'nextPageExists':True}}],
+    }
+
+
+def category_batch(report, store_id, previous_state=None):
+    from .continuation import same_branch
+
     queue = category_label_queue(report,store_id)
-    windows, has_next = category_windows(report,queue,time.time())
+    store = Store.model_validate(report['selected_store'])
+    old_category = previous_state['perekrestok_category'] if previous_state else None
+    previous = None
+    if previous_state:
+        if (queue['category_id'] != old_category['category_id'] or queue['sap_id'] != old_category['selected_sap_id']
+                or not same_branch(store, Store.model_validate(previous_state['store']))):
+            raise ValueError('category_progress_branch_changed')
+        if previous_state['next_offset']:
+            previous = previous_category_report(previous_state)
+    if store.latitude is None or store.longitude is None:
+        raise ValueError('category_progress_branch_coordinates_unverified')
+    windows, has_next = category_windows(report,queue,time.time(),previous)
     memberships, prices, cards, variants = category_items(report,queue)
     category, sap = queue['category_id'], queue['sap_id']
+    offset = previous_state['next_offset'] if previous else 0
+    observed_at = card_observed_time(windows[-1]['observed_at'])
+    if previous and card_observed_time(windows[0]['observed_at']) <= previous_state['read_at']:
+        raise ValueError('category_progress_observation_out_of_order')
+    all_windows = old_category['windows'] + windows if previous else windows
+    if has_next and any(sku is None for page in report['pages'] for sku in page['sku_rows']):
+        raise ValueError('category_progress_boundary_sku_missing')
     category_info = {
         'category_id':category, 'title':f'Раздел №{category}', 'selected_sap_id':sap,
-        'request_filter':{'category':category}, 'page_size':CATEGORY_PAGE_SIZE, 'windows':windows,
-        'read_started_at':windows[0]['observed_at'], 'source_url':report['source_url'],
-        'seed_fingerprint':queue['seed_fingerprint'],
+        'request_filter':{'category':category}, 'page_size':CATEGORY_PAGE_SIZE, 'windows':all_windows,
+        'read_started_at':all_windows[0]['observed_at'], 'source_url':report['source_url'],
+        'seed_fingerprint':old_category['seed_fingerprint'] if previous else queue['seed_fingerprint'],
     }
-    fingerprint = hashlib.sha256(json.dumps([category_info,memberships,prices,cards,variants],sort_keys=True).encode()).hexdigest()
+    fingerprint_inputs = [category_info,memberships,prices,cards,variants]
+    if previous:
+        fingerprint_inputs.append(old_category['report_fingerprint'])
+    fingerprint = hashlib.sha256(json.dumps(fingerprint_inputs,sort_keys=True).encode()).hexdigest()
     category_info['report_fingerprint'] = fingerprint
-    store = Store.model_validate(report['selected_store']).model_dump(include={'id','name','address','latitude','longitude'})
-    written = CatalogProgress(runtime).record(SOURCE,store,'direct','',queue['observed_skus'],
-        scope=SCOPE,pass_context=[SCOPE,sap,category],batch_id='perekrestok-category:'+fingerprint,
-        observed_at=card_observed_time(windows[-1]['observed_at']),pages_read=len(windows),complete=not has_next,
-        next_offset=len(windows)*CATEGORY_PAGE_SIZE if has_next else None,
+    seen = queue['observed_skus'] | (set(previous_state['category_seen_ids']) if previous else set())
+    next_offset = all_windows[-1]['page'] * CATEGORY_PAGE_SIZE if has_next else None
+    branch = store.model_dump(include={'id','name','address','latitude','longitude'})
+    state = {'source':SOURCE,'store':branch,'scope':SCOPE,'sales_channel':'direct','query':category_info['title'],
+             'perekrestok_category':category_info,'category_seen_ids':sorted(seen),'read_at':observed_at,
+             'category_boundary':report['pages'][-1]['sku_rows'] if has_next else [],
+             'offset':offset,'next_offset':next_offset,'total_index_hits':None}
+    depth = dict(source=SOURCE,store=branch,channel='direct',query='',ids=sorted(queue['observed_skus']),
+        scope=SCOPE,pass_context=[SCOPE,sap,category],offset=offset,
+        observed_at=observed_at,pages_read=len(windows),complete=not has_next,next_offset=next_offset,
         published_category=category_info,sku_categories=memberships,sku_prices=prices,
         sku_card_observations=cards,variant_anchors=variants)
-    return {'source':SOURCE,'store_id':queue['store_id'],'category_id':category,'pages_read':written['pages'],
+    return state, depth
+
+
+def import_category_pass(runtime, report, store_id):
+    from .catalog_queue import CatalogQueue
+
+    store_id = str(store_id)
+    state, depth = category_batch(report, store_id)
+    store = state['store']
+    request = SearchRequest(query=state['query'],sources=[SOURCE],location=Location(
+        address=store['address'],latitude=store['latitude'],longitude=store['longitude'],source='selected_store'))
+    queue = CatalogQueue(runtime)
+    queue.save_perekrestok_category(request,state,depth)
+    queue.project_depth()
+    written = CatalogProgress(runtime).saved_pass(SOURCE,store_id,'direct','',depth['pass_context'])
+    return {'source':SOURCE,'store_id':store_id,'category_id':state['perekrestok_category']['category_id'],
+            'pages_read':written['pages'],
             'read_skus':len(written['ids']),'end_of_feed_reported':written['end_reached'],
             'full_assortment_verified':False}
+
+
+async def continue_category(engine, snapshot, search_id, request, state):
+    from .budget import current_budget
+    from .perekrestok_catalog import inspect_catalog
+
+    queue = engine.catalog_queue
+    active = queue.current(snapshot.request,state)
+    result = {'pages_read':0,'search_id':search_id,'full_assortment_verified':False}
+    if not active:
+        return {**result,'status':'cursor_expired'}
+    if active['state'] != state:
+        return {**result,'status':'cursor_already_advanced'}
+    if state['next_offset'] is None:
+        return {**result,'status':'no_next_page'}
+    pause = max(active.get('retry_after',0),queue.source_retry_after(SOURCE))
+    if pause > time.time():
+        return {**result,'status':'backoff','retry_after':pause}
+    previous = None
+    validation_state = state
+    if observation_day(state['read_at']) != observation_day(time.time()):
+        validation_state = {**state,'next_offset':0}
+    elif state['next_offset']:
+        previous = previous_category_report(state)
+    max_requests = 6 if previous else 5
+    if (budget := current_budget.get()) and budget.remaining() < max_requests:
+        return {**result,'status':'request_budget'}
+    category_id = state['perekrestok_category']['category_id']
+    store_id = state['store']['id']
+    report = await inspect_catalog(engine.transport,store_id,category_id=category_id,previous=previous,
+                                   max_requests=max_requests,budget_seconds=min(60,request.budget_seconds))
+    expected = active['last_attempt']
+    reason = report.get('error_code')
+    if report.get('status') == 'observed':
+        try:
+            next_state,depth = category_batch(report,store_id,validation_state)
+        except ValueError:
+            reason = 'context_unverified'
+        else:
+            if previous and observation_day(next_state['read_at']) != observation_day(state['read_at']):
+                reason = 'category_day_changed'
+            else:
+                row = queue.save_perekrestok_category(snapshot.request,next_state,depth,expected=expected)
+                queue.project_depth()
+                if row is None or row['state'] != next_state:
+                    return {**result,'status':'cursor_already_advanced'}
+                continuation = {'pages_read':depth['pages_read'],'new_catalog_ids':len(depth['ids']),
+                                'next_position':next_state['next_offset']}
+                return {**result,**continuation,'status':'continued','continuation':continuation}
+    reason = reason or ('worker_unconfigured' if report.get('status') == 'disabled' else 'context_unverified')
+    if reason in {'request_budget','timeout','excluded_source'}:
+        return {**result,'status':'time_limit' if reason=='timeout' else reason}
+    restart = bool(previous and reason in {'category_page_changed','category_page_overlap','category_day_changed'})
+    scope = report.get('failure_scope')
+    blocked = report.get('status') == 'network_blocked' and scope != 'branch'
+    row = queue.save_perekrestok_category(snapshot.request,state,expected=expected,error=reason,
+                                          restart=restart,source_blocked=blocked)
+    if row is None:
+        return {**result,'status':'cursor_already_advanced'}
+    if restart:
+        return {**result,'status':'index_restarted','next_position':0,'reason':reason}
+    return {**result,'status':reason,'retry_after':row['retry_after'],
+            'failure_scope':'source' if blocked else scope}
 
 
 def category_field_coverage(runtime, rows, read_at):

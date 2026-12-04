@@ -136,16 +136,18 @@ class CatalogProgress:
                 PRIMARY KEY(store_id,address,channel,sku))''')
         self.path.chmod(0o600)
 
+    def saved_pass(self, source, store_id, channel, query, context=None):
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('SELECT data FROM passes WHERE key=?',
+                               (pass_key(source,store_id,channel,query,context),)).fetchone()
+        return json.loads(found[0]) if found else None
+
     def saved_boundary(self, source, store, channel, query, offset):
         from .ranking import normalized_address
         from .normalize import distance
 
-        with closing(sqlite3.connect(self.path)) as db:
-            found = db.execute('SELECT data FROM passes WHERE key=?',
-                               (pass_key(source,store['id'],channel,query),)).fetchone()
-        if not found:
+        if (state := self.saved_pass(source,store['id'],channel,query)) is None:
             return None
-        state = json.loads(found[0])
         old = state['store']
         if (state['day']!=observation_day(time.time()) or state.get('next_offset')!=offset
                 or normalized_address(old.get('address'))!=normalized_address(store.get('address'))):
