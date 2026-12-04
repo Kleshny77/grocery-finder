@@ -68,9 +68,9 @@ class PerekrestokPhotos:
                     listed_at=excluded.listed_at, checked_at=excluded.checked_at, proof=excluded.proof
                 WHERE excluded.checked_at>photos.checked_at''',records).rowcount
 
-    def _lookup(self, identities, read_at):
+    def lookup(self, identities, read_at):
         found = {}
-        if not identities:
+        if not identities or not self.path.is_file():
             return found
         try:
             with closing(sqlite3.connect(f'{self.path.resolve().as_uri()}?mode=ro',uri=True,timeout=0.1)) as db:
@@ -97,7 +97,7 @@ class PerekrestokPhotos:
     def apply_offers(self, offers):
         read_at = time.time()
         identities = [offer_identity(offer) for offer in offers] if self.path.is_file() else [None]*len(offers)
-        found = self._lookup(list(dict.fromkeys(key for key in identities if key)),read_at)
+        found = self.lookup(list(dict.fromkeys(key for key in identities if key)),read_at)
         return [apply_photo(offer,found.get(key,()),read_at)
                 if key or (offer.source == SOURCE and offer.sales_channel == 'direct' and 'product_photo' in offer.metrics)
                 else offer

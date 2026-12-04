@@ -9,6 +9,7 @@ Pass the previous output using --labels-resume to continue the same window.
 With --verify-photos, check images from the same feed without opening the catalog.
 With --publish-labels-to, persist verified labels in an explicit service runtime.
 With --publish-photos-to, publish saved photo proofs without creating a transport.
+With --publish-category-to, record a saved category feed without creating a transport.
 """
 import argparse
 import asyncio
@@ -21,25 +22,41 @@ from grocery.perekrestok_labels import PerekrestokLabels
 from grocery.transport import Transport
 
 
-def photo_publication_error(args):
-    if getattr(args, 'publish_photos_to', None) is None:
+def publication_error(args):
+    photos = getattr(args, 'publish_photos_to', None)
+    category = getattr(args, 'publish_category_to', None)
+    if photos is None and category is None:
         return None
-    if getattr(args, 'labels_from', None) is None or getattr(args, 'labels_resume', None) is None:
+    if photos is not None and category is not None:
+        return '--publish-category-to и --publish-photos-to требуют отдельных запусков.'
+    if category is not None and getattr(args, 'labels_from', None) is None:
+        return '--publish-category-to требует --labels-from.'
+    if photos is not None and (getattr(args, 'labels_from', None) is None
+                               or getattr(args, 'labels_resume', None) is None):
         return '--publish-photos-to требует --labels-from и --labels-resume.'
-    if any(getattr(args, field, None) not in (None, False) for field in
-           ('category', 'product', 'expected_name', 'resume', 'previous', 'summary',
-            'verify_photos', 'publish_labels_to')):
+    probes = ('category', 'product', 'expected_name', 'resume', 'previous', 'summary',
+              'verify_photos', 'publish_labels_to') + (('labels_resume',) if category is not None else ())
+    if any(getattr(args, field, None) not in (None, False) for field in probes):
+        if category is not None:
+            return '--publish-category-to — отдельный запуск без --labels-resume и режимов чтения или публикации этикеток.'
         return '--publish-photos-to — отдельный запуск без чтения каталога, проверки фото и публикации этикеток.'
     return None
 
 
 async def run(args):
-    if destination := getattr(args, 'publish_photos_to', None):
-        if error := photo_publication_error(args):
+    category_destination = getattr(args, 'publish_category_to', None)
+    photo_destination = getattr(args, 'publish_photos_to', None)
+    if category_destination is not None or photo_destination is not None:
+        if error := publication_error(args):
             raise ValueError(error)
+        destination = category_destination if category_destination is not None else photo_destination
+        option = '--publish-category-to' if category_destination is not None else '--publish-photos-to'
         destination = Path(destination).expanduser().resolve()
         if not destination.is_dir():
-            raise ValueError('--publish-photos-to требует существующую папку runtime')
+            raise ValueError(option + ' требует существующую папку runtime')
+        if category_destination is not None:
+            from grocery.perekrestok_progress import import_category_pass
+            return import_category_pass(destination, args.labels_from, args.store)
         from grocery.perekrestok_photos import PerekrestokPhotos
         written = PerekrestokPhotos(destination).publish(args.labels_from, args.labels_resume, args.store)
         return {'source': 'perekrestok', 'store_id': args.store, 'photo_records_written': written}
@@ -71,8 +88,11 @@ if __name__ == "__main__":
     parser.add_argument("--verify-photos", action="store_true", help="Проверить изображения из отчёта --labels-from.")
     parser.add_argument("--publish-labels-to", type=Path,
                         help="Существующий runtime для сохранения проверенных этикеток обычного поиска.")
-    parser.add_argument('--publish-photos-to', type=Path,
+    offline_mode = parser.add_mutually_exclusive_group()
+    offline_mode.add_argument('--publish-photos-to', type=Path,
                         help='Сохранить проверенные фото из --labels-from и --labels-resume в существующий runtime. Без запросов в магазин.')
+    offline_mode.add_argument('--publish-category-to', type=Path,
+                        help='Сохранить адресную категорию из --labels-from в существующий runtime. Без запросов в магазин.')
     parser.add_argument("--expected-name", help="Точное название с упаковкой из адресной товарной выдачи.")
     category_mode = parser.add_mutually_exclusive_group()
     category_mode.add_argument("--resume", type=Path, help="Предыдущий отчёт JSON по тому же магазину и категории.")
@@ -84,12 +104,13 @@ if __name__ == "__main__":
                         choices=range(1, LABEL_INSPECTION_MAX_REQUESTS + 1), metavar="1..16",
                         help="Для дерева и товаров максимум 6 запросов, для --labels-from максимум 16.")
     args = parser.parse_args()
-    if error := photo_publication_error(args):
+    if error := publication_error(args):
         parser.error(error)
-    if args.publish_photos_to is not None:
-        args.publish_photos_to = args.publish_photos_to.expanduser().resolve()
-        if not args.publish_photos_to.is_dir():
-            parser.error('--publish-photos-to требует существующую папку runtime')
+    for field in ('publish_photos_to', 'publish_category_to'):
+        if getattr(args, field) is not None:
+            setattr(args, field, getattr(args, field).expanduser().resolve())
+            if not getattr(args, field).is_dir():
+                parser.error('--' + field.replace('_', '-') + ' требует существующую папку runtime')
     if args.labels_from is None and args.max_requests > CATALOG_INSPECTION_MAX_REQUESTS:
         parser.error("--max-requests больше 6 доступен только с --labels-from")
     args.previous = None
@@ -126,7 +147,8 @@ if __name__ == "__main__":
     try:
         result = asyncio.run(run(args))
     except (OSError, sqlite3.Error, ValueError) as error:
-        if args.publish_photos_to is None:
+        if args.publish_photos_to is None and args.publish_category_to is None:
             raise
-        parser.exit(1, f'Публикация фото не выполнена: {error}\n')
+        subject = 'категории' if args.publish_category_to is not None else 'фото'
+        parser.exit(1, f'Публикация {subject} не выполнена: {error}\n')
     print(json.dumps(result, ensure_ascii=False, indent=2))
