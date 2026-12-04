@@ -134,6 +134,25 @@ def unresolved_detail_conflicts(detail):
             if not event.get('matched_again_at')}
 
 
+DETAIL_IDENTITY_REJECTIONS = {'variant_unverified','excluded_adult'}
+
+
+def detail_field_matches_variant(detail, field_observed_at):
+    if detail.get('state') != 'verified' or detail.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
+        return False
+    identity = (detail.get('last_conflicts') or {}).get('identity')
+    if not identity:
+        return True
+    matched_at = identity.get('matched_again_at')
+    return bool(matched_at and isinstance(field_observed_at,str) and field_observed_at >= matched_at)
+
+
+def detail_excluded_adult(detail):
+    identity = (detail.get('last_conflicts') or {}).get('identity', {})
+    return (detail.get('last_attempt_state',detail['state']) == 'excluded_adult'
+            or identity.get('state') == 'excluded_adult' and not identity.get('matched_again_at'))
+
+
 class CatalogSnapshots:
     def __init__(self, path, *, read_only=False):
         self.path = path
@@ -266,13 +285,16 @@ class CatalogSnapshots:
         if not retry:
             return {sku:name for sku,name in observed.items()
                     if sku not in checked or (verify_photos and 'photo_observation' not in checked[sku]
-                        and checked[sku].get('last_attempt_state',checked[sku]['state'])!='excluded_adult')}
+                        and not detail_excluded_adult(checked[sku]))}
         source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
-                      if sku in observed and detail.get('last_attempt_state',detail['state']) != 'excluded_adult'
+                      if sku in observed and not detail_excluded_adult(detail)
                       and (not detail.get('verified_name') or not detail.get('category_ids')
                            or not kbju_complete(detail.get('nutrition')) or unresolved_detail_conflicts(detail)
-                           or verify_photos and not snapshot_photo_working(source,detail.get('photo_observation'))))
+                           or not detail_field_matches_variant(detail,detail.get('category_observed_at'))
+                           or not detail_field_matches_variant(detail,detail.get('nutrition_observed_at'))
+                           or verify_photos and not (snapshot_photo_working(source,detail.get('photo_observation'))
+                               and detail_field_matches_variant(detail,detail['photo_observation'].get('checked_at')))))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
 
     def record_detail(self, ident, sku, evidence, stamp):
@@ -283,8 +305,16 @@ class CatalogSnapshots:
             if found and found[0] >= stamp:
                 return
             previous = json.loads(found[1]) if found else {}
-            payload = dict(evidence, last_attempt_state=evidence['state'])
+            state = evidence['state']
+            payload = dict(evidence, last_attempt_state=state)
             conflicts = dict(previous.get('last_conflicts') or {})
+            if found and previous.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
+                conflicts.setdefault('identity', {'observed_at':found[0], 'state':previous['last_attempt_state']})
+            if state in DETAIL_IDENTITY_REJECTIONS:
+                conflicts['identity'] = {'observed_at':stamp, 'state':state}
+            elif state == 'verified' and (identity := conflicts.get('identity')) and not identity.get('matched_again_at'):
+                conflicts['identity'] = identity | {'matched_again_at':stamp}
+            matched_at = conflicts.get('identity', {}).get('matched_again_at')
             categories = evidence.get('category_ids') or []
             nutrition = evidence.get('nutrition')
             if categories:
@@ -295,7 +325,7 @@ class CatalogSnapshots:
                 conflicts['nutrition_blocks'] = {'observed_at':stamp}
             payload.pop('nutrition_blocks_conflict', None)
             if previous.get('state') == 'verified':
-                payload = previous | {'last_attempt_state':evidence['state']}
+                payload = previous | {'last_attempt_state':state}
                 payload.pop('last_failure_reason', None)
                 if reason := evidence.get('last_failure_reason'):
                     payload['last_failure_reason'] = reason
@@ -306,6 +336,8 @@ class CatalogSnapshots:
                     conflicts['categories'] = {'observed_at':stamp,'category_ids':categories}
                 elif categories and 'categories' in conflicts and 'matched_again_at' not in conflicts['categories']:
                     conflicts['categories'] = conflicts['categories'] | {'matched_again_at':stamp}
+                if categories and set(categories) == set(earlier_categories) and matched_at:
+                    payload['category_observed_at'] = stamp
                 earlier = previous.get('nutrition') or {}
                 if nutrition:
                     changed = sorted(field for field in earlier.keys() & nutrition.keys()
@@ -313,12 +345,12 @@ class CatalogSnapshots:
                     if changed:
                         conflicts['nutrition'] = {'observed_at':stamp,'nutrition':nutrition,'changed_fields':changed}
                     elif earlier.keys() <= nutrition.keys():
-                        if nutrition != earlier:
+                        if nutrition != earlier or matched_at and (previous.get('nutrition_observed_at') or '') < matched_at:
                             payload.update(nutrition=nutrition,nutrition_observed_at=stamp)
                         for field in ('nutrition','nutrition_blocks'):
                             if field in conflicts and 'matched_again_at' not in conflicts[field]:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
-            if evidence['state']=='verified' and isinstance(evidence.get('verified_name'),str):
+            if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
             if 'photo_observation' in evidence:
                 payload['photo_observation'] = evidence['photo_observation']
@@ -374,13 +406,17 @@ class CatalogSnapshots:
                 categorized.add(row['sku'])
         uncategorized = ids - categorized
         detail_memberships = {sku: set(detail['category_ids']) for sku, detail in details.items()
-                              if detail.get('category_ids')}
+                              if detail.get('category_ids')
+                              and detail_field_matches_variant(detail,detail.get('category_observed_at'))}
         detail_categories = Counter(category for categories in detail_memberships.values() for category in categories)
         detail_nutrition = {sku for sku, detail in details.items() if detail.get('nutrition')}
         full_kbju = {sku for sku in detail_nutrition if kbju_complete(details[sku]['nutrition'])}
         detail_conflicts = {sku: unresolved_detail_conflicts(detail) for sku, detail in details.items()}
         category_conflicts = {sku for sku, fields in detail_conflicts.items() if 'categories' in fields}
         nutrition_conflicts = {sku for sku, fields in detail_conflicts.items() if fields & {'nutrition','nutrition_blocks'}}
+        identity_conflicts = {sku for sku, fields in detail_conflicts.items() if 'identity' in fields}
+        confirmed_detail_kbju = {sku for sku in full_kbju - nutrition_conflicts
+                                 if detail_field_matches_variant(details[sku],details[sku].get('nutrition_observed_at'))}
         published_counts = [p['category_counts'] for p in pages if p['category_counts'] is not None]
         expected_categories = published_counts[0] if published_counts and all(x==published_counts[0] for x in published_counts) else None
         category_ids = sorted(by_category.keys() | (expected_categories or {}).keys())
@@ -399,17 +435,19 @@ class CatalogSnapshots:
                 stock.add(sku)
             detail = details.get(sku) or {}
             name = detail.get('verified_name')
-            if (isinstance(name,str) and name and row.get('name') and detail.get('state')=='verified'
-                    and detail.get('last_attempt_state') not in {'excluded_adult','variant_unverified'}
+            if (isinstance(name,str) and name and row.get('name')
+                    and detail_field_matches_variant(detail,detail.get('name_observed_at'))
                     and canonical_text(name)==canonical_text(row['name'])):
                 exact_names.add(sku)
-                if snapshot_photo_working(context['source'],detail.get('photo_observation')):
+                photo = detail.get('photo_observation')
+                if (snapshot_photo_working(context['source'],photo)
+                        and detail_field_matches_variant(detail,photo.get('checked_at'))):
                     photos.add(sku)
-            if sku not in nutrition_conflicts:
-                for label in (detail.get('nutrition'),(row.get('offer') or {}).get('nutrition')):
-                    if kbju_complete(label):
-                        nutrition_bases[sku] = label['basis']
-                        break
+            listing_label = (row.get('offer') or {}).get('nutrition')
+            if sku in confirmed_detail_kbju:
+                nutrition_bases[sku] = detail['nutrition']['basis']
+            elif sku not in nutrition_conflicts and kbju_complete(listing_label):
+                nutrition_bases[sku] = listing_label['basis']
             fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
             for field in fresh:
                 fresh[field][fields[field]['state']] += 1
@@ -436,16 +474,17 @@ class CatalogSnapshots:
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
                                  for c,count in sorted(detail_categories.items())],
             'detail_observations':{'attempted_skus':len(details),
-                'verified_cards':sum(d['state']=='verified' for d in details.values()),
+                'verified_cards':sum(detail_field_matches_variant(d,d.get('name_observed_at')) for d in details.values()),
                 'category_observed_skus':len(detail_memberships),
                 'category_missing_after_enrichment_skus':len(uncategorized - detail_memberships.keys()),
                 'overlapping_category_memberships':detail_categories.total()-len(detail_memberships),
                 'nutrition_observed_skus':len(detail_nutrition),
                 'full_kbju_skus':len(full_kbju),
-                'unresolved_conflict_skus':len(category_conflicts | nutrition_conflicts),
+                'unresolved_conflict_skus':len(category_conflicts | nutrition_conflicts | identity_conflicts),
                 'unresolved_category_conflict_skus':len(category_conflicts),
                 'unresolved_nutrition_conflict_skus':len(nutrition_conflicts),
-                'full_kbju_without_conflicts_skus':len(full_kbju - nutrition_conflicts)},
+                'unresolved_identity_conflict_skus':len(identity_conflicts),
+                'full_kbju_without_conflicts_skus':len(confirmed_detail_kbju)},
             'freshness':freshness,
             'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
             **authority}

@@ -153,6 +153,51 @@ def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_p
     assert snapshots.detail_candidates(ident, retry=True) == {'1':ROW['name']}
 
 
+def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+    record(snapshots,ident,0,1,[ROW])
+    sku = ROW['sku']
+    label = {'basis':'100g','kcal':20,'protein':1.6,'fat':0.5,'carbs':2}
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/batat.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    verified = {'state':'verified','verified_name':ROW['name'],'category_ids':['produce'],
+                'nutrition':label,'photo_observation':photo}
+    snapshots.record_detail(ident,sku,verified,STAMP)
+    assert snapshots.manifest(ident)['field_coverage']['nutrition']['confirmed'] == 1
+    assert not snapshots.detail_candidates(ident,retry=True)
+
+    different = {'id':sku,'name':'Батат белый','storeCode':STORE.id,
+                 'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1'}
+    rejected = magnit_detail_observation(different,sku,ROW['name'],STORE,'1')
+    assert rejected['state'] == 'variant_unverified'
+    snapshots.record_detail(ident,sku,rejected,'2026-12-03T00:01:00+00:00')
+
+    historical = snapshots.trace(ident,sku)['detail_observation']
+    assert historical['last_attempt_state'] == 'variant_unverified'
+    assert historical['nutrition'] == label and historical['nutrition_observed_at'] == STAMP
+    coverage = snapshots.manifest(ident)['field_coverage']['nutrition']
+    assert (coverage['confirmed'], snapshots.detail_candidates(ident,retry=True)) == (0, {sku:ROW['name']})
+
+    snapshots.record_detail(ident,sku,{'state':'card_read_failed'},'2026-12-03T00:02:00+00:00')
+    coverage = snapshots.manifest(ident)['field_coverage']
+    assert all(coverage[field]['confirmed'] == 0 for field in ('exact_name','nutrition','working_photo'))
+    assert snapshots.detail_candidates(ident,retry=True) == {sku:ROW['name']}
+
+    identity_only = {key:value for key,value in verified.items() if key not in ('nutrition','photo_observation')}
+    snapshots.record_detail(ident,sku,identity_only,'2026-12-03T00:03:00+00:00')
+    coverage = snapshots.manifest(ident)['field_coverage']
+    assert [coverage[field]['confirmed'] for field in ('exact_name','nutrition','working_photo')] == [1,0,0]
+    assert snapshots.detail_candidates(ident,retry=True) == {sku:ROW['name']}
+
+    new_stamp = '2026-12-03T00:04:00+00:00'
+    snapshots.record_detail(ident,sku,verified | {'photo_observation':photo | {'checked_at':new_stamp}},new_stamp)
+    coverage = snapshots.manifest(ident)['field_coverage']
+    assert all(coverage[field]['confirmed'] == 1 for field in ('exact_name','nutrition','working_photo'))
+    assert snapshots.trace(ident,sku)['detail_observation']['nutrition_observed_at'] == new_stamp
+    assert not snapshots.detail_candidates(ident,retry=True,verify_photos=True)
+
+
 @pytest.mark.asyncio
 async def test_existing_promotion_collector_resumes_after_interruption_without_double_count(tmp_path):
     class Source:

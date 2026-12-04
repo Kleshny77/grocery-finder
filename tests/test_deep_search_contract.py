@@ -196,8 +196,9 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
                 'attempted_skus':3,'verified_cards':1,'category_observed_skus':1,
                 'category_missing_after_enrichment_skus':2,'overlapping_category_memberships':1,
                 'nutrition_observed_skus':1,'full_kbju_skus':0,
-                'unresolved_conflict_skus':0,'unresolved_category_conflict_skus':0,
-                'unresolved_nutrition_conflict_skus':0,'full_kbju_without_conflicts_skus':0,
+                'unresolved_conflict_skus':1,'unresolved_category_conflict_skus':0,
+                'unresolved_nutrition_conflict_skus':0,'unresolved_identity_conflict_skus':1,
+                'full_kbju_without_conflicts_skus':0,
             }
             assert manifest['detail_categories'] == [
                 {'category':'10','expected':None,'observed_unique_skus':1},
@@ -223,7 +224,8 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             observations = recovered['snapshot']['detail_observations']
             assert observations['full_kbju_skus'] == 2
             assert observations['category_missing_after_enrichment_skus'] == 1
-            assert observations['unresolved_conflict_skus'] == observations['unresolved_category_conflict_skus'] == 1
+            assert observations['unresolved_conflict_skus'] == 2
+            assert observations['unresolved_category_conflict_skus'] == observations['unresolved_identity_conflict_skus'] == 1
             assert observations['full_kbju_without_conflicts_skus'] == 2
             updated = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
             assert updated['category_ids'] == ['10','20']
@@ -237,7 +239,8 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             confirming = True
             recheck = await submit({**request,'snapshot_retry_details':True})
             assert recheck['details_attempted'] == 2
-            assert recheck['snapshot']['detail_observations']['unresolved_conflict_skus'] == 0
+            assert recheck['snapshot']['detail_observations']['unresolved_conflict_skus'] == 1
+            assert recheck['snapshot']['detail_observations']['unresolved_category_conflict_skus'] == 0
             confirmed = (await client.get(f'/api/catalog-snapshots/{sid}',params={'sku':'1000'})).json()['detail_observation']
             assert confirmed['last_conflicts']['categories'] == updated['last_conflicts']['categories'] | {
                 'matched_again_at':confirmed['observed_at']}
