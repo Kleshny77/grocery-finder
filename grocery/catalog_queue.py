@@ -55,6 +55,54 @@ def x5_access_retry_after(state, error, stamp):
     return max(stamp + CURSOR_FAILURE_COOLDOWN, publisher if valid_publisher else 0)
 
 
+def x5_window_details(state, result, clock):
+    """Only exact address-window metadata may seed the independent detail ledger."""
+    from .x5 import x5_detail_identity
+    from .market import variant_name_tokens
+
+    if (state.get('source') != 'pyaterochka' or cursor_channel(state) != 'direct'
+            or result is None or result.source != 'pyaterochka' or result.cache_hit
+            or result.status not in {'ok','partial'} or result.read_method not in {'api','native_browser'}):
+        return []
+    store = state.get('store') or {}
+    if not any(actual.id == store.get('id')
+            and normalized_address(actual.address) == normalized_address(store.get('address'))
+            and actual.latitude == store.get('latitude') and actual.longitude == store.get('longitude')
+            for actual in result.stores):
+        return []
+    ids = processed_ids(state)
+    anchors = state.get('x5_detail_anchors')
+    observations = state.get('x5_detail_observations') or {}
+    if (not isinstance(anchors,dict) or not isinstance(observations,dict)
+            or len(ids) != len(set(ids)) or not anchors.keys() <= set(ids)):
+        return []
+    rows = []
+    for sku, anchor in anchors.items():
+        identity = x5_detail_identity(anchor)
+        listed = card_observed_time(anchor.get('listed_at')) if isinstance(anchor,dict) else None
+        if (identity is None or identity[0] != sku or anchor.get('store_id') != store.get('id')
+                or anchor.get('listing_url') != f"https://5d.5ka.ru/api/catalog/v3/stores/{store['id']}/search"
+                or listed is None or not 0 <= clock-listed <= 300):
+            continue
+        detail = observations.get(sku)
+        observed = card_observed_time(detail.get('observed_at')) if isinstance(detail,dict) else None
+        if (not isinstance(detail,dict) or observed is None or not listed <= observed <= clock
+                or detail.get('identity') != list(identity)
+                or detail.get('source_url') != f"https://5d.5ka.ru/api/catalog/v2/stores/{store['id']}/products/{sku}"
+                or detail.get('state') not in {'verified','read_failed','context_unverified','variant_unverified'}):
+            detail, observed = None, None
+        elif detail['state'] == 'verified':
+            title = detail.get('verified_name')
+            package = anchor['amount'], anchor['amount_unit']
+            from .normalize import amount_from_name
+            if (not isinstance(title,str) or amount_from_name(title) != package
+                    or variant_name_tokens(title,package) != variant_name_tokens(anchor['name'],package)):
+                detail, observed = None, None
+        identity_key = hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
+        rows.append((sku,identity_key,listed,anchor,observed,detail))
+    return rows
+
+
 def cursor_in_sales_scope(row):
     source = row['source']
     return sales_scope_allowed(source, cursor_channel({'source':source, **(row.get('state') or {})}))
@@ -858,6 +906,11 @@ class CatalogQueue:
                 batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_source_pauses(
                 source TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
+                cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
+                identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
+                detail_observed_at REAL, detail TEXT,
+                PRIMARY KEY(cursor_id,generation,sku,identity))''')
             db.execute('''CREATE TABLE IF NOT EXISTS globus_menus(
                 store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
         self.path.chmod(0o600)
@@ -876,6 +929,65 @@ class CatalogQueue:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?', (source,)).fetchone()
         return row[0] if row else 0
+
+    @staticmethod
+    def _record_x5_details(db, cursor_id, generation, rows, allowed):
+        values = [(cursor_id,generation,sku,identity,listed,json.dumps(anchor,ensure_ascii=False),
+                   observed,json.dumps(detail,ensure_ascii=False) if detail is not None else None)
+                  for sku,identity,listed,anchor,observed,detail in rows if sku in allowed]
+        db.executemany('''INSERT INTO x5_detail_records VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(cursor_id,generation,sku,identity) DO UPDATE SET
+                listed_at=excluded.listed_at,anchor=excluded.anchor,
+                detail=CASE WHEN excluded.detail_observed_at IS NOT NULL AND
+                    excluded.detail_observed_at>=COALESCE(x5_detail_records.detail_observed_at,-1)
+                    AND NOT (COALESCE(json_extract(x5_detail_records.detail,'$.state'),'')='verified'
+                        AND COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed')
+                    THEN excluded.detail ELSE x5_detail_records.detail END,
+                detail_observed_at=CASE WHEN excluded.detail_observed_at IS NOT NULL AND
+                    excluded.detail_observed_at>=COALESCE(x5_detail_records.detail_observed_at,-1)
+                    AND NOT (COALESCE(json_extract(x5_detail_records.detail,'$.state'),'')='verified'
+                        AND COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed')
+                    THEN excluded.detail_observed_at ELSE x5_detail_records.detail_observed_at END
+            WHERE excluded.listed_at>=x5_detail_records.listed_at''',values)
+
+    def x5_detail_progress(self, rows=None, *, include_records=False):
+        rows = self.rows() if rows is None else rows
+        result = []
+        with closing(sqlite3.connect(self.path)) as db:
+            for row in rows:
+                if row['source'] != 'pyaterochka' or cursor_channel(row['state']) != 'direct':
+                    continue
+                active, ambiguous = {}, set()
+                generation = row.get('x5_detail_generation')
+                indexed = set(row.get('seen_ids',[]))
+                if generation:
+                    saved = db.execute('''SELECT sku,identity,listed_at,anchor,detail FROM x5_detail_records
+                        WHERE cursor_id=? AND generation=? ORDER BY listed_at DESC,identity''',(row['id'],generation))
+                    for sku,identity,listed,raw_anchor,raw_detail in saved:
+                        if sku not in indexed:
+                            continue
+                        if sku in active:
+                            if listed == active[sku]['listed'] and identity != active[sku]['identity']:
+                                ambiguous.add(sku)
+                            continue
+                        anchor = json.loads(raw_anchor)
+                        detail = json.loads(raw_detail) if raw_detail else None
+                        active[sku] = {'identity':identity,'listed':listed,'anchor':anchor,'detail':detail}
+                for sku in ambiguous:
+                    active.pop(sku,None)
+                verified = sum(bool(value['detail'] and value['detail']['state']=='verified') for value in active.values())
+                summary = {'queue_id':row['id'],'store':row['state'].get('store'),'query':row['state']['query'],
+                    'day':row.get('read_day'),'generation':generation,'scope':'addressed_search_index',
+                    'index_skus':len(indexed),'usable_anchors':len(active),'verified_details':verified,
+                    'pending':len(active)-verified,'index_without_anchor':len(indexed)-len(active),
+                    'assortment_total':None,'full_assortment_verified':False}
+                if include_records:
+                    summary['records'] = [{'sku':sku,**value['anchor'],
+                        'detail_status':value['detail']['state'] if value['detail'] else 'pending',
+                        'detail_observed_at':value['detail']['observed_at'] if value['detail'] else None}
+                        for sku,value in sorted(active.items())]
+                result.append(summary)
+        return result
 
     @staticmethod
     def key(state,request,*,legacy=False):
@@ -1255,6 +1367,7 @@ class CatalogQueue:
             published_category = dict(state['globus_category'])
             published_category['generation'] = state['globus_generation']
         error=error or state.get('stop_reason')
+        x5_rows = x5_window_details(state,observation[1] if observation else catalog_result,stamp)
         branch_prices = None
         branch_cards = None
         listing_batch = None
@@ -1341,6 +1454,10 @@ class CatalogQueue:
             unresolved=unresolved_days(old) if same_address else {}
             reasons=unresolved_reasons(old, unresolved)
             saved_dixy = old if same_address else {}
+            x5_generation = (old.get('x5_detail_generation')
+                if old.get('read_day')==day and same_address and not restart_index else None)
+            if state['source']=='pyaterochka' and not x5_generation:
+                x5_generation = uuid4().hex
             # Keep the existing continuation when the first page is repeated with the same menu.
             if old and not advance:
                 new_menu_pass = bool(menu and position==0 and pages_read
@@ -1354,6 +1471,10 @@ class CatalogQueue:
                 new_city_pass = bool(city_depth and city_depth['complete'] and
                                      (not old_city.get('complete') or old_city.get('ids') != city_depth['ids']))
                 if not (new_menu_pass or new_city_pass) and (old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400):
+                    if state['source']=='pyaterochka' and x5_rows:
+                        self._record_x5_details(db,key,x5_generation,x5_rows,set(old.get('seen_ids',[])))
+                        old['x5_detail_generation'] = x5_generation
+                        db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(old,ensure_ascii=False),old['id']))
                     return
                 old={}
             if state['source']=='fixprice' and pages_read and not restart_index:
@@ -1411,6 +1532,9 @@ class CatalogQueue:
                  'status':'paused' if error else 'pending' if following is not None else 'complete',
                  'last_error':error,'retry_after':retry_after,'last_attempt':stamp,
                  'full_assortment_verified':False}
+            if state['source']=='pyaterochka':
+                row['x5_detail_generation'] = x5_generation
+                self._record_x5_details(db,key,x5_generation,x5_rows,ids)
             if state['source']=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS:
                 # Retain exact catalogue identifiers independently of the
                 # changing order and the lifetime of the global index pass.
@@ -1551,6 +1675,9 @@ class CatalogQueue:
         state={**state,'offset':0,'next_offset':0,'product_ids':[],'seen_ids':[],
                'unresolved_product_ids':[],'sku_categories':{},
                'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
+        if state['source']=='pyaterochka':
+            for field in ('processed_product_ids','x5_detail_anchors','x5_detail_observations'):
+                state.pop(field,None)
         if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):

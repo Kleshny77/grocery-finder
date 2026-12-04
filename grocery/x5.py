@@ -128,6 +128,33 @@ def package_title(name, detail):
     return f'{name} {package}' if declared[0] is not None else name
 
 
+def x5_detail_identity(anchor):
+    if not isinstance(anchor,dict):
+        return None
+    sku, name = anchor.get('sku'), anchor.get('name')
+    amount, unit = anchor.get('amount'), anchor.get('amount_unit')
+    if (not isinstance(sku,str) or not re.fullmatch(r'[1-9][0-9]{0,15}',sku)
+            or not isinstance(name,str) or not 1 <= len(name) <= 500
+            or type(amount) not in (int,float) or not 0 < amount <= 1_000_000
+            or unit not in {'g','ml','piece'} or amount_from_name(name) != (amount,unit)):
+        return None
+    return sku,clean(name).casefold(),amount,unit
+
+
+def x5_detail_anchor(value, store_id, stamp, listing_url):
+    raw_id = value.get('plu') or value.get('id')
+    if type(raw_id) not in (str,int) or value.get('uom') not in (None,'шт'):
+        return None
+    name = clean(value.get('name') or value.get('title'))
+    title = package_title(name,value)
+    if not title:
+        return None
+    amount, unit = amount_from_name(title)
+    anchor = {'sku':str(raw_id),'name':title,'amount':amount,'amount_unit':unit,
+              'store_id':store_id,'listed_at':stamp,'listing_url':listing_url}
+    return anchor if x5_detail_identity(anchor) else None
+
+
 def native_nutrition(data):
     basis = data.get('_published_label_basis') or {}
     if basis.get('basis') != '100g' or not basis.get('evidence_url'):
@@ -277,10 +304,21 @@ class ScopedX5Catalog(X5Read):
             return SourceResult(source=self.id, status="partial", stores=stores[:10], message=message, truncated=bool(unmapped))
         semaphore = asyncio.Semaphore(1 if self.id == "pyaterochka" else 2)
         detail_failure = None
+        detail_anchors, detail_observations = {}, {}
         offers = []
         failures = []
         access_errors = []
         truncated = bool(unmapped)
+
+        def observed_detail(store_id, sku, state, stamp, *, name=None):
+            anchor = detail_anchors.get(store_id,{}).get(sku)
+            if anchor is None:
+                return
+            event = {'state':state,'observed_at':stamp,'identity':list(x5_detail_identity(anchor)),
+                     'source_url':f'{self.catalog_base}/catalog/v2/stores/{store_id}/products/{sku}'}
+            if name is not None:
+                event['verified_name'] = name
+            detail_observations.setdefault(store_id,{})[sku] = event
 
         async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
             nonlocal detail_failure
@@ -325,6 +363,7 @@ class ScopedX5Catalog(X5Read):
                     except (httpx.HTTPStatusError, NetworkBlocked, NeedsLogin) as error:
                         if self.id == "pyaterochka":
                             detail_failure = x5_access_failure(error, "detail")
+                            observed_detail(store.id,product_id,'read_failed',now())
                         raise
                 detail_observed_at = now()
                 envelope_conflicts = conflicting_store(detail, store.id)
@@ -332,17 +371,20 @@ class ScopedX5Catalog(X5Read):
                     detail = detail["data"]
                 detail_id = detail.get("plu") or detail.get("id") if isinstance(detail, dict) else None
                 if str(detail_id) != product_id or envelope_conflicts or conflicting_store(detail, store.id):
+                    observed_detail(store.id,product_id,'context_unverified',detail_observed_at)
                     result.store_context_verified = False
                     result.warnings.append("Подробная карточка вернула другой товар или магазин.")
                 else:
                     title = package_title(result.name, detail)
                     if title is None:
+                        observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                         return None
                     detail_name = clean(detail.get("name") or detail.get("title"))
                     package = amount_from_name(title)
                     if detail_name and (
                         variant_name_tokens(detail_name, package) != variant_name_tokens(result.name, package)
                     ):
+                        observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                         result.live_catalog_url = None
                         result.warnings.append("Подробная карточка вернула другой вариант. Показаны данные адресной выдачи.")
                         return result
@@ -350,6 +392,13 @@ class ScopedX5Catalog(X5Read):
                         result.store_context_verified = True
                     result.evidence_urls.append(detail_url)
                     result.name = title
+                    if self.id == 'pyaterochka':
+                        actual_title = package_title(detail_name,detail) if detail_name else None
+                        if (result.store_context_verified and detail.get('uom') == 'шт' and actual_title
+                                and amount_from_name(actual_title) == amount_from_name(title)):
+                            observed_detail(store.id,product_id,'verified',detail_observed_at,name=actual_title)
+                        else:
+                            observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                     latest_price = ordinary_price(detail.get("prices"))
                     if latest_price is not None and latest_price > 0:
                         result.price_rub = latest_price
@@ -478,6 +527,12 @@ class ScopedX5Catalog(X5Read):
             if boundary is not None and not verified:
                 return boundary_stop('context_unverified',stage='index')
             if verified:
+                if self.id == 'pyaterochka':
+                    anchors = detail_anchors.setdefault(store.id,{})
+                    for value in found[:request.per_source_limit]:
+                        anchor = x5_detail_anchor(value,store.id,search_time,search_url)
+                        if anchor:
+                            anchors[anchor['sku']] = anchor
                 pagination.append({'source':self.id,'store':store.model_dump(),'offset':request.catalog_offset,
                     'limit':request.per_source_limit,'next_offset':request.catalog_offset+request.per_source_limit if len(found)>=request.per_source_limit else None,
                     'product_ids':[str(row.get('plu') or row.get('id')) for row in found],
@@ -499,6 +554,11 @@ class ScopedX5Catalog(X5Read):
             return SourceResult(source=self.id, status="error", read_method="access_check", stores=nearby,
                 message="X5 вернул карточку точки, но не удалось прочитать её поисковую выдачу.")
         offers = [offer for offer in await asyncio.gather(*pending) if offer]
+        if self.id == 'pyaterochka':
+            for window in pagination:
+                store_id = window['store']['id']
+                window['x5_detail_anchors'] = detail_anchors.get(store_id,{})
+                window['x5_detail_observations'] = detail_observations.get(store_id,{})
         messages = []
         evidence = {"pagination": pagination}
         if detail_failure is not None:

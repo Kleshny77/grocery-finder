@@ -158,6 +158,40 @@ def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_p
     assert snapshots.detail_candidates(ident, retry=True) == {'1':ROW['name']}
 
 
+@pytest.mark.parametrize('retry_state',['card_read_failed','verified'])
+def test_temporary_photo_failure_preserves_working_evidence(tmp_path,retry_state):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+    record(snapshots,ident,0,1,[ROW])
+    sku = ROW['sku']
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/batat.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    verified = {'state':'verified','verified_name':ROW['name'],'category_ids':['produce'],
+                'nutrition':{'basis':'100g','kcal':20,'protein':1.6,'fat':0.5,'carbs':2},
+                'photo_observation':photo}
+    snapshots.record_detail(ident,sku,verified,STAMP)
+
+    retry_at = '2026-12-03T00:01:00+00:00'
+    retry_photo = {'state':'unverified','checked_at':retry_at}
+    retry = verified if retry_state=='verified' else {'state':retry_state}
+    snapshots.record_detail(ident,sku,retry | {'photo_observation':retry_photo},retry_at)
+
+    reopened = CatalogSnapshots(snapshots.path,read_only=True)
+    detail = reopened.trace(ident,sku)['detail_observation']
+    assert detail['photo_observation'] == photo
+    assert detail['last_attempt_state'] == retry_state
+    assert detail['photo_last_attempt'] == retry_photo
+    assert reopened.manifest(ident)['field_coverage']['working_photo']['confirmed'] == 1
+    assert not reopened.detail_candidates(ident,retry=True,verify_photos=True)
+
+    missing_at = '2026-12-03T00:02:00+00:00'
+    missing = {'state':'not_found','checked_at':missing_at}
+    snapshots.record_detail(ident,sku,verified | {'photo_observation':missing},missing_at)
+    detail = reopened.trace(ident,sku)['detail_observation']
+    assert detail['photo_observation'] == missing and 'photo_last_attempt' not in detail
+    assert reopened.manifest(ident)['field_coverage']['working_photo']['confirmed'] == 0
+
+
 def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation(tmp_path):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
@@ -176,11 +210,15 @@ def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation
                  'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1'}
     rejected = magnit_detail_observation(different,sku,ROW['name'],STORE,'1')
     assert rejected['state'] == 'variant_unverified'
-    snapshots.record_detail(ident,sku,rejected,'2026-12-03T00:01:00+00:00')
+    rejected_at = '2026-12-03T00:01:00+00:00'
+    snapshots.record_detail(ident,sku,rejected | {'photo_observation':{
+        'state':'unverified','checked_at':rejected_at}},rejected_at)
 
     historical = snapshots.trace(ident,sku)['detail_observation']
     assert historical['last_attempt_state'] == 'variant_unverified'
     assert historical['nutrition'] == label and historical['nutrition_observed_at'] == STAMP
+    assert historical['photo_observation'] == photo
+    assert snapshots.manifest(ident)['field_coverage']['working_photo']['confirmed'] == 0
     coverage = snapshots.manifest(ident)['field_coverage']['nutrition']
     assert (coverage['confirmed'], snapshots.detail_candidates(ident,retry=True)) == (0, {sku:ROW['name']})
 

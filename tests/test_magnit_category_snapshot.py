@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -14,6 +15,7 @@ from grocery.deep_catalog import CatalogSnapshots
 from grocery.magnit_scan import SORT
 from grocery.models import Store, now
 from grocery.promotion_scan import install
+from tests.test_product_media import png
 
 
 STORE = Store(id='500', name='Магнит', address='Москва, Тестовая улица, 9',
@@ -181,6 +183,89 @@ async def test_magnit_photo_coverage_requires_opt_in_and_verified_exact_variant(
     assert fields['exact_name'] == {'confirmed': 1, 'total': 40}
     assert fields['working_photo'] == {'confirmed': int(verify_photos), 'total': 40}
     assert fields['nutrition']['confirmed'] == fields['complete_card']['confirmed'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case',['fresh','legacy','stale','variant-conflict','conflict-during-image'])
+async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_path,monkeypatch,case):
+    photo_url = 'https://images-foodtech.magnit.ru/fixture/1001.png'
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+
+    class Upstream(MagnitCategoryAPI):
+        has_gallery = case != 'legacy'
+        variant_changed = False
+
+        def __init__(self):
+            super().__init__()
+            self.pdp_reads = []
+
+        async def read(self, url, *, method='GET', **kwargs):
+            data = await super().read(url,method=method,**kwargs)
+            if urlsplit(url).path == detail_path:
+                self.pdp_reads.append((method,url))
+                if self.has_gallery:
+                    data['gallery'] = [{'type':'IMAGE','url':url} for url in (
+                        'https://invalid.test/image.png',photo_url,photo_url)]
+                data['details'] = [{'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах',
+                    'parameters':[{'name':name,'value':value} for name,value in (
+                        ('ккал',125),('Белки',10),('Жиры',8),('Углеводы',0))]}]
+                if self.variant_changed:
+                    data['name'] = f'Яйца {FIRST_SKU} 20 шт'
+            return data
+
+    image_requests = []
+
+    def serve_image(request):
+        consume()
+        image_requests.append((request.method,str(request.url)))
+        if case == 'conflict-during-image':
+            ledger.record_detail(sid,FIRST_SKU,{'state':'variant_unverified'},now())
+        return httpx.Response(200,headers={'Content-Type':'image/png'},content=png())
+
+    upstream = Upstream()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            initial = await submit_snapshot(client,BODY)
+            sid = initial['snapshot']['id']
+            before_page = ledger.page(sid,0)
+            body = {**BODY,'snapshot_id':sid,'snapshot_detail_limit':1}
+            with monkeypatch.context() as first_read:
+                if case == 'stale':
+                    old_stamp = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+                    first_read.setattr('grocery.magnit_scan.now',lambda:old_stamp)
+                assert (await submit_snapshot(client,body))['details_attempted'] == 1
+            before = ledger.details(sid,FIRST_SKU)[FIRST_SKU]
+            assert before['nutrition']['protein'] == 10 and not image_requests
+            if case == 'legacy':
+                assert 'photo_gallery' not in before
+            else:
+                assert before['photo_gallery'] == {'urls':[photo_url],'observed_at':before['name_observed_at']}
+
+        if case == 'variant-conflict':
+            ledger.record_detail(sid,FIRST_SKU,{'state':'variant_unverified'},now())
+            upstream.variant_changed = True
+        upstream.has_gallery = True
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            result = await submit_snapshot(client,{**body,'snapshot_verify_photos':True})
+            assert result['details_attempted'] == 1 and result['stop_reason'] is None
+
+    assert len(upstream.pdp_reads) == (1 if case in {'fresh','conflict-during-image'} else 2)
+    assert all(method=='GET' for method,_ in upstream.pdp_reads)
+    assert image_requests == ([] if case == 'variant-conflict' else [('GET',photo_url)])
+    expected_requests = {'fresh':3,'legacy':4,'stale':4,'variant-conflict':3,'conflict-during-image':3}
+    assert result['request_budget']['used'] == expected_requests[case]
+    assert ledger.page(sid,0) == before_page
+    after = ledger.details(sid,FIRST_SKU)[FIRST_SKU]
+    has_conflict = case in {'variant-conflict','conflict-during-image'}
+    assert result['snapshot']['field_coverage']['working_photo']['confirmed'] == int(not has_conflict)
+    if case == 'fresh':
+        assert after == before | {'photo_observation':after['photo_observation']}
+    if has_conflict:
+        assert after['last_attempt_state'] == 'variant_unverified'
+        assert after['photo_gallery'] == before['photo_gallery']
+    if case == 'conflict-during-image':
+        assert 'photo_observation' not in after
 
 
 @pytest.mark.asyncio

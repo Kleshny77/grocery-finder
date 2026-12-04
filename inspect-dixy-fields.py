@@ -21,7 +21,7 @@ from grocery.dixy_progress import ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anc
 from grocery.market import canonical_text
 from grocery.models import now
 from grocery.normalize import amount_from_name
-from grocery.product_media import verify_photo
+from grocery.product_media import image_url, verify_photo
 from grocery.transport import Transport
 
 
@@ -88,6 +88,14 @@ def observations_match(anchors, observations):
             if (photo.get('state') == 'working' and fields.get('status') != 'verified'
                     and photo.get('url') not in anchor.get('address_photo_candidates',[])):
                 return False
+        if 'pending_photos' in fields:
+            candidates = fields['pending_photos']
+            if (fields.get('pending') is not True or not isinstance(candidates,list)
+                    or not 1 <= len(candidates) <= 2 or any(not image_url(SOURCE,url) for url in candidates)):
+                return False
+            if (fields.get('status') != 'verified'
+                    and any(url not in anchor.get('address_photo_candidates',[]) for url in candidates)):
+                return False
     return True
 
 
@@ -137,6 +145,23 @@ async def read_public_card(http, url):
         return 'public_page_read', body.decode(response.encoding or 'utf-8', errors='replace')
 
 
+def card_fields(sku, anchor, status, html):
+    if html is None:
+        fields = {'status':status, 'observed_at':now()}
+    else:
+        fields = dixy_public_fields(html, article=sku, product_id=anchor['product_id'],
+                                   title=anchor['title'], observed_at=now())
+    if fields['status'] != 'verified' and anchor.get('address_observed_at'):
+        fields.update(exact_name=anchor['title'], exact_name_source='address_card',
+                      exact_name_observed_at=anchor['address_observed_at'])
+    candidates = list(dict.fromkeys(fields.pop('photo_candidates', [])
+                                    + anchor.get('address_photo_candidates', [])))[:2]
+    fields['identity'] = identity(sku, anchor)
+    if candidates:
+        fields.update(pending=True, pending_photos=candidates)
+    return fields
+
+
 async def inspect(http, path, report, anchors, max_cards, seconds):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
@@ -158,26 +183,19 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
     for sku in pending[:max_cards]:
         anchor = anchors[sku]
         try:
-            result_status, html = await request(read_public_card, anchor['url'])
-            if html is None:
-                fields = {'status':result_status, 'observed_at':now()}
-            else:
-                fields = dixy_public_fields(html, article=sku, product_id=anchor['product_id'],
-                                           title=anchor['title'], observed_at=now())
-            if fields['status'] != 'verified' and anchor.get('address_observed_at'):
-                fields.update(exact_name=anchor['title'], exact_name_source='address_card',
-                              exact_name_observed_at=anchor['address_observed_at'])
-            candidates = list(dict.fromkeys(fields.pop('photo_candidates', [])
-                                            + anchor.get('address_photo_candidates', [])))[:2]
-            fields['identity'] = identity(sku, anchor)
-            items[sku] = fields
-            if candidates:
-                fields['pending'] = True
-                for url in candidates:
-                    fields['photo'] = await request(verify_photo, SOURCE, url)
-                    if fields['photo']['state'] == 'working':
-                        break
-                fields.pop('pending')
+            fields = items.get(sku, {})
+            if not fields.get('pending_photos'):
+                result_status, html = await request(read_public_card, anchor['url'])
+                items[sku] = fields = card_fields(sku, anchor, result_status, html)
+                checkpoint(path, report, anchors)
+            while candidates := fields.get('pending_photos'):
+                fields['photo'] = await request(verify_photo, SOURCE, candidates[0])
+                if fields['photo']['state'] == 'working' or len(candidates) == 1:
+                    fields.pop('pending')
+                    fields.pop('pending_photos')
+                else:
+                    fields['pending_photos'] = candidates[1:]
+                checkpoint(path, report, anchors)
         except httpx.HTTPStatusError as failure:
             stop_code = failure.response.status_code
             restricted = stop_code in (401, 403, 407, 429) or 'retry-after' in failure.response.headers
@@ -186,7 +204,6 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
         except (TimeoutError, httpx.RequestError):
             status = 'time_limit' if loop.time() >= deadline else 'source_error'
             break
-        checkpoint(path, report, anchors)
     report['last_run'] = {'status': status, 'requests': requests, 'http_status': stop_code}
     checkpoint(path, report, anchors)
 

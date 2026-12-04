@@ -158,6 +158,51 @@ async def test_dixy_audit_resumes_only_the_remaining_read_only_archive_anchors(t
     assert len(transports) == 2
 
 
+@pytest.mark.asyncio
+async def test_dixy_audit_resumes_gallery_without_rereading_confirmed_card(tmp_path, monkeypatch, audit):
+    args, ledger, prices = archive(tmp_path)
+    args.max_cards = 1
+    before = ledger.read_bytes()
+    photo_url = f'https://dixy.ru{PHOTO}'
+    back_url = 'https://dixy.ru/upload/iblock/test/back.webp'
+    calls = []
+
+    def handle(request):
+        url = str(request.url)
+        calls.append(url)
+        if url == prices[FIRST]['url']:
+            return page(FIRST, prices[FIRST], with_photo=True)
+        if url == photo_url:
+            return httpx.Response(404)
+        assert url == back_url
+        if calls.count(back_url) == 1:
+            raise httpx.ReadTimeout("Temporary gallery failure", request=request)
+        return httpx.Response(200, headers={'Content-Type':'image/png'}, content=png())
+
+    use_mock_transport(audit, monkeypatch, handle)
+    failed = await audit.run(args)
+    saved = json.loads(args.report.read_bytes())
+    detail = saved['observations'][FIRST]
+    assert failed['last_run']['status'] == 'source_error'
+    assert detail['pending_photos'] == [back_url]
+    assert failed['catalog_fields']['nutrition']['confirmed'] == 1
+    assert calls == [prices[FIRST]['url'], photo_url, back_url]
+
+    resumed = await audit.run(args)
+    completed = json.loads(args.report.read_bytes())['observations'][FIRST]
+    assert resumed['last_run']['requests'] == 1
+    assert calls == [prices[FIRST]['url'], photo_url, back_url, back_url]
+    assert 'pending_photos' not in completed and 'pending' not in completed
+    assert completed['observed_at'] == detail['observed_at'] and completed['nutrition'] == detail['nutrition']
+    assert completed['photo']['state'] == 'working' and ledger.read_bytes() == before
+
+    saved['observations'][FIRST]['pending_photos'] = ['https://unrelated.example/photo.png']
+    args.report.write_text(json.dumps(saved), encoding='utf-8')
+    with pytest.raises(ValueError, match='расходятся с сохранёнными артикулами'):
+        await audit.run(args)
+    assert calls == [prices[FIRST]['url'], photo_url, back_url, back_url]
+
+
 @pytest.fixture
 def mixed_field_archive(tmp_path, monkeypatch, audit):
     unpriced = '2000001007'

@@ -16,11 +16,11 @@ from .normalize import clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
-from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, listing_variant_fingerprint,
-                           ordered_listing_variants)
+from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, detail_field_matches_variant,
+                           detail_needs_card_retry, listing_variant_fingerprint, ordered_listing_variants)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import published_minimum_price
-from .offer_state import evidence_age
+from .offer_state import evidence_age, fresh_observation
 from .product_media import gallery_urls, image_url, verify_photo
 from .transport import NetworkBlocked
 
@@ -29,6 +29,7 @@ SORT = {'order':'asc','type':'price'}
 SNAPSHOT_SORTS = {'price':SORT, 'popularity':{'order':'desc','type':'popularity'}}
 CHANNEL = 'magnit_in_store'
 UNVERSIONED_RESUME_SECONDS = 900
+PHOTO_GALLERY_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 async def current_category(reader, store, store_type, category_id):
@@ -239,6 +240,48 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
     return evidence
 
 
+def saved_photo_gallery(detail, listing_name):
+    gallery = detail.get('photo_gallery')
+    if not isinstance(gallery,dict):
+        return None
+    stamp = gallery.get('observed_at')
+    name = detail.get('verified_name')
+    if (stamp!=detail.get('name_observed_at') or not fresh_observation(stamp,max_age=PHOTO_GALLERY_MAX_AGE_SECONDS)
+            or not detail_field_matches_variant(detail,stamp)
+            or not isinstance(name,str) or canonical_text(name)!=canonical_text(listing_name)):
+        return None
+    urls = gallery.get('urls')
+    if isinstance(urls,list) and 0<len(urls)<=2 and all(image_url('magnit',url) for url in urls):
+        return gallery
+    return None
+
+
+async def read_gallery_photo(http, urls, deadline):
+    if not urls:
+        return {'state':'not_disclosed','checked_at':now()}, None
+    budget = current_budget.get()
+    photo = {'state':'unverified','checked_at':now()}
+    for url in urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or budget and not budget.remaining():
+            return photo, 'budget'
+        try:
+            photo = await asyncio.wait_for(verify_photo(http,'magnit',url),remaining)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            photo = {'state':'not_found' if status in {404,410} else 'unverified','checked_at':now()}
+            if status in {401,403,429} or 'Retry-After' in error.response.headers:
+                reason = 'Retry-After' if 'Retry-After' in error.response.headers else f'HTTP {status}'
+                return photo, reason
+        except (NetworkBlocked, BudgetExceeded, httpx.TimeoutException, asyncio.TimeoutError) as error:
+            return {'state':'unverified','checked_at':now()}, type(error).__name__
+        except httpx.TransportError:
+            photo = {'state':'unverified','checked_at':now()}
+        if photo['state'] == 'working':
+            break
+    return photo, None
+
+
 async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):
     attempted = 0
     stop = None
@@ -247,6 +290,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     if verify_photos:
         candidate_options['verify_photos'] = True
     candidates = snapshots.detail_candidates(ident,**candidate_options)
+    saved_details = snapshots.details(ident) if verify_photos else {}
     eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
     for sku, name in islice(eligible,request.snapshot_detail_limit):
         budget = current_budget.get()
@@ -254,6 +298,16 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         if remaining <= 0 or (budget and not budget.remaining()):
             stop = 'budget'
             break
+        detail = saved_details.get(sku)
+        if detail and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
+            gallery = saved_photo_gallery(detail,name)
+            if gallery:
+                photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'],deadline)
+                snapshots.record_gallery_photo(ident,sku,gallery,photo)
+                attempted += 1
+                if stop:
+                    break
+                continue
         endpoint = f'https://magnit.ru/webgate/v2/goods/{sku}/stores/{store.id}'
         params = {'storetype':store_type,'catalogtype':'1'}
         try:
@@ -277,36 +331,15 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             stop = type(error).__name__
             evidence = {'state':'card_read_failed','last_failure_reason':stop}
         stamp = now()
+        urls = []
+        if evidence['state']=='verified' and isinstance(data.get('gallery'),list):
+            urls = list(dict.fromkeys(url for candidate in gallery_urls(data)
+                                     if (url:=image_url('magnit',candidate))))[:2]
+            evidence['photo_gallery'] = {'urls':urls,'observed_at':stamp}
         if verify_photos:
             photo = {'state':'unverified','checked_at':stamp}
             if evidence['state'] == 'verified':
-                urls = []
-                if isinstance(data.get('gallery'),list):
-                    urls = list(dict.fromkeys(url for candidate in gallery_urls(data)
-                                             if (url:=image_url('magnit',candidate))))[:2]
-                if not urls:
-                    photo = {'state':'not_disclosed','checked_at':stamp}
-                for url in urls:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or budget and not budget.remaining():
-                        stop = 'budget'
-                        break
-                    try:
-                        photo = await asyncio.wait_for(verify_photo(reader.t.http,'magnit',url),remaining)
-                    except httpx.HTTPStatusError as error:
-                        status = error.response.status_code
-                        photo = {'state':'not_found' if status in {404,410} else 'unverified','checked_at':now()}
-                        if status in {401,403,429} or 'Retry-After' in error.response.headers:
-                            stop = 'Retry-After' if 'Retry-After' in error.response.headers else f'HTTP {status}'
-                            break
-                    except (NetworkBlocked, BudgetExceeded, httpx.TimeoutException, asyncio.TimeoutError) as error:
-                        stop = type(error).__name__
-                        photo = {'state':'unverified','checked_at':now()}
-                        break
-                    except httpx.TransportError:
-                        photo = {'state':'unverified','checked_at':now()}
-                    if photo['state'] == 'working':
-                        break
+                photo, stop = await read_gallery_photo(reader.t.http,urls,deadline)
             evidence['photo_observation'] = photo
         snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),stamp)
         attempted += 1

@@ -484,7 +484,8 @@ def install(app,engine,jobs):
 
     @router.get('/catalog-progress')
     async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
-                               globus_store_id: str | None = None, dixy_store_id: str | None = None):
+                               globus_store_id: str | None = None, dixy_store_id: str | None = None,
+                               pyaterochka_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -535,7 +536,10 @@ def install(app,engine,jobs):
         progress=CatalogProgress(runtime)
         saved_passes=progress.rows()
         passes=[p for p in saved_passes if sales_scope_allowed(p['source'], p['channel'])]
-        result={'passes':passes,'pending_reads':pending,
+        x5_rows = [row for row in rows if row['source']=='pyaterochka' and
+                   (pyaterochka_store_id is None or (row['state'].get('store') or {}).get('id')==pyaterochka_store_id)]
+        x5_details = engine.catalog_queue.x5_detail_progress(x5_rows,include_records=pyaterochka_store_id is not None)
+        result={'passes':passes,'pending_reads':pending,'x5_details':x5_details,
                 'excluded_history':{'passes':len(saved_passes)-len(passes),'cursors':len(saved_rows)-len(rows)},
                 'sources':queue_by_source(rows),'target_age_hours':24,
                 'queue_counters':count_queue(rows,background,time.time()),

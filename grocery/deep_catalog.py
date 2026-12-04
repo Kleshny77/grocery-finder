@@ -164,6 +164,23 @@ def detail_excluded_adult(detail):
             or identity.get('state') == 'excluded_adult' and not identity.get('matched_again_at'))
 
 
+def detail_needs_card_retry(detail):
+    return (not detail.get('verified_name') or not detail.get('category_ids')
+            or not kbju_complete(detail.get('nutrition')) or unresolved_detail_conflicts(detail)
+            or not detail_field_matches_variant(detail,detail.get('category_observed_at'))
+            or not detail_field_matches_variant(detail,detail.get('nutrition_observed_at')))
+
+
+def update_detail_photo(detail, photo):
+    earlier = detail.get('photo_observation')
+    if (isinstance(photo,dict) and photo.get('state')=='unverified'
+            and isinstance(earlier,dict) and earlier.get('state')=='working'):
+        detail['photo_last_attempt'] = photo
+    else:
+        detail['photo_observation'] = photo
+        detail.pop('photo_last_attempt',None)
+
+
 class CatalogSnapshots:
     def __init__(self, path, *, read_only=False):
         self.path = path
@@ -311,10 +328,7 @@ class CatalogSnapshots:
         source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and not detail_excluded_adult(detail)
-                      and (not detail.get('verified_name') or not detail.get('category_ids')
-                           or not kbju_complete(detail.get('nutrition')) or unresolved_detail_conflicts(detail)
-                           or not detail_field_matches_variant(detail,detail.get('category_observed_at'))
-                           or not detail_field_matches_variant(detail,detail.get('nutrition_observed_at'))
+                      and (detail_needs_card_retry(detail)
                            or verify_photos and not (snapshot_photo_working(source,detail.get('photo_observation'))
                                and detail_field_matches_variant(detail,detail['photo_observation'].get('checked_at')))))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
@@ -374,12 +388,31 @@ class CatalogSnapshots:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+                if 'photo_gallery' in evidence:
+                    payload['photo_gallery'] = evidence['photo_gallery']
+                else:
+                    payload.pop('photo_gallery',None)
             if 'photo_observation' in evidence:
-                payload['photo_observation'] = evidence['photo_observation']
+                update_detail_photo(payload,evidence['photo_observation'])
             if conflicts:
                 payload['last_conflicts'] = conflicts
             db.execute('INSERT OR REPLACE INTO deep_snapshot_details VALUES (?,?,?,?)',
                        (ident,sku,stamp,encoded(payload)))
+
+    def record_gallery_photo(self, ident, sku, gallery, photo):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            found = db.execute('SELECT data FROM deep_snapshot_details WHERE snapshot_id=? AND sku=?',
+                               (ident,sku)).fetchone()
+            detail = json.loads(found[0]) if found else {}
+            if (detail.get('photo_gallery')!=gallery
+                    or not detail_field_matches_variant(detail,gallery['observed_at'])
+                    or (photo.get('state')=='working' and photo.get('url') not in gallery['urls'])):
+                return False
+            update_detail_photo(detail,photo)
+            db.execute('UPDATE deep_snapshot_details SET data=? WHERE snapshot_id=? AND sku=?',
+                       (encoded(detail),ident,sku))
+        return True
 
     def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
                  stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):

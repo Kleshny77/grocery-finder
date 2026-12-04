@@ -305,9 +305,15 @@ class MultiCatalog:
             message += " Чтение подробных карточек прервано. В выдаче сохранены полученные цены."
         if not offers:
             message = "Товары не получены; по этому ответу нельзя судить об ассортименте магазина."
+            read_method = "access_check"
             if native and direct_status not in ("ok", "partial"):
                 message = native.message + " " + message
-            return SourceResult(source=self.id, status="partial", read_method="access_check",
+            elif (self.id == "pyaterochka" and native and native.read_method in ("api", "native_browser")
+                  and evidence["pagination"]):
+                read_method = native.read_method
+                message = "Адресная выдача прочитана. Сопоставимых цен в полученных строках нет."
+            return SourceResult(source=self.id, status="partial", read_method=read_method,
+                truncated=read_method != "access_check" and native.truncated,
                 stores=list(stores.values()), message=message, browser_evidence=evidence,
                 catalog_price_evidence=catalog_price_evidence, error_code=native.error_code if native else None)
         return SourceResult(source=self.id, status="partial", catalog_price_evidence=catalog_price_evidence,
