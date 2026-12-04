@@ -1,0 +1,49 @@
+{
+  "source": "avokado",
+  "scope": "published_official_branch_directory",
+  "source_page": "https://xn--80aafj2axd.xn--p1ai/listofstoreshtml",
+  "source_url": "https://docs.swnn.ru/StaticFiles/AvocadoClients.csv",
+  "observed_at": "2026-12-04T03:12:45.328954+00:00",
+  "last_modified": "Tue, 01 Dec 2026 12:21:22 GMT",
+  "sha256": "fc29c0a1bf30e08d6a0dfa6fda80a4748ee4ac903deb3b70869366807affaf3d",
+  "published_rows": 5662,
+  "explicit_moscow_rows": 309,
+  "cross_checks": [
+    {
+      "record_id": "85b4c8b5-59ad-4f6a-aad3-e4d7cebd61d7",
+      "address": "Москва, Монтажная улица, 9с1",
+      "state": "same_building_candidate",
+      "candidates": [
+        {
+          "code": "220001",
+          "address": "107497, Город Москва г, Монтажная ул, дом № 9, корпус строение 1, ангар 1",
+          "hours": "ежедневно 08:00-21:00"
+        }
+      ]
+    },
+    {
+      "record_id": "fabef60e-31c1-42ae-a5d2-710a188c60a3",
+      "address": "Москва, Советская улица, 80, стр. 10",
+      "state": "different_building",
+      "candidates": [
+        {
+          "code": "699058",
+          "address": "105122, Город Москва г, Советская ул, дом № 80, строение 4",
+          "hours": "пн-пт 08:00-00:00,сб-вс 9:00-00:00"
+        }
+      ]
+    },
+    {
+      "record_id": "3f5bc467-c9f5-4cc6-a8d5-4cd5ff1b9a6a",
+      "address": "Москва, Борисовская улица, 18",
+      "state": "matched",
+      "candidates": [
+        {
+          "code": "148214",
+          "address": "105187, Москва г, Борисовская ул, дом № 18",
+          "hours": "ежедневно 08:00-23:00"
+        }
+      ]
+    }
+  ]
+}
