@@ -1090,8 +1090,8 @@ class CatalogQueue:
             row = db.execute('SELECT retry_after FROM perekrestok_branch_pauses WHERE store_id=?',(store_id,)).fetchone()
         return row[0] if row else 0
 
-    def save_perekrestok_label_audit(self, expected, save):
-        # Keep the cursor and its address generation fixed while committing labels.
+    def save_current_field_audit(self, expected, save, eligible):
+        # A field update cannot race an address or cursor change.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             found = db.execute('SELECT data FROM cursors WHERE id=?', (expected['id'],)).fetchone()
@@ -1099,9 +1099,13 @@ class CatalogQueue:
                 return None
             current = self._read_row(found[0], observation_day(time.time()))
             if (current['last_attempt'] != expected['last_attempt'] or current['state'] != expected['state']
-                    or current['status'] != 'complete' or not perekrestok_cursor_eligible(current['state'])):
+                    or not eligible(current)):
                 return None
             return save()
+
+    def save_perekrestok_label_audit(self, expected, save):
+        return self.save_current_field_audit(expected, save, lambda current:
+            current['status'] == 'complete' and perekrestok_cursor_eligible(current['state']))
 
     @staticmethod
     def _record_x5_details(db, cursor_id, generation, rows, allowed):

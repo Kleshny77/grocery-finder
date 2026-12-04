@@ -41,11 +41,14 @@ FIELD_AUDIT_REQUESTS = 14
 X5_FIELD_AUDIT_LIMIT = 3
 X5_FIELD_AUDIT_REQUESTS = 11
 PEREKRESTOK_LABEL_REQUESTS = 8
-FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit', 'perekrestok_label_limit')
+AMWINE_PHOTO_REQUESTS = 4
+FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit',
+                            'perekrestok_label_limit', 'amwine_photo_limit')
 FIELD_AUDIT_GENERATION_FIELDS = ('globus_field_generation', 'x5_field_generation', 'perekrestok_label_generation')
 FIELD_AUDIT_CAPABILITIES = {
     'pyaterochka': ('x5_field_limit', 'x5_field_audit_unsupported', 'x5_fields_unsupported_until'),
     'perekrestok': ('perekrestok_label_limit', 'perekrestok_field_audit_unsupported', 'perekrestok_fields_unsupported_until'),
+    'amwine': ('amwine_photo_limit', 'amwine_photo_audit_unsupported', 'amwine_photos_unsupported_until'),
 }
 FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
@@ -143,7 +146,7 @@ def field_generation(row):
 
 
 def select_field_audit(progress, rows, state, *, now, x5_progress=()):
-    ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok')
+    ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok','amwine')
                      if source_policy(source)['scheduled_discovery'] and sales_scope_allowed(source,'direct')}
     for source, (_, _, unsupported_until) in FIELD_AUDIT_CAPABILITIES.items():
         if state.get(unsupported_until,0) > now:
@@ -173,6 +176,10 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if not perekrestok_cursor_eligible(cursor):
                 continue
             category = perekrestok_cursor_scope(cursor)
+        elif source == 'amwine':
+            if cursor.get('scope') not in {'category_then_branch_cards','suggestions_then_branch_cards'}:
+                continue
+            category = cursor.get('am_category') or cursor.get('query')
         else:
             category = globus_cursor_scope(cursor) if source == 'globus' else magnolia_cursor_scope(cursor)
         store_id = (cursor.get('store') or {}).get('id')
@@ -185,7 +192,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if previous and perekrestok_cursor_scope(previous['state'])[1] != sap:
                 ambiguous_perekrestok.add(key)
         else:
-            key = source,store_id,category if source == 'globus' else category[1]
+            key = source,store_id,category if source in {'globus','amwine'} else category[1]
             previous = latest.get(key)
         if previous is None or row['last_attempt'] > previous['last_attempt']:
             latest[key] = row
@@ -206,6 +213,17 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if type(ready) is not int or ready <= 0:
                 continue
             if max(catalog_cooldown(row,state),row.get('retry_after',0),field_attempt(row).get('retry_after',0)) <= now:
+                return row, True
+            continue
+        if source == 'amwine':
+            from .amwine_photo_audit import field_plan as amwine_photo_plan
+
+            plan = amwine_photo_plan(progress,row,now=now)
+            if not plan or plan['pending'] <= 0:
+                continue
+            pending = True
+            if plan['ready'] > 0 and max(catalog_cooldown(row,state),row.get('retry_after',0),
+                    field_attempt(row).get('retry_after',0),plan['retry_after']) <= now:
                 return row, True
             continue
         if row['status']!='complete':
@@ -337,7 +355,8 @@ def finish_catalog_job(runtime, client, state, ledger):
         source = active['source']
         pauses[source] = max(pauses.get(source,0), clock+PROBE_COOLDOWN, retry_after)
     elif field_audit and (result.get('status') in {'failed','stopped','not_found'} or
-                         reason in {'backoff','category_detail_unavailable','context_unverified','photo_read_unverified'}):
+                         reason in {'backoff','category_detail_unavailable','context_unverified',
+                                    'photo_read_unverified','amwine_photo_store_unavailable'}):
         attempt = state.setdefault('field_attempts',{}).setdefault(active['field_work_key'],{})
         attempt['retry_after'] = max(attempt.get('retry_after',0),clock+JOB_FAILURE_COOLDOWN,retry_after)
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
@@ -473,6 +492,8 @@ def prepare_catalog_attempt(runtime, state):
     elif field and row['source'] == 'perekrestok':
         request.update(perekrestok_label_limit=FIELD_AUDIT_LIMIT,max_requests=PEREKRESTOK_LABEL_REQUESTS,
                        perekrestok_label_generation=field_generation(row))
+    elif field and row['source'] == 'amwine':
+        request.update(amwine_photo_limit=AMWINE_PHOTO_REQUESTS,max_requests=AMWINE_PHOTO_REQUESTS)
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
     elif menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None:
