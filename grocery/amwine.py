@@ -30,8 +30,14 @@ CATEGORY_SCOPE = "category_then_branch_cards"
 CHOCOLATE_QUERY = "категория шоколада"
 CHOCOLATE_PATH = "/catalog/product/konditerskie_izdeliya/shokolad/"
 SNACKS_PATH = "/catalog/product/sneki/"
-CATEGORY_PATHS = {CHOCOLATE_QUERY: CHOCOLATE_PATH, "категория снеки": SNACKS_PATH}
-CATEGORY_HEADINGS = {SNACKS_PATH: "снеки"}
+PRODUCTS_QUERY = "категория продукты"
+PRODUCTS_PATH = "/catalog/product/"
+SOFT_DRINKS_QUERY = "категория безалкогольные напитки"
+SOFT_DRINKS_PATH = "/catalog/voda_i_soki/"
+CATEGORY_PATHS = {CHOCOLATE_QUERY: CHOCOLATE_PATH, "категория снеки": SNACKS_PATH,
+                  PRODUCTS_QUERY: PRODUCTS_PATH, SOFT_DRINKS_QUERY: SOFT_DRINKS_PATH}
+CATEGORY_HEADINGS = {SNACKS_PATH: "снеки", PRODUCTS_PATH: "продукты",
+                     SOFT_DRINKS_PATH: "безалкогольные напитки"}
 ACCESS_STOPS = {"needs_login","http_forbidden","rate_limited"}
 PUBLISHED_AVAILABILITY = {"InStock":"in_stock", "OutOfStock":"out_of_stock", "LimitedAvailability":"limited"}
 
