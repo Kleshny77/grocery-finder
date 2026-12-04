@@ -14,6 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .globus_catalog import SKU, category_http_error
 from .globus_gallery import gallery_photo
 from .globus_nutrition import CHECKPOINT_SIZE, complete_nutrition, read_product_label, validated_nutrition
+from .globus_package_labels import resolved_package_label
 from .globus_queue import SCOPE
 from .models import SearchRequest, Store, now
 from .normalize import assorted_product, clean
@@ -88,13 +89,25 @@ def field_summary(row):
     failures = Counter(entry['detail']['status'] for sku, entry in checked.items() if sku not in verified)
     nutrition = {}
     photos = {}
+    label_counts = Counter()
+    observed = time.time()
     for sku, entry in verified.items():
-        if label := entry['detail'].get('nutrition'):
-            try:
-                if complete_nutrition(label):
-                    nutrition[sku] = validated_nutrition(label).basis
-            except (TypeError, ValueError):
-                pass
+        detail = entry['detail']
+        proof, label = resolved_package_label(detail, anchors[sku], row['store'], observed)
+        try:
+            native = detail.get('nutrition')
+            native_basis = (validated_nutrition(native).basis if native and complete_nutrition(native) else None)
+            label_counts['native_complete'] += native_basis is not None
+            if proof:
+                if label:
+                    nutrition[sku] = label['basis']
+                    label_counts['package_photo_completed'] += native_basis is None
+                else:
+                    label_counts['conflicts'] += 1
+            elif native_basis:
+                nutrition[sku] = native_basis
+        except (TypeError, ValueError):
+            pass
         photo = entry['photo']
         if _working_photo(photo,anchors[sku]) or gallery_photo(photo,anchors[sku],row['store']):
             photos[sku] = photo
@@ -117,6 +130,8 @@ def field_summary(row):
             'details_verified': len(verified), 'pending': sum(_pending(checked.get(sku)) for sku in anchors),
             'reused_from_other_category': sum('reused_from' in entry for entry in verified.values()),
             'detail_failures': dict(sorted(failures.items())),
+            'nutrition_evidence': {key: label_counts[key]
+                for key in ('native_complete', 'package_photo_completed', 'conflicts')},
             'shared_photo_urls': sum(urls[anchor['photo_url']] > 1 for anchor in anchors.values()),
             'shared_photo_digests': sum(hashes[photo['sha256']] > 1 for photo in photos.values()),
             'physical_stock_verified': False,

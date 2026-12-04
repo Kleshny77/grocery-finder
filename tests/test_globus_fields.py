@@ -564,3 +564,59 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
         assert fields[sibling]['photo']['state'] == 'ambiguous_shared'
         assert reused['catalog_field_coverage']['working_photo'] == {'confirmed':1,'total':4}
         assert reused['catalog_field_coverage']['nutrition']['confirmed'] == 2
+
+
+@pytest.mark.asyncio
+async def test_reviewed_package_label_updates_branch_progress_and_search(tmp_path):
+    from grocery.catalog_labels import apply_product_labels, verified_label_origin
+    from grocery.globus_package_labels import publish_package_label
+    from grocery.models import now
+
+    transport = GlobusReuseTransport('partial_label')
+    async with local_api(tmp_path, transport) as (engine, api):
+        row = await catalogue(api, engine)
+        done = await audit(api, row, requests=7, limit=1)
+        assert done['catalog_field_coverage']['nutrition']['confirmed'] == 0
+        sku = '10000'
+        target = CatalogProgress(tmp_path).saved_globus_category(row['state'])
+        entry = target['sku_fields'][sku]
+        search_offer = Offer.model_validate(target['sku_prices'][sku])
+        original = apply_product_labels(tmp_path, [search_offer])[0]
+        assert original.nutrition.protein == 16 and original.nutrition.carbs is None
+        url = image_url('99900')
+        image = tmp_path / 'label.png'
+        image.write_bytes(transport.photo(httpx.Request('GET', url)).content)
+        stamp = now()
+        review = {'sku': sku, 'gtin': '80310334', 'product_name': TITLE, 'package_g': 180,
+                  'photo': {'state': 'working', 'url': url, 'sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
+                            'mime': 'image/png', 'checked_at': stamp},
+                  'nutrition': {'basis': '100g', 'kcal': 121, 'protein': 16, 'fat': 0, 'carbs': 3}}
+        report = {'source': 'globus', 'store_id': STORE_ID, 'store_context_rechecked': True,
+                  'generation': row['state']['globus_generation'], 'category_id': 117,
+                  'reviewed_package_label': review,
+                  'details': {sku: entry['detail'] | {'media_urls': {'images': [url]}, 'retailer_barcodes': ['80310334']}}}
+        with pytest.raises(ValueError, match='globus_package_context_unverified'):
+            publish_package_label(tmp_path, row['id'], report | {'generation': 'expired'}, image)
+        assert publish_package_label(tmp_path, row['id'], report, image) == 1
+        assert publish_package_label(tmp_path, row['id'], report, image) == 0
+        saved, = (await progress(api))['passes']
+        assert saved['catalog_field_coverage']['nutrition']['confirmed'] == 1
+        assert saved['field_audit']['nutrition_evidence'] == {
+            'native_complete': 0, 'package_photo_completed': 1, 'conflicts': 0}
+
+        foreign = original.model_copy(update={'store': original.store.model_copy(update={'id': OTHER_STORE})})
+        updated, untouched = apply_product_labels(tmp_path, [search_offer, foreign])
+        assert updated.nutrition.carbs == 3 and untouched.nutrition.carbs is None
+        assert verified_label_origin(updated)['source_url'] == url
+        assert updated.price_rub == original.price_rub and updated.observed_at == original.observed_at
+        assert apply_product_labels(tmp_path, [updated])[0] == updated
+
+        alternative = review | {'nutrition': review['nutrition'] | {'carbs': 7}}
+        assert publish_package_label(tmp_path, row['id'], report | {'reviewed_package_label': alternative}, image) == 1
+        saved, = (await progress(api))['passes']
+        assert saved['catalog_field_coverage']['nutrition']['confirmed'] == 0
+        assert saved['field_audit']['nutrition_evidence']['conflicts'] == 1
+        conflict, = apply_product_labels(tmp_path, [updated])
+        assert conflict.nutrition.carbs is None and verified_label_origin(conflict) is None
+        assert conflict.metrics['nutrition_evidence']['state'] == 'conflicting'
+        assert conflict.price_rub == updated.price_rub and conflict.observed_at == updated.observed_at

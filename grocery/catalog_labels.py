@@ -10,7 +10,7 @@ X5_BASIS_URL = re.compile(r"https://5ka-cdn\.x5static\.net/_next/static/chunks/p
 LABEL_SCOPES = {
     "pyaterochka": {"x5_store_product_detail"},
     "perekrestok": {"general_product_detail", "selected_store_product_detail", "perekrestok_product_label"},
-    "globus": {"globus_product_label"},
+    "globus": {"globus_product_label", "globus_package_photo_label"},
     "dixy": {"general_product_detail", "dixy_product_label"},
     "magnolia": {"selected_store_product_detail", "magnolia_product_label"},
     "lenta": {"lenta_product_label"},
@@ -37,8 +37,7 @@ def apply_product_labels(runtime, offers):
         offers = PerekrestokPhotos(runtime).apply_offers(offers)
     if "globus" in sources:
         from .globus_label_store import GlobusLabels
-        from .globus_gallery import apply_gallery_photos
-        offers = apply_gallery_photos(runtime,GlobusLabels(runtime).apply_offers(offers))
+        offers = apply_globus_image_fields(runtime, GlobusLabels(runtime).apply_offers(offers))
     if "dixy" in sources:
         from .dixy_field_store import DixyProductFields
         offers = DixyProductFields(runtime).apply_offers(offers)
@@ -48,6 +47,13 @@ def apply_product_labels(runtime, offers):
     if "lenta" in sources:
         offers = apply_lenta_fields(runtime,offers)
     return offers
+
+
+def apply_globus_image_fields(runtime, offers):
+    from .globus_gallery import apply_gallery_photos
+    from .globus_package_labels import apply_package_labels
+
+    return apply_gallery_photos(runtime, apply_package_labels(runtime, offers))
 
 
 def apply_lenta_fields(runtime, offers):
