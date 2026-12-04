@@ -21,6 +21,7 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
+from .perekrestok_progress import SOURCE as PEREKRESTOK, category_cursor_scope as perekrestok_cursor_scope
 from .winelab import published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
@@ -862,8 +863,8 @@ class CatalogQueue:
 
     @staticmethod
     def key(state,request,*,legacy=False):
-        if category := globus_cursor_scope(state):
-            context = ('globus', state['store']['id'], cursor_channel(state), *category)
+        if category := globus_cursor_scope(state) or perekrestok_cursor_scope(state):
+            context = (state['source'], state['store']['id'], cursor_channel(state), *category)
             return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()[:24]
         context=(state['source'],(state.get('store') or {}).get('id'),state.get('selected_address'),state['query'],request.location.model_dump())
         if not legacy:
@@ -891,6 +892,55 @@ class CatalogQueue:
         if not row:
             return None
         row['state'].setdefault('read_at',row['last_attempt'])
+        return row
+
+    def save_perekrestok_category(self, request, state, depth=None, *, expected=None, error=None,
+                                 restart=False, source_blocked=False):
+        key = self.key(state,request)
+        stamp = time.time()
+        observed_at = state['read_at']
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            old = self._find(db,state,request)
+            if expected is not None and old.get('last_attempt') != expected:
+                return None
+            if depth:
+                progress = CatalogProgress(self.path.parent)
+                previous = progress.saved_pass(PEREKRESTOK,state['store']['id'],'direct','',depth['pass_context']) or {}
+                previous_state = old.get('state') or {}
+                previous_category = previous.get('published_category') or {}
+                last_read = previous.get('last_attempt_at',0)
+                if previous_state.get('read_at',0) >= last_read and previous_state:
+                    last_read = previous_state['read_at']
+                    previous_category = previous_state['perekrestok_category']
+                if observed_at < last_read:
+                    return old
+                fingerprint = depth['published_category']['report_fingerprint']
+                if observed_at == last_read:
+                    if previous_category.get('report_fingerprint') != fingerprint:
+                        raise ValueError('category_progress_conflicting_observation')
+                    if old:
+                        return old
+                else:
+                    self._commit_batch(db,'perekrestok-category:'+fingerprint,stamp,depth=depth)
+            elif not old:
+                return None
+            if restart:
+                state = {**state,'offset':0,'next_offset':0}
+            status = 'paused' if error and not restart else 'complete' if state['next_offset'] is None else 'pending'
+            retry_after = stamp+CURSOR_FAILURE_COOLDOWN if status == 'paused' else 0
+            if source_blocked:
+                self._pause_source(db,PEREKRESTOK,retry_after)
+            ids = state['category_seen_ids']
+            row = {
+                'id':key,'source':PEREKRESTOK,'state':state,'request':request.model_dump(),
+                'pages_read':len(state['perekrestok_category']['windows']),'seen_ids':ids,
+                'unique_products_read':len(ids),'read_day':observation_day(observed_at),
+                'unresolved_ids':[],'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,
+                'status':status,'retry_after':retry_after,'last_attempt':stamp,'last_error':error,
+                'full_assortment_verified':False,
+            }
+            db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
         return row
 
     def register_magnolia_categories(self, request, store, categories):
@@ -1143,6 +1193,8 @@ class CatalogQueue:
                offers=(),observation=None,catalog_result=None):
         if state['source'] not in {'pyaterochka','ozon_fresh','dixy','perekrestok','lenta','magnolia','krasnoe_beloe','bristol','winelab','amwine','fixprice','globus'}:return
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
+            return
+        if perekrestok_cursor_scope(state):
             return
         globus_category = globus_cursor_scope(state)
         if globus_category and not advance:

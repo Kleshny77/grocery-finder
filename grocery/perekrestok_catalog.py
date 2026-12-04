@@ -791,7 +791,7 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
                 "request_budget": {"used": 0, "limit": max_requests}}
     if not transport.runtime.is_dir():
         return {"source": "perekrestok", "status": "disabled", "error_code": "worker_unconfigured"}
-    budget = Budget(max_requests)
+    budget = Budget(max_requests, parent=current_budget.get())
     token = current_budget.set(budget)
     reader = Perekrestok(transport)
     async def read():

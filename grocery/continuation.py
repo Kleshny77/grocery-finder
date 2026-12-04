@@ -28,6 +28,7 @@ from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_re
                             bristol_cursor_scope, magnolia_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .globus_queue import cursor_scope as globus_cursor_scope
+from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
 from .market import canonical_text
 from .preferences import sales_scope_allowed
 
@@ -56,7 +57,7 @@ def same_cursor(a,b):
             value += (state['am_category'],)
         if state['source']=='fixprice':
             value += fixprice_cursor_scope(state)
-        return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state) + globus_cursor_scope(state)
+        return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state) + globus_cursor_scope(state) + perekrestok_cursor_scope(state)
     return identity(a)==identity(b)
 
 
@@ -259,6 +260,9 @@ async def more(engine,search_id,request):
         state=dict(states[0]);pages=[];reason=None
         if request.source == 'globus':
             return await more_globus(engine,snapshot,search_id,request,state)
+        if perekrestok_cursor_scope(state):
+            from .perekrestok_progress import continue_category
+            return await continue_category(engine,snapshot,search_id,request,state)
         listing_pages_read = 0
         dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
