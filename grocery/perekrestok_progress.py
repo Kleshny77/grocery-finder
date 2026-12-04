@@ -98,6 +98,8 @@ def category_items(report, queue):
             memberships[sku] = [str(queue['category_id']),*native]
             if title := queue['candidates'].get(sku):
                 variants[sku] = {'name':title,'observed_at':stamp}
+                if sku in queue['weighted_skus']:
+                    variants[sku]['sale_basis'] = 'kg'
         for field,key in (('offers','catalog_product_id'),('product_observations','sku')):
             seen = set()
             for entry in page.get(field,[]):
@@ -266,14 +268,25 @@ async def continue_category(engine, snapshot, search_id, request, state):
             'failure_scope':'source' if blocked else scope}
 
 
+def category_variant_identity(row,sku,variant):
+    from .perekrestok_labels import exact_identity
+
+    price = row.get('sku_prices',{}).get(sku,{})
+    observed_at = variant.get('observed_at')
+    weighted = variant.get('sale_basis')=='kg' or (
+        price.get('price_basis')=='kg' and observed_at is not None and price.get('observed_at')==observed_at
+        and price.get('amount') is None and price.get('amount_unit','unknown')=='unknown')
+    return exact_identity(sku,variant.get('name'),weighted=weighted)
+
+
 def category_field_coverage(runtime, rows, read_at):
     from .deep_catalog import kbju_complete
-    from .perekrestok_labels import PerekrestokLabels, branch_key, exact_identity, verified_label
+    from .perekrestok_labels import PerekrestokLabels, branch_key, verified_label
     from .perekrestok_photos import PerekrestokPhotos
 
     identities = {
         row['key']:{sku:key for sku,variant in row.get('variant_anchors',{}).items()
-                    if (key := exact_identity(sku,variant.get('name')))}
+                    if (key := category_variant_identity(row,sku,variant))}
         for row in rows
     }
     keys = list(dict.fromkeys(key for products in identities.values() for key in products.values()))

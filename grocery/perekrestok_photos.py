@@ -33,20 +33,19 @@ def photo_records(seed, report, store_id, read_at):
         if photo is None or digests[photo['sha256']] != 1:
             continue
         stamp = card_observed_time(photo['checked_at'])
-        identity = exact_identity(sku,queue['candidates'][sku])
+        identity = exact_identity(sku,queue['candidates'][sku],weighted=sku in queue['weighted_skus'])
         if identity and stamp is not None and 0 <= read_at-stamp <= PHOTO_MAX_AGE_SECONDS:
             records.append((*identity,photo['url'],check['observed_at'],stamp,json.dumps(photo)))
     return records
 
 
 def offer_identity(offer):
-    from .perekrestok_labels import exact_identity
+    from .perekrestok_labels import exact_offer_identity
 
     if (offer.source != SOURCE or offer.sales_channel != 'direct' or not offer.store_context_verified
             or not offer.store or offer.fulfillment != 'pickup'):
         return None
-    identity = exact_identity(offer.catalog_product_id,offer.name)
-    return identity if identity and identity[2:] == (offer.amount,offer.amount_unit) else None
+    return exact_offer_identity(offer)
 
 
 class PerekrestokPhotos:

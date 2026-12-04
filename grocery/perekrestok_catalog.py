@@ -20,8 +20,8 @@ from .catalog_fields import catalog_field_coverage
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
 from .perekrestok import (API, Perekrestok, parse_product, product_categories, product_nutrition, product_photo_urls,
-                          product_sku, retail_availability, selected_store, verify_selection)
-from .perekrestok_labels import observed_nutrition, timestamp
+                          product_sku, retail_availability, retail_basis, retail_weight_unit, selected_store, verify_selection)
+from .perekrestok_labels import detail_sale_basis_verified, observed_nutrition, timestamp
 from .preferences import sales_scope_allowed, source_policy
 from .product_media import PHOTO_FORMATS, image_url, verify_photo
 from .ranking import normalized_address
@@ -195,7 +195,7 @@ def public_label_fields(data):
     return fields, truncated
 
 
-async def read_product_detail(reader, store_id, product_id, expected_name):
+async def read_product_detail(reader, store_id, product_id, expected_name, *, expected_weighted=False):
     """Read one official PLU detail; session context and response binding are separate."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -204,8 +204,7 @@ async def read_product_detail(reader, store_id, product_id, expected_name):
     if not isinstance(expected_name, str) or not 1 <= len(expected_name) <= 500:
         raise ValueError("invalid_expected_product_name")
     expected_name = clean(expected_name)
-    expected_amount = amount_from_name(expected_name)
-    if expected_amount[0] is None:
+    if not expected_name or (not expected_weighted and amount_from_name(expected_name)[0] is None):
         raise ValueError("expected_product_package_required")
     store, sap = await select_catalog_store(reader, store_id)
     # The official product-page consumer passes productId="plu" + the PLU,
@@ -214,10 +213,20 @@ async def read_product_detail(reader, store_id, product_id, expected_name):
     data = await reader.rpc(route)
     observed_at = now()
     verify_selection(await reader.rpc("user/current"), store, sap)
-    return product_detail_evidence(data, store, sap, str(product_id), expected_name, observed_at, now())
+    return product_detail_evidence(data, store, sap, str(product_id), expected_name, observed_at, now(),
+                                   expected_weighted=expected_weighted)
 
 
-def product_detail_evidence(data, store, sap, product_id, expected_name, observed_at, context_checked_at):
+def source_sale_units(master):
+    if not isinstance(master,dict):
+        return {}
+    return {key:master[key] for key in ("unit","unitName","quantum","quantumStep","weight","volume")
+            if key in master and (type(master[key]) in (int,float) and math.isfinite(master[key])
+                                  or isinstance(master[key],str) and len(master[key]) <= 64)}
+
+
+def product_detail_evidence(data, store, sap, product_id, expected_name, observed_at, context_checked_at,
+                            *, expected_weighted=False):
     route = "catalog/product/plu" + product_id
     expected_amount = amount_from_name(expected_name)
     branch_bound = response_binding(data, store, sap)
@@ -234,23 +243,28 @@ def product_detail_evidence(data, store, sap, product_id, expected_name, observe
               "detail_branch_verified": branch_bound, "product_identity_verified": False,
               "variant_verified": False, "nutrition_verified": False, "nutrition_basis": "unknown",
               "note": "Диагностика точной карточки. Подтверждение выбора магазина и привязка самой карточки учитываются отдельно."}
+    if expected_weighted:
+        result["expected_weighted"] = True
     master = data.get("masterData") if isinstance(data, dict) else None
     plu = product_sku(data) if isinstance(data, dict) else None
     if plu != str(product_id) or data.get("plu") is not None and str(data["plu"]) != str(product_id):
         return result | {"error_code": "product_identity_unverified"}
     result["product_identity_verified"] = True
     title = clean(data.get("title")) if isinstance(data.get("title"), str) else ""
-    if title.casefold() != expected_name.casefold() or amount_from_name(title) != expected_amount:
+    if (not title or title.casefold() != expected_name.casefold()
+            or (expected_weighted and not retail_weight_unit(master))
+            or (not expected_weighted and (master.get("unitName") == "кг"
+                                           or expected_amount[0] is None or amount_from_name(title) != expected_amount))):
         return result | {"error_code": "product_variant_unverified"}
     label_fields, truncated = public_label_fields(data)
-    units = {key: master[key] for key in ("unit", "unitName", "quantum", "quantumStep", "weight", "volume")
-             if key in master and (type(master[key]) in (int, float) and math.isfinite(master[key])
-                                   or isinstance(master[key], str) and len(master[key]) <= 64)}
-    result.update(status="observed", variant_verified=True, sku=plu, title=title, source_units=units,
-                  package={"amount": expected_amount[0], "unit": expected_amount[1], "basis": "exact_title"},
+    result.update(status="observed", variant_verified=True, sku=plu, title=title, source_units=source_sale_units(master),
                   label_fields=label_fields, label_fields_truncated=truncated,
                   label_state="observed_uninterpreted" if any(label_fields.values()) else
                               "empty" if label_fields else "not_disclosed")
+    if expected_weighted:
+        result["sale_basis"] = "kg"
+    else:
+        result["package"] = {"amount":expected_amount[0],"unit":expected_amount[1],"basis":"exact_title"}
     nutrition = product_nutrition(data)
     if nutrition.basis != 'unknown':
         result.update(nutrition=nutrition.model_dump(exclude_none=True),nutrition_verified=True,nutrition_basis=nutrition.basis,
@@ -273,6 +287,7 @@ def category_label_queue(report, store_id):
             or not isinstance(pages := report.get("pages"), list) or not 1 <= len(pages) <= 2):
         raise ValueError("label_category_report_unverified")
     candidates = {}
+    weighted_skus = set()
     seen = set()
     priced = set()
     availability = set()
@@ -290,6 +305,8 @@ def category_label_queue(report, store_id):
             raise ValueError("label_category_page_overlap")
         seen.update(page_skus)
         titles = {}
+        sale_bases = {}
+        unverified_weight = set()
         # Older verified reports only carried titles for offers with a numeric price.
         for field, key in (("product_observations", "sku"), ("offers", "catalog_product_id")):
             entries = page.get(field, [])
@@ -301,17 +318,31 @@ def category_label_queue(report, store_id):
                 if entry.get("price_rejection") == "adult_excluded":
                     excluded.add(sku)
                     continue
-                if (field == "offers" and type(price := entry.get("price_rub")) in (int, float)
+                if field == "product_observations" and "source_units" in entry:
+                    units = entry["source_units"]
+                    if not isinstance(units,dict):
+                        raise ValueError("label_category_variant_unverified")
+                    basis = "kg" if retail_weight_unit(units) else retail_basis(units)
+                    if basis:
+                        sale_bases.setdefault(sku,set()).add(basis)
+                    elif units.get("unitName") == "кг":
+                        unverified_weight.add(sku)
+                if (field == "offers" and type(price := entry.get("price_rub")) in (int,float)
                         and math.isfinite(price) and price > 0
-                        and entry.get("price_basis") in ("package", "kg")):
+                        and entry.get("price_basis") in ("package","kg")):
                     priced.add(sku)
+                    if entry["price_basis"] == "kg" and (entry.get("amount") is not None
+                            or entry.get("amount_unit","unknown") != "unknown"):
+                        unverified_weight.add(sku)
+                    else:
+                        sale_bases.setdefault(sku,set()).add(entry["price_basis"])
                 if (entry.get("availability") in ("confirmed", "unavailable")
                         and entry.get("stock_evidence") == "perekrestok_retail_feed_balance_state"
                         and entry.get("stock_observed_at")
                         and entry.get("stock_observed_at") == page["observed_at"]):
                     availability.add(sku)
                 name = entry.get("name")
-                if isinstance(name, str) and 1 <= len(name) <= 500 and amount_from_name(clean(name))[0] is not None:
+                if isinstance(name, str) and 1 <= len(name) <= 500:
                     title = clean(name)
                     if sku in titles and titles[sku].casefold() != title.casefold():
                         raise ValueError("label_category_variant_ambiguous")
@@ -322,29 +353,46 @@ def category_label_queue(report, store_id):
                                 or not all(image_url("perekrestok", url) for url in urls) or sku in photos):
                             raise ValueError("category_photo_seed_unverified")
                         photos[sku] = (urls[0], page["observed_at"])
-        candidates.update((sku, titles[sku]) for sku in rows if sku in titles and sku not in excluded)
+        if any(len(values)>1 for values in sale_bases.values()):
+            raise ValueError("label_category_variant_ambiguous")
+        for sku in rows:
+            title = titles.get(sku)
+            if not title or sku in excluded or sku in unverified_weight:
+                continue
+            if sale_bases.get(sku) == {"kg"}:
+                weighted_skus.add(sku)
+            elif amount_from_name(title)[0] is None:
+                continue
+            candidates[sku] = title
         windows.append((page["observed_at"], rows))
     identity = [str(store_id), normalized_address(store["address"]), sap, category, windows, list(candidates.items())]
-    if photos:
-        identity.append(sorted(photos.items()))
+    candidate_photos = {sku:image for sku,image in photos.items() if sku in candidates}
+    if candidate_photos:
+        identity.append(sorted(candidate_photos.items()))
+    if weighted_skus:
+        identity.append(["kg",sorted(weighted_skus)])
     fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
-    photo_url_counts = Counter(url for sku, (url, _) in photos.items() if sku in candidates)
+    photo_url_counts = Counter(url for url, _ in candidate_photos.values())
     return {"store_id": str(store_id), "store_address": store["address"], "sap_id": sap, "category_id": category,
             "seed_fingerprint": fingerprint, "seed_observed_skus": len(seen), "excluded_skus": len(excluded),
-            "candidates": candidates, "observed_skus": seen, "price_skus": priced - excluded,
+            "candidates": candidates, "weighted_skus": weighted_skus, "observed_skus": seen, "price_skus": priced - excluded,
             "availability_skus": availability - excluded,
-            "photo_candidates": {sku: photos[sku] for sku in candidates
-                                 if sku in photos and photo_url_counts[photos[sku][0]] == 1}}
+            "photo_candidates": {sku: candidate_photos[sku] for sku in candidates
+                                 if sku in candidate_photos and photo_url_counts[candidate_photos[sku][0]] == 1}}
 
 
 def label_checkpoint(attempt, queue, sku, name):
+    weighted = sku in queue["weighted_skus"]
     if (not isinstance(attempt, dict) or attempt.get("status") not in ("observed", "partial")
             or attempt.get("requested_sku") != sku or attempt.get("expected_name") != name
+            or (attempt.get("expected_weighted") is True) != weighted
             or attempt.get("source_url") != API + "catalog/product/plu" + sku
             or not isinstance(attempt.get("observed_at"), str) or not isinstance(attempt.get("context_checked_at"), str)):
         raise ValueError("label_resume_unverified")
     fields = ("requested_sku", "expected_name", "source_url", "observed_at", "context_checked_at", "status")
     result = {key: attempt[key] for key in fields}
+    if weighted:
+        result["expected_weighted"] = True
     if attempt.get("status") == "partial" and attempt.get("error_code") == "label_detail_not_found":
         if attempt.get("http_status") != 404:
             raise ValueError("label_resume_unverified")
@@ -371,6 +419,10 @@ def label_checkpoint(attempt, queue, sku, name):
             or title.casefold() != name.casefold()):
         raise ValueError("label_resume_unverified")
     result.update(sku=sku, title=title)
+    if not detail_sale_basis_verified(attempt,weighted):
+        raise ValueError("label_resume_unverified")
+    if weighted:
+        result.update(sale_basis="kg",source_units=source_sale_units(attempt["source_units"]))
     if attempt.get("nutrition_verified") is True:
         nutrition = observed_nutrition(attempt.get("nutrition"))
         if (nutrition.basis != attempt.get("nutrition_basis")
@@ -499,12 +551,16 @@ async def read_label_checkpoint(reader, queue, store, sap, candidates):
     context_checked_at = now()
     accepted = []
     for sku, name, data, observed_at in details:
+        weighted = sku in queue["weighted_skus"]
         if data is None:
             attempt = {"requested_sku": sku, "status": "partial", "error_code": "label_detail_not_found",
                        "http_status": 404, "observed_at": observed_at, "context_checked_at": context_checked_at,
                        "source_url": API + "catalog/product/plu" + sku}
+            if weighted:
+                attempt["expected_weighted"] = True
         else:
-            attempt = product_detail_evidence(data, store, sap, sku, name, observed_at, context_checked_at)
+            attempt = product_detail_evidence(data, store, sap, sku, name, observed_at, context_checked_at,
+                                              expected_weighted=weighted)
         accepted.append(label_checkpoint(attempt | {"expected_name": name}, queue, sku, name))
     return accepted
 
@@ -596,7 +652,13 @@ def category_product_evidence(items, sku_rows, store, observed_at, rejections):
         observation = {"sku": sku, "availability": availability, "price_rejection": next(iter(row_rejections), None)}
         if isinstance(title := item.get("title"), str) and 1 <= len(title) <= 500:
             observation["name"] = clean(title)
-            if amount_from_name(observation["name"])[0] is not None and "adult_excluded" not in row_rejections:
+            units = source_sale_units(item.get("masterData"))
+            if units.get("unitName") == "кг":
+                observation["source_units"] = units
+                photo_anchor = retail_weight_unit(units)
+            else:
+                photo_anchor = amount_from_name(observation["name"])[0] is not None
+            if photo_anchor and "adult_excluded" not in row_rejections:
                 if urls := product_photo_urls(item.get("image")):
                     observation["photo_urls"] = urls
         if availability != "unknown":
@@ -739,7 +801,7 @@ async def read_category_summary(reader, store_id, category_id):
 
 async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_requests=6, category_id=None, previous=None,
                           category_summary=False, product_id=None, expected_name=None, labels_from=None, labels_previous=None,
-                          verify_photos=False):
+                          verify_photos=False, expected_weighted=False):
     """Reuse the configured source policy, worker lock and normal failure backoff."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
@@ -759,9 +821,10 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             raise ValueError("product_detail_requires_separate_request")
         if not re.fullmatch(r"[1-9][0-9]{0,13}", str(product_id)):
             raise ValueError("invalid_product_id")
-        if not isinstance(expected_name, str) or not 1 <= len(expected_name) <= 500 or amount_from_name(expected_name)[0] is None:
+        if (not isinstance(expected_name,str) or not 1 <= len(expected_name) <= 500 or not clean(expected_name)
+                or (not expected_weighted and amount_from_name(expected_name)[0] is None)):
             raise ValueError("expected_product_package_required")
-    elif expected_name is not None:
+    elif expected_name is not None or expected_weighted:
         raise ValueError("expected_name_requires_product_id")
     if labels_previous is not None and labels_from is None:
         raise ValueError("label_resume_requires_category_report")
@@ -799,7 +862,8 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             if queue is not None:
                 return await read_category_labels(reader, queue, attempts, detail_limit)
             if product_id is not None:
-                return await read_product_detail(reader, store_id, product_id, expected_name)
+                return await read_product_detail(reader,store_id,product_id,expected_name,
+                                                 expected_weighted=expected_weighted)
             if category_id is not None:
                 if category_summary:
                     return await read_category_summary(reader, store_id, category_id)

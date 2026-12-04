@@ -58,12 +58,19 @@ def selected_store(data, point, req):
     return store
 
 
+def retail_weight_unit(md):
+    return (isinstance(md,dict) and md.get('unitName') == 'кг'
+            and type(md.get('unit')) is int and md['unit'] == 2)
+
+
 def retail_basis(md):
+    if not isinstance(md,dict):
+        return None
     unit = md.get('unitName')
     if unit == 'шт' and number(md.get('quantum')) == 1000:
         return 'package'
     ordering_fields = (md.get('quantum'), md.get('quantumStep'))
-    if unit == 'кг' and md.get('unit') == 2 and all(type(value) is int and value > 0 for value in ordering_fields):
+    if retail_weight_unit(md) and all(type(value) is int and value > 0 for value in ordering_fields):
         return 'kg'
     return None
 

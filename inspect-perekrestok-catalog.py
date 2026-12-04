@@ -3,7 +3,8 @@
 Uses --runtime or this checkout's private .runtime and the anonymous worker.
 With --category, reads the product feed for one official category.
 With --product and --expected-name, diagnoses one exact PLU detail without
-normalizing unknown nutrition fields or reading prices.
+normalizing unknown nutrition fields or reading prices. Use --weighted to
+require native kg sale units for a variable-weight product.
 With --labels-from, reads exact PLUs from a verified category window in groups.
 Pass the previous output using --labels-resume to continue the same window.
 With --verify-photos, check images from the same feed without opening the catalog.
@@ -35,7 +36,7 @@ def publication_error(args):
     if photos is not None and (getattr(args, 'labels_from', None) is None
                                or getattr(args, 'labels_resume', None) is None):
         return '--publish-photos-to требует --labels-from и --labels-resume.'
-    probes = ('category', 'product', 'expected_name', 'resume', 'previous', 'summary',
+    probes = ('category', 'product', 'expected_name', 'weighted', 'resume', 'previous', 'summary',
               'verify_photos', 'publish_labels_to') + (('labels_resume',) if category is not None else ())
     if any(getattr(args, field, None) not in (None, False) for field in probes):
         if category is not None:
@@ -66,7 +67,8 @@ async def run(args):
         result = await inspect_catalog(transport, args.store, budget_seconds=args.budget_seconds,
             max_requests=args.max_requests, category_id=args.category, previous=args.previous,
             category_summary=args.summary, product_id=args.product, expected_name=args.expected_name,
-            labels_from=args.labels_from, labels_previous=args.labels_resume, verify_photos=args.verify_photos)
+            labels_from=args.labels_from, labels_previous=args.labels_resume, verify_photos=args.verify_photos,
+            expected_weighted=getattr(args,'weighted',False))
     finally:
         await transport.close()
     if args.publish_labels_to is not None:
@@ -94,7 +96,8 @@ if __name__ == "__main__":
                         help='Сохранить проверенные фото из --labels-from и --labels-resume в существующий runtime. Без запросов в магазин.')
     offline_mode.add_argument('--publish-category-to', type=Path,
                         help='Сохранить адресную категорию из --labels-from в существующий runtime. Без запросов в магазин.')
-    parser.add_argument("--expected-name", help="Точное название с упаковкой из адресной товарной выдачи.")
+    parser.add_argument("--expected-name", help="Точное название из адресной товарной выдачи.")
+    parser.add_argument("--weighted", action="store_true", help="Для --product требовать нативную продажу по весу в кг.")
     category_mode = parser.add_mutually_exclusive_group()
     category_mode.add_argument("--resume", type=Path, help="Предыдущий отчёт JSON по тому же магазину и категории.")
     category_mode.add_argument("--summary", action="store_true", help="Отдельный ответ с витриной и счётчиками категории.")
@@ -118,8 +121,8 @@ if __name__ == "__main__":
     if args.product is not None:
         if args.category is not None or args.resume is not None or args.summary or args.expected_name is None:
             parser.error("--product требует --expected-name и отдельный запуск без категории.")
-    elif args.expected_name is not None:
-        parser.error("--expected-name требует --product")
+    elif args.expected_name is not None or args.weighted:
+        parser.error("--expected-name и --weighted требуют --product")
     if args.summary and args.category is None:
         parser.error("--summary требует --category")
     if args.resume is not None and args.category is None:
