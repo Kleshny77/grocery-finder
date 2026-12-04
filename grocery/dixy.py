@@ -11,7 +11,7 @@ from .budget import BudgetClient, BudgetExceeded
 from .diagnostics import failure
 from .market import canonical_text
 
-from .models import Offer, SearchRequest, SourceResult, Store, now
+from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
 from .ranking import normalized_address, relevance
 from .store_hours import dixy_hours
@@ -192,6 +192,7 @@ def read_failure_details(error, stage):
 
 def product_detail(text, product_id, article):
     """Read only the site's product initializer, not recommendations or metadata."""
+    expected = article_code(article)
     products = []
     decoder = json.JSONDecoder()
     for match in re.finditer(r'module\.initElementData\(\s*(?=\{)', text):
@@ -199,8 +200,8 @@ def product_detail(text, product_id, article):
             data, _ = decoder.raw_decode(text, match.end())
         except ValueError:
             continue
-        if (str(data.get('id')) == product_id and str(data.get('xml_id')).lower() == article.lower()
-                and str(data.get('url', '')).rstrip('/').lower().rsplit('-', 1)[-1] == article.lower()):
+        if (str(data.get('id')) == product_id and data.get('xml_id') and article_code(data['xml_id']) == expected
+                and linked_article(data) == expected):
             products.append(data)
     return products[0] if products and all(row == products[0] for row in products) else None
 
@@ -350,6 +351,7 @@ class Dixy:
 
     @staticmethod
     def parse_offers(store, req, products, *, delivery=False, note=FALLBACK_NOTE, apply_query=True):
+        from .dixy_detail_fields import dixy_nutrition, dixy_photo_urls
         from .product_media import attach_photo
         offers, mismatches, weighted = [], 0, 0
         for raw in products[:req.per_source_limit] if apply_query else products:
@@ -394,6 +396,16 @@ class Dixy:
             if amount is None and field_amount:
                 warnings.append("Масса нетто не указана в названии; техническое поле weight не используется для цены за кг.")
             badges = " ".join(clean(b.get("title")) for b in raw.get("badges", []) if isinstance(b, dict)).lower()
+            label = None
+            metrics = {'catalog_read': evidence} if evidence else {}
+            article = raw.get('xml_id')
+            if raw.get('renderedProps') and article and linked_article(raw) == article_code(article):
+                label = dixy_nutrition(raw['renderedProps'])
+                if label is not None:
+                    label_url = urlsplit(urljoin(BASE, raw['url']))._replace(query='', fragment='').geturl()
+                    metrics['nutrition_observation'] = {'scope': 'general_product_detail',
+                                                        'observed_at': raw['_observed_at'], 'cache_hit': False,
+                                                        'source_url': label_url}
             offer = finalize_offer(Offer(
                 id=str(product_id), source=Dixy.id, name=name, price_rub=price,
                 regular_price_rub=number(raw.get("oldPriceSimple")) if raw.get("crossPrice") is not False else None,
@@ -401,12 +413,11 @@ class Dixy:
                 url=urljoin(BASE, raw.get("url") or "/catalog/"), store=store,
                 store_context_verified=verified, availability='unknown', stock=None,
                 price_context_method='dixy_http_address_card' if verified and not delivery else None,
-                metrics={'catalog_read': evidence} if evidence else {},
+                metrics=metrics, nutrition=Nutrition(**(label or {})),
                 fulfillment="delivery_candidate" if delivery else "pickup",
                 observed_at=raw["_observed_at"], evidence_urls=[raw["_evidence"], AJAX], warnings=warnings,
             ))
-            photos = [raw.get('src'), *(x.get('src') for x in raw.get('previews') or [] if isinstance(x,dict))]
-            attach_photo(offer,product_id,name,[urljoin(BASE,x) for x in photos if isinstance(x,str) and x],offer.observed_at)
+            attach_photo(offer, product_id, name, dixy_photo_urls(raw), offer.observed_at)
             if not apply_query or relevance(offer, req):
                 offers.append(offer)
         return offers, mismatches, weighted
