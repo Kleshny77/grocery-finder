@@ -157,7 +157,7 @@ class Wishlist:
         for row in rows:
             slot = "current" if row["current"] else "original"
             offer = row[slot]
-            if supports_product_fields(offer.get("source"),offer.get("sales_channel")):
+            if supports_product_fields(offer.get("source"),offer.get("sales_channel","direct")):
                 try:
                     label_targets.append((offer, Offer.model_validate(offer)))
                 except ValidationError:

@@ -70,6 +70,8 @@ class PerekrestokPhotos:
 
     def _lookup(self, identities, read_at):
         found = {}
+        if not identities:
+            return found
         try:
             with closing(sqlite3.connect(f'{self.path.resolve().as_uri()}?mode=ro',uri=True,timeout=0.1)) as db:
                 for start in range(0,len(identities),100):
@@ -93,31 +95,32 @@ class PerekrestokPhotos:
         return found
 
     def apply_offers(self, offers):
-        if not self.path.is_file():
-            return offers
-        identities = [offer_identity(offer) for offer in offers]
         read_at = time.time()
+        identities = [offer_identity(offer) for offer in offers] if self.path.is_file() else [None]*len(offers)
         found = self._lookup(list(dict.fromkeys(key for key in identities if key)),read_at)
-        return [apply_photo(offer,key,found.get(key,()),read_at) if key else offer
+        return [apply_photo(offer,found.get(key,()),read_at)
+                if key or (offer.source == SOURCE and offer.sales_channel == 'direct' and 'product_photo' in offer.metrics)
+                else offer
                 for offer,key in zip(offers,identities,strict=True)]
 
 
-def apply_photo(offer, identity, saved, read_at):
+def apply_photo(offer, saved, read_at):
     binding = saved_photo(offer)
     urls = (binding or {}).get('images',[])
     current = (binding or {}).get('verification') or {}
     checked = card_observed_time(current.get('checked_at'))
+    fresh = checked is not None and 0 <= read_at-checked <= PHOTO_MAX_AGE_SECONDS
     for listed_at, photo in saved:
         if urls and photo['url'] not in urls:
             continue
-        if checked is not None and 0 <= read_at-checked <= PHOTO_MAX_AGE_SECONDS:
-            if card_observed_time(photo['checked_at']) <= checked:
-                return offer
-        bound = photo_binding(offer,identity[0],offer.name,[photo['url'],*urls],listed_at)
+        if fresh and card_observed_time(photo['checked_at']) <= checked:
+            return offer
+        bound = photo_binding(offer,offer.catalog_product_id,offer.name,[photo['url'],*urls],listed_at)
         if bound is not None:
             return offer.model_copy(update={'metrics':offer.metrics | {
                 'product_photo':bound | {'verification':photo}}})
-    if checked is not None and not 0 <= read_at-checked <= PHOTO_MAX_AGE_SECONDS:
+    raw = offer.metrics.get('product_photo')
+    if not fresh and isinstance(raw,dict) and 'verification' in raw:
         return offer.model_copy(update={'metrics':offer.metrics | {
-            'product_photo':{key:value for key,value in binding.items() if key != 'verification'}}})
+            'product_photo':{key:value for key,value in raw.items() if key != 'verification'}}})
     return offer
