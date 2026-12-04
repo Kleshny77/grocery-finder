@@ -21,7 +21,8 @@ def variant(article, grams, buyable=None):
             "url": f"https://dixy.ru/product/tvorog-{article}/", "website_buyable": buyable}
 
 
-def save_pass(progress, query, observed, *, cards, prices=(), index_only=(), store=STORE, channel=HTTP):
+def save_pass(progress, query, observed, *, cards, prices=(), index_only=(), store=STORE, channel=HTTP,
+              sku_categories=None):
     sales_channel, price_context_method = PRICE_CONTEXT[channel]
     addressed = {card["sku"]: card | {"store_id": store["id"], "store_address": store["address"],
                                       "observed_at": observed.isoformat()} for card in cards}
@@ -36,7 +37,7 @@ def save_pass(progress, query, observed, *, cards, prices=(), index_only=(), sto
     ids = sorted(addressed.keys() | published_prices.keys() | set(index_only))
     progress.record("dixy", store, channel, query, ids, scope=ANCHOR_SCOPE, total=len(ids),
                     observed_at=observed.timestamp(), complete=True, sku_prices=published_prices,
-                    sku_card_observations=addressed)
+                    sku_card_observations=addressed, sku_categories=sku_categories)
 
 
 @pytest.mark.asyncio
@@ -115,3 +116,55 @@ async def test_dixy_branch_coverage_combines_exact_variants_and_preserves_channe
         assert row["catalog_field_coverage"]["assortment"] == {"confirmed": 1, "total": None, "total_basis": "unknown"}
         assert row["dated_price_last_24h"] == {"confirmed": 1, "total": 1}
     assert missing["dixy_branch_coverage"] == []
+
+
+@pytest.mark.asyncio
+async def test_dixy_branch_categories_require_latest_card_for_each_exact_variant(tmp_path):
+    clock = datetime.now(timezone.utc)
+    old = clock - timedelta(hours=26)
+    recent = clock - timedelta(minutes=5)
+    later = clock - timedelta(minutes=2)
+    progress = CatalogProgress(tmp_path)
+
+    original = variant("100", 180)
+    changed_pack = variant("100", 250)
+    missing_in_latest = variant("101", 300)
+    conflicting = variant("102", 400)
+    recategorized = variant("103", 450)
+    legacy = variant("104", 500)
+    tied_card = variant("105", 600)
+    tied_price = variant("105", 650)
+
+    save_pass(progress, "творог", old, cards=[original | {"category_id": "11"}], prices=[(original, old)])
+    save_pass(progress, "новая фасовка", recent, cards=[original | {"category_id": "11"}],
+              prices=[(changed_pack, later)], sku_categories={"100": ["11"]})
+    save_pass(progress, "категория по старой карточке", recent,
+              cards=[missing_in_latest | {"category_id": "14"}, recategorized | {"category_id": "15"}])
+    save_pass(progress, "категория по новой карточке", later,
+              cards=[missing_in_latest, recategorized | {"category_id": "16"}],
+              prices=[(recategorized, later)])
+    save_pass(progress, "первая классификация", later, cards=[conflicting | {"category_id": "22"}])
+    save_pass(progress, "вторая классификация", later, cards=[conflicting | {"category_id": "23"}])
+    save_pass(progress, "старый журнал", recent, cards=[legacy], sku_categories={"104": ["39"]})
+    save_pass(progress, "варианты в один момент", later, cards=[tied_card | {"category_id": "18"}],
+              prices=[(tied_price, later)], sku_categories={"105": ["18"]})
+
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get("/api/catalog-progress?dixy_store_id=1604")).raise_for_status().json()
+    finally:
+        await engine.transport.close()
+
+    branch, = response["dixy_branch_coverage"]
+    assert branch["catalog_field_coverage"]["assortment"] == {"confirmed": 6, "total": None, "total_basis": "unknown"}
+    assert branch["category_membership"] == {"with_category": 2, "missing_category": 3,
+                                             "conflicting_latest_category": 1, "category_tree_verified": False}
+    categories = {entry["category_id"]: entry for entry in branch["published_categories"]}
+    assert categories.keys() == {"11", "16"}
+    for entry in categories.values():
+        coverage = entry["catalog_field_coverage"]
+        assert coverage["assortment"] == {"confirmed": 1, "total": None, "total_basis": "unknown"}
+        assert coverage["exact_name"] == coverage["price"] == {"confirmed": 1, "total": 1}
+    assert categories["11"]["dated_price_last_24h"] == {"confirmed": 0, "total": 1}
+    assert categories["16"]["dated_price_last_24h"] == {"confirmed": 1, "total": 1}

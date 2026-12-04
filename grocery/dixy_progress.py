@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 from .catalog_fields import catalog_field_coverage
 from .catalog_progress import card_observed_time
 from .deep_catalog import kbju_complete
-from .dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
+from .dixy import BASE, article_code, card_category, dixy_article_anchor, linked_article, same_address
 from .dixy_detail_fields import dixy_photo_urls, preferred_nutrition
 from .dixy_field_store import DixyProductFields, current_field, explicit_label, product_key
 from .market import canonical_text
@@ -159,23 +159,32 @@ def branch_field_coverage(runtime, rows, read_at):
             cards = row.get('sku_card_observations',{})
             for article, anchor in address_field_anchors(row,as_of=read_at).items():
                 if key := product_key(article,anchor['product_id'],anchor['title'],anchor['url']):
-                    buyability = cards[article].get('website_buyable') if 'address_observed_at' in anchor else None
-                    evidence[key].append((anchor,buyability))
+                    card = cards[article] if 'address_observed_at' in anchor else {}
+                    evidence[key].append((anchor,card))
         reusable = DixyProductFields(runtime).lookup_observations(evidence,read_at)
         prices, labels, photos = {}, {}, {}
         website, recent_website = Counter(), Counter()
+        categories = defaultdict(set)
+        conflicting_categories = 0
         for key, observations in evidence.items():
             anchors = [anchor for anchor,_ in observations]
             times = [card_observed_time(anchor['price_observed_at']) for anchor in anchors if 'price_observed_at' in anchor]
             if times:
                 prices[key] = max(times)
-            dated_cards = [(card_observed_time(anchor['address_observed_at']),value if type(value) is bool else None)
-                           for anchor,value in observations if 'address_observed_at' in anchor]
+            dated_cards = [(card_observed_time(anchor['address_observed_at']),card)
+                           for anchor,card in observations if 'address_observed_at' in anchor]
             latest = max((stamp for stamp,_ in dated_cards),default=None)
-            flags = {value for stamp,value in dated_cards if stamp == latest}
+            latest_cards = [card for stamp,card in dated_cards if stamp == latest]
+            signals = (card.get('website_buyable') for card in latest_cards)
+            flags = {value if type(value) is bool else None for value in signals}
             status = website_names[next(iter(flags))] if len(flags) == 1 else 'unknown'
             website[status] += 1
             recent_website[status if latest is not None and latest >= recent_cutoff else 'unknown'] += 1
+            category_ids = {card_category({'section_id':card.get('category_id')}) for card in latest_cards}
+            if len(category_ids) == 1 and None not in category_ids:
+                categories[next(iter(category_ids))].add(key)
+            elif len(category_ids-{None}) > 1:
+                conflicting_categories += 1
 
             saved_label, photo = reusable.get(key,(None,None))
             label_anchors = [anchor for anchor in anchors if 'address_nutrition' in anchor]
@@ -190,16 +199,26 @@ def branch_field_coverage(runtime, rows, read_at):
                 photos[key] = photo
 
         latest_pass = max(passes,key=lambda row:row.get('last_observed_at',row['started_at']))
+        recent_prices = {key for key,stamp in prices.items() if stamp >= recent_cutoff}
+        working_photos = distinct_photo_keys(photos)
+        with_category = sum(map(len,categories.values()))
         branches.append({
             'channel':channel,'address':latest_pass['store']['address'],'queries':sorted({row['query'] for row in passes}),
             'overlapping_memberships':sum(map(len,evidence.values()))-len(evidence),
             'catalog_field_coverage':catalog_field_coverage(evidence,price=prices,exact_name=evidence,
-                nutrition=labels,working_photo=distinct_photo_keys(photos)),
-            'dated_price_last_24h':{'confirmed':sum(stamp>=recent_cutoff for stamp in prices.values()),
-                                   'total':len(evidence)},
+                nutrition=labels,working_photo=working_photos),
+            'dated_price_last_24h':{'confirmed':len(recent_prices),'total':len(evidence)},
             'latest_dated_price_at':datetime.fromtimestamp(max(prices.values()),timezone.utc).isoformat() if prices else None,
             'website_buyability':{key:website[key] for key in website_names.values()},
             'website_buyability_last_24h':{key:recent_website[key] for key in website_names.values()},
+            'published_categories':[
+                {'category_id':category,'catalog_field_coverage':catalog_field_coverage(keys,price=prices,exact_name=keys,
+                    nutrition={key:labels[key] for key in keys & labels.keys()}, working_photo=working_photos),
+                 'dated_price_last_24h':{'confirmed':len(keys & recent_prices),'total':len(keys)}}
+                for category,keys in sorted(categories.items())
+            ],
+            'category_membership':{'with_category':with_category,'missing_category':len(evidence)-with_category-conflicting_categories,
+                                   'conflicting_latest_category':conflicting_categories,'category_tree_verified':False},
             'full_assortment_verified':False,
         })
     return branches
