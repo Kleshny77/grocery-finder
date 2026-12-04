@@ -353,6 +353,9 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
         'photo_observation':photo | {'sha256':'b'*64,'checked_at':later},
     },later)
     assert 'pictured_package_nutrition' not in reopened.trace(ident,sku)
+    detached = reopened.trace(ident,sku)['nutrition_evidence']
+    assert detached['state'] == 'unknown' and detached.get('values') is None
+    assert reopened.manifest(ident)['nutrition_evidence']['confirmed'] == 0
     restored = '2026-12-03T00:02:00+00:00'
     snapshots.record_detail(ident,sku,saved | {
         'photo_gallery':{'urls':[photo['url']],'observed_at':restored},
@@ -363,6 +366,78 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     assert 'pictured_package_nutrition' not in reopened.trace(ident,sku)
     assert reopened.manifest(ident)['pictured_package_nutrition_coverage']['confirmed'] == 0
     assert reopened.package_labels(ident,sku)[sku][photo['sha256']]['nutrition'] == nutrition
+    assert reopened.trace(ident,sku)['nutrition_evidence'].get('values') is None
+    assert reopened.manifest(ident)['nutrition_evidence']['confirmed'] == 0
+
+
+def test_snapshot_combines_nutrition_sources_without_changing_individual_counters(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,40)
+    full = {'basis':'100g','kcal':100,'protein':17,'fat':2,'carbs':0}
+    partial = {field:value for field,value in full.items() if field!='carbs'}
+    cases = [
+        ('catalog_detail', full, None, 'catalog_only', 'catalog_detail'),
+        ('catalog_listing', None, None, 'catalog_only', 'catalog_listing'),
+        ('package', None, full, 'package_only', 'package_photo'),
+        ('backfill', partial, full, 'package_only', 'package_photo'),
+        ('agreement', full, full, 'agree', 'catalog_and_package'),
+        ('different_value', full, full | {'protein':16}, 'conflicting', None),
+        ('different_basis', full | {'basis':'100ml'}, full, 'conflicting', None),
+        ('different_gtin', full, full, 'conflicting', None),
+        ('catalog_internal_disagreement', partial | {'protein':16}, None, 'conflicting', None),
+        ('assorted', full, None, 'unknown', None),
+    ]
+    rows = []
+    for index, (case, *_rest) in enumerate(cases,1):
+        sku = str(index)
+        name = f'Напиток газированный {index} 250 мл' + (' в ассортименте' if case=='assorted' else '')
+        offer = {'source':'magnit','sales_channel':'magnit_in_store','store':STORE.model_dump(),
+                 'store_context_verified':True,'id':sku,'name':name,'price_rub':100}
+        if case in {'catalog_listing','catalog_internal_disagreement','assorted'}:
+            offer['nutrition'] = full
+        rows.append(dict(ROW,sku=sku,name=name,price_state='priced',offer=offer,availability='available'))
+    record(snapshots,ident,0,len(rows),rows)
+
+    for row, (case, catalog, package, _state, _source) in zip(rows,cases,strict=True):
+        sku = row['sku']
+        main_url = f'https://images-foodtech.magnit.ru/{sku}/label.webp'
+        second_url = f'https://images-foodtech.magnit.ru/{sku}/side.webp'
+        main_photo = {'state':'working','url':main_url,'sha256':f'{int(sku):064x}',
+                      'mime':'image/webp','checked_at':STAMP}
+        gallery = {'urls':[main_url,second_url],'observed_at':STAMP}
+        snapshots.record_detail(ident,sku,{'state':'verified','verified_name':row['name'],'nutrition':catalog,
+                                'photo_gallery':gallery,'photo_observation':main_photo},STAMP)
+        if package is not None:
+            reading = {'name':row['name'],'gtin':'4640167418681','package_amount':250,
+                       'package_unit':'ml','nutrition':package}
+            assert snapshots.record_package_label(ident,sku,main_photo['sha256'],**reading)
+            if case in {'agreement','different_gtin'}:
+                second_photo = main_photo | {'url':second_url,'sha256':f'{int(sku)+100:064x}'}
+                assert snapshots.record_gallery_photo(ident,sku,gallery,second_photo,gallery_url=second_url)
+                if case=='different_gtin':
+                    reading.update(gtin='4607958074907',nutrition=None)
+                assert snapshots.record_package_label(ident,sku,second_photo['sha256'],**reading)
+
+    reopened = CatalogSnapshots(snapshots.path,read_only=True)
+    manifest = reopened.manifest(ident)
+    combined = manifest['nutrition_evidence']
+    assert {field:combined[field] for field in ('confirmed','total','catalog_only','package_only','agree','conflicting')} == {
+        'confirmed':5,'total':10,'catalog_only':2,'package_only':2,'agree':1,'conflicting':4,
+    }
+    assert combined['bases'] == {'100g':5,'100ml':0}
+    assert combined['complete_card'] == {'confirmed':5,'total':10}
+    assert manifest['field_coverage']['nutrition']['confirmed'] == 7
+    assert manifest['field_coverage']['complete_card'] == {'confirmed':7,'total':10}
+    assert manifest['pictured_package_nutrition_coverage']['confirmed'] == 5
+    assert manifest['pictured_package_identity_coverage']['conflicting_skus'] == 1
+
+    for row, (case, _catalog, _package, state, source) in zip(rows,cases,strict=True):
+        evidence = reopened.trace(ident,row['sku'])['nutrition_evidence']
+        assert evidence['state'] == state, case
+        if source is not None:
+            assert evidence['source'] == source and evidence['values'] == full, case
+        else:
+            assert evidence.get('values') is None, case
 
 
 @pytest.mark.asyncio
