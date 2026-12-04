@@ -38,10 +38,15 @@ def test_scoped_zero_requires_category_echo_and_replay(tmp_path):
     with pytest.raises(ValueError,match='snapshot_category_head_mismatch'):
         record(snapshots,ident,0,0,[],category_echo=echo,
                category_head_replay={**replay,'ordered_sku_ids':['1']})
+    with pytest.raises(ValueError,match='snapshot_category_head_mismatch'):
+        record(snapshots,ident,0,0,[],category_echo=echo,
+               category_head_replay={**replay,'ordered_variants_sha256':'0'*64})
     assert snapshots.pages(ident) == []
     assert record(snapshots,ident,0,0,[],category_echo=echo,category_head_replay=replay)
     manifest = snapshots.manifest(ident)
     assert manifest['category_listing']['declared_count_matched']
+    assert manifest['category_listing']['head_rechecked']
+    assert not manifest['category_listing']['head_variants_rechecked']
     assert not manifest['published_catalog_complete']
     assert not manifest['shelf_assortment_complete']
 
@@ -359,7 +364,7 @@ async def test_magnit_localizes_only_an_anchored_empty_prefix(tmp_path,case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case',['replacement','reorder','page_size','overlap_next','price_only','budget'])
+@pytest.mark.parametrize('case',['replacement','reorder','variant','page_size','overlap_next','price_only','budget'])
 async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp_path,case):
     from grocery.budget import Budget, consume, current_budget
 
@@ -381,10 +386,13 @@ async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp
                 sku_ids = [40]
             price = 99999 if case == 'price_only' and self.calls.count(0) == 2 else 12000
             limit = 20 if case == 'page_size' and self.calls.count(0) == 2 else 40
+            items = [{'id':str(sku),'name':f'Творог {sku} 200 г','price':price,
+                      'storeCode':STORE.id,'catalogType':'1'} for sku in sku_ids]
+            if case == 'variant' and offset == 0 and self.calls.count(0) == 2:
+                items[0]['name'] = 'Творог 1 400 г'
             return {'pagination':{'offset':offset,'limit':limit,'hasMore':offset==0,
                     'nextOffset':40 if offset==0 else None,'totalCount':41},
-                'items':[{'id':str(sku),'name':f'Творог {sku} 200 г','price':price,
-                          'storeCode':STORE.id,'catalogType':'1'} for sku in sku_ids]}
+                'items':items}
 
     depth = CatalogProgress(tmp_path)
     source = Source()
@@ -406,6 +414,7 @@ async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp
     if case == 'price_only':
         boundary, = snapshot['resume_boundary_checks']
         assert boundary['offset'] == 0 and boundary['next_offset'] == 40 and boundary['rows'] == 40
+        assert boundary['variants_rechecked'] is True
         assert snapshot['unique_skus'] == 41 and snapshot['reached_tail']
         assert source.calls == [0,0,40]
         return

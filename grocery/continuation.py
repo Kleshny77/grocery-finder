@@ -285,6 +285,8 @@ async def more(engine,search_id,request):
             if dixy_addressed and saved.get('last_error')=='catalog_total_changed':
                 saved['state']=engine.catalog_queue.restart_offset_index(snapshot.request,saved['state'])
                 saved.update(retry_after=0,seen_ids=[])
+            if request.source=='pyaterochka' and cursor_position(saved['state'],following=True) is None:
+                return {'status':'no_next_page','pages_read':0,'search_id':search_id}
             if saved.get('retry_after',0)>time.time():
                 return {'status':'backoff','retry_after':saved['retry_after'],'pages_read':0,'search_id':search_id}
             state=saved['state']
@@ -292,6 +294,9 @@ async def more(engine,search_id,request):
                 return {'status':'no_next_page','pages_read':0,'search_id':search_id}
             if saved.get('read_day')==observation_day(time.time()):
                 state['seen_ids']=saved['seen_ids']
+        if request.source=='pyaterochka' and (pause:=engine.catalog_queue.source_retry_after('pyaterochka'))>time.time():
+            return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id,
+                    'failure_scope':'source'}
         if kb and state.get('kb_manifest_day') != observation_day(time.time()):
             return {'status':'manifest_expired','pages_read':0,'search_id':search_id,
                     'message':'Сохранённая выдача относится к другому дню. Новый поиск получит список кандидатов на сегодня.'}
@@ -553,6 +558,11 @@ async def more(engine,search_id,request):
                     result=result.model_copy(update={
                         'offers':[offer for offer in result.offers if id(offer) in accepted_ids],
                         'catalog_price_evidence':[offer for offer in result.catalog_price_evidence if id(offer) in accepted_ids]})
+                if request.source=='pyaterochka' and result.error_code:
+                    details=next_state.get('read_failure') or result.browser_evidence.get('read_failure')
+                    if (isinstance(details,dict) and details.get('stage')=='detail'
+                            and details.get('code')==result.error_code):
+                        next_state={**next_state,'stop_reason':result.error_code,'read_failure':details}
                 next_state.update(seen_ids=sorted(seen|set(observed)),
                                   read_at=next_state.get('read_at',stamp) if packet_reader else stamp)
                 state=next_state;pages.append(result)
@@ -563,7 +573,9 @@ async def more(engine,search_id,request):
                                                          offers=result.offers,observation=(req,result))
                 if amwine and listing is not None:
                     listing_pages_read = listing['pages_read']
-                failure_scope = 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope')
+                failure_scope = ('source' if request.source=='pyaterochka'
+                    and result.browser_evidence.get('failure_scope')=='source'
+                    else 'branch' if state.get('read_failure') else result.browser_evidence.get('failure_scope'))
                 if reason == 'request_budget' and saved_page and not saved_page['last_error']:
                     failure_scope = None
                 if reason or following is None:break
@@ -628,7 +640,10 @@ async def more(engine,search_id,request):
                 and not ((kb or bristol or packet_reader or magnolia_category) and reason in local_budget_stops)):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
+            x5_pause = (engine.catalog_queue.source_retry_after('pyaterochka')
+                        if request.source=='pyaterochka' and failure_scope=='source' else 0)
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
+                    **({'retry_after':x5_pause} if x5_pause else {}),
                     **({'listing_pages_read':listing_pages_read} if amwine and state.get('am_category') else {}),
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
         original=next(r for r in snapshot.results if r.source==request.source)
@@ -669,6 +684,13 @@ async def more(engine,search_id,request):
             'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
             'yielded_after_page':yielded,
             'note':'Добавлены выбранные страницы/карточки. У прежних цен остаётся своё время; для непрочитанных карточек страница повторяется с проверкой порядка SKU.'}
+        if request.source=='pyaterochka':
+            response['continuation']['note'] = (
+                'Добавлены проверенные окна адресной выдачи. Каждая цена хранит время своего наблюдения. '
+                'Отдельные поля непрочитанных карточек остаются неизвестными.'
+            )
+        if request.source=='pyaterochka' and failure_scope=='source' and reason:
+            response['retry_after']=engine.catalog_queue.source_retry_after('pyaterochka')
         if amwine and state.get('am_category'):
             response['continuation']['listing_pages_read'] = listing_pages_read
         return response

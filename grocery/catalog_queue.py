@@ -39,6 +39,22 @@ def cursor_channel(state):
         'dixy_web_store' if state['source']=='dixy' and state.get('fulfillment')=='pickup' else 'direct')
 
 
+def x5_access_retry_after(state, error, stamp):
+    """Keep a typed X5 access stop durable across all its address cursors."""
+    failure = state.get('read_failure')
+    if (state.get('source') != 'pyaterochka' or cursor_channel(state) != 'direct'
+            or not isinstance(failure,dict) or failure.get('stage') not in {'detail','boundary','index'}
+            or not isinstance(error,str) or failure.get('code') != error):
+        return 0
+    status = failure.get('http_status')
+    publisher = failure.get('retry_after')
+    valid_publisher = type(publisher) in (int,float) and math.isfinite(publisher) and publisher >= 0
+    if (not (type(status) is int and status in {401,403,429}) and not valid_publisher
+            and error not in {'access_check','needs_login','http_forbidden','rate_limited'}):
+        return 0
+    return max(stamp + CURSOR_FAILURE_COOLDOWN, publisher if valid_publisher else 0)
+
+
 def cursor_in_sales_scope(row):
     source = row['source']
     return sales_scope_allowed(source, cursor_channel({'source':source, **(row.get('state') or {})}))
@@ -1313,6 +1329,11 @@ class CatalogQueue:
                 return old
             if (pages_read or listing_batch or city_depth) and db.execute('SELECT 1 FROM catalog_batches WHERE id=?',(batch_id,)).fetchone():
                 return old
+            x5_pause = x5_access_retry_after(state,error,stamp)
+            if x5_pause:
+                # A fresh initial search may retain an older, further cursor.
+                # Its access refusal must still gate every cursor of the source.
+                self._pause_source(db,'pyaterochka',x5_pause)
             old_key=old.get('id')
             old_store=old.get('state',{}).get('store') or {}
             store=state.get('store') or {}
@@ -1373,6 +1394,8 @@ class CatalogQueue:
             if following is None and not error and isinstance(total,int):
                 remaining=0
             retry_after=stamp+CURSOR_FAILURE_COOLDOWN if error else 0
+            if x5_pause:
+                retry_after = max(retry_after,x5_pause)
             if state['source']=='krasnoe_beloe' and error=='rate_limited':
                 retry_after=max(retry_after,state.get('kb_retry_after',0))
             if (state['source']=='magnolia' and error=='rate_limited'

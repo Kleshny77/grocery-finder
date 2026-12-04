@@ -14,7 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
-from .normalize import distance
+from .normalize import clean, distance
 from .offer_state import evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
@@ -35,6 +35,17 @@ def branch_matches(first, second):
 
 
 CATEGORY_SCOPE = 'published_product_category'
+
+
+def ordered_listing_variants(rows):
+    return [(row['sku'], clean(name).casefold() if isinstance(name := row.get('name'),str) else '')
+            for row in rows]
+
+
+def listing_variant_fingerprint(variants):
+    if any(not name for _, name in variants):
+        return None
+    return hashlib.sha256(encoded(variants).encode()).hexdigest()
 
 
 def checked_category(category):
@@ -239,6 +250,13 @@ class CatalogSnapshots:
         if empty_prefix_probe is not None:
             payload['empty_prefix_probe'] = empty_prefix_probe
         if resume_boundary is not None:
+            if 'ordered_variants_sha256' in resume_boundary:
+                previous_page = self.page(ident,offset-size)
+                if (not previous_page or previous_page['next_offset']!=offset
+                        or resume_boundary.get('offset')!=offset-size or resume_boundary.get('next_offset')!=offset
+                        or not (variants := listing_variant_fingerprint(ordered_listing_variants(previous_page['rows'])))
+                        or resume_boundary['ordered_variants_sha256']!=variants):
+                    raise ValueError('snapshot_boundary_changed')
             payload['resume_boundary'] = resume_boundary
         if prefix_transition is not None:
             payload['prefix_transition'] = prefix_transition
@@ -252,6 +270,10 @@ class CatalogSnapshots:
                     or not isinstance(head,list)
                     or category_head_replay.get('ordered_sku_ids')!=[row['sku'] for row in head]):
                 raise ValueError('snapshot_category_head_mismatch')
+            if 'ordered_variants_sha256' in category_head_replay:
+                variants = listing_variant_fingerprint(ordered_listing_variants(head))
+                if variants is None or category_head_replay['ordered_variants_sha256']!=variants:
+                    raise ValueError('snapshot_category_head_mismatch')
             payload['category_head_replay'] = category_head_replay
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -395,6 +417,7 @@ class CatalogSnapshots:
             authority['category_listing'] = {**category,'reported_total':total,'observed_unique_skus':len(ids),
                 'category_echo_verified_for_all_windows':reader_verified,'head_rechecked':bool(head_replay),
                 'head_rechecked_at':head_replay.get('observed_at'),
+                'head_variants_rechecked':'ordered_variants_sha256' in head_replay,
                 'declared_count_matched':bool(reader_verified and head_replay and full_positions
                                               and consistency and not limited)}
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
@@ -460,7 +483,9 @@ class CatalogSnapshots:
             'end':max((p['observed_at'] for p in pages),default=None),'source_revision':context['source_revision'],
             'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),
             'duplicate_rows':duplicates,'gaps':gaps,'source_limited':limited,'reached_tail':end,
-            'resume_boundary_checks':[p['resume_boundary'] for p in pages if p.get('resume_boundary')],
+            'resume_boundary_checks':[
+                check | {'variants_rechecked':'ordered_variants_sha256' in check}
+                for page in pages if (check := page.get('resume_boundary'))],
             'prefix_transition_checks':[p['prefix_transition'] for p in pages if p.get('prefix_transition')],
             'missing_category_count':len(uncategorized),'category_tree_observed':expected_categories is not None,
             'categories':[{'category':c,'expected':(expected_categories or {}).get(c),'observed_unique_skus':len(by_category[c])}

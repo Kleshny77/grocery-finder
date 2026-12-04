@@ -1,5 +1,6 @@
 from copy import deepcopy
 
+import httpx
 import pytest
 
 from grocery.models import SearchRequest
@@ -154,6 +155,49 @@ class NativeX5:
         return {"plu": "123", "prices": {"regular": self.detail_price},
                 "is_available": self.available, "stock": self.stock,
                 "store_id": self.detail_store_override or store_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_status,code", [(401, "needs_login"), (403, "http_forbidden"), (429, "rate_limited")])
+async def test_pyaterochka_stops_details_on_access_refusal(http_status, code):
+    class RefusedDetail(NativeX5):
+        async def json(self, url, **kwargs):
+            payload = await super().json(url, **kwargs)
+            if "/stores/2/products/" in url:
+                response = httpx.Response(http_status, request=httpx.Request("GET", url))
+                response.raise_for_status()
+            return payload
+
+    transport = RefusedDetail()
+    result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
+    assert [offer.price_rub for offer in result.offers] == [80, 60, 60]
+    assert result.status == "partial" and result.truncated and result.error_code == code
+    expected = {"stage": "detail", "code": code, "http_status": http_status}
+    assert result.browser_evidence["failure_scope"] == "source"
+    assert result.browser_evidence["read_failure"] == expected
+    assert all(row["read_failure"] == expected and row["stop_reason"] == code
+               for row in result.browser_evidence["pagination"])
+    assert [url.split("/stores/")[-1] for url, _ in transport.calls if "/products/" in url] == [
+        "1/products/123", "2/products/123"]
+    assert all(len(offer.evidence_urls) == 1 for offer in result.offers[1:])
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_missing_detail_keeps_listing_and_does_not_stop_catalog():
+    class MissingDetail(NativeX5):
+        async def json(self, url, **kwargs):
+            payload = await super().json(url, **kwargs)
+            if "/stores/2/products/" in url:
+                response = httpx.Response(404, request=httpx.Request("GET", url))
+                response.raise_for_status()
+            return payload
+
+    transport = MissingDetail()
+    result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
+    assert [offer.price_rub for offer in result.offers] == [80, 60, 80]
+    assert result.error_code is None and "read_failure" not in result.browser_evidence
+    assert len(result.offers[1].evidence_urls) == 1
+    assert result.offers[1].availability == "confirmed"
 
 
 @pytest.mark.asyncio
