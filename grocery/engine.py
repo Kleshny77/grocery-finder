@@ -368,9 +368,8 @@ class Engine:
         return summary
 
     def _apply_product_labels(self, result):
-        from .catalog_labels import LABEL_SCOPES, apply_product_labels, supports_product_fields
-        if (result.source not in LABEL_SCOPES or result.status not in SUCCESS_STATUSES
-                or result.read_method == 'access_check'):
+        from .catalog_labels import apply_product_labels, supports_product_fields
+        if result.status not in SUCCESS_STATUSES or result.read_method == 'access_check':
             return result
         positions = [index for index, offer in enumerate(result.offers)
                      if offer.source == result.source and supports_product_fields(offer.source, offer.sales_channel)]
@@ -666,6 +665,9 @@ class Engine:
         if any(offer.source == "perekrestok" and offer.sales_channel == "direct" for offer in offers):
             from .perekrestok_photos import PerekrestokPhotos
             offers = PerekrestokPhotos(self.transport.runtime).apply_offers(offers)
+        if any(offer.source == "lenta" for offer in offers):
+            from .lenta_photos import LentaPhotos
+            offers = LentaPhotos(self.transport.runtime).apply_offers(offers)
         from .field_feedback import FieldFeedback
         FieldFeedback(self.transport.runtime).decorate(offers)
         ranked = rank(offers, req)

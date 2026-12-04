@@ -133,6 +133,14 @@ def pickup_price_issue(raw):
     return None
 
 
+def product_images(raw):
+    images = raw.get('images')
+    if not isinstance(images,list):
+        return []
+    return [row.get('large') or row.get('original') or row.get('pathLarge') or row.get('pathOriginal')
+            for row in images if isinstance(row,dict)]
+
+
 def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     if str(raw.get('storeId')) != store.id or not raw.get('id') or pickup_price_issue(raw):
         return None
@@ -161,9 +169,7 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     if weighted:
         offer.metrics['weight_price'] = {'display_price_rub':offer.price_rub, 'display_mass_g':1000,
             'estimated_piece_rub':prices['price'] / 100, 'estimated_piece_g':raw['weight']['net']}
-    images = [row.get('large') or row.get('original') or row.get('pathLarge') or row.get('pathOriginal')
-              for row in raw.get('images') or [] if isinstance(row, dict)]
-    attach_photo(offer, raw['id'], offer.name, images, stamp)
+    attach_photo(offer, raw['id'], offer.name, product_images(raw), stamp)
     return offer
 
 

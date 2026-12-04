@@ -17,6 +17,9 @@ LABEL_SCOPES = {
 
 
 def supports_product_fields(source, sales_channel):
+    if source == 'lenta':
+        from .lenta import PICKUP_CHANNEL
+        return sales_channel == PICKUP_CHANNEL
     return (source in LABEL_SCOPES
             and (sales_channel == 'direct' or source == 'dixy' and sales_channel == 'dixy_web_store'))
 
@@ -40,6 +43,9 @@ def apply_product_labels(runtime, offers):
     if "magnolia" in sources:
         from .magnolia_field_store import MagnoliaProductFields
         offers = MagnoliaProductFields(runtime).apply_offers(offers)
+    if "lenta" in sources:
+        from .lenta_photos import LentaPhotos
+        offers = LentaPhotos(runtime).apply_offers(offers)
     return offers
 
 

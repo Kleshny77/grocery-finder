@@ -14,12 +14,18 @@ from .budget import BudgetExceeded
 from .magnolia import Magnolia,category_http_failure
 from .models import Location,Offer,SearchRequest,SourceResult
 from .jobs import AttemptKey, SearchJobs
+from .lenta_photos import MAX_AUDIT_ITEMS, audit_lenta_photos, photo_identity
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
 class RefreshRequest(BaseModel):
     items:list[Reference]=Field(min_length=1,max_length=20)
     budget_seconds:int=Field(default=90,ge=10,le=120)
+
+
+class LentaPhotoAuditRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    items: list[Reference] = Field(min_length=1,max_length=MAX_AUDIT_ITEMS)
 
 
 class RefreshList(BaseModel):
@@ -173,6 +179,7 @@ class QueueRequest(BaseModel):
 
 def install(app,engine,jobs):
     router=APIRouter(prefix='/api')
+    lenta_photo_lock = asyncio.Lock()
     @router.get('/source-policies')
     async def policies():
         from .preferences import source_policy,EXCLUDED_SALES_CHANNELS
@@ -347,6 +354,21 @@ def install(app,engine,jobs):
             good=[Offer.model_validate(r['current']) for r in result['items'] if r['current'] and r['status']=='refreshed']
             result['search_id']=save_refresh_snapshot(snapshot.request.model_dump(),good)
             return result
+        return await checked(run)
+
+    @router.post('/search/{search_id}/lenta-photo-audits')
+    async def lenta_photo_audit(search_id: str, request: LentaPhotoAuditRequest):
+        async def run():
+            snapshot = engine._get_snapshot(search_id)
+            offers = [resolve(snapshot, reference) for reference in request.items]
+            if (not all(photo_identity(offer) for offer in offers)
+                    or len({offer.store.id for offer in offers}) != 1
+                    or len({offer.id for offer in offers}) != len(offers)):
+                raise ValueError('Выберите разные точные товары из одного филиала самовывоза «Ленты».')
+            if lenta_photo_lock.locked():
+                return {'status':'busy','retailer_requests':0,'items':{}}
+            async with lenta_photo_lock:
+                return await audit_lenta_photos(engine,offers)
         return await checked(run)
 
     @router.post('/search/{search_id}/quantity')
