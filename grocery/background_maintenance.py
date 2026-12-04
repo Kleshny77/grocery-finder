@@ -5,6 +5,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +36,8 @@ PRICE_RETRY_INTERVAL = 4
 FIELD_AUDIT_SLOT = 2
 FIELD_AUDIT_LIMIT = 4
 FIELD_AUDIT_REQUESTS = 14
+X5_FIELD_AUDIT_LIMIT = 3
+X5_FIELD_AUDIT_REQUESTS = 11
 FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
@@ -122,15 +125,33 @@ def field_work_key(queue_id, expected_last_attempt, generation=None):
     return f'{key}:{generation}' if generation else key
 
 
-def select_field_audit(progress, rows, state, *, now):
-    ready_sources = {source for source in ('magnolia','globus') if source_policy(source)['scheduled_discovery']
+def field_generation(row):
+    return row.get('x5_field_generation') if row['source']=='pyaterochka' else row['state'].get('globus_generation')
+
+
+def select_field_audit(progress, rows, state, *, now, x5_progress=()):
+    ready_sources = {source for source in ('magnolia','globus','pyaterochka') if source_policy(source)['scheduled_discovery']
                      and sales_scope_allowed(source,'direct')}
+    if state.get('x5_fields_unsupported_until',0) > now:
+        ready_sources.discard('pyaterochka')
+    x5 = {item['queue_id']:item for item in x5_progress if isinstance(item,dict) and item.get('queue_id')
+          and isinstance(item.get('generation'),str) and re.fullmatch(r'[a-f0-9]{32}',item['generation'])}
     latest = {}
     for row in rows:
         source = row['source']
         if source not in ready_sources:
             continue
         cursor = row['state']
+        if source == 'pyaterochka':
+            summary = x5.get(row['id'])
+            store_id = (cursor.get('store') or {}).get('id')
+            if not summary or not store_id or cursor_channel(cursor)!='direct':
+                continue
+            if row.get('x5_detail_generation') and row['x5_detail_generation']!=summary['generation']:
+                continue
+            row = {**row,'x5_field_generation':summary['generation'],'x5_field_progress':summary}
+            latest[(source,store_id,row['id'])] = row
+            continue
         if source == 'globus' and cursor.get('globus_in_menu') is False:
             continue
         category = globus_cursor_scope(cursor) if source == 'globus' else magnolia_cursor_scope(cursor)
@@ -142,12 +163,22 @@ def select_field_audit(progress, rows, state, *, now):
             latest[key] = row
     attempts = state.get('field_attempts',{})
     def field_attempt(row):
-        return attempts.get(field_work_key(row['id'],row['last_attempt'],row['state'].get('globus_generation')),{})
+        return attempts.get(field_work_key(row['id'],row['last_attempt'],field_generation(row)),{})
 
     candidates = sorted(latest.items(),key=lambda entry: (field_attempt(entry[1]).get('attempted_at',0),
                                                            -entry[1]['last_attempt']))
     pending = False
     for (source,_,category), row in candidates:
+        if source == 'pyaterochka':
+            summary = row['x5_field_progress']
+            ready = summary.get('field_ready',0)
+            waiting = summary.get('field_pending',0)
+            pending = pending or (type(waiting) is int and waiting > 0) or (type(ready) is int and ready > 0)
+            if type(ready) is not int or ready <= 0:
+                continue
+            if max(catalog_cooldown(row,state),row.get('retry_after',0),field_attempt(row).get('retry_after',0)) <= now:
+                return row, True
+            continue
         if row['status']!='complete':
             continue
         if source == 'globus':
@@ -249,7 +280,7 @@ def finish_catalog_job(runtime, client, state, ledger):
     if active.get('kind') == 'globus_discovery':
         state.pop('active_job')
         return finish_globus_discovery(runtime, state, result)
-    field_audit = active.get('magnolia_field_limit') or active.get('globus_field_limit')
+    field_audit = active.get('magnolia_field_limit') or active.get('globus_field_limit') or active.get('x5_field_limit')
     page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
@@ -356,7 +387,8 @@ def prepare_catalog_attempt(runtime, state):
         return {'attempt_key': uuid.uuid4().hex, 'kind':'globus_discovery', 'source':'globus', 'created_at':clock,
                 'request': {'globus_discovery':True,'idle_only':True,'budget_seconds':45,
                             'max_requests':GLOBUS_NAVIGATION_REQUESTS+1}}
-    rows = CatalogQueue(runtime).rows()
+    queue = CatalogQueue(runtime)
+    rows = queue.rows()
     branches = load_journal(runtime / 'coverage-observations.json')['branches']
     row = select_cursor(rows, state['source_paused_until'], branches,
                         now=clock, cursor_cooldowns=state['cursor_paused_until'],
@@ -370,7 +402,9 @@ def prepare_catalog_attempt(runtime, state):
         row = retry or row
     field, pending_fields = None, False
     if row is None or next_batch % PRICE_RETRY_INTERVAL == FIELD_AUDIT_SLOT:
-        field, pending_fields = select_field_audit(CatalogProgress(runtime),rows,state,now=clock)
+        x5_rows = [row for row in rows if row['source']=='pyaterochka' and row.get('x5_detail_generation')]
+        field, pending_fields = select_field_audit(CatalogProgress(runtime),rows,state,now=clock,
+                                                  x5_progress=queue.x5_detail_progress(x5_rows) if x5_rows else ())
         if field:
             row, retry = field, None
     if not row:
@@ -380,7 +414,10 @@ def prepare_catalog_attempt(runtime, state):
         return
     request = {'queue_id':row['id'],'budget_seconds':60,'idle_only':True,'retry_prices':retry is not None,
                'expected_last_attempt':row['last_attempt']}
-    if field and row['source'] == 'globus':
+    if field and row['source'] == 'pyaterochka':
+        request.update(x5_field_limit=X5_FIELD_AUDIT_LIMIT,max_requests=X5_FIELD_AUDIT_REQUESTS,
+                       x5_field_generation=row['x5_field_generation'])
+    elif field and row['source'] == 'globus':
         request.update(globus_field_limit=FIELD_AUDIT_LIMIT,max_requests=GLOBUS_FIELD_REQUESTS,
                        globus_field_generation=row['state']['globus_generation'])
     elif field:
@@ -402,6 +439,16 @@ def supports_globus_discovery(client):
     return isinstance(globus, dict) and globus.get('discovery_field') == 'globus_discovery'
 
 
+def supports_x5_field_audit(client):
+    response = client.get('/api/shopping-capabilities')
+    if response.status_code == 404:
+        return False
+    capabilities = response.raise_for_status().json()
+    catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities,dict) else None
+    source = catalog.get('pyaterochka') if isinstance(catalog,dict) else None
+    return isinstance(source,dict) and source.get('field_audit_limit')=='x5_field_limit'
+
+
 def catalog_tick(runtime, client, state, ledger):
     if state.get('active_job'):
         return finish_catalog_job(runtime, client, state, ledger)
@@ -414,6 +461,17 @@ def catalog_tick(runtime, client, state, ledger):
         attempt = prepare_catalog_attempt(runtime, state)
         if not attempt:
             state['status'] = 'globus_discovery_unsupported'
+            return
+    # A persisted start already passed capability admission. Retry its exact
+    # idempotent request after a lost response rather than replacing that job.
+    if attempt['request'].get('x5_field_limit') and not state.get('pending_start') and not supports_x5_field_audit(client):
+        state['x5_fields_unsupported_until'] = time.time()+INTERVAL_SECONDS
+        state['status'] = 'x5_field_audit_unsupported'
+        save_status(runtime,state)
+        attempt = prepare_catalog_attempt(runtime,state)
+        if not attempt:
+            state['status'] = 'x5_field_audit_unsupported'
+            save_status(runtime,state)
             return
     if not state.get('pending_start'):
         state['pending_start'] = attempt
@@ -449,12 +507,14 @@ def catalog_tick(runtime, client, state, ledger):
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
                            'started_at': attempt['created_at']}
-    field_params = {name:attempt['request'][name] for name in ('magnolia_field_limit','globus_field_limit')
+    field_params = {name:attempt['request'][name] for name in ('magnolia_field_limit','globus_field_limit','x5_field_limit')
                     if name in attempt['request']}
     if field_params:
         key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],
-                             attempt['request'].get('globus_field_generation'))
+                             attempt['request'].get('x5_field_generation') or attempt['request'].get('globus_field_generation'))
         state['active_job'].update(field_params,field_work_key=key)
+        if 'x5_field_generation' in attempt['request']:
+            state['active_job']['x5_field_generation'] = attempt['request']['x5_field_generation']
         attempts = state.setdefault('field_attempts', {})
         attempts[key] = {'attempted_at':attempt['created_at']}
         if len(attempts) > 500:

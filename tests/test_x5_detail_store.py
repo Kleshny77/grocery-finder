@@ -1,0 +1,180 @@
+"""Atomic product-field writes never mutate the accepted X5 index or prices."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+import sqlite3
+from threading import Barrier
+import time
+
+import pytest
+
+from grocery.catalog_queue import CatalogQueue
+from grocery.models import SearchRequest, SourceResult, Store
+from grocery.x5 import x5_detail_identity
+
+
+def iso(stamp):
+    return datetime.fromtimestamp(stamp,timezone.utc).isoformat()
+
+
+def test_x5_detail_schema_upgrade_preserves_rows_with_concurrent_open(tmp_path):
+    database = tmp_path / "catalog-queue.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("""CREATE TABLE x5_detail_records (
+            cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
+            identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
+            detail_observed_at REAL, detail TEXT, PRIMARY KEY(cursor_id,generation,sku,identity))""")
+        db.execute("INSERT INTO x5_detail_records VALUES (?,?,?,?,?,?,?,?)",
+                   ("cursor","generation","123","identity",100,"{}",None,None))
+    start = Barrier(4)
+
+    def open_queue(_):
+        start.wait(timeout=5)
+        return CatalogQueue(tmp_path).path
+
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        assert list(threads.map(open_queue, range(4))) == [database]*4
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT sku,last_attempt_at,last_attempt_state FROM x5_detail_records").fetchall() == [
+            ("123",None,None)]
+
+
+@pytest.fixture
+def saved(tmp_path):
+    queue = CatalogQueue(tmp_path)
+    clock = time.time()
+    store = Store(id='T001',name='Пятёрочка',address='Москва, Тестовая улица, 1',latitude=55.8,longitude=37.7)
+    ids = [str(1000001+i) for i in range(13)]
+    anchors = {sku:{'sku':sku,'name':f'Творог Тестовый {i} 200 г','amount':200.0,'amount_unit':'g',
+        'store_id':store.id,'listed_at':iso(clock-1),
+        'listing_url':'https://5d.5ka.ru/api/catalog/v3/stores/T001/search'} for i,sku in enumerate(ids)}
+    details = {sku:{'state':'verified','identity':list(x5_detail_identity(anchors[sku])),
+        'source_url':f'https://5d.5ka.ru/api/catalog/v2/stores/T001/products/{sku}',
+        'verified_name':anchors[sku]['name'],'observed_at':iso(clock-.5)} for sku in ids[:12]}
+    state = {'source':'pyaterochka','store':store.model_dump(),'query':'творог',
+        'offset':0,'next_offset':None,'limit':20,'product_ids':ids,'processed_product_ids':ids,
+        'read_at':clock,'x5_detail_anchors':anchors,'x5_detail_observations':details}
+    request = SearchRequest(query='творог',sources=['pyaterochka'])
+    result = SourceResult(source='pyaterochka',status='partial',stores=[store])
+    row = queue.record(request,state,catalog_result=result)
+    return queue,row['id'],request
+
+
+def detail(record,**fields):
+    value = {'state':'verified','identity':list(x5_detail_identity(record['anchor'])),
+        'source_url':f"https://5d.5ka.ru/api/catalog/v2/stores/T001/products/{record['sku']}",
+        'verified_name':record['name'],'observed_at':iso(time.time())}
+    value.update(fields)
+    return value
+
+
+def untouched(queue):
+    with sqlite3.connect(queue.path) as db:
+        return (db.execute('SELECT * FROM cursors').fetchall(),
+                db.execute('SELECT * FROM catalog_batches').fetchall(),
+                db.execute('SELECT * FROM catalog_source_pauses').fetchall())
+
+
+def test_x5_staged_fields_allow_same_card_time_and_survive_reopen(saved):
+    queue,key,_ = saved
+    selected = queue.select_x5_details(key,1)
+    record, = selected['records']
+    assert record['sku']=='1000013' and record['detail_status']=='pending'
+    before = untouched(queue)
+    label = {'basis':'100g','kcal':80,'protein':0,'fat':0,'carbs':20}
+    first = detail(record,fields_retry=True,nutrition=label,price_rub=1,stock=999)
+    assert queue.save_x5_detail(key,selected['generation'],record,first)
+    summary, = queue.x5_detail_progress()
+    assert summary['full_kbju']==1 and summary['working_photo']==0
+    photo = {'state':'working','url':'https://catalog-images.x5static.net/product/1000013.jpeg',
+             'mime':'image/jpeg','sha256':'a'*64,'checked_at':iso(time.time())}
+    final = {**first,'fields_checked':True,'photo':photo}
+    final.pop('fields_retry')
+    assert queue.save_x5_detail(key,selected['generation'],record,final)
+    reopened = CatalogQueue(queue.path.parent)
+    summary, = reopened.x5_detail_progress(include_records=True)
+    assert summary['verified_details']==13 and summary['pending']==0
+    assert summary['full_kbju']==summary['working_photo']==1
+    assert summary['field_pending']==summary['field_ready']==12
+    current = next(r for r in summary['records'] if r['sku']==record['sku'])
+    assert current['detail_observed_at']==first['observed_at']
+    assert current['detail']['fields_checked'] is True
+    assert 'price_rub' not in current['detail'] and 'stock' not in current['detail']
+    assert untouched(reopened)==before
+    # Replaying the preliminary checkpoint cannot undo the completed photo phase.
+    assert reopened.save_x5_detail(key,selected['generation'],record,first)
+    summary, = reopened.x5_detail_progress()
+    assert summary['working_photo']==1 and summary['field_pending']==12
+
+
+def test_x5_failed_card_cools_down_without_refreshing_prior_verified_time(saved,monkeypatch):
+    queue,key,_ = saved
+    selected = queue.select_x5_details(key,20)
+    baseline = next(r for r in selected['records'] if r['sku']=='1000001')
+    original = baseline['detail_observed_at']
+    failed = detail(baseline,state='read_failed')
+    assert queue.save_x5_detail(key,selected['generation'],baseline,failed)
+    current = queue.select_x5_details(key,20)
+    assert baseline['sku'] not in {r['sku'] for r in current['records']}
+    summary, = queue.x5_detail_progress(include_records=True)
+    kept = next(r for r in summary['records'] if r['sku']==baseline['sku'])
+    assert kept['detail_status']=='verified' and kept['detail_observed_at']==original
+    assert summary['field_pending']==13 and summary['field_ready']==12
+    later = time.time()+901
+    day = queue.get(key)['read_day']
+    monkeypatch.setattr('grocery.catalog_queue.time.time',lambda:later)
+    # Isolate the card cooldown here; the next test checks the day boundary.
+    monkeypatch.setattr('grocery.catalog_queue.observation_day',lambda _:day)
+    assert baseline['sku'] in {r['sku'] for r in queue.select_x5_details(key,20)['records']}
+
+
+def test_x5_stale_anchor_generation_and_old_day_are_rejected(saved,monkeypatch):
+    queue,key,request = saved
+    selected = queue.select_x5_details(key,1)
+    record, = selected['records']
+    before = untouched(queue)
+    for field,value in (('identity_key','wrong'),('listed_at',iso(time.time())),('sku','1000099')):
+        changed = {**record,field:value}
+        assert not queue.save_x5_detail(key,selected['generation'],changed,detail(record))
+    assert not queue.save_x5_detail(key,'other-generation',record,detail(record))
+    assert untouched(queue)==before
+    day = queue.get(key)['read_day']
+    with monkeypatch.context() as patch:
+        patch.setattr('grocery.catalog_queue.observation_day',lambda _:day+'-old')
+        assert queue.select_x5_details(key,1)['status']=='index_day_changed'
+        assert not queue.save_x5_detail(key,selected['generation'],record,detail(record))
+    queue.restart_offset_index(request,queue.get(key)['state'])
+    assert not queue.save_x5_detail(key,selected['generation'],record,detail(record))
+
+
+def test_x5_ambiguous_current_anchor_cannot_be_selected_or_saved(saved):
+    queue,key,_ = saved
+    selected = queue.select_x5_details(key,1)
+    record, = selected['records']
+    anchor = {**record['anchor'],'name':'Творог Другой 200 г'}
+    identity = hashlib.sha256(json.dumps(x5_detail_identity(anchor),ensure_ascii=False).encode()).hexdigest()
+    with sqlite3.connect(queue.path) as db:
+        db.execute('''INSERT INTO x5_detail_records
+            (cursor_id,generation,sku,identity,listed_at,anchor) VALUES(?,?,?,?,?,?)''',
+            (key,selected['generation'],record['sku'],identity,
+             datetime.fromisoformat(record['listed_at']).timestamp(),json.dumps(anchor)))
+    assert record['sku'] not in {r['sku'] for r in queue.select_x5_details(key,20)['records']}
+    assert not queue.save_x5_detail(key,selected['generation'],record,detail(record))
+
+
+@pytest.mark.parametrize('bad',[
+    {'nutrition':{'basis':'unknown','protein':1}},
+    {'nutrition':{'basis':'100g','protein':-1}},
+    {'photo':{'state':'working','url':'https://example.com/image.jpg'}},
+    {'fields_checked':'true'},
+    {'verified_name':'Творог Другой 200 г'},
+])
+def test_x5_field_store_rejects_unverified_fields_without_mutation(saved,bad):
+    queue,key,_ = saved
+    selected = queue.select_x5_details(key,1)
+    record, = selected['records']
+    before = untouched(queue)
+    assert not queue.save_x5_detail(key,selected['generation'],record,detail(record,**bad))
+    assert untouched(queue)==before

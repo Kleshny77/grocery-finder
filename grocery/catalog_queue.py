@@ -98,9 +98,79 @@ def x5_window_details(state, result, clock):
             if (not isinstance(title,str) or amount_from_name(title) != package
                     or variant_name_tokens(title,package) != variant_name_tokens(anchor['name'],package)):
                 detail, observed = None, None
+        if detail is not None:
+            detail = x5_detail_value(anchor,detail,clock)
+            observed = card_observed_time(detail.get('observed_at')) if detail else None
         identity_key = hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
         rows.append((sku,identity_key,listed,anchor,observed,detail))
     return rows
+
+
+def x5_detail_value(anchor, detail, clock, *, after_listing=True):
+    """Normalize only product fields bound to one exact anchor, never trade data."""
+    from .x5 import x5_detail_identity
+    from .market import variant_name_tokens
+    from .models import Nutrition
+    from .normalize import amount_from_name
+    from .product_media import verified_photo
+
+    identity = x5_detail_identity(anchor)
+    listed = card_observed_time(anchor.get('listed_at')) if isinstance(anchor,dict) else None
+    observed = card_observed_time(detail.get('observed_at')) if isinstance(detail,dict) else None
+    if (identity is None or not isinstance(anchor.get('store_id'),str) or listed is None or observed is None
+            or observed > clock or after_listing and observed < listed
+            or detail.get('identity') != list(identity)
+            or detail.get('source_url') != f"https://5d.5ka.ru/api/catalog/v2/stores/{anchor['store_id']}/products/{identity[0]}"
+            or detail.get('state') not in {'verified','read_failed','context_unverified','variant_unverified'}):
+        return None
+    result = {key:detail[key] for key in ('identity','source_url','state','observed_at')}
+    for key in ('fields_checked','fields_retry'):
+        if key in detail:
+            if type(detail[key]) is not bool:
+                return None
+            result[key] = detail[key]
+    if detail['state'] != 'verified':
+        return result
+    title = detail.get('verified_name')
+    package = anchor['amount'], anchor['amount_unit']
+    if (not isinstance(title,str) or amount_from_name(title) != package
+            or variant_name_tokens(title,package) != variant_name_tokens(anchor['name'],package)):
+        return None
+    result['verified_name'] = title
+    if detail.get('nutrition') is not None:
+        try:
+            label = Nutrition.model_validate(detail['nutrition'],strict=True)
+        except (TypeError,ValueError):
+            return None
+        values = [getattr(label,key) for key in ('kcal','protein','fat','carbs','fiber')]
+        if (label.basis not in {'100g','100ml'} or not any(value is not None for value in values)
+                or any(value is not None and not math.isfinite(value) for value in values)):
+            return None
+        result['nutrition'] = label.model_dump(exclude_none=True)
+    if detail.get('photo') is not None:
+        photo = verified_photo('pyaterochka',detail['photo'])
+        checked = card_observed_time(photo.get('checked_at')) if photo else None
+        if photo is None or checked is None or checked > clock:
+            return None
+        result['photo'] = photo
+    return result
+
+
+def x5_field_due(value):
+    detail = value.get('detail') or {}
+    state = detail.get('state','pending')
+    if state not in {'pending','read_failed','verified'}:
+        return None
+    if state=='verified' and detail.get('fields_checked') is True and not detail.get('fields_retry'):
+        return None
+    due = 0
+    if state=='read_failed' or detail.get('fields_retry') is True:
+        observed = card_observed_time(detail.get('observed_at'))
+        if observed is not None:
+            due = observed + CURSOR_FAILURE_COOLDOWN
+    if value.get('last_attempt_state')=='read_failed' and type(value.get('last_attempt_at')) in (int,float):
+        due = max(due,value['last_attempt_at']+CURSOR_FAILURE_COOLDOWN)
+    return due
 
 
 def cursor_in_sales_scope(row):
@@ -909,8 +979,17 @@ class CatalogQueue:
             db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
                 cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
                 identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
-                detail_observed_at REAL, detail TEXT,
+                detail_observed_at REAL, detail TEXT, last_attempt_at REAL, last_attempt_state TEXT,
                 PRIMARY KEY(cursor_id,generation,sku,identity))''')
+            additions = {'last_attempt_at':'REAL','last_attempt_state':'TEXT'}
+            x5_columns = {column[1] for column in db.execute('PRAGMA table_info(x5_detail_records)')}
+            if additions.keys() - x5_columns:
+                # The foreground server and background scheduler may open the old schema together.
+                db.execute('BEGIN IMMEDIATE')
+                x5_columns = {column[1] for column in db.execute('PRAGMA table_info(x5_detail_records)')}
+                for name,kind in additions.items():
+                    if name not in x5_columns:
+                        db.execute(f'ALTER TABLE x5_detail_records ADD COLUMN {name} {kind}')
             db.execute('''CREATE TABLE IF NOT EXISTS globus_menus(
                 store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
         self.path.chmod(0o600)
@@ -935,57 +1014,175 @@ class CatalogQueue:
         values = [(cursor_id,generation,sku,identity,listed,json.dumps(anchor,ensure_ascii=False),
                    observed,json.dumps(detail,ensure_ascii=False) if detail is not None else None)
                   for sku,identity,listed,anchor,observed,detail in rows if sku in allowed]
-        db.executemany('''INSERT INTO x5_detail_records VALUES(?,?,?,?,?,?,?,?)
+        db.executemany('''INSERT INTO x5_detail_records
+            (cursor_id,generation,sku,identity,listed_at,anchor,detail_observed_at,detail)
+            VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(cursor_id,generation,sku,identity) DO UPDATE SET
                 listed_at=excluded.listed_at,anchor=excluded.anchor,
                 detail=CASE WHEN excluded.detail_observed_at IS NOT NULL AND
                     excluded.detail_observed_at>=COALESCE(x5_detail_records.detail_observed_at,-1)
                     AND NOT (COALESCE(json_extract(x5_detail_records.detail,'$.state'),'')='verified'
-                        AND COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed')
+                        AND (COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed'
+                          OR (COALESCE(json_extract(excluded.detail,'$.state'),'')='verified'
+                            AND json_type(excluded.detail,'$.fields_checked') IS NULL
+                            AND json_type(excluded.detail,'$.fields_retry') IS NULL
+                            AND json_type(excluded.detail,'$.nutrition') IS NULL
+                            AND json_type(excluded.detail,'$.photo') IS NULL
+                            AND (json_type(x5_detail_records.detail,'$.fields_checked') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.fields_retry') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.nutrition') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.photo') IS NOT NULL))))
                     THEN excluded.detail ELSE x5_detail_records.detail END,
                 detail_observed_at=CASE WHEN excluded.detail_observed_at IS NOT NULL AND
                     excluded.detail_observed_at>=COALESCE(x5_detail_records.detail_observed_at,-1)
                     AND NOT (COALESCE(json_extract(x5_detail_records.detail,'$.state'),'')='verified'
-                        AND COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed')
+                        AND (COALESCE(json_extract(excluded.detail,'$.state'),'')='read_failed'
+                          OR (COALESCE(json_extract(excluded.detail,'$.state'),'')='verified'
+                            AND json_type(excluded.detail,'$.fields_checked') IS NULL
+                            AND json_type(excluded.detail,'$.fields_retry') IS NULL
+                            AND json_type(excluded.detail,'$.nutrition') IS NULL
+                            AND json_type(excluded.detail,'$.photo') IS NULL
+                            AND (json_type(x5_detail_records.detail,'$.fields_checked') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.fields_retry') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.nutrition') IS NOT NULL
+                              OR json_type(x5_detail_records.detail,'$.photo') IS NOT NULL))))
                     THEN excluded.detail_observed_at ELSE x5_detail_records.detail_observed_at END
             WHERE excluded.listed_at>=x5_detail_records.listed_at''',values)
+
+    @staticmethod
+    def _active_x5_details(db,row):
+        active, ambiguous = {}, set()
+        generation = row.get('x5_detail_generation')
+        indexed = set(row.get('seen_ids',[]))
+        if generation:
+            saved = db.execute('''SELECT sku,identity,listed_at,anchor,detail,last_attempt_at,last_attempt_state
+                FROM x5_detail_records WHERE cursor_id=? AND generation=?
+                ORDER BY listed_at DESC,identity''',(row['id'],generation))
+            for sku,identity,listed,raw_anchor,raw_detail,attempted,attempt_state in saved:
+                if sku not in indexed:
+                    continue
+                if sku in active:
+                    if listed == active[sku]['listed'] and identity != active[sku]['identity']:
+                        ambiguous.add(sku)
+                    continue
+                anchor = json.loads(raw_anchor)
+                detail = json.loads(raw_detail) if raw_detail else None
+                if detail is not None:
+                    detail = x5_detail_value(anchor,detail,time.time(),after_listing=False)
+                active[sku] = {'identity':identity,'listed':listed,'anchor':anchor,'detail':detail,
+                              'last_attempt_at':attempted,'last_attempt_state':attempt_state}
+        for sku in ambiguous:
+            active.pop(sku,None)
+        return active
+
+    @staticmethod
+    def _x5_detail_record(sku,value):
+        detail = value['detail']
+        return {'sku':sku,**value['anchor'],'anchor':value['anchor'],
+                'identity_key':value['identity'],'detail':detail,
+                'detail_status':detail['state'] if detail else 'pending',
+                'detail_observed_at':detail['observed_at'] if detail else None,
+                'field_ready_at':x5_field_due(value)}
+
+    def select_x5_details(self,queue_id,limit):
+        if type(limit) is not int or limit <= 0:
+            raise ValueError('x5_detail_limit_invalid')
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('BEGIN')
+            raw = db.execute('SELECT data FROM cursors WHERE id=?',(queue_id,)).fetchone()
+            row = json.loads(raw[0]) if raw else None
+            if not row or row['source']!='pyaterochka' or cursor_channel(row['state'])!='direct':
+                return {'generation':None,'store':None,'records':[],'field_pending':0,'field_ready':0}
+            clock = time.time()
+            if row.get('read_day') != observation_day(clock):
+                return {'generation':row.get('x5_detail_generation'),'store':row['state'].get('store'),
+                        'records':[],'field_pending':0,'field_ready':0,'status':'index_day_changed'}
+            pause = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?',('pyaterochka',)).fetchone()
+            source_pause = pause[0] if pause else 0
+            active = self._active_x5_details(db,row)
+            pending = [(sku,value,due) for sku,value in active.items() if (due:=x5_field_due(value)) is not None]
+            ready = [(sku,value) for sku,value,due in pending if max(due,source_pause)<=clock]
+            ready.sort(key=lambda item:(0 if not item[1]['detail'] or item[1]['detail']['state']=='read_failed' else 1,
+                                        item[1]['listed'],item[0]))
+            future = [max(due,source_pause) for _,_,due in pending if max(due,source_pause)>clock]
+            return {'generation':row.get('x5_detail_generation'),'store':row['state'].get('store'),
+                    'records':[self._x5_detail_record(sku,value) for sku,value in ready[:limit]],
+                    'field_pending':len(pending),'field_ready':len(ready),
+                    'retry_after':min(future) if not ready and future else None}
+
+    def save_x5_detail(self,queue_id,generation,record,detail):
+        if not isinstance(record,dict) or not isinstance(detail,dict):
+            return False
+        with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN IMMEDIATE')
+            raw = db.execute('SELECT data FROM cursors WHERE id=?',(queue_id,)).fetchone()
+            row = json.loads(raw[0]) if raw else None
+            if (not row or row['source']!='pyaterochka' or cursor_channel(row['state'])!='direct'
+                    or not generation or row.get('x5_detail_generation')!=generation
+                    or row.get('read_day') != observation_day(time.time())):
+                return False
+            value = self._active_x5_details(db,row).get(record.get('sku'))
+            if (value is None or value['identity']!=record.get('identity_key')
+                    or value['listed']!=card_observed_time(record.get('listed_at'))
+                    or value['anchor']!=record.get('anchor')):
+                return False
+            incoming = x5_detail_value(value['anchor'],detail,time.time())
+            if incoming is None:
+                return False
+            observed = card_observed_time(incoming['observed_at'])
+            previous = value['detail']
+            previous_time = card_observed_time(previous.get('observed_at')) if previous else None
+            if (previous_time is not None and observed<previous_time
+                    or value['last_attempt_at'] is not None and observed<value['last_attempt_at']):
+                return False
+            saved = incoming
+            if previous and previous['state']=='verified' and incoming['state']=='read_failed':
+                saved = previous
+            elif previous and previous['state']==incoming['state']=='verified':
+                if observed==previous_time:
+                    for field in ('nutrition','photo'):
+                        if field not in incoming and field in previous:
+                            saved[field] = previous[field]
+                    if (previous.get('fields_checked') is True and not previous.get('fields_retry')
+                            and incoming.get('fields_retry') is True):
+                        saved['fields_checked'] = True
+                        saved.pop('fields_retry',None)
+                elif incoming.get('fields_retry') is True and 'photo' not in incoming and 'photo' in previous:
+                    saved['photo'] = previous['photo']
+            db.execute('''UPDATE x5_detail_records SET detail=?,detail_observed_at=?,
+                last_attempt_at=?,last_attempt_state=? WHERE cursor_id=? AND generation=? AND sku=? AND identity=?''',
+                (json.dumps(saved,ensure_ascii=False),card_observed_time(saved['observed_at']),observed,incoming['state'],
+                 queue_id,generation,record['sku'],record['identity_key']))
+            return True
 
     def x5_detail_progress(self, rows=None, *, include_records=False):
         rows = self.rows() if rows is None else rows
         result = []
         with closing(sqlite3.connect(self.path)) as db:
+            pause = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?',('pyaterochka',)).fetchone()
+            source_pause = pause[0] if pause else 0
             for row in rows:
                 if row['source'] != 'pyaterochka' or cursor_channel(row['state']) != 'direct':
                     continue
-                active, ambiguous = {}, set()
+                active = self._active_x5_details(db,row)
                 generation = row.get('x5_detail_generation')
                 indexed = set(row.get('seen_ids',[]))
-                if generation:
-                    saved = db.execute('''SELECT sku,identity,listed_at,anchor,detail FROM x5_detail_records
-                        WHERE cursor_id=? AND generation=? ORDER BY listed_at DESC,identity''',(row['id'],generation))
-                    for sku,identity,listed,raw_anchor,raw_detail in saved:
-                        if sku not in indexed:
-                            continue
-                        if sku in active:
-                            if listed == active[sku]['listed'] and identity != active[sku]['identity']:
-                                ambiguous.add(sku)
-                            continue
-                        anchor = json.loads(raw_anchor)
-                        detail = json.loads(raw_detail) if raw_detail else None
-                        active[sku] = {'identity':identity,'listed':listed,'anchor':anchor,'detail':detail}
-                for sku in ambiguous:
-                    active.pop(sku,None)
                 verified = sum(bool(value['detail'] and value['detail']['state']=='verified') for value in active.values())
+                from .deep_catalog import kbju_complete
+                from .product_media import verified_photo
+                details = [value['detail'] for value in active.values() if value['detail'] and value['detail']['state']=='verified']
+                field_due = [due for value in active.values() if (due:=x5_field_due(value)) is not None]
                 summary = {'queue_id':row['id'],'store':row['state'].get('store'),'query':row['state']['query'],
                     'day':row.get('read_day'),'generation':generation,'scope':'addressed_search_index',
                     'index_skus':len(indexed),'usable_anchors':len(active),'verified_details':verified,
                     'pending':len(active)-verified,'index_without_anchor':len(indexed)-len(active),
+                    'full_kbju':sum(kbju_complete(detail.get('nutrition')) for detail in details),
+                    'working_photo':sum(verified_photo('pyaterochka',detail.get('photo')) is not None for detail in details),
+                    'field_pending':len(field_due),
+                    'field_ready':sum(max(due,source_pause)<=time.time() for due in field_due),
                     'assortment_total':None,'full_assortment_verified':False}
                 if include_records:
-                    summary['records'] = [{'sku':sku,**value['anchor'],
-                        'detail_status':value['detail']['state'] if value['detail'] else 'pending',
-                        'detail_observed_at':value['detail']['observed_at'] if value['detail'] else None}
-                        for sku,value in sorted(active.items())]
+                    summary['records'] = [self._x5_detail_record(sku,value) for sku,value in sorted(active.items())]
                 result.append(summary)
         return result
 

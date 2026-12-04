@@ -157,11 +157,14 @@ def x5_detail_anchor(value, store_id, stamp, listing_url):
 
 def native_nutrition(data):
     basis = data.get('_published_label_basis') or {}
-    if basis.get('basis') != '100g' or not basis.get('evidence_url'):
+    if not isinstance(basis, dict) or basis.get('basis') != '100g' or not basis.get('evidence_url'):
         from .providers import extract_nutrition
         return extract_nutrition(data)
     values = {}
-    for row in data.get('nutrients') or []:
+    rows = data.get('nutrients')
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
         label, value = clean(row.get('text')).lower(), number(row.get('value'))
         field = {'белки':'protein','жиры':'fat','углеводы':'carbs','ккал':'kcal',
                  'клетчатка':'fiber','пищевые волокна':'fiber'}.get(label)
