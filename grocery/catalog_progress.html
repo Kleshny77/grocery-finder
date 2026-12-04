@@ -163,6 +163,8 @@ function globusFields(x){
    esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')).join(' · ')+'</small>';
  }
  if(x.field_audit?.pending)result+='<small>Осталось проверить карточки или фото у '+esc(x.field_audit.pending)+' SKU.</small>';
+ if(x.field_audit?.reused_from_other_category)result+='<small>Данные из других разделов того же филиала · '
+  +esc(x.field_audit.reused_from_other_category)+' SKU.</small>';
  return result;
 }
 async function load(){

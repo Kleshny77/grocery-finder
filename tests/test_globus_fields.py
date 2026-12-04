@@ -1,21 +1,28 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from io import BytesIO
+import time
 
 import httpx
 import pytest
 from PIL import Image
 
+from grocery import globus_catalog, globus_fields, globus_nutrition, product_media
 from grocery.budget import BudgetClient, consume
 from grocery.catalog_progress import CatalogProgress
 from grocery.engine import Engine
 from grocery.globus_label_store import GlobusLabels
 from grocery.models import Offer
-from tests.test_globus_queue import GlobusQueueTransport, observed_prices, plan, progress, submit
+from tests.test_globus_catalog import PATH
+from tests.test_globus_queue import LOCATION, STORE_ID, GlobusQueueTransport, observed_prices, progress, submit
 from tests.test_magnolia_category import category_api
 
 
 TITLE = "Творог 5%, 180 г"
 ENERGY = {"energy": 121, "protein": 16, "fat": 0, "carbohydrate": 3}
+OTHER_CATEGORY = "/catalog/another-fixture-118/"
+OTHER_TITLE = "Другая контрольная категория"
+OTHER_STORE = "5102"
 
 
 def product_path(sku):
@@ -90,8 +97,10 @@ async def local_api(runtime, transport):
         await engine.transport.close()
 
 
-async def catalogue(api, engine):
-    registration = await plan(api)
+async def catalogue(api, engine, *, category=PATH, store_id=STORE_ID):
+    registration = await submit(api, requests=6, globus_categories={
+        "store_id": store_id, "location": LOCATION, "paths": [category],
+    })
     assert registration["status"] == "categories_queued"
     chosen, = registration["categories"]
     queue_id = chosen["queue_id"]
@@ -108,6 +117,150 @@ async def audit(api, row, *, requests, limit, generation=None):
 def saved_fields(engine, row):
     saved = CatalogProgress(engine.transport.runtime).saved_globus_category(row["state"])
     return saved["sku_fields"]
+
+
+class GlobusReuseTransport(GlobusFieldsTransport):
+    def __init__(self, change=None, *, target=False):
+        super().__init__(total=2 if change == "shared_photo" else 1, wrong_package=change == "package")
+        self.change = change
+        self.store_id = OTHER_STORE if change == "store" else STORE_ID
+        self.target = target
+        if target:
+            self.price = 19990
+
+    def product_fields(self, page, data):
+        super().product_fields(page, data)
+        first = data["products"]["items"][0]
+        if self.target:
+            first.update(state_id=1, active=True)
+        if self.change == "package":
+            first["name_required"] = "5%, 500 г"
+        elif self.change == "product_path":
+            first["url"] = "/products/renamed-tvorog-10000/"
+        elif self.change == "photo":
+            first["preview_image"]["url"] = image_url("20000")
+        elif self.change == "shared_photo":
+            second = data["products"]["items"][1]
+            second.update(url=None, preview_image={"url": image_url("10000")})
+
+    async def json(self, url, *, method="GET", headers=None, json=None, **kwargs):
+        if url.endswith("/catalog:product-list") and json["url"] == OTHER_CATEGORY:
+            assert json["category_id"] == 118
+            result = await super().json(url, method=method, headers=headers,
+                                        json={**json, "url": PATH, "category_id": 117}, **kwargs)
+            result["data"].update(url=OTHER_CATEGORY, category={"id": 118, "name": OTHER_TITLE})
+            return result
+        if url.endswith("/catalog/pdp") and self.change == "product_path":
+            assert json["url"] == "/products/renamed-tvorog-10000/"
+            result = await super().json(url, method=method, headers=headers,
+                                        json={**json, "url": product_path(json["id"])}, **kwargs)
+            result["data"]["product"]["url"] = json["url"]
+            return result
+        if url.endswith("/context") and method == "PATCH":
+            assert json["context"]["store_id"] == int(self.store_id)
+            json = {**json, "context": {**json["context"], "store_id": int(STORE_ID)}}
+        result = await super().json(url, method=method, headers=headers, json=json, **kwargs)
+        if url.endswith("/header"):
+            result["data"]["menu"]["catalog"].append({"id": 118, "name": OTHER_TITLE, "url": OTHER_CATEGORY})
+        elif url.endswith("/directories/stores"):
+            result["data"]["stores"][0]["id"] = int(self.store_id)
+        elif url.endswith("/context") and method == "GET":
+            result["data"]["context"]["store_id"] = int(self.store_id)
+        elif url.endswith("/catalog/pdp") and self.change == "partial_label":
+            result["data"]["product"]["food_energy"] = {"protein": ENERGY["protein"]}
+        return result
+
+
+@pytest.fixture
+def snapshot_clock(monkeypatch):
+    clock = [int(time.time()) - 2 * 86400]
+
+    def iso_now():
+        return datetime.fromtimestamp(clock[0], timezone.utc).isoformat()
+
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    for module in (globus_catalog, globus_fields, globus_nutrition, product_media):
+        monkeypatch.setattr(module, "now", iso_now)
+    return clock
+
+
+async def seed_field_source(runtime, change=None):
+    source = GlobusReuseTransport(change)
+    async with local_api(runtime, source) as (engine, api):
+        row = await catalogue(api, engine)
+        result = await audit(api, row, requests=7, limit=1)
+        assert result["status"] == "field_audit_complete"
+        assert result["request_budget"]["used"] == 7
+        assert source.pdp_skus == source.images == ["10000"]
+        return row, saved_fields(engine, row)["10000"]
+
+
+def all_price_observations(engine):
+    with engine.price_history.connect() as db:
+        return db.execute("SELECT identity, observed, price FROM prices ORDER BY identity, observed, price").fetchall()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_photo", [False, True], ids=["unique_photo", "shared_in_target"])
+async def test_globus_reuses_fields_with_original_timestamps(tmp_path, snapshot_clock, shared_photo):
+    source, original = await seed_field_source(tmp_path)
+    snapshot_clock[0] += 86400
+    target = GlobusReuseTransport("shared_photo" if shared_photo else None, target=True)
+    async with local_api(tmp_path, target) as (engine, api):
+        row = await catalogue(api, engine, category=OTHER_CATEGORY)
+        assert row["state"]["globus_generation"] != source["state"]["globus_generation"]
+        prices = all_price_observations(engine)
+        assert sorted(price for _, _, price in prices) == [109.9] + [199.9] * target.total
+        before = len(target.calls)
+        reused = await audit(api, row, requests=1, limit=1)
+        assert reused["status"] == "field_audit_complete"
+        assert reused["request_budget"]["used"] == 0 and len(target.calls) == before
+        assert not target.pdp_skus and not target.images
+        assert reused["field_audit"]["reused_from_other_category"] == 1
+        entry = saved_fields(engine, row)["10000"]
+        assert entry["reused_from"] == {
+            "source_category_id": 117, "source_generation": source["state"]["globus_generation"],
+        }
+        assert entry["detail"]["observed_at"] == original["detail"]["observed_at"]
+        assert entry["detail"]["context_checked_at"] == original["detail"]["context_checked_at"]
+        assert entry["detail"]["nutrition"] == original["detail"]["nutrition"]
+        assert entry["photo"]["checked_at"] == original["photo"]["checked_at"]
+        fields = reused["catalog_field_coverage"]
+        assert fields["nutrition"]["confirmed"] == 1
+        assert fields["availability"] == {"confirmed": target.total, "total": target.total}
+        if shared_photo:
+            assert fields["working_photo"]["confirmed"] == 0
+            assert entry["photo"]["state"] == "ambiguous_shared"
+        else:
+            assert fields["working_photo"]["confirmed"] == 1
+            assert entry["photo"]["sha256"] == original["photo"]["sha256"]
+        assert all_price_observations(engine) == prices
+        assert engine.catalog_queue.get(row["id"]) == row
+        saved = next(item for item in (await progress(api))["passes"]
+                     if item["published_category"]["path"] == OTHER_CATEGORY)
+        assert saved["catalog_field_coverage"] == fields
+        assert saved["physical_shelf_verified"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["store", "package", "product_path", "photo", "expired", "partial_label"])
+async def test_globus_only_reuses_fresh_complete_fields_for_the_same_exact_anchor(tmp_path, snapshot_clock, change):
+    _, original = await seed_field_source(tmp_path, change if change == "partial_label" else None)
+    snapshot_clock[0] += 86401 if change == "expired" else 60
+    target = GlobusReuseTransport(change if change != "partial_label" else None, target=True)
+    async with local_api(tmp_path, target) as (engine, api):
+        row = await catalogue(api, engine, category=OTHER_CATEGORY, store_id=target.store_id)
+        prices = all_price_observations(engine)
+        result = await audit(api, row, requests=7, limit=1)
+        assert result["status"] == "field_audit_complete" and result["request_budget"]["used"] == 7
+        assert result["field_audit"]["reused_from_other_category"] == 0
+        assert target.pdp_skus == ["10000"] and target.images == ["20000" if change == "photo" else "10000"]
+        current = saved_fields(engine, row)["10000"]
+        assert current["detail"]["observed_at"] > original["detail"]["observed_at"]
+        assert current["photo"]["checked_at"] > original["photo"]["checked_at"]
+        assert result["catalog_field_coverage"]["nutrition"]["confirmed"] == 1
+        assert result["catalog_field_coverage"]["price"]["confirmed"] == 1
+        assert all_price_observations(engine) == prices
 
 
 @pytest.mark.asyncio

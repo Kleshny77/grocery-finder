@@ -42,7 +42,7 @@ def _identity(sku, name, path):
     return None
 
 
-def _record(attempt, read_at):
+def label_record(attempt, read_at):
     if (not isinstance(attempt, dict) or attempt.get("source") != "globus"
             or attempt.get("sales_channel") != "direct" or attempt.get("scope") != LABEL_SCOPE
             or attempt.get("source_url") != LABEL_SOURCE_URL or attempt.get("status") != "observed"
@@ -101,7 +101,7 @@ class GlobusLabels:
         records = []
         for attempt in attempts:
             try:
-                record = _record(attempt, read_at)
+                record = label_record(attempt, read_at)
             except (KeyError, TypeError, ValueError):
                 continue
             if record:
@@ -139,7 +139,7 @@ class GlobusLabels:
                         WHERE f.sku IN ({placeholders}) AND json_extract(p.data,'$.source')='globus'""",window)
                     for sku, data in rows:
                         try:
-                            record = _record(json.loads(data)["detail"], read_at)
+                            record = label_record(json.loads(data)["detail"], read_at)
                         except (KeyError, TypeError, ValueError):
                             continue
                         if record and record[0] == sku and record[4] >= lower_key:

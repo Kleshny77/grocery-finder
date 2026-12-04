@@ -355,6 +355,33 @@ class CatalogProgress:
             ''',(key,generation))}
             return row
 
+    def globus_field_candidates(self, target, skus):
+        if not skus:
+            return
+        placeholders = ','.join('?' for _ in skus)
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute(f'''
+                SELECT f.sku,f.data,p.data FROM globus_field_observations f
+                JOIN passes p ON p.key=f.pass_key
+                    AND f.generation=json_extract(p.data,'$.published_category.generation')
+                WHERE f.sku IN ({placeholders}) AND f.pass_key<>?
+                    AND json_extract(p.data,'$.source')='globus'
+                    AND json_extract(p.data,'$.channel')='direct'
+                    AND json_extract(p.data,'$.store.id')=?
+                    AND json_extract(f.data,'$.detail.status')='observed'
+                    AND json_extract(f.data,'$.photo.state')='working'
+                    AND json_extract(f.data,'$.reused_from') IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM globus_field_observations other
+                        WHERE other.pass_key=f.pass_key AND other.generation=f.generation AND other.sku<>f.sku
+                            AND json_extract(other.data,'$.photo.state')='working'
+                            AND json_extract(other.data,'$.photo.sha256')=json_extract(f.data,'$.photo.sha256')
+                    )
+                ORDER BY json_extract(f.data,'$.photo.checked_at') DESC, f.pass_key
+            ''',(*skus,target['key'],target['store']['id']))
+            for sku, evidence, source in rows:
+                yield sku, json.loads(evidence), json.loads(source)
+
     def record_globus_fields(self, target, observations):
         from .globus_fields import field_anchors
 
