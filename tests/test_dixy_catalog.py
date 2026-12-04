@@ -302,6 +302,7 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
         cards = page['dixy_card_observations']
         weighted = cards['102']
         assert weighted['exact_name'] == row(102)['title']
+        assert weighted['category_id'] == '39'
         assert weighted['website_buyable'] is False
         assert weighted['order_step'] == {'quantity':0.7,'unit':'kg'}
         assert datetime.fromisoformat(weighted['observed_at']).tzinfo is not None

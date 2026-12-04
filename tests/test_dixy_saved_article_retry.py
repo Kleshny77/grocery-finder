@@ -190,7 +190,7 @@ async def test_dixy_retry_persists_unpriced_address_card_on_replay(tmp_path, mon
         ledger = CatalogProgress(tmp_path)
         before, = ledger.rows()
         fixture.articles_without_card.clear()
-        fixture.card_overrides["100"] = {"hidePrice": True, "xml_id": "100",
+        fixture.card_overrides["100"] = {"hidePrice": True, "xml_id": "100", "section_id": "39",
                                          "renderedProps": nutrition_block(), "src": FRONT}
 
         def interrupted_projection(*args, **kwargs):
@@ -203,7 +203,9 @@ async def test_dixy_retry_persists_unpriced_address_card_on_replay(tmp_path, mon
         assert result["reasons"] == {"price_hidden": 1}
         assert "search_id" not in result
         batch, = engine.catalog_queue.batches(pending="depth")
-        observed = batch["depth"]["sku_card_observations"]["100"]["observed_at"]
+        card = batch["depth"]["sku_card_observations"]["100"]
+        observed = card["observed_at"]
+        assert card["category_id"] == "39"
         assert batch["depth"]["sku_prices"] == {} and batch["offers"] == []
         assert ledger.dixy_card_retries(STORE_ID) == []
         current = engine.catalog_queue.get(saved["id"])
@@ -225,14 +227,19 @@ async def test_dixy_retry_persists_unpriced_address_card_on_replay(tmp_path, mon
         assert response["dixy_price_retries"] == []
         assert engine.catalog_queue.batches(pending="depth") == []
         after, = response["passes"]
+        branch, = response["dixy_branch_coverage"]
         for field in ("unique_products_read", "pages", "total", "last_observed_at", "last_attempt_at"):
             assert after[field] == before[field]
         assert after.get("sku_price_observations") == before.get("sku_price_observations")
         if replace_pass:
+            assert branch["published_categories"] == []
             assert "dixy_card_observations" not in after
             assert after["catalog_field_coverage"] == before["catalog_field_coverage"]
         else:
             fields = after["catalog_field_coverage"]
+            category, = branch["published_categories"]
+            assert category["category_id"] == "39"
+            assert category["catalog_field_coverage"]["price"] == {"confirmed": 0, "total": 1}
             assert after["unresolved_price_reasons"] == {"price_hidden": 1}
             assert fields["exact_name"] == {"confirmed": 2, "total": 2}
             assert fields["price"] == {"confirmed": 1, "total": 2}

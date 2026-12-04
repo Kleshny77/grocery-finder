@@ -68,6 +68,7 @@ async def test_native_directory_and_response_address_are_independent(monkeypatch
     result = await reader.read_catalog(request)
     state, = result.browser_evidence['pagination']
     assert state['sku_categories'] == {RAW['xml_id']: ['39']}
+    assert state['dixy_card_observations'][RAW['xml_id']]['category_id'] == '39'
     assert state['unresolved_reasons'] == {RAW['xml_id']: 'price_hidden'}
     assert not result.offers
     assert not result.catalog_price_evidence

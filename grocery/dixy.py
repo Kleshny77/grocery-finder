@@ -209,6 +209,8 @@ def addressed_card_observations(store, products):
         if type(product_id) in (str,int) and re.fullmatch(r'[1-9][0-9]*',str(product_id)):
             card['product_id'] = str(product_id)
             card['url'] = urlsplit(urljoin(BASE,row['url']))._replace(query='',fragment='').geturl()
+        if category := card_category(row):
+            card['category_id'] = category
         if step := card_order_step(row):
             card['order_step'] = step
         if nutrition := card_nutrition(row):
