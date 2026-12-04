@@ -270,7 +270,8 @@ class Media:
         return title
 
     async def download(self,o,url):
-        from .product_media import image_url
+        from .globus_gallery import PROJECTION_KEY
+        from .product_media import image_url,saved_photo
         if not image_url(o.source,url):
             return None
         signatures={'image/jpeg':('.jpg',(b'\xff\xd8\xff',)),
@@ -290,6 +291,10 @@ class Media:
             ext,magic=signatures[mime]
             if not content.startswith(magic) or (mime=='image/webp' and content[8:12]!=b'WEBP'):
                 return None
+            if PROJECTION_KEY in o.metrics:
+                proof = (saved_photo(o) or {}).get('verification')
+                if not proof or proof['url'] != url or hashlib.sha256(content).hexdigest() != proof['sha256']:
+                    return None
             filename=self.key(o)+ext
             self.write_file(filename,content)
             return {'cached_image':filename,'mime':mime}
