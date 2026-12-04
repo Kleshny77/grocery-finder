@@ -113,6 +113,15 @@ def test_retry_reads_failed_product_before_an_older_incomplete_label(tmp_path):
     assert list(snapshots.detail_candidates(ident, retry=True)) == ['2', '1']
 
 
+def test_unread_items_follow_a_failed_conditional_product(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit', STORE.model_dump(), 'magnit_in_store', SORT, 3)
+    record(snapshots, ident, 0, 2, [dict(ROW, price_state='quantity_required'), dict(ROW, sku='2')])
+    snapshots.record_detail(ident, '1', {'state':'card_not_found'}, STAMP)
+    assert list(snapshots.detail_candidates(ident, quantity_skus={'1'})) == ['2']
+    assert list(snapshots.detail_candidates(ident, retry=True, quantity_skus={'1'})) == ['1']
+
+
 def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_path):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)

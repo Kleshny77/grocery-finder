@@ -303,8 +303,9 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             stop = 'budget'
             break
         detail = saved_details.get(sku)
-        quantity_pending = sku in quantity_skus and not (detail or {}).get('conditional_price_checked_at')
-        if detail and not quantity_pending and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
+        check_quantity = sku in quantity_skus and (
+            request.snapshot_retry_details or not (detail or {}).get('conditional_price_checked_at'))
+        if detail and not check_quantity and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
             gallery = saved_photo_gallery(detail,name)
             if gallery:
                 photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'],deadline)

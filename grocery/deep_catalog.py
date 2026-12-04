@@ -365,8 +365,9 @@ class CatalogSnapshots:
         checked = self.details(ident)
         observed = {row['sku']:row['name'] for page in self.pages(ident) for row in page['rows']
                     if row['price_state'] != 'excluded_adult' and row.get('name')}
-        quantity_pending = {sku for sku in quantity_skus
-                            if sku in checked and not checked[sku].get('conditional_price_checked_at')}
+        quantity_pending = {sku for sku in quantity_skus if sku in checked
+                            and checked[sku].get('last_attempt_state', checked[sku]['state']) == 'verified'
+                            and not checked[sku].get('conditional_price_checked_at')}
         if not retry:
             return {sku:name for sku,name in observed.items()
                     if sku not in checked or (not detail_excluded_adult(checked[sku])
@@ -374,7 +375,7 @@ class CatalogSnapshots:
         source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and not detail_excluded_adult(detail)
-                      and (sku in quantity_pending or detail_needs_card_retry(detail)
+                      and (sku in quantity_skus or detail_needs_card_retry(detail)
                            or verify_photos and not (snapshot_photo_working(source,detail.get('photo_observation'))
                                and detail_field_matches_variant(detail,detail['photo_observation'].get('checked_at')))))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:(
