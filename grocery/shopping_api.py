@@ -621,7 +621,8 @@ def install(app,engine,jobs):
         if bristol_store_id is not None:
             result['bristol_menu']=progress.bristol_menu_progress(bristol_store_id) if sales_scope_allowed('bristol','direct') else None
         if globus_store_id is not None:
-            result['globus_menu']=engine.catalog_queue.globus_menu_progress(globus_store_id) if sales_scope_allowed('globus','direct') else None
+            result['globus_menu']=(engine.catalog_queue.globus_menu_progress(globus_store_id,passes=passes)
+                                   if sales_scope_allowed('globus','direct') else None)
         if perekrestok_store_id is not None:
             result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
                                       if sales_scope_allowed('perekrestok','direct') else None)

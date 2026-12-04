@@ -212,6 +212,7 @@ async def test_selected_branch_category_continues_after_engine_reopens(tmp_path,
             assert not saved["single_retailer_revision_verified"]
             assert ledger["globus_menu"]["unique_catalog_skus_observed"] == 45
             assert ledger["globus_menu"]["entry_statuses"] == {"complete": 1, "grouped_facet_unverified": 1, "not_queued": 1}
+            assert ledger["globus_menu"]["ordinary_sections"] == {"completed": 1, "total": 1}
 
             prices = observed_prices(engine)
             assert len(prices) == 45
@@ -314,6 +315,7 @@ async def test_promotion_root_stays_unverified_but_resolved_groups_can_be_queued
             menu = (await progress(api))["globus_menu"]
             assert menu["navigation_entries"] == 3
             assert menu["entry_statuses"] == {"pending": 2, "grouped_facet_unverified": 1}
+            assert menu["ordinary_sections"] == {"completed": 0, "total": 1}
             assert not menu["full_assortment_verified"]
             assert len(transport.calls) == 12 and transport.list_pages == []
     finally:
@@ -348,6 +350,7 @@ async def test_group_packets_confirm_filter_and_totals_with_one_extra_request_pe
                 ledger=await progress(api)
                 assert ledger["globus_menu"]["unique_catalog_skus_observed"]==min(offset+40,85)
                 assert ledger["globus_menu"]["read_scope_statuses"]["category_path"]=={"not_queued":1}
+                assert ledger["globus_menu"]["ordinary_sections"] == {"completed": 0, "total": 1}
                 assert ledger["globus_menu"]["read_scope_statuses"]["grouped_facet"]=={"grouped_facet_unverified":1}
                 if offset==80:
                     assert current["status"]=="complete" and len(observed_prices(engine))==85
@@ -418,10 +421,51 @@ async def test_changed_terminal_selector_gets_a_new_cursor_without_old_menu_cove
             first=await plan(api,paths=(PROMOTION_CHILD_PATH,));old_id=first["categories"][0]["queue_id"]
             row=engine.catalog_queue.get(old_id)
             await submit(api,requests=7,queue_id=old_id,expected_last_attempt=row["last_attempt"])
+            previous = await progress(api)
+            [history] = previous["passes"]
+            assert previous["globus_menu"]["category_passes"] == [history]
             engine.transport.json=PromotionQueueTransport(group_children=True).json
             second=await plan(api,paths=(PROMOTION_CHILD_PATH,));new_id=second["categories"][0]["queue_id"]
             assert new_id!=old_id
             assert engine.catalog_queue.get(old_id)["state"]["globus_in_menu"] is False
             assert engine.catalog_queue.get(new_id)["state"]["globus_category"]["category_ids"]==[22]
-            assert (await progress(api))["globus_menu"]["unique_catalog_skus_observed"]==0
+            ledger = await progress(api)
+            [saved] = ledger["passes"]
+            assert saved["published_category"] == history["published_category"]
+            assert saved["catalog_field_coverage"] == history["catalog_field_coverage"]
+            assert saved["last_observed_at"] == history["last_observed_at"]
+            menu = ledger["globus_menu"]
+            assert menu["unique_catalog_skus_observed"] == 0
+            assert menu["ordinary_sections"] == {"completed": 0, "total": 1}
+            assert menu["category_passes"] == []
     finally:await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_globus_menu_passes_require_current_branch_generation_and_prefix(tmp_path):
+    engine = Engine(tmp_path)
+    engine.transport.json = GlobusQueueTransport(total=1).json
+    try:
+        async with category_api(engine) as api:
+            registration = await plan(api)
+            queue_id = registration["categories"][0]["queue_id"]
+            await submit(api, requests=6, queue_id=queue_id)
+            [current] = (await progress(api))["passes"]
+            wrong_contexts = [
+                {**current, "store": {**current["store"], "id": "5102"}},
+                {**current, "store": {**current["store"], "address": "Москва, Другая улица, 9"}},
+                {**current, "store": {**current["store"], "latitude": 55.9}},
+                {**current, "channel": "delivery_catalog"},
+                {**current, "scope": "search_results"},
+                {**current, "published_category": {**current["published_category"], "generation": "0" * 32}},
+                {**current, "unique_products_read": 0},
+            ]
+            queue = engine.catalog_queue
+            menu = queue.globus_menu_progress(STORE_ID, passes=[*wrong_contexts, current])
+            assert menu["category_passes"] == [current]
+            assert menu["ordinary_sections"] == {"completed": 1, "total": 1}
+            assert not menu["full_assortment_verified"]
+            assert queue.globus_menu_progress(STORE_ID, passes=[])["category_passes"] == []
+            assert "category_passes" not in queue.globus_menu_progress(STORE_ID)
+    finally:
+        await engine.transport.close()

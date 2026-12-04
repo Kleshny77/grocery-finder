@@ -1642,21 +1642,29 @@ class CatalogQueue:
             return dict(db.execute('''SELECT store_id,observed FROM globus_menus
                 WHERE json_extract(data,'$.all_paths_registered')=1'''))
 
-    def globus_menu_progress(self, store_id):
+    def globus_menu_progress(self, store_id, *, passes=None):
+        from .continuation import same_branch
+        from .models import Store
+
         with closing(sqlite3.connect(self.path)) as db,db:
+            db.execute('BEGIN')
             found = db.execute('SELECT data FROM globus_menus WHERE store_id=?',(store_id,)).fetchone()
             if not found:
                 return None
             menu = json.loads(found[0])
-            targets = {entry['path']:entry for entry in menu['entries']}
+            menu_store = Store.model_validate(menu['store'])
+            targets = {entry['path']:entry for entry in menu['entries'] if entry['read_scope'] != 'grouped_facet'}
             rows = {}
             for raw, in db.execute('''
                 SELECT data FROM cursors WHERE json_extract(data,'$.source')='globus'
+                    AND json_extract(data,'$.state.sales_channel')='direct'
                     AND json_extract(data,'$.state.store.id')=? ORDER BY updated DESC,id DESC''',(store_id,)):
                 row = json.loads(raw)
                 state = row['state']
-                path = state['globus_category']['path']
-                if state.get('globus_in_menu') is not False and state['globus_category'] == targets.get(path):
+                category = state.get('globus_category') or {}
+                path = category.get('path')
+                if (state.get('scope') == GLOBUS_CATEGORY_SCOPE and state.get('globus_in_menu') is not False
+                        and category == targets.get(path) and same_branch(Store.model_validate(state['store']), menu_store)):
                     rows.setdefault(path,row)
         statuses = Counter()
         scoped_statuses = {scope:Counter() for scope in ('category_path','promotion_group','grouped_facet')}
@@ -1676,10 +1684,29 @@ class CatalogQueue:
             else:
                 statuses['not_queued'] += 1
                 scoped_statuses[category['read_scope']]['not_queued'] += 1
-        return {**menu,'navigation_entries':sum(statuses.values()),'entry_statuses':dict(statuses),
-                'read_scope_statuses':{scope:dict(counts) for scope,counts in scoped_statuses.items()},
-                'unique_catalog_skus_observed':len(union),'overlapping_memberships':memberships-len(union),
-                'full_assortment_verified':False}
+        ordinary = scoped_statuses['category_path']
+        result = {**menu,'navigation_entries':sum(statuses.values()),'entry_statuses':dict(statuses),
+                  'read_scope_statuses':{scope:dict(counts) for scope,counts in scoped_statuses.items()},
+                  'ordinary_sections':{'completed':ordinary['complete'],'total':sum(ordinary.values())},
+                  'unique_catalog_skus_observed':len(union),'overlapping_memberships':memberships-len(union),
+                  'full_assortment_verified':False}
+        if passes is not None:
+            category_passes = []
+            for catalog_pass in passes:
+                if (catalog_pass['source'] != 'globus' or catalog_pass['channel'] != 'direct'
+                        or catalog_pass.get('scope') != GLOBUS_CATEGORY_SCOPE):
+                    continue
+                category = catalog_pass.get('published_category') or {}
+                row = rows.get(category.get('path'))
+                if row is None:
+                    continue
+                state = row['state']
+                if (category == {**state['globus_category'],'generation':state['globus_generation']}
+                        and same_branch(Store.model_validate(catalog_pass['store']),Store.model_validate(state['store']))
+                        and catalog_pass['unique_products_read'] == len(state['seen_ids'])):
+                    category_passes.append(catalog_pass)
+            result['category_passes'] = category_passes
+        return result
 
     @staticmethod
     def _commit_batch(db, batch_id, stamp, *, depth=None, offers=(), observation=None):
