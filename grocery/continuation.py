@@ -317,6 +317,8 @@ async def more(engine,search_id,request):
                     expected=Store.model_validate(state['store'])
                     req=req.model_copy(update={'pyaterochka_store':expected.id,'catalog_offset':state['next_offset'],'per_source_limit':state['limit']})
                     reader=BackgroundX5(engine.transport)
+                    reader.continuation_state=state
+                    reader.verify_boundary=True
                 elif request.source=='dixy':
                     expected=Store.model_validate(state['store'])
                     reader=active_worker or (DixyNative(engine.transport,target_ids=[expected.id])
@@ -378,7 +380,7 @@ async def more(engine,search_id,request):
                 address = normalized_address(state.get('selected_address'))
                 restart_address = (request.source == 'ozon_fresh' and address and
                     normalized_address(result.browser_evidence.get('pagination_restart_address')) == address)
-                restart_offset = ((dixy_addressed or lenta or bristol or winelab or amwine or fixprice) and len(result.stores) == 1
+                restart_offset = ((request.source=='pyaterochka' or dixy_addressed or lenta or bristol or winelab or amwine or fixprice) and len(result.stores) == 1
                     and (same_winelab_branch(result.stores[0], expected,state.get('winelab_locator_only',False))
                          if winelab else same_branch(result.stores[0], expected))
                     and result.browser_evidence.get('pagination_restart_store_id') == expected.id)
@@ -388,12 +390,21 @@ async def more(engine,search_id,request):
                         and not restarted and (restart_branch or restart_address or restart_offset or restart_magnolia)):
                     if winelab and (details := result.browser_evidence.get('read_failure')):
                         state = state | {'read_failure':details}
+                    if request.source=='pyaterochka':
+                        # The generic offset reset predates X5's processed-ID
+                        # checkpoint. Do not retain the old window as new work.
+                        state={key:value for key,value in state.items()
+                               if key not in {'processed_product_ids','previous_window_verified','read_failure'}}
                     state = (engine.catalog_queue.restart_offset_index(snapshot.request, state,
                                  result.browser_evidence.get('pagination_restart_total')) if restart_offset
                              else engine.catalog_queue.restart_paged_index(snapshot.request, state))
                     pages.clear()
                     reason = 'index_restarted'
                     restarted = True
+                    if request.source=='pyaterochka':
+                        # A changed generation starts in a later bounded job;
+                        # this one must not read or replace any further prices.
+                        break
                     continue
                 if (bristol or packet_reader) and (result.source != request.source or result.cache_hit
                         or result.status not in {'ok','partial'} or result.read_method == 'access_check'):

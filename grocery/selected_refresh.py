@@ -5,9 +5,9 @@ from urllib.parse import urlsplit,parse_qs,urlencode
 
 import httpx
 from .models import Offer, SourceResult, SearchRequest, now
-from .normalize import clean,number,finalize_offer,amount_from_name,distance
+from .normalize import clean,number,finalize_offer,distance
 from .ranking import normalized_address
-from .market import canonical_text
+from .market import variant_name_tokens
 from .shopping import allowed,reference_key
 from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
 from .background_x5 import BackgroundX5
@@ -32,14 +32,8 @@ def same_variant(old,new):
     if old.gtin_verified and new.gtin_verified and old.gtin != new.gtin:
         return False
 
-    def tokens(offer):
-        name = canonical_text(offer.name)
-        suffix = re.search(r'(?<![a-zа-я0-9])\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л|шт)\.?$', name)
-        if suffix and package[0] is not None and amount_from_name(suffix[0]) == package[:2]:
-            name = name[:suffix.start()]
-        return re.findall(r'[a-zа-я]+|\d+(?:\.\d+)?|%', name)
-
-    left, right = tokens(old), tokens(new)
+    left = variant_name_tokens(old.name, package[:2])
+    right = variant_name_tokens(new.name, package[:2])
     if left == right:
         return True
     # Magnit's listing and detail can move the brand within the same SKU title.

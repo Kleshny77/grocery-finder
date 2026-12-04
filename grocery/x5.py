@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .catalog_labels import attach_x5_label_origin
-from .market import canonical_text
+from .market import variant_name_tokens
 from .normalize import radius_bounds
 from .models import Nutrition, Offer, QuantityPromotion, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
@@ -299,11 +299,20 @@ class ScopedX5Catalog(X5Read):
                     result.store_context_verified = False
                     result.warnings.append("Подробная карточка вернула другой товар или магазин.")
                 else:
-                    if consistent and matches_store(detail, store.id):
-                        result.store_context_verified = True
                     title = package_title(result.name, detail)
                     if title is None:
                         return None
+                    detail_name = clean(detail.get("name") or detail.get("title"))
+                    package = amount_from_name(title)
+                    if detail_name and (
+                        variant_name_tokens(detail_name, package) != variant_name_tokens(result.name, package)
+                    ):
+                        result.evidence_urls = [result.evidence_urls[0]]
+                        result.live_catalog_url = None
+                        result.warnings.append("Подробная карточка вернула другой вариант. Показаны данные адресной выдачи.")
+                        return result
+                    if consistent and matches_store(detail, store.id):
+                        result.store_context_verified = True
                     result.name = title
                     latest_price = ordinary_price(detail.get("prices"))
                     if latest_price is not None and latest_price > 0:
@@ -328,8 +337,7 @@ class ScopedX5Catalog(X5Read):
                         result.ingredients = clean(detail['composition']) or None
                         result.ingredients_observed_at = detail_observed_at if result.ingredients else None
                     result = finalize_offer(result)
-                    detail_name = clean(detail.get("name") or detail.get("title"))
-                    if detail_name and canonical_text(package_title(detail_name, detail)) == canonical_text(title):
+                    if detail_name:
                         attach_x5_label_origin(result, detail.get('_published_label_basis'), detail_url, detail_observed_at)
                     attach_photo(result,detail_id,title,x5_image_urls(detail),detail_observed_at)
             except Exception:
@@ -340,15 +348,85 @@ class ScopedX5Catalog(X5Read):
 
         pending = []
         pagination=[]
+        from .budget import BudgetExceeded, current_budget
+        boundary = (getattr(self, 'continuation_state', None) if self.id == 'pyaterochka'
+                    and request.catalog_offset and getattr(self, 'verify_boundary', False) else None)
+
+        def boundary_stop(code, *, stage='boundary', http_status=None, restart=False):
+            details = {'stage':stage, 'code':code}
+            if http_status is not None:
+                details['http_status'] = http_status
+            return SourceResult(source=self.id, status='partial', stores=nearby, truncated=True,
+                error_code=code, browser_evidence={'read_failure':details,
+                    'failure_scope':'source' if http_status in (401,403,429) else 'branch',
+                    **({'pagination_restart_store_id':nearby[0].id} if restart else {})},
+                message='Продолжение X5 остановлено до принятия нового окна; прежние цены сохранены.')
+
+        if self.id == 'pyaterochka' and request.catalog_offset and getattr(self, 'verify_boundary', False):
+            from .ranking import normalized_address
+            if not isinstance(boundary, dict) or len(nearby) != 1:
+                return boundary_stop('pagination_unverified')
+            prior_ids = boundary.get('product_ids')
+            prior_offset, prior_limit = boundary.get('offset'), boundary.get('limit')
+            if (boundary.get('source') != self.id or boundary.get('query') != request.query
+                    or type(prior_offset) is not int or prior_offset < 0
+                    or type(prior_limit) is not int or prior_limit != request.per_source_limit
+                    or not isinstance(prior_ids, list) or len(prior_ids) != prior_limit
+                    or not all(isinstance(sku,str) and re.fullmatch(r'[0-9]+',sku) for sku in prior_ids)
+                    or len(set(prior_ids)) != len(prior_ids)
+                    or prior_offset + len(prior_ids) != request.catalog_offset
+                    or boundary.get('next_offset') != request.catalog_offset):
+                return boundary_stop('pagination_unverified')
+            previous_store = boundary.get('store') or {}
+            store = nearby[0]
+            if (previous_store.get('id') != store.id
+                    or normalized_address(previous_store.get('address')) != normalized_address(store.address)
+                    or any(number(previous_store.get(key)) is None for key in ('latitude','longitude'))
+                    or distance(store.latitude,store.longitude,
+                                number(previous_store['latitude']),number(previous_store['longitude'])) > 30):
+                return boundary_stop('context_unverified')
+            if (budget := current_budget.get()) and budget.remaining() < 2:
+                return boundary_stop('request_budget')
         for store in nearby:
             search_url = f"{self.catalog_base}/catalog/v3/stores/{store.id}/search"
+            if boundary is not None:
+                try:
+                    anchor = await self.get(search_url, q=request.query, mode='store',
+                        limit=prior_limit, offset=prior_offset, include_restrict='true')
+                except BudgetExceeded:
+                    return boundary_stop('request_budget')
+                except httpx.HTTPStatusError as error:
+                    status = error.response.status_code
+                    return boundary_stop({401:'needs_login',403:'http_forbidden',429:'rate_limited'}.get(
+                        status,'catalog_read_failed'), http_status=status)
+                except (NetworkBlocked, NeedsLogin, httpx.RequestError, TimeoutError):
+                    return boundary_stop('catalog_read_failed')
+                if (not isinstance(anchor,list) and not (isinstance(anchor,dict)
+                        and any(isinstance(anchor.get(key),(list,dict)) for key in ('products','items','results','data')))):
+                    return boundary_stop('pagination_unverified')
+                anchor_rows = rows(anchor, ('products','items','results','data'))
+                if conflicting_store(anchor,store.id) or any(conflicting_store(row,store.id) for row in anchor_rows):
+                    return boundary_stop('context_unverified')
+                if [str(row.get('plu') or row.get('id')) for row in anchor_rows] != prior_ids:
+                    return boundary_stop('page_changed',restart=True)
             try:
                 data = await self.get(search_url, q=request.query, mode="store", limit=request.per_source_limit, offset=request.catalog_offset, include_restrict="true")
+            except BudgetExceeded:
+                if boundary is not None:
+                    return boundary_stop('request_budget',stage='index')
+                failures.append(store.id)
+                continue
             except (NetworkBlocked, NeedsLogin) as error:
+                if boundary is not None:
+                    return boundary_stop('catalog_read_failed',stage='index')
                 failures.append(store.id)
                 access_errors.append(error)
                 continue
             except httpx.HTTPStatusError as error:
+                if boundary is not None:
+                    status = error.response.status_code
+                    return boundary_stop({401:'needs_login',403:'http_forbidden',429:'rate_limited'}.get(
+                        status,'catalog_read_failed'), stage='index', http_status=status)
                 if error.response.status_code in (401, 403):
                     access_errors.append(error)
                 failures.append(store.id)
@@ -363,11 +441,16 @@ class ScopedX5Catalog(X5Read):
             found = rows(data, ("products", "items", "results", "data"))
             truncated |= len(found) >= request.per_source_limit
             verified = not conflicting_store(data, store.id)
+            if self.id == 'pyaterochka' and any(conflicting_store(row,store.id) for row in found):
+                verified = False
+            if boundary is not None and not verified:
+                return boundary_stop('context_unverified',stage='index')
             if verified:
                 pagination.append({'source':self.id,'store':store.model_dump(),'offset':request.catalog_offset,
                     'limit':request.per_source_limit,'next_offset':request.catalog_offset+request.per_source_limit if len(found)>=request.per_source_limit else None,
                     'product_ids':[str(row.get('plu') or row.get('id')) for row in found],
-                    'processed_product_ids':[str(row.get('plu') or row.get('id')) for row in found[:request.per_source_limit]], 'query':request.query})
+                    'processed_product_ids':[str(row.get('plu') or row.get('id')) for row in found[:request.per_source_limit]],
+                    **({'previous_window_verified':True} if boundary is not None else {}), 'query':request.query})
             # The exact-store card has already confirmed this SAP, address and location.
             # A product does not have to repeat the SAP when fetched from its store route.
             # The official card/map supplied a SAP code, address and coordinates;
