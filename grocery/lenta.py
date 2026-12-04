@@ -95,14 +95,38 @@ def single_item_price(raw):
             and number(limit.get('foldQuantity')) in (None, 1))
 
 
+def is_weighted(raw):
+    return raw.get('isWeight') is True or (raw.get('features') or {}).get('isWeight') is True
+
+
+def weight_price_matches(prices, rate_key, estimate_key, grams):
+    rate, estimate = prices.get(rate_key), prices.get(estimate_key)
+    return (type(rate) is int and rate > 0 and type(estimate) is int and estimate > 0
+            and abs(rate * grams - estimate * 1000) <= 500)
+
+
+def verified_weight_price(raw):
+    weight, prices = raw.get('weight') or {}, raw.get('prices') or {}
+    grams = weight.get('net')
+    # Lenta displays cost per kg and price for the estimated piece. Require a
+    # nontrivial weight and corroborate both amounts to the published kopeck.
+    if (type(grams) is not int or grams <= 0 or grams == 1000
+            or raw.get('isWeight') is False or (raw.get('features') or {}).get('isWeight') is False
+            or prices.get('cost') == prices.get('price')
+            or not weight_price_matches(prices, 'cost', 'price', grams)):
+        return False
+    return (prices.get('costRegular') is None and prices.get('priceRegular') is None
+            or weight_price_matches(prices, 'costRegular', 'priceRegular', grams))
+
+
 def pickup_price_issue(raw):
-    features, prices = raw.get('features') or {}, raw.get('prices') or {}
+    prices = raw.get('prices') or {}
     if not raw.get('name'):
         return 'label_missing'
-    if raw.get('isWeight') is True or features.get('isWeight') is True:
-        return 'weight_price_basis_unverified'
     if not single_item_price(raw):
         return 'price_terms_unverified'
+    if is_weighted(raw):
+        return None if verified_weight_price(raw) else 'weight_price_basis_unverified'
     price = number(prices.get('price'))
     if not price or not isfinite(price) or price <= 0:
         return 'price_missing'
@@ -113,8 +137,10 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     if str(raw.get('storeId')) != store.id or not raw.get('id') or pickup_price_issue(raw):
         return None
     features, prices = raw.get('features') or {}, raw.get('prices') or {}
-    price, regular = number(prices.get('price')), number(prices.get('priceRegular'))
-    amount, unit = amount_from_name(raw['name'])
+    weighted = is_weighted(raw)
+    price = number(prices.get('cost' if weighted else 'price'))
+    regular = number(prices.get('costRegular' if weighted else 'priceRegular'))
+    amount, unit = (None, 'unknown') if weighted else amount_from_name(raw['name'])
     warnings = ['Цена онлайн-самовывоза выбранного магазина Ленты. Цена полки и физический остаток отдельно не подтверждены.',
                 'КБЖУ в ответе этого API отсутствуют.']
     loyalty = prices.get('isLoyaltyCardPrice') is True
@@ -127,11 +153,14 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     offer = finalize_offer(Offer(id=str(raw['id']), source='lenta', sales_channel=PICKUP_CHANNEL,
         catalog_product_id=str(raw['id']), name=clean(raw['name']), price_rub=price / 100,
         regular_price_rub=regular / 100 if regular and isfinite(regular) and regular > 0 else None,
-        requires_loyalty=loyalty, amount=amount, amount_unit=unit, store=store,
+        requires_loyalty=loyalty, amount=amount, amount_unit=unit, price_basis='kg' if weighted else 'package', store=store,
         store_context_verified=True, fulfillment='pickup', availability='unavailable' if blocked else 'unknown', stock=None,
         url=f"https://lenta.com/product/{raw.get('slug', '')}-{raw['id']}/", observed_at=stamp,
         evidence_urls=[BASE + '/catalog/v1/items?' + urlencode(params)],
         warnings=warnings))
+    if weighted:
+        offer.metrics['weight_price'] = {'display_price_rub':offer.price_rub, 'display_mass_g':1000,
+            'estimated_piece_rub':prices['price'] / 100, 'estimated_piece_g':raw['weight']['net']}
     images = [row.get('large') or row.get('original') or row.get('pathLarge') or row.get('pathOriginal')
               for row in raw.get('images') or [] if isinstance(row, dict)]
     attach_photo(offer, raw['id'], offer.name, images, stamp)
