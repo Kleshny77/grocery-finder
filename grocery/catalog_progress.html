@@ -146,8 +146,10 @@ function dixyCards(x){
 }
 function addressedFields(x,fields=x.catalog_field_coverage){
  const isBristol=x.source==='bristol'&&x.scope==='published_product_category';
- const isCategory=x.scope==='selected_store_category_feed'||isBristol;
- if((x.source!=='dixy'&&!isCategory)||!fields)return '';
+ const isAmwine=x.source==='amwine';
+ const isCategory=x.scope==='selected_store_category_feed'||isBristol||
+  (isAmwine&&x.scope==='category_then_branch_cards');
+ if((x.source!=='dixy'&&!isCategory&&!isAmwine)||!fields)return '';
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
  const bases=fields.nutrition?.bases;
  const scope=!isCategory?' точных адресных карточек · полный ассортимент филиала неизвестен'
@@ -156,7 +158,7 @@ function addressedFields(x,fields=x.catalog_field_coverage){
  return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+scope+'</small>'
   +'<small>Цена '+count('price')+' · точное название '+count('exact_name')+' · полное КБЖУ '+count('nutrition')
   +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
-  +'<small>Проверенное фото '+count('working_photo')+(isCategory?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
+  +'<small>Проверенное фото '+count('working_photo')+(isCategory||isAmwine?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
   +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>'
   +(isBristol?'<small>Опубликованное название '+count('published_name')+' · индикатор наличия '+count('published_stock_indicator')+'</small>':'');
 }
