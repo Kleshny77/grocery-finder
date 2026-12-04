@@ -7,7 +7,8 @@ import pytest
 from grocery.background_x5 import BackgroundX5
 from grocery.catalog_queue import CatalogQueue
 from grocery.eda import MultiCatalog
-from grocery.models import SearchRequest, SourceResult, Offer, Store
+from grocery.engine import Engine
+from grocery.models import SearchRequest, SourceResult, Offer, Store, now
 from grocery.x5 import x5_access_failure
 
 
@@ -107,3 +108,30 @@ async def test_multicatalog_keeps_detail_failure_with_confirmed_listing_prices()
     result = await MultiCatalog("pyaterochka", direct, None, promos).search(SearchRequest(query="кола"))
     assert result.offers == [offer] and result.error_code == "rate_limited"
     assert result.browser_evidence["read_failure"] == failure and result.truncated
+
+
+@pytest.mark.asyncio
+async def test_multicatalog_saves_addressed_x5_index_without_offers(tmp_path):
+    engine = Engine(tmp_path)
+    request = SearchRequest(query="творог", pyaterochka_store="T001")
+    store = Store(id="T001", name="Пятёрочка", address="Тестовая улица, 1", distance_m=15,
+                  latitude=request.location.latitude, longitude=request.location.longitude)
+    sku = "100001"
+    page = {"source":"pyaterochka", "store":store.model_dump(), "query":"творог",
+            "offset":0, "next_offset":None, "limit":10,
+            "product_ids":[sku], "processed_product_ids":[sku], "x5_detail_anchors":{
+                sku:{"sku":sku, "name":"Творог 100 г", "amount":100.0,"amount_unit":"g",
+                     "store_id":store.id,"listed_at":now(),
+                     "listing_url":"https://5d.5ka.ru/api/catalog/v3/stores/T001/search"}
+            }}
+    direct = Channel(SourceResult(source="pyaterochka", status="partial", read_method="native_browser",
+                                  stores=[store], browser_evidence={"pagination":[page]}))
+    try:
+        result = await MultiCatalog("pyaterochka", direct, None, None).search(request)
+        assert not result.offers and result.read_method == "native_browser"
+        engine._save_snapshot(request,[result])
+        summary, = engine.catalog_queue.x5_detail_progress(include_records=True)
+        assert (summary["index_skus"],summary["usable_anchors"],summary["pending"]) == (1,1,1)
+        assert summary["records"][0]["detail_observed_at"] is None
+    finally:
+        await engine.transport.close()
