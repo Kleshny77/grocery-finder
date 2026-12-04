@@ -22,7 +22,7 @@ from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
 from .perekrestok import (API, Perekrestok, parse_product, price_label_texts, product_categories, product_nutrition, product_photo_urls,
                           product_sku, retail_availability, retail_basis, retail_weight_unit, selected_store, verify_selection)
-from .perekrestok_labels import detail_sale_basis_verified, observed_nutrition, timestamp
+from .perekrestok_labels import detail_sale_basis_verified, exact_identity, observed_nutrition, timestamp
 from .preferences import sales_scope_allowed, source_policy
 from .product_media import PHOTO_FORMATS, image_url, verify_photo
 from .ranking import normalized_address
@@ -605,7 +605,49 @@ async def category_page(reader, store, sap, category_id, page):
     return data, pager, items
 
 
-def category_head(store_id, sap, category_id, rows, observed_at):
+def category_variant_rows(items):
+    """Ordered product identities and native units, independent of price or balance."""
+    result = []
+    for item in items:
+        units = source_sale_units(item.get("masterData"))
+        weighted = retail_weight_unit(units)
+        identity = exact_identity(product_sku(item),item.get("title"),weighted=weighted)
+        result.append({"identity":list(identity),"source_units":units}
+                      if identity and (weighted or units.get("unitName")=="шт") else None)
+    return result
+
+
+def saved_variant_rows(skus, variants):
+    if not isinstance(variants,list) or len(variants)!=len(skus):
+        raise ValueError("category_variant_rows_unverified")
+    result = []
+    for sku,variant in zip(skus,variants,strict=True):
+        if variant is None:
+            result.append(None)
+            continue
+        if (not isinstance(variant,dict) or variant.keys()!={"identity","source_units"}
+                or not isinstance(identity:=variant["identity"],list) or len(identity)!=4 or identity[0]!=sku
+                or not isinstance(units:=variant["source_units"],dict) or source_sale_units(units)!=units):
+            raise ValueError("category_variant_rows_unverified")
+        weighted = retail_weight_unit(units)
+        exact = exact_identity(sku,identity[1],weighted=weighted)
+        if (not exact or tuple(identity)!=exact or not (weighted or units.get("unitName")=="шт")):
+            raise ValueError("category_variant_rows_unverified")
+        result.append({"identity":list(exact),"source_units":source_sale_units(units)})
+    return result
+
+
+def same_category_variants(expected, actual):
+    # Missing legacy metadata remains SKU-only; a later replay cannot upgrade it.
+    if expected is None:
+        return True
+    return len(expected)==len(actual) and all(old is None or new is not None
+        and old["identity"]==new["identity"]
+        and all(new["source_units"].get(key)==value for key,value in old["source_units"].items())
+        for old,new in zip(expected,actual,strict=True))
+
+
+def category_head(store_id, sap, category_id, rows, observed_at, *, variants=None):
     if (not isinstance(rows, list) or len(rows) > CATEGORY_PAGE_SIZE
             or any(sku is not None and (not isinstance(sku, str) or not re.fullmatch(r"[1-9][0-9]{0,13}", sku)) for sku in rows)
             or len({sku for sku in rows if sku is not None}) != len(rows) - rows.count(None)
@@ -614,9 +656,13 @@ def category_head(store_id, sap, category_id, rows, observed_at):
     timestamp(observed_at)
     if None in rows:
         return None
-    generation = hashlib.sha256(json.dumps(
-        [str(store_id), sap, int(category_id), observed_at, rows], ensure_ascii=False).encode()).hexdigest()
-    return {"generation": generation, "sku_rows": list(rows), "observed_at": observed_at}
+    identity = [str(store_id), sap, int(category_id), observed_at, rows]
+    if variants is not None:
+        variants = saved_variant_rows(rows,variants)
+        identity.append(variants)
+    generation = hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
+    return {"generation": generation, "sku_rows": list(rows), "observed_at": observed_at,
+            **({"variant_rows":variants} if variants is not None else {})}
 
 
 def saved_category_head(report, store_id, category_id):
@@ -630,16 +676,20 @@ def saved_category_head(report, store_id, category_id):
         if not isinstance(first, dict) or first.get("page") != 1 or "observed_at" not in first:
             return None
         return category_head(store_id, report.get("selected_sap_id"), category_id,
-                             first.get("sku_rows"), first["observed_at"])
+                             first.get("sku_rows"), first["observed_at"],variants=first.get("variant_rows"))
     if not isinstance(head, dict):
         raise ValueError("category_head_unverified")
     expected = category_head(store_id, report.get("selected_sap_id"), category_id,
-                             head.get("sku_rows"), head.get("observed_at"))
+                             head.get("sku_rows"), head.get("observed_at"),variants=head.get("variant_rows"))
     if expected is None or head.get("generation") != expected["generation"]:
         raise ValueError("category_head_unverified")
     first = pages[0]
     if (isinstance(first, dict) and first.get("page") == 1 and "observed_at" in first
             and (first.get("sku_rows") != expected["sku_rows"] or first["observed_at"] != expected["observed_at"])):
+        raise ValueError("category_head_unverified")
+    if (isinstance(first,dict) and first.get("page")==1 and "variant_rows" in first
+            and expected.get("variant_rows") is not None
+            and saved_variant_rows(first["sku_rows"],first["variant_rows"])!=expected["variant_rows"]):
         raise ValueError("category_head_unverified")
     if checked := head.get("rechecked_at"):
         if not isinstance(checked, str) or timestamp(checked) < timestamp(expected["observed_at"]):
@@ -683,6 +733,8 @@ def saved_category_boundary(previous, store_id, category_id):
                 or len(row_ids) != len(set(row_ids)) or seen.intersection(row_ids)):
             raise ValueError("category_resume_boundary_unverified")
         seen.update(row_ids)
+        if "variant_rows" in entry:
+            saved_variant_rows(row_ids,entry["variant_rows"])
     return page, skus, seen
 
 
@@ -762,7 +814,9 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
             raise ValueError("category_resume_branch_changed")
         previous_page, expected_skus, prior_skus = boundary
         _, pager, anchor_rows = await category_page(reader, store, sap, category_id, previous_page)
-        if [product_sku(item) for item in anchor_rows] != expected_skus or not pager["nextPageExists"]:
+        previous_variants = previous["pages"][-1].get("variant_rows")
+        if ([product_sku(item) for item in anchor_rows] != expected_skus or not pager["nextPageExists"]
+                or not same_category_variants(previous_variants,category_variant_rows(anchor_rows))):
             verify_selection(await reader.rpc("user/current"), store, sap)
             return {"source": "perekrestok", "status": "partial", "scope": "selected_store_category_feed",
                     "error_code": "category_page_changed", "checked_boundary_page": previous_page,
@@ -785,12 +839,14 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
             break
         observed_at = now()
         sku_rows = [product_sku(item) for item in items]
+        variants = category_variant_rows(items)
         if page == 1:
-            head = category_head(store_id, sap, category_id, sku_rows, observed_at)
+            head = category_head(store_id, sap, category_id, sku_rows, observed_at,variants=variants)
         skus = {sku for sku in sku_rows if sku is not None}
         offers, observations = category_product_evidence(items, sku_rows, store, observed_at, rejections)
         pages.append({
             "page": page, "observed_at": observed_at, "rows_returned": len(items), "sku_rows": sku_rows,
+            "variant_rows":variants,
             "duplicate_sku_rows": len(items) - sku_rows.count(None) - len(skus),
             "overlap_with_previous_pages": len((seen | prior_skus) & skus), "sku_categories": product_categories(items),
             "paginator": {key: pager[key] for key in PAGE_COUNTER_FIELDS & pager.keys()
@@ -808,6 +864,7 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
     if head is not None and not failure and not pages[-1]["paginator"]["nextPageExists"]:
         _, head_pager, head_rows = await category_page(reader, store, sap, category_id, 1)
         if ([product_sku(item) for item in head_rows] != head["sku_rows"]
+                or not same_category_variants(head.get("variant_rows"),category_variant_rows(head_rows))
                 or head_pager["nextPageExists"] is not (pages[-1]["page"] > 1)):
             verify_selection(await reader.rpc("user/current"), store, sap)
             return {"source": "perekrestok", "status": "partial", "scope": "selected_store_category_feed",

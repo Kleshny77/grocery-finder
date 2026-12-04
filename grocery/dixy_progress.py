@@ -60,11 +60,19 @@ def address_field_anchors(row):
                 or linked_article(evidence) != article_code(article)):
             continue
         url = urlsplit(urljoin(BASE,evidence['url']))._replace(query='',fragment='').geturl()
-        anchor = anchors.setdefault(article,{'product_id':product_id, 'title':title, 'url':url})
+        card_variant = {'product_id':product_id, 'title':title, 'url':url}
+        anchor = anchors.setdefault(article,card_variant)
         if (anchor['product_id'] != product_id or anchor['url'] != url
                 or canonical_text(anchor['title']) != canonical_text(title)
                 or amount_from_name(anchor['title']) != amount_from_name(title)):
-            continue
+            price_at = card_observed_time(anchor['price_observed_at'])
+            if price_at >= stamp:
+                if price_at == stamp:
+                    del anchors[article]
+                continue
+            # The later address card confirms its other variant only. Keep the
+            # original price in the ledger without assigning it to this card.
+            anchors[article] = anchor = card_variant
         anchor['address_observed_at'] = evidence['observed_at']
         photos = evidence.get('photo_candidates')
         if isinstance(photos,list):

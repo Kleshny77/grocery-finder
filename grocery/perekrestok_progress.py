@@ -137,6 +137,8 @@ def previous_category_report(state):
     }
     if head := category.get('head'):
         report['category_head'] = head
+    if 'category_boundary_variants' in state:
+        report['pages'][0]['variant_rows'] = state['category_boundary_variants']
     return report
 
 
@@ -169,7 +171,7 @@ def category_batch(report, store_id, previous_state=None):
     if previous:
         expected_head = saved_category_head(previous,store_id,category)
         if (head is None or expected_head is None
-                or any(head.get(key) != expected_head.get(key) for key in ('generation','sku_rows','observed_at'))):
+                or any(head.get(key) != expected_head.get(key) for key in ('generation','sku_rows','observed_at','variant_rows'))):
             raise ValueError('category_progress_head_unverified')
     if previous_state and not has_next:
         checked = card_observed_time(head.get('rechecked_at')) if head else None
@@ -197,6 +199,8 @@ def category_batch(report, store_id, previous_state=None):
              'perekrestok_category':category_info,'category_seen_ids':sorted(seen),'read_at':observed_at,
              'category_boundary':report['pages'][-1]['sku_rows'] if has_next else [],
              'offset':offset,'next_offset':next_offset,'total_index_hits':None}
+    if has_next and 'variant_rows' in report['pages'][-1]:
+        state['category_boundary_variants'] = report['pages'][-1]['variant_rows']
     depth = dict(source=SOURCE,store=branch,channel='direct',query='',ids=sorted(queue['observed_skus']),
         scope=SCOPE,pass_context=[SCOPE,sap,category],offset=offset,
         observed_at=observed_at,pages_read=len(windows),complete=not has_next,next_offset=next_offset,
