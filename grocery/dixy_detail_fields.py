@@ -120,11 +120,12 @@ def preferred_nutrition(public, address):
     """Reuse a full address label only if a later partial label agrees with it."""
     if kbju_complete(public) or not kbju_complete(address):
         return public
-    if public is None or (isinstance(public,dict) and public.get('basis') == address['basis']
-                          and all(value == address[field] for field,value in public.items()
-                                  if value is not None and address.get(field) is not None)):
+    if public is None:
         return address
-    return public
+    if not isinstance(public,dict) or public.get('basis') != address['basis']:
+        return public
+    shared = [field for field in _FIELDS.values() if public.get(field) is not None and address.get(field) is not None]
+    return address if shared and all(public[field] == address[field] for field in shared) else public
 
 
 def _photo(value):

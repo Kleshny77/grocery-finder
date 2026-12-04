@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
+import time
 
 import httpx
 
@@ -17,7 +18,9 @@ from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
 from grocery.dixy_detail_fields import dixy_public_fields, preferred_nutrition
-from grocery.dixy_progress import ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anchors, addressed_pass, distinct_photo_keys
+from grocery.dixy_field_store import DixyProductFields, product_key
+from grocery.dixy_progress import (ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anchors, addressed_pass,
+                                   distinct_photo_keys, exact_nutrition)
 from grocery.market import canonical_text
 from grocery.models import now
 from grocery.normalize import amount_from_name
@@ -99,23 +102,39 @@ def observations_match(anchors, observations):
     return True
 
 
+def reusable_fields(runtime, anchors, observed, read_at):
+    keys = {sku:product_key(sku,anchor['product_id'],anchor['title'],anchor['url'])
+            for sku,anchor in anchors.items()}
+    matches = DixyProductFields(runtime).lookup_observations((key for key in keys.values() if key),read_at)
+    photos = {sku:matches[key][1] for sku,key in keys.items() if key in matches and matches[key][1]}
+    reused = {}
+    for sku in distinct_photo_keys(photos) - observed.keys():
+        label, stamp = exact_nutrition(anchors[sku],matches[keys[sku]][0],read_at)
+        if kbju_complete(label):
+            reused[sku] = {'nutrition':label, 'nutrition_observed_at':stamp, 'photo':photos[sku]}
+    return dict(sorted(reused.items()))
+
+
 def checkpoint(path, report, anchors):
     items = report['observations']
+    reused = report.get('reused_fields',{})
     labels = {}
     for sku, anchor in anchors.items():
         row = items.get(sku,{})
         label = row.get('nutrition') if row.get('status') == 'verified' else None
-        label = preferred_nutrition(label,anchor.get('address_nutrition'))
+        label = reused[sku]['nutrition'] if sku in reused else preferred_nutrition(label,anchor.get('address_nutrition'))
         if kbju_complete(label):
             labels[sku] = label['basis']
-    photos = {sku:row['photo'] for sku,row in items.items() if snapshot_photo_working(SOURCE,row.get('photo'))}
+    photos = {sku:row['photo'] for sku,row in {**reused,**items}.items()
+              if snapshot_photo_working(SOURCE,row.get('photo'))}
     report['catalog_fields'] = catalog_field_coverage(
         anchors, price={sku for sku, anchor in anchors.items() if 'price_observed_at' in anchor},
         exact_name=anchors, nutrition=labels,
         working_photo=distinct_photo_keys(photos),
     )
     report['public_detail_status'] = dict(Counter(row['status'] for row in items.values()))
-    report['public_details_pending'] = len(anchors) - len(items) + sum(row.get('pending', False) for row in items.values())
+    report['public_details_pending'] = (len(anchors) - len(items) - len(reused)
+                                        + sum(row.get('pending', False) for row in items.values()))
     report['updated_at'] = now()
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
         temporary = Path(out.name)
@@ -177,7 +196,8 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
             return await fetch(http, *args)
 
     items = report['observations']
-    pending = [sku for sku in anchors if sku not in items or items[sku].get('pending')]
+    reused = report.get('reused_fields',{})
+    pending = [sku for sku in anchors if sku not in reused and (sku not in items or items[sku].get('pending'))]
     status = 'card_limit' if len(pending) > max_cards else 'complete_sample'
     stop_code = None
     for sku in pending[:max_cards]:
@@ -224,7 +244,6 @@ async def run(args):
             if not observations_match(anchors, report.get('observations')):
                 raise ValueError('Наблюдения в отчёте расходятся с сохранёнными артикулами.')
             if destination:
-                from grocery.dixy_field_store import DixyProductFields
                 published = DixyProductFields(destination).publish(anchors,report['observations'])
                 return {'published':published, 'context':context}
             if report.get('last_run', {}).get('status') == 'source_restricted':
@@ -234,13 +253,18 @@ async def run(args):
                 raise ValueError('Сначала нужен сохранённый отчёт проверки полей «Дикси».')
             report = {'scope': REPORT_SCOPE, 'context': context, 'anchors': anchors, 'observations': {},
                       'price_is_archived': True, 'branch_catalog_total_known': False, 'shelf_reference': 'missing'}
+        if getattr(args,'reuse_verified',False) or 'reused_fields' in report:
+            report['reused_fields'] = reusable_fields(args.runtime,anchors,report['observations'],time.time())
         transport = Transport(args.runtime)
         try:
             await inspect(transport.http, path, report, anchors, args.max_cards, args.seconds)
         finally:
             await transport.close()
-    return {key: report[key] for key in ('context', 'catalog_fields', 'public_detail_status',
-                                        'public_details_pending', 'last_run')}
+    result = {key: report[key] for key in ('context', 'catalog_fields', 'public_detail_status',
+                                          'public_details_pending', 'last_run')}
+    if 'reused_fields' in report:
+        result['reused_fields'] = len(report['reused_fields'])
+    return result
 
 
 def main():
@@ -252,6 +276,8 @@ def main():
     parser.add_argument('--report', type=Path, required=True, help='Отдельный JSON, используется для продолжения.')
     parser.add_argument('--max-cards', type=int, default=8, choices=range(1, 21), metavar='1..20')
     parser.add_argument('--seconds', type=int, default=45, choices=range(10, 91), metavar='10..90')
+    parser.add_argument('--reuse-verified', action='store_true',
+                        help='Пропустить карточки с проверенными КБЖУ и фото в этом архиве.')
     parser.add_argument('--publish-to', type=Path, help='Перенести проверенные поля из готового отчёта. Без запросов в магазин.')
     args = parser.parse_args()
     args.runtime = args.runtime.expanduser().resolve()

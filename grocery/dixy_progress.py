@@ -8,8 +8,8 @@ from .catalog_fields import catalog_field_coverage
 from .catalog_progress import card_observed_time
 from .deep_catalog import kbju_complete
 from .dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
-from .dixy_detail_fields import dixy_photo_urls
-from .dixy_field_store import DixyProductFields, current_field, product_key
+from .dixy_detail_fields import dixy_photo_urls, preferred_nutrition
+from .dixy_field_store import DixyProductFields, current_field, explicit_label, product_key
 from .market import canonical_text
 from .normalize import amount_from_name
 
@@ -71,7 +71,7 @@ def address_field_anchors(row):
             candidates = dixy_photo_urls({'previews':[{'src':url} for url in photos]})[:2]
             if candidates:
                 anchor['address_photo_candidates'] = candidates
-        if kbju_complete(evidence.get('nutrition')):
+        if explicit_label(evidence.get('nutrition')):
             anchor['address_nutrition'] = evidence['nutrition']
     return dict(sorted(anchors.items()))
 
@@ -81,6 +81,21 @@ def distinct_photo_keys(photos):
     urls = Counter(photo['url'] for photo in photos.values())
     digests = Counter(photo['sha256'] for photo in photos.values())
     return {key for key,photo in photos.items() if urls[photo['url']]==digests[photo['sha256']]==1}
+
+
+def exact_nutrition(anchor, saved, read_at):
+    """Use a complete older label only while a newer partial label agrees with it."""
+    address, address_stamp = anchor.get('address_nutrition'), anchor.get('address_observed_at')
+    address_at = current_field(address_stamp,read_at) if address else None
+    if saved is None:
+        return (address,address_stamp) if address_at is not None else (None,None)
+    label, stamp = saved
+    public = label.model_dump(include={'basis','kcal','protein','fat','carbs','fiber'},exclude_none=True)
+    if address_at is None:
+        return public, stamp
+    newer, older = (address,public) if address_at >= card_observed_time(stamp) else (public,address)
+    chosen = preferred_nutrition(newer,older)
+    return chosen, address_stamp if chosen is address else stamp
 
 
 def pass_field_coverage(runtime, rows, read_at):
@@ -103,12 +118,8 @@ def pass_field_coverage(runtime, rows, read_at):
             if 'price_observed_at' in anchor:
                 priced.add(key)
             saved_label, photo = reusable.get(key,(None,None))
-            label = anchor.get('address_nutrition')
-            label_at = current_field(anchor.get('address_observed_at'),read_at) if label else None
-            if saved_label and (label_at is None or label_at <= card_observed_time(saved_label[1])):
-                model, observed_at = saved_label
-                label, label_at = model.model_dump(exclude_none=True), card_observed_time(observed_at)
-            if label_at is not None and kbju_complete(label):
+            label, _ = exact_nutrition(anchor,saved_label,read_at)
+            if kbju_complete(label):
                 labels[key] = label['basis']
             if photo:
                 photos[key] = photo
