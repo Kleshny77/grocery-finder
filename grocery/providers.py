@@ -774,6 +774,54 @@ class Globus(Provider):
             return extra
         return None
 
+    def storefront_offer(self, p, store, observed, *, allow_loyalty, fulfillment,
+                         source_route="catalog/search:result"):
+        price = number(p.get("price"))
+        if not price or price <= 0 or p.get("id") is None:
+            return None
+        weighted = has_weight_fields(p)
+        weight = weight_display(p) if weighted else None
+        if weighted and weight is None:
+            # The product rate is unknown when the seller's weight and price fields conflict.
+            return None
+        displayed, grams = weight if weight else (self.package_display_price(p), None)
+        display = p.get("price_representation")
+        has_card_offer = self.explicit_no_card(display)
+        ordinary = self.ordinary_display_price(p, displayed)
+        loyalty = has_card_offer and allow_loyalty
+        if has_card_offer:
+            if ordinary is None:
+                return None
+            if not loyalty:
+                price = ordinary
+        reference = isinstance(display, dict) and ordinary is None
+        name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
+        price_rub = rubles_per_kg(price, grams) if weighted else price / 100
+        regular_rub = (rubles_per_kg(ordinary, grams) if weighted else ordinary / 100) if loyalty else None
+        o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price_rub, store=store,
+                  store_context_verified=True, price_context_method="globus_guest_store_readback",
+                  requires_loyalty=loyalty, price_condition="По карте" if loyalty else "Без карты" if has_card_offer else None,
+                  price_is_reference_only=reference,
+                  regular_price_rub=regular_rub,
+                  observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
+                                                       self.base + source_route],
+                  price_basis="kg" if weighted else "package",
+                  fulfillment=fulfillment,
+                  url="https://www.globus.ru" + p["url"] if (p.get("url") or "").startswith("/") else p.get("url"))
+        if status := storefront_availability(p, sku=o.catalog_product_id, store_id=store.id, stamp=observed):
+            o.metrics["catalog_availability"] = status
+        if weighted:
+            o.metrics["weight_price"] = weight_price_details(p, displayed, grams, price)
+        if assorted_product(name):
+            o.warnings.append("Витрина не уточнила конкретный вариант товара.")
+        else:
+            o.nutrition = extract_nutrition(p)
+            if url := self.product_image(p):
+                attach_photo(o, o.catalog_product_id, o.name, [url], observed)
+        if reference:
+            o.warnings.append("Витрина не подтвердила обычную цену и условия покупки.")
+        return finalize_offer(o)
+
     async def read_store(self, req, headers, store, rejected):
         await self.select_store_context(headers, store.id)
         d = await self.t.json(self.base + "catalog/search:result", method="POST", headers=headers, json={"query": req.query, "sort": "price_asc", "include": ["products"], "pagination": {"per_page": req.per_source_limit, "page": 1}})
@@ -790,66 +838,32 @@ class Globus(Provider):
         offers = []
         seen = set()
         for p in rows:
-            price = number(p.get("price"))
-            if not price or price <= 0 or p.get("id") is None or p["id"] in seen:
+            if not isinstance(p, dict) or str(p.get("id")) in seen:
                 continue
-            weighted = has_weight_fields(p)
-            weight = weight_display(p) if weighted else None
-            if weighted and weight is None:
-                # The product rate is unknown when the seller's weight and price fields conflict.
+            o = self.storefront_offer(p, store, observed, allow_loyalty=req.allow_loyalty,
+                                      fulfillment="pickup" if near else "catalog")
+            if o is None:
                 continue
-            displayed, grams = weight if weight else (self.package_display_price(p), None)
-            display = p.get("price_representation")
-            has_card_offer = self.explicit_no_card(display)
-            ordinary = self.ordinary_display_price(p, displayed)
-            loyalty = has_card_offer and req.allow_loyalty
-            if has_card_offer:
-                if ordinary is None:
-                    continue
-                if not loyalty:
-                    price = ordinary
-            reference = isinstance(display, dict) and ordinary is None
-            seen.add(p["id"])
-            name = clean(" ".join(filter(None, [p.get("name_optional"), p.get("name_required")]))) or clean(p.get("name"))
-            price_rub = rubles_per_kg(price, grams) if weighted else price / 100
-            regular_rub = (rubles_per_kg(ordinary, grams) if weighted else ordinary / 100) if loyalty else None
-            o = Offer(id=str(p["id"]), catalog_product_id=str(p["id"]), source=self.id, name=name, price_rub=price_rub, store=store,
-                      store_context_verified=True, price_context_method="globus_guest_store_readback",
-                      requires_loyalty=loyalty, price_condition="По карте" if loyalty else "Без карты" if has_card_offer else None,
-                      price_is_reference_only=reference,
-                      regular_price_rub=regular_rub,
-                      observed_at=observed, evidence_urls=[self.base + "directories/stores", self.base + "context",
-                                                           self.base + "catalog/search:result"],
-                      price_basis="kg" if weighted else "package",
-                      fulfillment="pickup" if near else "catalog",
-                      url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
-            if status := storefront_availability(p, sku=o.catalog_product_id, store_id=store.id, stamp=observed):
-                o.metrics["catalog_availability"] = status
-            if weighted:
-                o.metrics["weight_price"] = weight_price_details(p, displayed, grams, price)
-            if assorted_product(name):
-                o.warnings.append("Витрина не уточнила конкретный вариант товара.")
-            else:
-                o.nutrition = extract_nutrition(p)
-                if url := self.product_image(p):
-                    attach_photo(o, o.catalog_product_id, o.name, [url], observed)
-            if reference:
-                o.warnings.append("Витрина не подтвердила обычную цену и условия покупки.")
+            seen.add(o.id)
             if not near:
                 o.warnings.append("Магазин за пределами радиуса. Собственная доставка Глобуса на дом недоступна по ответу сервиса." if rejected else "Магазин за пределами радиуса. Доставка по адресу не подтверждена.")
-            offers.append(finalize_offer(o))
+            offers.append(o)
         return offers, {"search_rows":len(rows), "search_total":page.get("total"), "search_pages":1,
                         "verified_store_id":store.id, "observed_at":observed}
 
-    async def search(self, req):
-        headers = {"X-App-Id": str(uuid.uuid4())}
-        d = await self.t.json(self.base + "directories/stores", headers=headers)
+    async def read_directory(self, req, headers):
+        d = await self.t.json(self.base + "directories/stores", headers=headers, follow_redirects=False)
         raw = (d.get("data") or {}).get("stores", [])
         stores = [store_model(s["id"], s.get("name", self.name), s.get("full_addr"),
             (s.get("location") or {}).get("latitude"), (s.get("location") or {}).get("longitude"), req) for s in raw]
         stores = sorted((s for s in stores if s.distance_m is not None and s.id.isdigit()), key=lambda s:s.distance_m)
         if not stores:
             raise ValueError("Не удалось получить координаты магазинов Глобус")
+        return stores
+
+    async def search(self, req):
+        headers = {"X-App-Id": str(uuid.uuid4())}
+        stores = await self.read_directory(req, headers)
         try:
             await self.guest_context(headers, allow_new=True)
             budget = current_budget.get()

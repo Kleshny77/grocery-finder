@@ -297,7 +297,8 @@ class Wishlist:
                     status,current='invalid_saved_offer',None
             observed = observation(current, status)
             archived = False
-            unavailable = status == 'unavailable' and observed['state'] == 'unavailable'
+            unavailable = status == 'unavailable' and (observed['state'] == 'unavailable'
+                or catalog_order_unavailable(observed.get('catalog_availability')))
             changed = (status == 'refreshed' and observed['price_fresh']
                        and not current.get('price_is_reference_only') and (current.get('price_rub') or 0) > 0
                        and not matches_selected_deal(selected, current))
@@ -390,6 +391,7 @@ class Wishlist:
                 save()
         for r in selected:groups.setdefault(r['original']['source'],[]).append(r)
         for source,rows in groups.items():
+            access_stopped = False
             for offset in range(0,len(rows),20):
                 chunk=rows[offset:offset+20]
                 remaining=deadline-time.monotonic()
@@ -398,6 +400,11 @@ class Wishlist:
                         for row in chunk:
                             self.update_check(row['key'],None,'not_checked_budget',now(),row['version'])
                             remember(row['key'],'not_checked_budget')
+                    continue
+                if access_stopped:
+                    for row in chunk:
+                        self.update_check(row['key'], None, 'network_blocked', now(), row['version'])
+                        remember(row['key'], 'network_blocked')
                     continue
                 request=SearchRequest(query='Желаемое',sources=[source],allow_loyalty=True)
                 if source in REFRESH_SOURCES:
@@ -417,6 +424,8 @@ class Wishlist:
                         items=result['items']
                     except (httpx.HTTPError,TimeoutError,ValueError,RuntimeError,OSError):
                         items=[]
+                    if source == 'globus' and any(item['status'] == 'network_blocked' for item in items):
+                        access_stopped = True
                     for index,(row,_) in enumerate(valid):
                         item=items[index] if index<len(items) else {'status':'error','checked_at':now()}
                         current=item.get('current');status=item['status']

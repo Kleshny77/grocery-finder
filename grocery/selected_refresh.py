@@ -15,12 +15,12 @@ from .x5 import ordinary_price,quantity_promotion,native_nutrition,conflicting_s
 from .background_ozon import BackgroundOzon,selected_address,fresh_page
 from .ozon_fresh import BASE as OZON_BASE,parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
-from .offer_state import observation
+from .offer_state import catalog_availability_observation, catalog_order_unavailable, observation
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
 from .transport import NetworkBlocked
 
 
-REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia'})
+REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia','globus'})
 
 
 def same_variant(old,new):
@@ -440,7 +440,8 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
                     results[i] = (None,status)
 
 
-async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,magnolia_access_stopped=False):
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
+                         magnolia_access_stopped=False, globus_access_stopped=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -484,6 +485,12 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
                             results.setdefault(i, (None, failure.status))
                 elif source=='magnolia':
                     await read_magnolia(engine.transport,pairs,results,access_stopped=magnolia_access_stopped)
+                elif source=='globus':
+                    if globus_access_stopped:
+                        results.update((i, (None, 'network_blocked')) for i, _ in pairs)
+                    else:
+                        from .globus_selected import read_saved
+                        await read_saved(engine.transport, request, pairs, results)
                 elif source=='perekrestok':
                     from .perekrestok import Perekrestok
                     reader = Perekrestok(engine.transport)
@@ -572,7 +579,9 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
         if new:
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
-            else:status='unavailable' if new.availability=='unavailable' else 'refreshed'
+            else:
+                status = 'unavailable' if (new.availability == 'unavailable'
+                    or catalog_order_unavailable(catalog_availability_observation(new.model_dump()))) else 'refreshed'
         output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
             'current':new.model_dump() if new else None,
             'price_change_rub':round(new.price_rub-old.price_rub,2)
@@ -580,11 +589,11 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
             'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
             'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+    from .catalog_labels import LABEL_SCOPES, apply_product_labels
     positions=[i for i,row in enumerate(output) if row['current']
-               and row['current']['source']=='perekrestok' and row['current']['sales_channel']=='direct']
+               and row['current']['source'] in LABEL_SCOPES and row['current']['sales_channel']=='direct']
     if positions:
-        from .perekrestok_labels import PerekrestokLabels
-        enriched=PerekrestokLabels(engine.transport.runtime).apply_offers(
+        enriched=apply_product_labels(engine.transport.runtime,
             [Offer.model_validate(output[i]['current']) for i in positions])
         for i,current in zip(positions,enriched,strict=True):
             output[i]['current']=current.model_dump()
@@ -596,17 +605,17 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
     start=asyncio.get_running_loop().time();output=[]
-    magnolia_access_stopped=False
+    stopped = set()
     for offset in range(0,len(items),20):
         remaining=budget_seconds-(asyncio.get_running_loop().time()-start)
         chunk=items[offset:offset+20]
         if remaining<=0:
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
         else:
-            options={'magnolia_access_stopped':True} if magnolia_access_stopped else {}
+            options = {f'{source}_access_stopped': True for source in stopped}
             rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,**options))['items']
-        if any(r['old']['source']=='magnolia' and r['status']=='network_blocked' for r in rows):
-            magnolia_access_stopped=True
+        stopped.update(r['old']['source'] for r in rows
+                       if r['old']['source'] in {'globus', 'magnolia'} and r['status'] == 'network_blocked')
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)
