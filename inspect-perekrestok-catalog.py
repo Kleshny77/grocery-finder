@@ -106,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("--budget-seconds", type=int, default=55, choices=range(10, 61), metavar="10..60")
     parser.add_argument("--max-requests", type=int, default=CATALOG_INSPECTION_MAX_REQUESTS,
                         choices=range(1, LABEL_INSPECTION_MAX_REQUESTS + 1), metavar="1..16",
-                        help="Для дерева и товаров максимум 6 запросов, для --labels-from максимум 16.")
+                        help="Для дерева и товаров максимум 7 запросов, для --labels-from максимум 16.")
     args = parser.parse_args()
     if error := publication_error(args):
         parser.error(error)
@@ -116,7 +116,7 @@ if __name__ == "__main__":
             if not getattr(args, field).is_dir():
                 parser.error('--' + field.replace('_', '-') + ' требует существующую папку runtime')
     if args.labels_from is None and args.max_requests > CATALOG_INSPECTION_MAX_REQUESTS:
-        parser.error("--max-requests больше 6 доступен только с --labels-from")
+        parser.error("--max-requests больше 7 доступен только с --labels-from")
     args.previous = None
     if args.product is not None:
         if args.category is not None or args.resume is not None or args.summary or args.expected_name is None:

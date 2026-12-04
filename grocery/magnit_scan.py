@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from .models import SourceResult,Offer,now
-from .providers import Magnit,extract_nutrition,store_model,magnit_regular_price,magnit_multibuy_badge
+from .providers import Magnit,extract_nutrition,store_model,magnit_regular_price,magnit_multibuy_badge,magnit_stock
 from .discounts import checkout_prices
 from .live_product import parse_branch
 from .market import canonical_text
@@ -233,6 +233,10 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
               if label.basis in {'100g','100ml'} and any(getattr(label,field) is not None
                   for field in ('kcal','protein','fat','carbs','fiber'))]
     evidence = {'state':'verified','verified_name':clean(data['name']),'category_ids':ids,'nutrition':None}
+    _, availability = magnit_stock(data)
+    if availability in {'confirmed','unavailable'}:
+        evidence['stock_observation'] = {'availability':'available' if availability=='confirmed' else availability,
+                                         'evidence':'magnit_exact_pdp'}
     if labels and all(label == labels[0] for label in labels):
         evidence['nutrition'] = labels[0]
     elif labels:

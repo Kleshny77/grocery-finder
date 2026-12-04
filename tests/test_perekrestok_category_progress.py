@@ -50,7 +50,7 @@ async def category_report(monkeypatch):
                     "paginator": {"current": number, "step": 48, "nextPageExists": number == 1}}
 
     now = datetime.now(timezone.utc)
-    stamps = iter((now - timedelta(seconds=2), now - timedelta(seconds=1)))
+    stamps = iter((now - timedelta(seconds=3), now - timedelta(seconds=2), now - timedelta(seconds=1)))
     monkeypatch.setattr(catalog, "now", lambda: next(stamps).isoformat())
     result = await catalog.read_category_products(CategoryReader(), STORE_ID, CATEGORY_ID, max_pages=2)
     assert result["status"] == "observed" and result["end_of_feed_reported"]

@@ -51,9 +51,9 @@ def mock_category_read(monkeypatch, opening, response, *, from_start=False):
         calls.append((store_id, category_id, max_requests))
         assert store_id == STORE_ID and category_id == CATEGORY_ID
         if from_start:
-            assert previous is None and max_requests == 5
+            assert previous is None and max_requests == 6
         else:
-            assert max_requests == 6 and previous["selected_sap_id"] == "2017"
+            assert max_requests == 7 and previous["selected_sap_id"] == "2017"
             assert previous["selected_store"]["address"] == opening["selected_store"]["address"]
             ordered = opening["pages"][0]["sku_rows"]
             assert catalog.saved_category_boundary(previous, STORE_ID, CATEGORY_ID) == (1, ordered, set(ordered))
@@ -98,7 +98,7 @@ async def test_open_category_resumes_after_reopen_and_keeps_addressed_evidence(t
     finally:
         await engine.transport.close()
 
-    assert calls == [(STORE_ID, CATEGORY_ID, 6)]
+    assert calls == [(STORE_ID, CATEGORY_ID, 7)]
     assert (result["status"], result["pages_read"], result["next_position"]) == ("continued", 1, None)
     after = raw_category(tmp_path)
     assert len(after["ids"]) == 51 and after["pages"] == 2
@@ -136,7 +136,7 @@ async def test_changed_category_boundary_does_not_append_or_discard_saved_eviden
         assert only_category(engine.catalog_queue)["state"]["next_offset"] == 0
     finally:
         await engine.transport.close()
-    assert calls == [(STORE_ID, CATEGORY_ID, 6)]
+    assert calls == [(STORE_ID, CATEGORY_ID, 7)]
     assert (result["status"], result["pages_read"], result["next_position"]) == ("index_restarted", 0, 0)
 
 
@@ -160,7 +160,7 @@ async def test_access_denial_pauses_queue_and_reimport_does_not_retry(tmp_path, 
         assert raw_category(tmp_path) == before
     finally:
         await engine.transport.close()
-    assert calls == [(STORE_ID, CATEGORY_ID, 6)]
+    assert calls == [(STORE_ID, CATEGORY_ID, 7)]
     assert result["status"] == "http_forbidden" and result["failure_scope"] == "source"
     assert paused["status"] == "paused" and paused["state"]["next_offset"] == 48
     assert again["status"] == "backoff" and again["retry_after"] == result["retry_after"]
@@ -173,6 +173,7 @@ async def test_previous_day_starts_a_fresh_category_without_reusing_old_quotes(t
     page = old["pages"][0]
     old_stamp = (datetime.fromisoformat(page["observed_at"]) - timedelta(days=2)).isoformat()
     page["observed_at"] = old_stamp
+    old["category_head"] = catalog.category_head(STORE_ID,"2017",CATEGORY_ID,page["sku_rows"],old_stamp)
     page["offers"][0].update(price_rub=39.99, observed_at=old_stamp, stock_observed_at=old_stamp)
     page["product_observations"][0]["stock_observed_at"] = old_stamp
     import_category_pass(tmp_path, old, STORE_ID)
@@ -186,7 +187,7 @@ async def test_previous_day_starts_a_fresh_category_without_reusing_old_quotes(t
         assert only_category(engine.catalog_queue)["state"]["next_offset"] == 48
     finally:
         await engine.transport.close()
-    assert calls == [(STORE_ID, CATEGORY_ID, 5)]
+    assert calls == [(STORE_ID, CATEGORY_ID, 6)]
     assert (result["status"], result["pages_read"], result["next_position"]) == ("continued", 1, 48)
     saved = raw_category(tmp_path)
     assert saved["pages"] == 1 and len(saved["ids"]) == 48

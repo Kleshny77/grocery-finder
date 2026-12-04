@@ -38,7 +38,7 @@ jobs:
           tests/test_perekrestok_native.py tests/test_perekrestok_labels.py
           tests/test_perekrestok_labels_engine.py tests/test_perekrestok_label_lists.py
           tests/test_perekrestok_photo_routes.py tests/test_perekrestok_category_progress.py
-          tests/test_perekrestok_category_cursor.py tests/test_shopping_extensions.py
+          tests/test_perekrestok_category_cursor.py tests/test_perekrestok_category_head.py tests/test_shopping_extensions.py
           tests/test_x5.py tests/test_x5_label_provenance.py tests/test_x5_detail_progress.py
           tests/test_x5_detail_store.py tests/test_x5_fields.py tests/test_background_x5.py
           tests/test_perekrestok_weighted_fields.py

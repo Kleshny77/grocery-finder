@@ -33,7 +33,7 @@ CONTAINERS = {"items", "catalogs", "sections", "categories", "children", "catego
 PUBLIC_FIELDS = {"id", "name", "title", "parentId", "isAdultContent", "hasAvailableProducts",
                  "productCount", "totalCount"}
 CATEGORY_PAGE_SIZE = 48
-CATALOG_INSPECTION_MAX_REQUESTS = 6
+CATALOG_INSPECTION_MAX_REQUESTS = 7
 LABEL_INSPECTION_MAX_REQUESTS = 16
 LABEL_CHECKPOINT_SIZE = 4
 LABEL_SELECTION_REQUESTS = 3
@@ -605,6 +605,49 @@ async def category_page(reader, store, sap, category_id, page):
     return data, pager, items
 
 
+def category_head(store_id, sap, category_id, rows, observed_at):
+    if (not isinstance(rows, list) or len(rows) > CATEGORY_PAGE_SIZE
+            or any(sku is not None and (not isinstance(sku, str) or not re.fullmatch(r"[1-9][0-9]{0,13}", sku)) for sku in rows)
+            or len({sku for sku in rows if sku is not None}) != len(rows) - rows.count(None)
+            or not isinstance(observed_at, str)):
+        raise ValueError("category_head_unverified")
+    timestamp(observed_at)
+    if None in rows:
+        return None
+    generation = hashlib.sha256(json.dumps(
+        [str(store_id), sap, int(category_id), observed_at, rows], ensure_ascii=False).encode()).hexdigest()
+    return {"generation": generation, "sku_rows": list(rows), "observed_at": observed_at}
+
+
+def saved_category_head(report, store_id, category_id):
+    """Retain the original ordered head; legacy reports may carry the actual page one."""
+    pages = report.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("category_head_unverified")
+    head = report.get("category_head")
+    if head is None:
+        first = pages[0]
+        if not isinstance(first, dict) or first.get("page") != 1 or "observed_at" not in first:
+            return None
+        return category_head(store_id, report.get("selected_sap_id"), category_id,
+                             first.get("sku_rows"), first["observed_at"])
+    if not isinstance(head, dict):
+        raise ValueError("category_head_unverified")
+    expected = category_head(store_id, report.get("selected_sap_id"), category_id,
+                             head.get("sku_rows"), head.get("observed_at"))
+    if expected is None or head.get("generation") != expected["generation"]:
+        raise ValueError("category_head_unverified")
+    first = pages[0]
+    if (isinstance(first, dict) and first.get("page") == 1 and "observed_at" in first
+            and (first.get("sku_rows") != expected["sku_rows"] or first["observed_at"] != expected["observed_at"])):
+        raise ValueError("category_head_unverified")
+    if checked := head.get("rechecked_at"):
+        if not isinstance(checked, str) or timestamp(checked) < timestamp(expected["observed_at"]):
+            raise ValueError("category_head_unverified")
+        expected["rechecked_at"] = checked
+    return expected
+
+
 def saved_category_boundary(previous, store_id, category_id):
     if not isinstance(previous, dict):
         raise ValueError("category_resume_report_unverified")
@@ -706,6 +749,10 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
         raise ValueError("invalid_category_window")
     category_id = int(category_id)
     boundary = None if previous is None else saved_category_boundary(previous, store_id, category_id)
+    head = None if previous is None else saved_category_head(previous, store_id, category_id)
+    if boundary and head is None:
+        return {"source": "perekrestok", "status": "partial", "scope": "selected_store_category_feed",
+                "error_code": "category_head_unverified", "full_assortment_verified": False}
     store, sap = await select_catalog_store(reader, store_id)
     page_start = 1
     prior_skus = set()
@@ -738,6 +785,8 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
             break
         observed_at = now()
         sku_rows = [product_sku(item) for item in items]
+        if page == 1:
+            head = category_head(store_id, sap, category_id, sku_rows, observed_at)
         skus = {sku for sku in sku_rows if sku is not None}
         offers, observations = category_product_evidence(items, sku_rows, store, observed_at, rejections)
         pages.append({
@@ -756,12 +805,22 @@ async def read_category_products(reader, store_id, category_id, *, max_pages, pr
             break
         if not pager["nextPageExists"]:
             break
+    if head is not None and not failure and not pages[-1]["paginator"]["nextPageExists"]:
+        _, head_pager, head_rows = await category_page(reader, store, sap, category_id, 1)
+        if ([product_sku(item) for item in head_rows] != head["sku_rows"]
+                or head_pager["nextPageExists"] is not (pages[-1]["page"] > 1)):
+            verify_selection(await reader.rpc("user/current"), store, sap)
+            return {"source": "perekrestok", "status": "partial", "scope": "selected_store_category_feed",
+                    "error_code": "category_page_changed", "checked_boundary_page": page_start - 1 if boundary else None,
+                    "full_assortment_verified": False}
+        head = {**head, "rechecked_at": now()}
     verify_selection(await reader.rpc("user/current"), store, sap)
     result = {"source": "perekrestok", "sales_channel": "direct", "status": "partial" if failure else "observed",
             "read_method": "native_browser", "source_url": API + "catalog/product/feed",
             "selected_store": store.model_dump(), "selected_sap_id": sap, "selected_store_verified": True,
             "request_filter": {"category": category_id}, "scope": "selected_store_category_feed",
             "checked_boundary_page": page_start - 1 if boundary else None, "prior_sku_ids": sorted(prior_skus),
+            "category_head": head,
             "pages": pages, "unique_skus_returned": len(seen), "price_rejection_counts": dict(rejections),
             "end_of_feed_reported": not pages[-1]["paginator"]["nextPageExists"],
             "category_product_counts_verified": False, "full_assortment_verified": False}
@@ -878,8 +937,10 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             if category_id is not None:
                 if category_summary:
                     return await read_category_summary(reader, store_id, category_id)
+                # Reserve a terminal head replay whenever the requested budget permits it.
+                pages = max(1, min(2, max_requests - category_cost - 1))
                 return await read_category_products(reader, store_id, category_id,
-                    max_pages=max_requests - category_cost, previous=previous)
+                                                    max_pages=pages, previous=previous)
             return await read_catalog_tree(reader, store_id)
         except ValueError as error:
             return {"source": "perekrestok", "status": "partial", "error_code": "context_unverified",

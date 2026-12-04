@@ -206,6 +206,7 @@ async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_pat
                 if self.has_gallery:
                     data['gallery'] = [{'type':'IMAGE','url':url} for url in (
                         'https://invalid.test/image.png',photo_url,photo_url)]
+                data['quantity'] = 7
                 data['details'] = [{'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах',
                     'parameters':[{'name':name,'value':value} for name,value in (
                         ('ккал',125),('Белки',10),('Жиры',8),('Углеводы',0))]}]
@@ -237,6 +238,8 @@ async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_pat
                 assert (await submit_snapshot(client,body))['details_attempted'] == 1
             before = ledger.details(sid,FIRST_SKU)[FIRST_SKU]
             assert before['nutrition']['protein'] == 10 and not image_requests
+            assert before['stock_observation'] == {
+                'availability':'available','observed_at':before['name_observed_at'],'evidence':'magnit_exact_pdp'}
             if case == 'legacy':
                 assert 'photo_gallery' not in before
             else:
@@ -266,6 +269,69 @@ async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_pat
         assert after['photo_gallery'] == before['photo_gallery']
     if case == 'conflict-during-image':
         assert 'photo_observation' not in after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('out_of_stock',[{'quantity':0},{'isMissing':True}],ids=['zero-quantity','missing-marker'])
+async def test_magnit_exact_detail_refreshes_catalog_stock_without_replacing_listing(tmp_path,monkeypatch,out_of_stock):
+    class StockDetails(MagnitCategoryAPI):
+        async def read(self, url, *, method='GET', params=None, **kwargs):
+            path = urlsplit(url).path
+            if not path.startswith('/webgate/v2/goods/') or '/stores/' not in path:
+                return await super().read(url,method=method,params=params,**kwargs)
+            consume()
+            sku = path.split('/')[4]
+            assert method == 'GET' and path.endswith('/stores/'+STORE.id)
+            assert params == {'catalogtype':'1','storetype':'1'}
+            product = {'id':sku,'name':f'Яйца {sku} 10 шт','storeCode':STORE.id,'catalogType':'1',
+                       'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1'}
+            if sku == FIRST_SKU:
+                product.update(out_of_stock)
+            elif sku == '1003':
+                product['quantity'] = 5
+            elif sku == '1004':
+                product.update(name=f'Яйца {sku} 20 шт',quantity=3)
+            return product
+
+    upstream = StockDetails()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    old_stamp = (datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat()
+    async with scan_client(tmp_path,upstream) as client:
+        with monkeypatch.context() as listing:
+            listing.setattr('grocery.magnit_scan.now',lambda:old_stamp)
+            initial = await submit_snapshot(client,BODY)
+        sid = initial['snapshot']['id']
+        saved_page = ledger.page(sid,0)
+        assert initial['snapshot']['freshness']['stock']['stale'] == 40
+        read = await submit_snapshot(client,{**BODY,'snapshot_id':sid,'snapshot_detail_limit':4,'max_requests':6})
+        assert read['details_attempted'] == 4 and read['request_budget']['used'] == 6
+        url = f'/api/catalog-snapshots/{sid}'
+        manifest = (await client.get(url)).raise_for_status().json()
+        traces = {sku:(await client.get(url,params={'sku':sku})).raise_for_status().json()
+                  for sku in (FIRST_SKU,'1002','1003','1004')}
+
+    assert ledger.page(sid,0) == saved_page
+    assert manifest['field_coverage']['availability'] == {'confirmed':40,'total':40}
+    freshness = manifest['freshness']
+    assert freshness['stock'] == {'fresh':2,'stale':38,'expired':0,'unknown':0}
+    assert freshness['catalog_availability'] == {'available':1,'unavailable':1,'unknown':38}
+    assert manifest['shelf_assortment_complete'] is False
+    for sku, availability in ((FIRST_SKU,'unavailable'),('1003','available')):
+        trace = traces[sku]
+        stock = trace['freshness']['stock']
+        assert (stock['state'],stock['availability'],stock['evidence']) == ('fresh',availability,'magnit_exact_pdp')
+        assert stock['observed_at'] == trace['detail_observation']['stock_observation']['observed_at']
+        assert trace['freshness']['price']['observed_at'] == old_stamp
+        assert trace['stock_inference'] is False
+    for sku in ('1002','1004'):
+        stock = traces[sku]['freshness']['stock']
+        assert (stock['state'],stock['availability'],stock['reported_state']) == ('stale','unknown','available')
+        assert stock['observed_at'] == old_stamp
+        assert 'stock_observation' not in traces[sku]['detail_observation']
+    ledger_post_ttl = datetime.fromisoformat(traces['1003']['freshness']['stock']['observed_at'])+timedelta(seconds=301)
+    expired = ledger.manifest(sid,clock=ledger_post_ttl)['freshness']
+    assert expired['stock']['stale'] == 40
+    assert expired['catalog_availability'] == {'available':0,'unavailable':0,'unknown':40}
 
 
 @pytest.mark.asyncio
