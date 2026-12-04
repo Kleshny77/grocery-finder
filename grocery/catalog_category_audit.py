@@ -18,6 +18,7 @@ class CatalogCategoryAuditRequest(BaseModel):
     parent_start: SnapshotId
     parent_end: SnapshotId
     children: list[SnapshotId] = Field(max_length=100)
+    link_verified_fields: bool = False
 
 
 def listing_window(manifest):
@@ -84,6 +85,7 @@ def reconcile_category(snapshots, request):
                   if not m['category_listing']['declared_count_matched']]
     if unfinished:
         return result | {'reason':'snapshot_listing_incomplete','incomplete_category_ids':sorted(set(unfinished))}
+    result['variant_windows_rechecked'] = all(m['category_listing']['head_variants_rechecked'] for m in manifests)
     windows = [listing_window(m) for m in manifests]
     if any(window is None for window in windows):
         return result | {'reason':'snapshot_time_unverified'}

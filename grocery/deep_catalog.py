@@ -631,6 +631,8 @@ class CatalogSnapshots:
 
     def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
                  stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
+        from .catalog_category_fields import reuse_summary, reused_category_fields
+
         context = self.context(ident)
         pages = self.pages(ident)
         totals = {p['total'] for p in pages}
@@ -706,6 +708,8 @@ class CatalogSnapshots:
         package_conflicts = 0
         package_identities = 0
         package_identity_conflicts = 0
+        parent, reused = reused_category_fields(self, ident, context,
+            {sku: row for sku, (_, row) in newest.items()}, details, clock)
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
                 priced.add(sku)
@@ -734,6 +738,12 @@ class CatalogSnapshots:
                 nutrition_bases[sku] = detail['nutrition']['basis']
             elif sku not in nutrition_conflicts and kbju_complete(listing_label):
                 nutrition_bases[sku] = listing_label['basis']
+            elif sku in reused and 'nutrition' in reused[sku]:
+                nutrition_bases[sku] = reused[sku]['nutrition']['value']['basis']
+            if sku in reused and 'exact_name' in reused[sku]:
+                exact_names.add(sku)
+            if sku in reused and 'photo' in reused[sku]:
+                photos.add(sku)
             fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
             for field in fresh:
                 fresh[field][fields[field]['state']] += 1
@@ -762,6 +772,7 @@ class CatalogSnapshots:
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
+            **({'reused_variant_evidence': reuse_summary(parent, reused)} if parent else {}),
             'pictured_package_identity_coverage':{'confirmed':package_identities,'total':len(ids),
                 'total_basis':'observed_skus','conflicting_skus':package_identity_conflicts},
             'pictured_package_nutrition_coverage':{'confirmed':sum(package_comparisons.values()),
@@ -789,6 +800,8 @@ class CatalogSnapshots:
 
     def trace(self, ident, sku, query=None, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
               stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
+        from .catalog_category_fields import reused_category_fields
+
         clock = clock or datetime.now(timezone.utc)
         policy = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         context = self.context(ident)
@@ -799,6 +812,7 @@ class CatalogSnapshots:
                                                        price_max_age_seconds, stock_max_age_seconds)}
         page,row=record
         detail = self.details(ident,sku).get(sku)
+        parent, reused = reused_category_fields(self, ident, context, {sku: row}, {sku: detail}, clock)
         package_projection = pictured_package_evidence(context['source'],row,detail or {},
                                                         self.package_labels(ident,sku).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
@@ -824,6 +838,7 @@ class CatalogSnapshots:
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
                 **({'verified_quantity_price':conditional} if conditional else {}),
                 **package_projection,
+                **({'reused_variant_evidence': {'parent_snapshot_id': parent, **reused[sku]}} if sku in reused else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',
