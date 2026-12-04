@@ -935,6 +935,18 @@ def perekrestok_cursor_eligible(state):
     return state.get('perekrestok_in_latest_menu') is not False and not state.get('perekrestok_anchor_superseded')
 
 
+def perekrestok_refresh_due(row):
+    state = row['state']
+    read_at = state.get('read_at')
+    if (row['source'] == PEREKRESTOK and row['status'] == 'complete'
+            and type(read_at) in (int,float) and math.isfinite(read_at) and read_at > 0
+            and state.get('next_offset') is None and perekrestok_cursor_eligible(state)
+            and perekrestok_cursor_scope(state)
+            and state['perekrestok_category'].get('generation')):
+        return read_at + 24 * 3600
+    return None
+
+
 def scheduled_at(row, state, *, retry_prices=False):
     source = row['source']
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
@@ -963,6 +975,8 @@ def scheduled_at(row, state, *, retry_prices=False):
         return max(pause, price_retry_backoff(retry), checked+CURSOR_FAILURE_COOLDOWN if checked else 0, next_exact)
     if row['status'] != 'complete':
         return max(pause, row.get('retry_after', 0))
+    if (refresh := perekrestok_refresh_due(row)) is not None:
+        return max(pause, refresh)
     return None
 
 
@@ -1447,7 +1461,7 @@ class CatalogQueue:
 
     def save_perekrestok_category(self, request, state, depth=None, *, expected=None, error=None,
                                  restart=False, source_blocked=False, require_unstarted=False,
-                                 expected_candidate=None, menu=None):
+                                 expected_candidate=None, menu=None, expected_refresh_generation=None):
         key = self.key(state,request)
         stamp = time.time()
         observed_at = state['read_at']
@@ -1469,6 +1483,11 @@ class CatalogQueue:
             if expected is not None and (old.get('last_attempt')!=expected
                                          or not perekrestok_cursor_eligible(old.get('state') or {})):
                 return None
+            if expected_refresh_generation is not None:
+                saved = old.get('state') or {}
+                if (current_menu != menu or old.get('status') != 'complete' or saved.get('next_offset') is not None
+                        or (saved.get('perekrestok_category') or {}).get('generation') != expected_refresh_generation):
+                    return None
             if depth:
                 progress = CatalogProgress(self.path.parent)
                 previous = progress.saved_pass(PEREKRESTOK,state['store']['id'],'direct','',depth['pass_context']) or {}

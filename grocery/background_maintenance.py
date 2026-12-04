@@ -424,6 +424,7 @@ def finish_globus_discovery(runtime, state, result):
 
 
 def prepare_catalog_attempt(runtime, state):
+    from .catalog_queue import perekrestok_refresh_due
     from .perekrestok_progress import menu_candidate_cursor_scope
 
     clock = time.time()
@@ -474,7 +475,7 @@ def prepare_catalog_attempt(runtime, state):
                        perekrestok_label_generation=field_generation(row))
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
-    elif menu_candidate_cursor_scope(row['state']):
+    elif menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None:
         request.update(max_pages=1,max_requests=6)
     else:
         request.update(max_pages=3,max_requests=100)
