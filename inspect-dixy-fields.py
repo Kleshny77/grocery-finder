@@ -19,8 +19,8 @@ import httpx
 from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
-from grocery.dixy import BASE, article_code, linked_article
-from grocery.dixy_detail_fields import dixy_public_fields
+from grocery.dixy import BASE, article_code, dixy_article_anchor, linked_article, same_address
+from grocery.dixy_detail_fields import dixy_photo_urls, dixy_public_fields
 from grocery.market import canonical_text
 from grocery.models import now
 from grocery.normalize import amount_from_name
@@ -64,9 +64,35 @@ def load_sample(runtime, store_id, query):
         url = urlsplit(urljoin(BASE, evidence['url']))._replace(query='', fragment='').geturl()
         anchors[article] = {'product_id': str(evidence['id']), 'title': evidence['name'], 'url': url,
                             'price_rub': price, 'price_observed_at': evidence['observed_at']}
+    for article, evidence in row.get('sku_card_observations', {}).items():
+        if article not in indexed or not isinstance(evidence,dict):
+            continue
+        title, product_id = evidence.get('exact_name'), evidence.get('product_id')
+        stamp = card_observed_time(evidence.get('observed_at'))
+        if (stamp is None or evidence.get('sku') != article or evidence.get('store_id') != store_id
+                or not same_address(evidence.get('store_address'),store['address'])
+                or not dixy_article_anchor({'id':article, 'name':title})
+                or not isinstance(product_id,str) or not re.fullmatch(r'[1-9][0-9]*',product_id)
+                or linked_article(evidence) != article_code(article)):
+            continue
+        url = urlsplit(urljoin(BASE,evidence['url']))._replace(query='',fragment='').geturl()
+        anchor = anchors.setdefault(article, {'product_id':product_id, 'title':title, 'url':url})
+        if (anchor['product_id'] != product_id or anchor['url'] != url
+                or canonical_text(anchor['title']) != canonical_text(title)
+                or amount_from_name(anchor['title']) != amount_from_name(title)):
+            continue
+        anchor['address_observed_at'] = evidence['observed_at']
+        photos = evidence.get('photo_candidates')
+        if isinstance(photos,list):
+            candidates = dixy_photo_urls({'previews':[{'src':url} for url in photos]})[:2]
+            if candidates:
+                anchor['address_photo_candidates'] = candidates
+        if kbju_complete(evidence.get('nutrition')):
+            anchor['address_nutrition'] = evidence['nutrition']
     if not anchors:
-        raise ValueError('В проходе нет подтверждённых адресных карточек с ценой за упаковку.')
+        raise ValueError('В проходе нет точных адресных карточек с публичными ссылками.')
 
+    anchors = dict(sorted(anchors.items()))
     context = {'source': SOURCE, 'branch_id': store_id, 'channel': CHANNEL, 'query': query,
                'anchor_day': row['day'], 'anchor_scope': ANCHOR_SCOPE, 'network_index_candidates': row['total'],
                'network_index_candidates_read': len(indexed), 'anchor_skus': len(anchors)}
@@ -87,29 +113,44 @@ def observations_match(anchors, observations):
         if not isinstance(fields, dict) or fields.get('identity') != identity(sku, anchor):
             return False
         stamp = card_observed_time(fields.get('observed_at'))
-        if stamp is None or stamp < card_observed_time(anchor['price_observed_at']):
+        earliest = max(card_observed_time(anchor.get(key)) or 0
+                       for key in ('price_observed_at','address_observed_at'))
+        if stamp is None or stamp < earliest:
             return False
-        if fields.get('status') == 'verified':
+        if fields.get('status') == 'verified' or fields.get('exact_name_source') == 'address_card':
             title = fields.get('exact_name')
             if (not isinstance(title, str) or canonical_text(title) != canonical_text(anchor['title'])
                     or amount_from_name(title) != amount_from_name(anchor['title'])):
+                return False
+            if (fields.get('exact_name_source') == 'address_card'
+                    and fields.get('exact_name_observed_at') != anchor.get('address_observed_at')):
                 return False
         photo = fields.get('photo')
         if photo is not None:
             checked = card_observed_time(photo.get('checked_at')) if isinstance(photo, dict) else None
             if checked is None or checked < stamp:
                 return False
+            if (photo.get('state') == 'working' and fields.get('status') != 'verified'
+                    and photo.get('url') not in anchor.get('address_photo_candidates',[])):
+                return False
     return True
 
 
 def checkpoint(path, report, anchors):
     items = report['observations']
+    labels = {}
+    for sku, anchor in anchors.items():
+        row = items.get(sku,{})
+        label = row.get('nutrition') if row.get('status') == 'verified' else None
+        if not kbju_complete(label):
+            label = anchor.get('address_nutrition')
+        if kbju_complete(label):
+            labels[sku] = label['basis']
     report['catalog_fields'] = catalog_field_coverage(
-        anchors, price=anchors, exact_name=anchors,
-        nutrition={sku: row['nutrition']['basis'] for sku, row in items.items()
-                   if row.get('status') == 'verified' and kbju_complete(row.get('nutrition'))},
+        anchors, price={sku for sku, anchor in anchors.items() if 'price_observed_at' in anchor},
+        exact_name=anchors, nutrition=labels,
         working_photo={sku for sku, row in items.items()
-                       if row.get('status') == 'verified' and snapshot_photo_working(SOURCE, row.get('photo'))},
+                       if snapshot_photo_working(SOURCE, row.get('photo'))},
     )
     report['public_detail_status'] = dict(Counter(row['status'] for row in items.values()))
     report['public_details_pending'] = len(anchors) - len(items) + sum(row.get('pending', False) for row in items.values())
@@ -165,20 +206,24 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
         try:
             result_status, html = await request(read_public_card, anchor['url'])
             if html is None:
-                items[sku] = {'status': result_status, 'observed_at': now(), 'identity': identity(sku, anchor)}
+                fields = {'status':result_status, 'observed_at':now()}
             else:
                 fields = dixy_public_fields(html, article=sku, product_id=anchor['product_id'],
                                            title=anchor['title'], observed_at=now())
-                candidates = fields.pop('photo_candidates', [])
-                fields['identity'] = identity(sku, anchor)
-                items[sku] = fields
-                if candidates:
-                    fields['pending'] = True
-                    for url in candidates:
-                        fields['photo'] = await request(verify_photo, SOURCE, url)
-                        if fields['photo']['state'] == 'working':
-                            break
-                    fields.pop('pending')
+            if fields['status'] != 'verified' and anchor.get('address_observed_at'):
+                fields.update(exact_name=anchor['title'], exact_name_source='address_card',
+                              exact_name_observed_at=anchor['address_observed_at'])
+            candidates = list(dict.fromkeys(fields.pop('photo_candidates', [])
+                                            + anchor.get('address_photo_candidates', [])))[:2]
+            fields['identity'] = identity(sku, anchor)
+            items[sku] = fields
+            if candidates:
+                fields['pending'] = True
+                for url in candidates:
+                    fields['photo'] = await request(verify_photo, SOURCE, url)
+                    if fields['photo']['state'] == 'working':
+                        break
+                fields.pop('pending')
         except httpx.HTTPStatusError as failure:
             stop_code = failure.response.status_code
             restricted = stop_code in (401, 403, 407, 429) or 'retry-after' in failure.response.headers
