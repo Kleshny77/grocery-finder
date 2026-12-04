@@ -155,6 +155,14 @@ class CatalogProgress:
                 store_id TEXT NOT NULL, address TEXT NOT NULL, channel TEXT NOT NULL, pass_key TEXT NOT NULL,
                 pass_observed_at REAL NOT NULL, sku TEXT NOT NULL, observed REAL NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(store_id,address,channel,sku))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_category_refreshes (
+                pass_key TEXT PRIMARY KEY, snapshot TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_category_archives (
+                pass_key TEXT NOT NULL, generation TEXT NOT NULL,
+                replaced_at REAL NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(pass_key,generation))''')
+            db.execute('''CREATE INDEX IF NOT EXISTS perekrestok_category_archives_date
+                ON perekrestok_category_archives(pass_key,replaced_at)''')
             db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
                 pass_key TEXT PRIMARY KEY, address TEXT NOT NULL, observed REAL NOT NULL,
                 snapshot TEXT NOT NULL, summary TEXT NOT NULL)''')
@@ -202,10 +210,24 @@ class CatalogProgress:
             WHERE excluded.observed > dixy_previous_passes.observed''',
             (row['key'],address,observed_at,json.dumps(row,ensure_ascii=False),json.dumps(summary,ensure_ascii=False)))
 
+    def archived_perekrestok_pass(self, store_id, sap, category_id, generation):
+        key = pass_key('perekrestok', store_id, 'direct', '', ('selected_store_category_feed', sap, category_id))
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT snapshot FROM perekrestok_category_archives WHERE pass_key=? AND generation=?',
+                             (key, generation)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _perekrestok_archive(db, row, replaced_at):
+        generation = (row.get('published_category') or {}).get('generation')
+        if generation and row['end_reached'] and row['starts_at_zero'] and not row.get('duplicate_or_invalid_ids'):
+            db.execute('INSERT OR IGNORE INTO perekrestok_category_archives VALUES (?,?,?,?)',
+                       (row['key'], generation, replaced_at, json.dumps(row,ensure_ascii=False)))
+
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
-               sku_card_observations=None,published_category=None,variant_anchors=None):
+               sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -224,6 +246,27 @@ class CatalogProgress:
                     return old
             if old.get('last_attempt_at',0)>stamp:
                 return old
+            previous_live = None
+            if perekrestok_refresh_from:
+                from .deep_catalog import branch_matches
+
+                previous_live = old
+                generation = (published_category or {}).get('generation')
+                previous_generation = (old.get('published_category') or {}).get('generation')
+                if (source != 'perekrestok' or channel != 'direct' or scope != 'selected_store_category_feed'
+                        or not generation or generation == perekrestok_refresh_from
+                        or previous_generation != perekrestok_refresh_from
+                        or not old.get('end_reached') or not old.get('starts_at_zero')
+                        or old.get('duplicate_or_invalid_ids') or not branch_matches(old['store'],store)
+                        or stamp <= old['last_attempt_at']):
+                    return old
+                staged = db.execute('SELECT snapshot FROM perekrestok_category_refreshes WHERE pass_key=?',(k,)).fetchone()
+                old = json.loads(staged[0]) if staged else {}
+                if old.get('last_attempt_at',0) >= stamp:
+                    return old
+                if not starts_at_zero and ((old.get('published_category') or {}).get('generation') != generation
+                                           or old.get('next_offset') != offset or old.get('day') != day):
+                    return previous_live
             if (source=='perekrestok' and scope=='selected_store_category_feed'
                     and old.get('last_attempt_at')==stamp
                     and (old.get('published_category') or {}).get('report_fingerprint')
@@ -303,6 +346,13 @@ class CatalogProgress:
             r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
                 and not r.get('duplicate_or_invalid_ids') and not capped and r['total']==len(r['ids']))
             if r['complete']:r['last_complete_at']=stamp
+            if previous_live is not None:
+                if not (r['end_reached'] and r['starts_at_zero'] and not r.get('duplicate_or_invalid_ids')):
+                    db.execute('INSERT OR REPLACE INTO perekrestok_category_refreshes VALUES (?,?)',
+                               (k,json.dumps(r,ensure_ascii=False)))
+                    return r
+                self._perekrestok_archive(db,previous_live,stamp)
+                db.execute('DELETE FROM perekrestok_category_refreshes WHERE pass_key=?',(k,))
             if (r['end_reached'] and r['starts_at_zero'] and not capped
                     and not r.get('total_changed') and not r.get('duplicate_or_invalid_ids')):
                 observe_signal(db, source=source, store_id=store['id'], channel=channel, scope=scope,
@@ -785,6 +835,27 @@ class CatalogProgress:
             rows=[json.loads(x[0]) for x in db.execute('SELECT data FROM passes')]
             previous_dixy = {key:(address,json.loads(summary)) for key,address,summary in db.execute(
                 'SELECT pass_key,address,summary FROM dixy_previous_passes')}
+            pending_perekrestok = {}
+            for key, raw in db.execute('SELECT pass_key,snapshot FROM perekrestok_category_refreshes'):
+                pending = json.loads(raw)
+                pending_perekrestok[key] = {
+                    'generation':pending['published_category']['generation'],
+                    'observed_at':pending.get('last_observed_at'),'observed_skus':len(pending['ids']),
+                    'next_offset':pending.get('next_offset'),
+                }
+            previous_perekrestok = {}
+            for key, generation, replaced_at, raw in db.execute('''
+                SELECT a.pass_key, a.generation, a.replaced_at, a.snapshot
+                FROM perekrestok_category_archives a
+                WHERE NOT EXISTS (SELECT 1 FROM perekrestok_category_archives b
+                    WHERE b.pass_key=a.pass_key AND b.replaced_at>a.replaced_at)
+                ORDER BY a.generation'''):
+                archived = json.loads(raw)
+                previous_perekrestok[key] = {
+                    'generation':generation,'observed_at':archived.get('last_observed_at'),
+                    'replaced_at':replaced_at,'historical':True,'observed_skus':len(archived['ids']),
+                    'address_prices':len(archived.get('sku_prices',{})),
+                }
             fields = {}
             for key, sku, data in db.execute('''SELECT p.key,f.sku,f.data FROM passes p
                 JOIN magnolia_field_observations f ON f.pass_key=p.key
@@ -812,6 +883,10 @@ class CatalogProgress:
                 r['catalog_field_coverage'] = dixy_fields[r['key']]
             if r['key'] in perekrestok_fields:
                 r['catalog_field_coverage'] = perekrestok_fields[r['key']]
+                if previous := previous_perekrestok.get(r['key']):
+                    r['previous_pass'] = previous
+                if pending := pending_perekrestok.get(r['key']):
+                    r['refresh_pending'] = pending
                 r.pop('variant_anchors',None)
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False

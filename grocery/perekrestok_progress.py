@@ -260,10 +260,30 @@ def save_branch_access_pause(queue, store_id, report, retry_after):
 
 def started_category_response(row, status):
     state = row['state']
+    category = state['perekrestok_category']
     return {'status':status,'source':SOURCE,'scope':SCOPE,'queue_id':row['id'],'cursor_status':row['status'],
-            'store_id':state['store']['id'],'category_id':state['perekrestok_category']['category_id'],
-            'pages_read':len(state['perekrestok_category']['windows']),'read_skus':len(state['category_seen_ids']),
-            'next_position':state['next_offset'],'full_assortment_verified':False}
+            'store_id':state['store']['id'],'category_id':category['category_id'],
+            'pages_read':len(category['windows']),'read_skus':len(state['category_seen_ids']),
+            'next_position':state['next_offset'],'full_assortment_verified':False,
+            'generation':category.get('generation'),'last_attempt':row['last_attempt'],
+            'publication_pending':bool(state.get('perekrestok_refresh_from'))}
+
+
+def category_refresh_pending(runtime, state):
+    category = state['perekrestok_category']
+    live = CatalogProgress(runtime).saved_pass(SOURCE,state['store']['id'],'direct','',
+        (SCOPE,category['selected_sap_id'],category['category_id']))
+    return (live or {}).get('published_category', {}).get('generation') != category['generation']
+
+
+def stage_category_refresh(report, state, depth, previous_generation):
+    category = state['perekrestok_category']
+    if (not category.get('generation') or category['generation'] == previous_generation
+            or any(sku is None for page in report['pages'] for sku in page['sku_rows'])):
+        raise ValueError('perekrestok_refresh_variants_unverified')
+    depth['perekrestok_refresh_from'] = previous_generation
+    if state['next_offset'] is not None:
+        state['perekrestok_refresh_from'] = previous_generation
 
 
 def catalog_read_failure(engine, store_id, report):
@@ -289,6 +309,14 @@ async def start_menu_candidate(engine, row, budget_seconds):
     return await start_category(engine,plan,budget_seconds,expected_candidate=row)
 
 
+async def refresh_completed_cursor(engine, row, budget_seconds):
+    state = row['state']
+    plan = SimpleNamespace(store_id=state['store']['id'],category_id=state['perekrestok_category']['category_id'],
+        refresh_completed=True,expected_last_attempt=row['last_attempt'],
+        expected_generation=state['perekrestok_category']['generation'])
+    return await start_category(engine,plan,budget_seconds)
+
+
 async def start_category(engine, plan, budget_seconds, *, expected_candidate=None):
     from .background_maintenance import read_status
     from .budget import current_budget
@@ -309,9 +337,28 @@ async def start_category(engine, plan, budget_seconds, *, expected_candidate=Non
         menu = queue.perekrestok_menu(plan.store_id)
         sap = menu['selected_sap_id'] if menu else None
         existing = queue.perekrestok_category(plan.store_id,plan.category_id,sap=sap)
+        explicit_refresh = getattr(plan,'refresh_completed',False)
+        refresh_generation = None
         if existing:
             queue.project_depth()
-            return started_category_response(existing,'already_started')
+            active = existing['state']
+            older_complete = (existing['status'] == 'complete'
+                              and observation_day(active['read_at']) != observation_day(time.time()))
+            if not (explicit_refresh or older_complete):
+                return started_category_response(existing,'already_started')
+            from .perekrestok_field_audit import category_target
+
+            accepted = category_target(engine.transport.runtime,existing)
+            if accepted is None:
+                if explicit_refresh:
+                    return result | {'status':'cursor_already_advanced','failure_scope':'branch'}
+                return started_category_response(existing,'already_started')
+            refresh_generation = accepted['published_category']['generation']
+            if explicit_refresh and (refresh_generation != plan.expected_generation
+                                     or existing['last_attempt'] != plan.expected_last_attempt):
+                return result | {'status':'cursor_already_advanced'}
+        elif explicit_refresh:
+            return result | {'status':'cursor_already_advanced'}
         pause = category_access_pause(engine,plan.store_id)
         if candidate:
             background = read_status(engine.transport.runtime)
@@ -325,26 +372,43 @@ async def start_category(engine, plan, budget_seconds, *, expected_candidate=Non
         if report.get('status')=='observed' and report.get('request_filter')=={'category':plan.category_id}:
             try:
                 state,depth = category_batch(report,plan.store_id)
-                if menu:
+                if menu or refresh_generation:
                     from .continuation import same_branch
-                    if (state['perekrestok_category']['selected_sap_id']!=sap
-                            or not same_branch(Store.model_validate(state['store']),Store.model_validate(menu['store']))):
+
+                    anchor = existing['state'] if refresh_generation else menu
+                    selected_sap = (anchor['perekrestok_category']['selected_sap_id'] if refresh_generation else sap)
+                    if (state['perekrestok_category']['selected_sap_id']!=selected_sap
+                            or not same_branch(Store.model_validate(state['store']),Store.model_validate(anchor['store']))):
                         raise ValueError('perekrestok_menu_branch_changed')
-                row = queue.save_perekrestok_category(category_request(state),state,depth,require_unstarted=True,
-                                                     expected_candidate=candidate,menu=menu)
+                if refresh_generation:
+                    stage_category_refresh(report,state,depth,refresh_generation)
+                    row = queue.save_perekrestok_category(category_request(state),state,depth,
+                        expected=existing['last_attempt'],expected_refresh_generation=refresh_generation,menu=menu)
+                else:
+                    row = queue.save_perekrestok_category(category_request(state),state,depth,require_unstarted=True,
+                                                         expected_candidate=candidate,menu=menu)
             except ValueError:
                 report = {'status':'partial','error_code':'context_unverified'}
             else:
                 queue.project_depth()
                 if row is None or not category_cursor_scope(row['state']):
                     return result | {'status':'cursor_already_advanced'}
-                return started_category_response(row,'started' if row['state']==state else 'already_started')
+                if row['state'] != state:
+                    if refresh_generation:
+                        return result | {'status':'cursor_already_advanced'}
+                    return started_category_response(row,'already_started')
+                response = started_category_response(row,'refreshed' if refresh_generation else 'started')
+                if refresh_generation:
+                    response['publication_pending'] = category_refresh_pending(engine.transport.runtime,state)
+                return response
         failure = catalog_read_failure(engine,plan.store_id,report)
         if candidate and failure['status'] not in {'request_budget','time_limit','backoff','excluded_source'}:
             retry_after = failure.get('retry_after') or time.time()+CURSOR_FAILURE_COOLDOWN
             if not queue.pause_perekrestok_menu_candidate(candidate,failure['status'],retry_after):
                 return result | {'status':'cursor_already_advanced'}
             failure['retry_after'] = retry_after
+        if refresh_generation and failure.get('failure_scope') is None:
+            failure['failure_scope'] = 'branch'
         return result | failure
 
 
@@ -387,6 +451,8 @@ async def continue_category(engine, snapshot, search_id, request, state):
     if report.get('status') == 'observed':
         try:
             next_state,depth = category_batch(report,store_id,validation_state)
+            if refresh_from := state.get('perekrestok_refresh_from'):
+                stage_category_refresh(report,next_state,depth,refresh_from)
         except ValueError:
             reason = 'context_unverified'
         else:
@@ -399,7 +465,10 @@ async def continue_category(engine, snapshot, search_id, request, state):
                     return {**result,'status':'cursor_already_advanced'}
                 continuation = {'pages_read':depth['pages_read'],'new_catalog_ids':len(depth['ids']),
                                 'next_position':next_state['next_offset']}
-                return {**result,**continuation,'status':'continued','continuation':continuation}
+                publication_pending = bool(state.get('perekrestok_refresh_from')
+                    and category_refresh_pending(engine.transport.runtime,next_state))
+                return {**result,**continuation,'status':'continued','continuation':continuation,
+                        'publication_pending':publication_pending}
     reason = reason or ('worker_unconfigured' if report.get('status') == 'disabled' else 'context_unverified')
     if reason in {'request_budget','timeout','excluded_source'}:
         return {**result,'status':'time_limit' if reason=='timeout' else reason}

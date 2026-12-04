@@ -97,6 +97,26 @@ class PerekrestokMenuRead(BaseModel):
 
 class PerekrestokCategoryStart(PerekrestokMenuRead):
     category_id:int=Field(strict=True,ge=1,le=999999999999)
+    refresh_completed:bool=False
+    expected_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{64}$')
+    expected_last_attempt:float|None=Field(default=None,gt=0,allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def require_refresh_version(self):
+        if self.refresh_completed:
+            if self.expected_generation is None or self.expected_last_attempt is None:
+                raise ValueError('Для обновления укажите поколение и время последнего чтения раздела.')
+        elif self.expected_generation is not None or self.expected_last_attempt is not None:
+            raise ValueError('Поколение и время последнего чтения указываются при обновлении раздела.')
+        return self
+
+    @model_serializer(mode='wrap')
+    def serialize_start(self, handler):
+        result = handler(self)
+        if not self.refresh_completed:
+            for field in ('refresh_completed','expected_generation','expected_last_attempt'):
+                result.pop(field,None)
+        return result
 
 
 class QueueRequest(BaseModel):
@@ -218,6 +238,7 @@ def install(app,engine,jobs):
                                       'perekrestok':{'endpoint':'/api/catalog-queue/continue',
                                                      'request_field':'perekrestok_category',
                                                      'menu_field':'perekrestok_menu',
+                                                     'refresh_completed_field':'refresh_completed',
                                                      'field_audit_limit':'perekrestok_label_limit',
                                                      'field_generation':'perekrestok_label_generation'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
@@ -516,8 +537,8 @@ def install(app,engine,jobs):
                                       repair_evidence=request.repair_price_evidence,
                                       expected_last_attempt=request.expected_last_attempt)
         from .wishlist import Wishlist
-        from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible
-        from .perekrestok_progress import menu_candidate_cursor_scope, start_menu_candidate
+        from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible, perekrestok_refresh_due
+        from .perekrestok_progress import menu_candidate_cursor_scope, refresh_completed_cursor, start_menu_candidate
         from .background_maintenance import read_status
         from .progress import save_progress
         progress=current_progress.get()
@@ -564,6 +585,8 @@ def install(app,engine,jobs):
                 save()
         if candidate:
             return await start_menu_candidate(engine,row,request.budget_seconds)
+        if (refresh := perekrestok_refresh_due(row)) is not None and refresh <= time.time():
+            return await refresh_completed_cursor(engine,row,request.budget_seconds)
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
             max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True),
