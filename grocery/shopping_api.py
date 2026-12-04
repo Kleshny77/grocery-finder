@@ -77,10 +77,17 @@ class GlobusCategoryPlan(BaseModel):
     paths:list[Annotated[str,Field(min_length=1,max_length=256)]]|None=Field(default=None,min_length=1,max_length=12)
 
 
+class PerekrestokCategoryStart(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    store_id:str=Field(pattern=r'^[1-9][0-9]{0,11}$')
+    category_id:int=Field(strict=True,ge=1,le=999999999999)
+
+
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
     globus_categories:GlobusCategoryPlan|None=None
+    perekrestok_category:PerekrestokCategoryStart|None=None
     globus_discovery:bool=False
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     globus_field_limit:int|None=Field(default=None,ge=1,le=4)
@@ -99,6 +106,10 @@ class QueueRequest(BaseModel):
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None)
+        if self.perekrestok_category and (self.magnolia_categories or self.globus_categories or self.globus_discovery
+                or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
+                or self.expected_last_attempt is not None or any(field_modes) or self.max_pages != 1):
+            raise ValueError('Первую страницу раздела «Перекрёстка» запустите отдельной операцией очереди.')
         if self.globus_discovery and (self.globus_categories or self.magnolia_categories
                 or self.queue_id is not None or self.retry_prices or self.repair_price_evidence
                 or self.expected_last_attempt is not None or any(field_modes)):
@@ -129,6 +140,8 @@ class QueueRequest(BaseModel):
             payload.pop('magnolia_categories',None)
         if self.globus_categories is None:
             payload.pop('globus_categories',None)
+        if self.perekrestok_category is None:
+            payload.pop('perekrestok_category',None)
         if not self.globus_discovery:
             payload.pop('globus_discovery',None)
         if self.magnolia_field_limit is None:
@@ -173,6 +186,8 @@ def install(app,engine,jobs):
             'catalog_category_queue':{'pyaterochka':{'endpoint':'/api/catalog-queue/continue',
                                                      'field_audit_limit':'x5_field_limit',
                                                      'field_generation':'x5_field_generation'},
+                                      'perekrestok':{'endpoint':'/api/catalog-queue/continue',
+                                                     'request_field':'perekrestok_category'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
@@ -406,6 +421,9 @@ def install(app,engine,jobs):
     async def run_cursor(request):
         from .continuation import retry_prices
         from .progress import current_progress
+        if request.perekrestok_category:
+            from .perekrestok_progress import start_category
+            return await start_category(engine,request.perekrestok_category,request.budget_seconds)
         if request.globus_discovery:
             from .globus_discovery import discover_globus_categories
             return await discover_globus_categories(engine,idle_only=request.idle_only)

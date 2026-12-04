@@ -303,6 +303,14 @@ def search_result_counts(rows):
     }
 
 
+def perekrestok_access_retry_after(runtime):
+    try:
+        until = json.loads((runtime/'background-perekrestok-cooldown.json').read_text()).get('until',0)
+    except (OSError,ValueError,AttributeError):
+        return 0
+    return until if type(until) in {int,float} and 0 < until < float('inf') else 0
+
+
 class Perekrestok(BackgroundX5):
     id,name='perekrestok','Перекрёсток'
     async def rpc(self,route,method='GET',body=None):
@@ -349,9 +357,7 @@ class Perekrestok(BackgroundX5):
         startup_issue=None
         self.search_deadline=time.monotonic()+85
         cooldown=runtime/'background-perekrestok-cooldown.json'
-        try:
-            until=json.loads(cooldown.read_text()).get('until',0)
-        except (OSError,ValueError):until=0
+        until=perekrestok_access_retry_after(runtime)
         if until>time.time():
             return SourceResult(source=self.id,status='network_blocked',read_method='access_check',error_code='cooldown',
                 message='Перекрёсток показал проверку доступа. Повторные фоновые запуски ограничены на 15 минут.')
