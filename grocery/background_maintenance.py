@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import time
 import uuid
@@ -11,12 +12,14 @@ from pathlib import Path
 
 import httpx
 
-from .catalog_progress import observation_day, queue_priority
-from .catalog_queue import CatalogQueue, CURSOR_FAILURE_COOLDOWN, can_retry_prices, scheduled_at
+from .catalog_progress import CatalogProgress, observation_day, queue_priority
+from .catalog_queue import (CatalogQueue, CURSOR_FAILURE_COOLDOWN, can_retry_prices,
+                            catalog_cooldown, cursor_channel, magnolia_cursor_scope, scheduled_at)
 from .coverage import branch_groups
 from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
+from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .preferences import sales_scope_allowed, source_policy
 from .proxy import CatalogStartupError, ensure_server
@@ -26,6 +29,9 @@ INTERVAL_SECONDS = 180
 PROBE_COOLDOWN = 45 * 60
 JOB_FAILURE_COOLDOWN = CURSOR_FAILURE_COOLDOWN
 PRICE_RETRY_INTERVAL = 4
+FIELD_AUDIT_SLOT = 2
+FIELD_AUDIT_LIMIT = 4
+FIELD_AUDIT_REQUESTS = 14
 FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
@@ -105,6 +111,44 @@ def select_price_retry(rows, source_cooldowns, cursor_cooldowns, *, now, branch_
     eligible = [row for row in rows if (due:=scheduled_at(row,state,retry_prices=True)) is not None and due<=now]
     return min(eligible, key=lambda row: (row.get('price_retry', {}).get('checked_at', 0),
                                           row['last_attempt']), default=None)
+
+
+def field_work_key(queue_id, expected_last_attempt):
+    return f'{queue_id}:{expected_last_attempt}'
+
+
+def select_field_audit(progress, rows, state, *, now):
+    if not source_policy('magnolia')['scheduled_discovery'] or not sales_scope_allowed('magnolia','direct'):
+        return None, False
+    latest = {}
+    for row in rows:
+        if row['source']!='magnolia':
+            continue
+        cursor = row['state']
+        category = magnolia_cursor_scope(cursor)
+        store_id = (cursor.get('store') or {}).get('id')
+        if not (category and store_id and cursor_channel(cursor)=='direct'):
+            continue
+        key = store_id,category[1]
+        if key not in latest or row['last_attempt'] > latest[key]['last_attempt']:
+            latest[key] = row
+    attempts = state.get('field_attempts',{})
+    def field_attempt(row):
+        return attempts.get(field_work_key(row['id'],row['last_attempt']),{})
+
+    candidates = sorted(latest.items(),key=lambda entry: (field_attempt(entry[1]).get('attempted_at',0),
+                                                           -entry[1]['last_attempt']))
+    pending = False
+    for (_,path), row in candidates:
+        if row['status']!='complete':
+            continue
+        target = catalogue_field_target(progress,row['state'],path)
+        if not target or not target['end_reached'] or not pending_field_skus(target):
+            continue
+        pending = True
+        if max(catalog_cooldown(row,state),row.get('retry_after',0),field_attempt(row).get('retry_after',0)) <= now:
+            return row, True
+    return None, pending
 
 
 def get(client, path):
@@ -189,27 +233,38 @@ def finish_catalog_job(runtime, client, state, ledger):
     active = state['active_job']
     first = get(client, JOBS + active['job_id'])
     result = wait_job(client, first, JOBS, 65)
-    page = result.get('continuation') or {}
+    field_audit = active.get('magnolia_field_limit')
+    page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
     scope = page.get('failure_scope') or result.get('failure_scope')
+    clock = time.time()
+    retry_after = result.get('retry_after',0)
+    if type(retry_after) not in (int,float) or not math.isfinite(retry_after):
+        retry_after = 0
     if reason in RETAILER_BLOCKS and scope != 'branch':
-        state['source_paused_until'][active['source']] = time.time() + PROBE_COOLDOWN
+        pauses = state.setdefault('source_paused_until',{})
+        source = active['source']
+        pauses[source] = max(pauses.get(source,0), clock+PROBE_COOLDOWN, retry_after)
+    elif field_audit and (result.get('status') in {'failed','stopped','not_found'} or
+                         reason in {'backoff','category_detail_unavailable','context_unverified','photo_read_unverified'}):
+        attempt = state.setdefault('field_attempts',{}).setdefault(active['field_work_key'],{})
+        attempt['retry_after'] = max(clock+JOB_FAILURE_COOLDOWN,retry_after)
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
-        state.setdefault('cursor_paused_until', {})[active['queue_id']] = time.time() + JOB_FAILURE_COOLDOWN
+        state.setdefault('cursor_paused_until', {})[active['queue_id']] = clock+JOB_FAILURE_COOLDOWN
         if scope == 'branch' and active.get('store_id') and reason in RETAILER_BLOCKS:
-            state.setdefault('branch_paused_until', {})[branch_key(active)] = time.time() + JOB_FAILURE_COOLDOWN
+            state.setdefault('branch_paused_until', {})[branch_key(active)] = clock+JOB_FAILURE_COOLDOWN
     discoveries = []
     price_rows = 0
-    journal_status = 'no_pages'
-    queue = CatalogQueue(runtime)
-    batches = queue.batches(job_id=active['job_id'])
+    journal_status = 'field_audit' if field_audit else 'no_pages'
+    queue = CatalogQueue(runtime) if not field_audit else None
+    batches = queue.batches(job_id=active['job_id']) if queue else []
     if batches:
         price_rows = sum(len(batch['offers']) for batch in batches)
         if any(not batch['events_done'] for batch in batches):
             discoveries = publish_catalog_batches(queue, batches, ledger, get(client, '/api/wishlist?monitor=true&include_items=false'))
         journal_status = 'recorded'
-    elif (page.get('pages_read') or result.get('confirmed')) and (search_id := result.get('search_id')):
+    elif not field_audit and (page.get('pages_read') or result.get('confirmed')) and (search_id := result.get('search_id')):
         try:
             offers = get(client, f'/api/search/{search_id}/catalog-prices')['offers']
         except httpx.HTTPStatusError as error:
@@ -231,6 +286,8 @@ def finish_catalog_job(runtime, client, state, ledger):
                            'failure_scope':scope,'timing':result.get('timing')}
     if active.get('retry_prices'):
         state['last_batch']['price_retry'] = {key: result.get(key, 0) for key in ('checked', 'confirmed', 'remaining')}
+    if field_audit:
+        state['last_batch'].update(field_audit=result.get('field_audit',{}),field_coverage=result.get('field_coverage',{}))
     state['recent_batches'] = [*state.get('recent_batches', [])[-47:], state['last_batch']]
     state.pop('active_job')
     state['status'] = 'processed'
@@ -253,13 +310,22 @@ def prepare_catalog_attempt(runtime, state):
         retry = select_price_retry(rows, state['source_paused_until'],
                                    state['cursor_paused_until'], now=clock, branch_cooldowns=state['branch_paused_until'])
         row = retry or row
+    field, pending_fields = None, False
+    if row is None or next_batch % PRICE_RETRY_INTERVAL == FIELD_AUDIT_SLOT:
+        field, pending_fields = select_field_audit(CatalogProgress(runtime),rows,state,now=clock)
+        if field:
+            row, retry = field, None
     if not row:
-        state['status'] = 'backoff' if any(r['status']!='complete' or can_retry_prices(r) for r in rows) else 'empty'
+        pending_pages = any(r['status']!='complete' or can_retry_prices(r) for r in rows)
+        state['status'] = 'backoff' if pending_pages or pending_fields else 'empty'
         return
-    return {'attempt_key': uuid.uuid4().hex, 'number': next_batch,
-            'request': {'queue_id': row['id'], 'budget_seconds': 60, 'max_requests': 100,
-                        'max_pages': 3, 'idle_only': True, 'retry_prices': retry is not None,
-                        'expected_last_attempt': row['last_attempt']},
+    request = {'queue_id':row['id'],'budget_seconds':60,'idle_only':True,'retry_prices':retry is not None,
+               'expected_last_attempt':row['last_attempt']}
+    if field:
+        request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
+    else:
+        request.update(max_pages=3,max_requests=100)
+    return {'attempt_key': uuid.uuid4().hex, 'number': next_batch, 'request':request,
             'source': row['source'], 'store_id': (row['state'].get('store') or {}).get('id'),
             'created_at': clock}
 
@@ -292,6 +358,13 @@ def catalog_tick(runtime, client, state, ledger):
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
                            'started_at': attempt['created_at']}
+    if limit := attempt['request'].get('magnolia_field_limit'):
+        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'])
+        state['active_job'].update(magnolia_field_limit=limit,field_work_key=key)
+        attempts = state.setdefault('field_attempts', {})
+        attempts[key] = {'attempted_at':attempt['created_at']}
+        if len(attempts) > 500:
+            state['field_attempts'] = dict(sorted(attempts.items(), key=lambda entry: entry[1].get('attempted_at',0))[-500:])
     state.pop('pending_start', None)
     state['status'] = 'running'
     state['batches_started'] = attempt['number']

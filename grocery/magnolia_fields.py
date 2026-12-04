@@ -54,7 +54,7 @@ def field_summary(row):
     fields = row.get('sku_fields',{})
     checked = {sku:entry for sku,entry in fields.items() if sku in anchors and entry.get('detail_status')=='verified'}
     failures = Counter(entry['detail_status'] for sku,entry in fields.items()
-                       if sku in anchors and entry['detail_status']!='verified')
+                       if sku in anchors and entry['detail_status'] not in {'verified','pending'})
     nutrition = {}
     for sku, entry in checked.items():
         label = entry['nutrition']
@@ -78,7 +78,23 @@ def field_summary(row):
 
 
 def _pending(fields):
-    return fields is None or fields.get('photo',{}).get('state')=='pending'
+    return fields is None or fields['detail_status']=='pending' or fields.get('photo',{}).get('state')=='pending'
+
+
+def pending_field_skus(row):
+    fields = row.get('sku_fields',{})
+    pending = (sku for sku in field_anchors(row) if _pending(fields.get(sku)))
+    return sorted(pending,key=lambda sku: fields.get(sku,{}).get('retry_attempt_at',''))
+
+
+def catalogue_field_target(progress, state, path):
+    from .continuation import same_branch
+
+    store = Store.model_validate(state['store'])
+    target = progress.saved_magnolia_category(store.id,state['query'],path)
+    if target and target['scope']==CATEGORY_SCOPE and same_branch(Store.model_validate(target['store']),store):
+        return target
+    return None
 
 
 class GenerationChanged(Exception):
@@ -100,11 +116,16 @@ async def _detail(client, anchor, store, region):
     from .magnolia import check_response, parse_category_card_fields
 
     url = BASE + anchor['path']
-    response = await client.get(url, follow_redirects=False)
+    try:
+        response = await client.get(url, follow_redirects=False)
+    except httpx.RequestError:
+        return {'detail_status':'pending','retry_attempt_at':now(),'source_url':url}
     if str(response.url) != url:
         raise ValueError('category_detail_context_unverified')
     if response.status_code in (404,410) and 'retry-after' not in response.headers:
         return {'detail_status':'not_found','observed_at':now(),'source_url':url}
+    if 500 <= response.status_code < 600 and 'retry-after' not in response.headers:
+        return {'detail_status':'pending','retry_attempt_at':now(),'source_url':url}
     check_response(response)
     fields = parse_category_card_fields(response.text,store,region,anchor,now())
     if fields is None:
@@ -114,7 +135,7 @@ async def _detail(client, anchor, store, region):
                 photo={'state':'pending','position':0} if candidates else {'state':'not_published'})
 
 
-async def audit_fields(engine, queue_id, limit):
+async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, idle_only=False):
     from .catalog_progress import CatalogProgress
     from .catalog_queue import CURSOR_FAILURE_COOLDOWN, magnolia_cursor_scope
     from .continuation import same_branch
@@ -125,18 +146,22 @@ async def audit_fields(engine, queue_id, limit):
     if not sales_scope_allowed('magnolia','direct'):
         return {'status':'excluded_channel'}
     queue = engine.catalog_queue
+    if idle_only and (engine.search_lock.busy or engine.search_lock.has_waiters):
+        return {'status':'busy'}
     async with engine.search_lock:
         try:
             row = queue.get(queue_id)
         except ValueError:
             return {'status':'cursor_expired'}
+        if expected_last_attempt is not None and row['last_attempt'] != expected_last_attempt:
+            return {'status':'cursor_already_advanced'}
         state = row['state']
         if not (category := magnolia_cursor_scope(state)):
             return {'status':'magnolia_category_required'}
         store = Store.model_validate(state['store'])
         progress = CatalogProgress(engine.transport.runtime)
-        target = progress.saved_magnolia_category(store.id,state['query'],category[1])
-        if not target or target['scope'] != CATEGORY_SCOPE or not same_branch(Store.model_validate(target['store']), store):
+        target = catalogue_field_target(progress,state,category[1])
+        if target is None:
             return {'status':'magnolia_category_pass_required'}
         if (job := current_progress.get()) is not None:
             generation = [target['key'],target['started_at']]
@@ -145,7 +170,7 @@ async def audit_fields(engine, queue_id, limit):
             if save := save_progress.get():
                 save()
         anchors = field_anchors(target)
-        pending = [sku for sku in anchors if _pending(target.get('sku_fields',{}).get(sku))]
+        pending = pending_field_skus(target)
         status = 'field_audit_complete' if anchors else 'field_audit_unavailable'
         if not pending:
             return {'status':status,**field_summary(target)}
@@ -173,14 +198,20 @@ async def audit_fields(engine, queue_id, limit):
                 for sku in pending[:limit]:
                     anchor = anchors[sku]
                     fields = target.get('sku_fields',{}).get(sku)
-                    if fields is None:
+                    if fields is None or fields['detail_status']=='pending':
                         fields = await _detail(client,anchor,store,region)
                         _save(progress,target,sku,anchor,fields)
+                        if fields['detail_status']=='pending':
+                            return {'status':'field_audit_pending','stop_reason':'category_detail_unavailable',**field_summary(target)}
                     while _pending(fields):
                         position = fields['photo']['position']
                         urls = fields['photo_candidates']
-                        photo = await verify_photo(client,'magnolia',urls[position])
+                        try:
+                            photo = await verify_photo(client,'magnolia',urls[position])
+                        except httpx.TimeoutException:
+                            photo = {'state':'unverified','checked_at':now()}
                         if photo['state']=='unverified':
+                            _save(progress,target,sku,anchor,dict(fields,retry_attempt_at=photo['checked_at']))
                             return {'status':'field_audit_pending','stop_reason':'photo_read_unverified',**field_summary(target)}
                         if photo['state']!='working' and position+1<len(urls):
                             photo = {'state':'pending','position':position+1}
