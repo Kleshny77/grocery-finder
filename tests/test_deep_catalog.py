@@ -259,6 +259,65 @@ def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation
     assert not snapshots.detail_candidates(ident,retry=True,verify_photos=True)
 
 
+def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_nutrition(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+    row = dict(ROW, name='Ветчина индейки 120 г')
+    sku = row['sku']
+    record(snapshots,ident,0,1,[row])
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/back.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    nutrition = {'basis':'100g','kcal':100,'protein':17,'fat':2,'carbs':0}
+    reading = {'name':row['name'],'gtin':'4640167418681','package_amount':120,'package_unit':'g','nutrition':nutrition}
+    saved = {'state':'verified','verified_name':row['name'],
+             'nutrition':{'basis':'100g','kcal':100,'protein':16,'fat':2},
+             'photo_observation':photo,'photo_gallery':{'urls':[photo['url']],'observed_at':STAMP}}
+    snapshots.record_detail(ident,sku,saved,STAMP)
+    baseline = snapshots.manifest(ident)['field_coverage']
+    for digest, change, error in (
+        ('b'*64, {}, 'photo_unverified'),
+        (photo['sha256'], {'gtin':'4640167418682'}, 'gtin_invalid'),
+        (photo['sha256'], {'package_amount':150}, 'variant_mismatch'),
+        (photo['sha256'], {'nutrition':nutrition | {'carbs':None}}, 'nutrition_incomplete'),
+    ):
+        with pytest.raises(ValueError,match=f'package_label_{error}'):
+            snapshots.record_package_label(ident,sku,digest,**(reading | change))
+
+    assert snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
+    assert not snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
+    with pytest.raises(ValueError,match='package_label_observation_conflict'):
+        snapshots.record_package_label(ident,sku,photo['sha256'],**(reading | {'nutrition':nutrition | {'protein':16}}))
+
+    reopened = CatalogSnapshots(snapshots.path,read_only=True)
+    trace = reopened.trace(ident,sku)
+    assert trace['detail_observation']['nutrition'] == saved['nutrition']
+    label = trace['pictured_package_nutrition']
+    assert label['nutrition'] == nutrition
+    assert label['branch_comparison'] == {'state':'conflict','different_fields':['protein']}
+    manifest = reopened.manifest(ident)
+    assert manifest['field_coverage'] == baseline
+    assert manifest['pictured_package_nutrition_coverage'] == {
+        'confirmed':1,'total':1,'total_basis':'observed_skus','branch_comparison':{'conflict':1}
+    }
+
+    later = '2026-12-03T00:01:00+00:00'
+    snapshots.record_detail(ident,sku,saved | {
+        'photo_gallery':{'urls':[photo['url']],'observed_at':later},
+        'photo_observation':photo | {'sha256':'b'*64,'checked_at':later},
+    },later)
+    assert 'pictured_package_nutrition' not in reopened.trace(ident,sku)
+    restored = '2026-12-03T00:02:00+00:00'
+    snapshots.record_detail(ident,sku,saved | {
+        'photo_gallery':{'urls':[photo['url']],'observed_at':restored},
+        'photo_observation':photo | {'checked_at':restored},
+    },restored)
+    assert reopened.trace(ident,sku)['pictured_package_nutrition'] == label
+    snapshots.record_detail(ident,sku,{'state':'variant_unverified'},'2026-12-03T00:03:00+00:00')
+    assert 'pictured_package_nutrition' not in reopened.trace(ident,sku)
+    assert reopened.manifest(ident)['pictured_package_nutrition_coverage']['confirmed'] == 0
+    assert reopened.package_labels(ident,sku)[sku][photo['sha256']]['nutrition'] == nutrition
+
+
 @pytest.mark.asyncio
 async def test_existing_promotion_collector_resumes_after_interruption_without_double_count(tmp_path):
     class Source:
