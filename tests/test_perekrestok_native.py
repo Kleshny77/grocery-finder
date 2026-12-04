@@ -1292,3 +1292,162 @@ async def test_e06_category_labels_do_not_checkpoint_after_branch_changed():
     with pytest.raises(ValueError):
         await catalog.read_category_labels(reader, queue, attempts, 2)
     assert len(reader.calls) == 6 and not attempts
+
+
+def photo_queue_seed():
+    seed = label_queue_seed()
+    page = seed["pages"][0]
+    page["offers"][0].update(price_basis="package", observed_at=page["observed_at"])
+    page["product_observations"].insert(0, {"sku": "4216657", "name": DETAIL_TITLE})
+    for row in page["product_observations"]:
+        row["photo_urls"] = [f"https://tsx.x5static.net/{row['sku']}.png"]
+    return seed
+
+
+def tiny_product_photo(color):
+    import io
+    from PIL import Image
+
+    with io.BytesIO() as data, Image.new("RGB", (2, 2), color) as image:
+        image.save(data, format="PNG")
+        return data.getvalue()
+
+
+def test_e06_category_feed_keeps_exact_photo_when_ordinary_price_is_missing():
+    from collections import Counter
+
+    row = deepcopy(ROW)
+    row["image"] = {"publicUrl": "https://tsx.x5static.net/4274867.png"}
+    missing_price = deepcopy(row)
+    missing_price["masterData"].update(plu="4274201", slug="tvorog")
+    missing_price.update(title=LABEL_SKUS["4274201"], priceTag=None)
+    stamp = "2026-12-03T15:22:30Z"
+    offers, rows = catalog.category_product_evidence(
+        [row, missing_price], ["4274867", "4274201"], STORE, stamp, Counter())
+    assert [offer["catalog_product_id"] for offer in offers] == ["4274867"]
+    assert [(item["sku"], item["name"], item["photo_urls"]) for item in rows] == [
+        ("4274867", ROW["title"], [row["image"]["publicUrl"]]),
+        ("4274201", LABEL_SKUS["4274201"], [row["image"]["publicUrl"]]),
+    ]
+    assert rows[1]["price_rejection"] == "ordinary_price_missing"
+    seed = label_queue_seed()
+    seed["pages"][0].update(sku_rows=[item["sku"] for item in rows], offers=offers,
+                            product_observations=rows)
+    queue = catalog.category_label_queue(seed, "410")
+    assert set(queue["candidates"]) == {"4274867", "4274201"}
+    # A shared placeholder cannot certify photos of two different variants.
+    assert queue["photo_candidates"] == {}
+    rows[1]["photo_urls"] = ["https://tsx.x5static.net/4274201.png"]
+    queue = catalog.category_label_queue(seed, "410")
+    assert queue["photo_candidates"]["4274201"] == (rows[1]["photo_urls"][0], stamp)
+
+
+@pytest.mark.asyncio
+async def test_e06_photo_cli_budget_and_resume_keep_labels_and_original_timestamps(tmp_path, monkeypatch):
+    import hashlib
+    import importlib.util
+    import httpx
+    from grocery.budget import BudgetClient
+
+    seed = photo_queue_seed()
+    monkeypatch.setattr(catalog, "Perekrestok", LabelQueueWorker)
+    labels = await catalog.inspect_catalog(SimpleNamespace(runtime=tmp_path), "410", labels_from=seed)
+    original_attempts = deepcopy(labels["attempts"])
+    original_seed = deepcopy(seed)
+    monkeypatch.setattr(catalog, "Perekrestok", lambda *_: pytest.fail("Photo mode opened a catalog worker"))
+    bodies = {sku: tiny_product_photo((index * 70, 20, 40)) for index, sku in enumerate(LABEL_SKUS)}
+    calls, clients = [], []
+
+    def handle(request):
+        calls.append(str(request.url))
+        sku = request.url.path.removesuffix(".png").removeprefix("/")
+        return httpx.Response(200, headers={"Content-Type": "image/png"}, content=bodies[sku])
+
+    class PhotoTransport:
+        def __init__(self, runtime):
+            self.http = BudgetClient(transport=httpx.MockTransport(handle))
+            clients.append(self.http)
+
+        async def close(self):
+            await self.http.aclose()
+
+    spec = importlib.util.spec_from_file_location("perekrestok_photo_cli", Path(__file__).parents[1] / "inspect-perekrestok-catalog.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    monkeypatch.setattr(cli, "Transport", PhotoTransport)
+    args = SimpleNamespace(runtime=tmp_path, store="410", budget_seconds=10, max_requests=1,
+        category=None, previous=None, summary=False, product=None, expected_name=None,
+        labels_from=seed, labels_resume=labels, verify_photos=True, publish_labels_to=None)
+    first = await cli.run(args)
+    assert first["request_budget"] == {"used": 1, "limit": 1}
+    assert first["pending_photo_skus"] == 2 and first["new_detail_requests"] == 0
+    assert first["attempts"] == original_attempts and first["pending_skus"] == labels["pending_skus"]
+    assert first["field_coverage"]["working_photo"] == {"confirmed": 1, "total": 4}
+    args.labels_resume, args.max_requests = first, 2
+    second = await cli.run(args)
+    assert second["request_budget"] == {"used": 2, "limit": 2}
+    assert second["pending_photo_skus"] == 0 and second["attempts"] == original_attempts
+    assert second["photo_checks"]["4216657"] == first["photo_checks"]["4216657"]
+    assert second["field_coverage"]["working_photo"] == {"confirmed": 3, "total": 4}
+    for sku, check in second["photo_checks"].items():
+        assert check["observed_at"] == seed["pages"][0]["observed_at"]
+        assert check["sha256"] == hashlib.sha256(bodies[sku]).hexdigest()
+    args.labels_resume = second
+    done = await cli.run(args)
+    assert done["request_budget"]["used"] == 0 and done["photo_checks"] == second["photo_checks"]
+    assert calls == [f"https://tsx.x5static.net/{sku}.png" for sku in LABEL_SKUS]
+    assert all(client.is_closed for client in clients) and current_budget.get() is None
+    assert seed == original_seed and labels["attempts"] == original_attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["invalid_image", "duplicate_bytes", "http_forbidden", "timeout"])
+async def test_e06_photo_failures_do_not_create_exact_photo_coverage(case):
+    import httpx
+    from grocery.budget import BudgetClient
+
+    calls = []
+    body = tiny_product_photo((90, 20, 30))
+
+    def handle(request):
+        calls.append(str(request.url))
+        if case == "http_forbidden" and len(calls) == 2:
+            return httpx.Response(403, headers={"Retry-After": "120"})
+        if case == "timeout" and len(calls) == 2:
+            raise httpx.ReadTimeout("fixture timeout", request=request)
+        return httpx.Response(200, headers={"Content-Type": "image/png"},
+                              content=b"<html>not an image</html>" if case == "invalid_image" else body)
+
+    seed = photo_queue_seed()
+    async with BudgetClient(transport=httpx.MockTransport(handle)) as http:
+        result = await catalog.inspect_catalog(SimpleNamespace(http=http), "410", labels_from=seed,
+                                                verify_photos=True, max_requests=3)
+    assert result["attempts"] == [] and result["full_assortment_verified"] is False
+    assert result["request_budget"]["used"] == len(calls) and current_budget.get() is None
+    if case in {"http_forbidden", "timeout"}:
+        expected = "photo_access_restricted" if case == "http_forbidden" else "photo_timeout"
+        assert len(calls) == 2 and result["error_code"] == expected
+        if case == "http_forbidden":
+            assert result["http_status"] == 403 and result["retry_after"] == "120"
+        assert list(result["photo_checks"]) == ["4216657"] and result["pending_photo_skus"] == 2
+    else:
+        assert len(calls) == 3 and result["pending_photo_skus"] == 0
+        assert result["field_coverage"]["working_photo"] == {"confirmed": 0, "total": 4}
+        expected = "invalid_image" if case == "invalid_image" else "working"
+        assert {check["state"] for check in result["photo_checks"].values()} == {expected}
+
+
+@pytest.mark.parametrize("change", [
+    {"url": "https://tsx.x5static.net/other-sku.png"},
+    {"observed_at": "2026-12-02T15:22:30Z"},
+    {"checked_at": "2026-12-02T15:22:30Z"},
+    {"sha256": "not-a-hash"}, {"mime": "text/html"}, {"state": "unverified"},
+])
+def test_e06_photo_resume_rejects_replaced_candidate_or_unverified_bytes(change):
+    queue = catalog.category_label_queue(photo_queue_seed(), "410")
+    url, observed_at = queue["photo_candidates"]["4216657"]
+    check = {"state": "working", "url": url, "observed_at": observed_at,
+             "checked_at": "2026-12-04T00:00:00Z", "mime": "image/png", "sha256": "a" * 64}
+    assert catalog.category_photo_resume({"photo_checks": {"4216657": check}}, queue) == {"4216657": check}
+    with pytest.raises(ValueError, match="category_photo_resume_unverified"):
+        catalog.category_photo_resume({"photo_checks": {"4216657": check | change}}, queue)

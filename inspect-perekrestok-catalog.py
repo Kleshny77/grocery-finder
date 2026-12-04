@@ -6,6 +6,7 @@ With --product and --expected-name, diagnoses one exact PLU detail without
 normalizing unknown nutrition fields or reading prices.
 With --labels-from, reads exact PLUs from a verified category window in groups.
 Pass the previous output using --labels-resume to continue the same window.
+With --verify-photos, check images from the same feed without opening the catalog.
 With --publish-labels-to, persist verified labels in an explicit service runtime.
 """
 import argparse
@@ -25,7 +26,7 @@ async def run(args):
         result = await inspect_catalog(transport, args.store, budget_seconds=args.budget_seconds,
             max_requests=args.max_requests, category_id=args.category, previous=args.previous,
             category_summary=args.summary, product_id=args.product, expected_name=args.expected_name,
-            labels_from=args.labels_from, labels_previous=args.labels_resume)
+            labels_from=args.labels_from, labels_previous=args.labels_resume, verify_photos=args.verify_photos)
     finally:
         await transport.close()
     if args.publish_labels_to is not None:
@@ -45,6 +46,7 @@ if __name__ == "__main__":
     mode.add_argument("--product", help="Один числовой PLU для диагностики точной карточки.")
     mode.add_argument("--labels-from", type=Path, help="Адресный отчёт категории для чтения этикеток.")
     parser.add_argument("--labels-resume", type=Path, help="Предыдущий отчёт этикеток для того же окна категории.")
+    parser.add_argument("--verify-photos", action="store_true", help="Проверить изображения из отчёта --labels-from.")
     parser.add_argument("--publish-labels-to", type=Path,
                         help="Существующий runtime для сохранения проверенных этикеток обычного поиска.")
     parser.add_argument("--expected-name", help="Точное название с упаковкой из адресной товарной выдачи.")
@@ -72,6 +74,8 @@ if __name__ == "__main__":
         parser.error("--resume требует --category")
     if args.labels_resume is not None and args.labels_from is None:
         parser.error("--labels-resume требует --labels-from")
+    if args.verify_photos and args.labels_from is None:
+        parser.error("--verify-photos требует --labels-from")
     if args.publish_labels_to is not None:
         if args.labels_from is None and args.product is None:
             parser.error("--publish-labels-to требует --labels-from или --product")
