@@ -209,22 +209,99 @@ def category_batch(report, store_id, previous_state=None):
     return state, depth
 
 
+def category_request(state):
+    store = state['store']
+    return SearchRequest(query=state['query'],sources=[SOURCE],location=Location(
+        address=store['address'],latitude=store['latitude'],longitude=store['longitude'],source='selected_store'))
+
+
 def import_category_pass(runtime, report, store_id):
     from .catalog_queue import CatalogQueue
 
     store_id = str(store_id)
     state, depth = category_batch(report, store_id)
-    store = state['store']
-    request = SearchRequest(query=state['query'],sources=[SOURCE],location=Location(
-        address=store['address'],latitude=store['latitude'],longitude=store['longitude'],source='selected_store'))
     queue = CatalogQueue(runtime)
-    queue.save_perekrestok_category(request,state,depth)
+    queue.save_perekrestok_category(category_request(state),state,depth)
     queue.project_depth()
     written = CatalogProgress(runtime).saved_pass(SOURCE,store_id,'direct','',depth['pass_context'])
     return {'source':SOURCE,'store_id':store_id,'category_id':state['perekrestok_category']['category_id'],
             'pages_read':written['pages'],
             'read_skus':len(written['ids']),'end_of_feed_reported':written['end_reached'],
             'full_assortment_verified':False}
+
+
+def category_access_pause(engine, store_id):
+    from .background_maintenance import read_status
+    from .perekrestok import perekrestok_access_retry_after
+
+    runtime = engine.transport.runtime
+    queue = engine.catalog_queue
+    background = read_status(runtime)
+    return max(queue.source_retry_after(SOURCE), queue.perekrestok_branch_retry_after(store_id),
+               perekrestok_access_retry_after(runtime), background.get('source_paused_until',{}).get(SOURCE,0),
+               background.get('branch_paused_until',{}).get(f'{SOURCE}:{store_id}',0))
+
+
+def save_branch_access_pause(queue, store_id, report, retry_after):
+    if report.get('failure_scope')=='branch' and report.get('http_status') in {401,403,429}:
+        queue.pause_perekrestok_branch(store_id,retry_after)
+        return True
+    return False
+
+
+def started_category_response(row, status):
+    state = row['state']
+    return {'status':status,'source':SOURCE,'scope':SCOPE,'queue_id':row['id'],'cursor_status':row['status'],
+            'store_id':state['store']['id'],'category_id':state['perekrestok_category']['category_id'],
+            'pages_read':len(state['perekrestok_category']['windows']),'read_skus':len(state['category_seen_ids']),
+            'next_position':state['next_offset'],'full_assortment_verified':False}
+
+
+async def start_category(engine, plan, budget_seconds):
+    from .budget import current_budget
+    from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+    from .perekrestok_catalog import inspect_catalog, source_enabled
+
+    result = {'source':SOURCE,'store_id':plan.store_id,'category_id':plan.category_id,
+              'pages_read':0,'full_assortment_verified':False}
+    if not source_enabled():
+        return result | {'status':'excluded_channel'}
+    max_requests = 6
+    queue = engine.catalog_queue
+    async with engine.search_lock:
+        existing = queue.perekrestok_category(plan.store_id,plan.category_id)
+        if existing:
+            queue.project_depth()
+            return started_category_response(existing,'already_started')
+        pause = category_access_pause(engine,plan.store_id)
+        if pause > time.time():
+            return result | {'status':'backoff','retry_after':pause}
+        if (budget := current_budget.get()) and budget.remaining()<max_requests:
+            return result | {'status':'request_budget'}
+        report = await inspect_catalog(engine.transport,plan.store_id,category_id=plan.category_id,
+                                       max_requests=max_requests,budget_seconds=min(60,budget_seconds))
+        if report.get('status')=='observed':
+            if report.get('request_filter')!={'category':plan.category_id}:
+                return result | {'status':'context_unverified'}
+            try:
+                state,depth = category_batch(report,plan.store_id)
+                row = queue.save_perekrestok_category(category_request(state),state,depth,require_unstarted=True)
+            except ValueError:
+                return result | {'status':'context_unverified'}
+            queue.project_depth()
+            return started_category_response(row,'started' if row['state']==state else 'already_started')
+        reason = report.get('error_code') or ('worker_unconfigured' if report.get('status')=='disabled' else 'context_unverified')
+        scope = report.get('failure_scope')
+        retry_after = time.time()+CURSOR_FAILURE_COOLDOWN
+        if reason=='cooldown':
+            pause = category_access_pause(engine,plan.store_id)
+            return result | {'status':'backoff','retry_after':pause or None}
+        if report.get('status')=='network_blocked' and scope!='branch' and reason not in {'timeout','request_budget'}:
+            queue.pause_source(SOURCE,retry_after)
+            return result | {'status':reason,'retry_after':retry_after,'failure_scope':'source'}
+        if save_branch_access_pause(queue,plan.store_id,report,retry_after):
+            return result | {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
+        return result | {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}
 
 
 async def continue_category(engine, snapshot, search_id, request, state):
@@ -240,7 +317,8 @@ async def continue_category(engine, snapshot, search_id, request, state):
         return {**result,'status':'cursor_already_advanced'}
     if state['next_offset'] is None:
         return {**result,'status':'no_next_page'}
-    pause = max(active.get('retry_after',0),queue.source_retry_after(SOURCE))
+    store_id = state['store']['id']
+    pause = max(active.get('retry_after',0),category_access_pause(engine,store_id))
     if pause > time.time():
         return {**result,'status':'backoff','retry_after':pause}
     previous = None
@@ -253,7 +331,6 @@ async def continue_category(engine, snapshot, search_id, request, state):
     if (budget := current_budget.get()) and budget.remaining() < max_requests:
         return {**result,'status':'request_budget'}
     category_id = state['perekrestok_category']['category_id']
-    store_id = state['store']['id']
     if previous and saved_category_head(previous,store_id,category_id) is None:
         report = {'status':'partial','error_code':'category_head_unverified'}
     else:
@@ -280,6 +357,8 @@ async def continue_category(engine, snapshot, search_id, request, state):
     reason = reason or ('worker_unconfigured' if report.get('status') == 'disabled' else 'context_unverified')
     if reason in {'request_budget','timeout','excluded_source'}:
         return {**result,'status':'time_limit' if reason=='timeout' else reason}
+    if reason=='cooldown':
+        return {**result,'status':'backoff','retry_after':category_access_pause(engine,store_id) or None}
     restart = bool(previous and reason in {'category_page_changed','category_page_overlap','category_day_changed',
                                           'category_head_unverified'})
     scope = report.get('failure_scope')
@@ -290,6 +369,7 @@ async def continue_category(engine, snapshot, search_id, request, state):
         return {**result,'status':'cursor_already_advanced'}
     if restart:
         return {**result,'status':'index_restarted','next_position':0,'reason':reason}
+    save_branch_access_pause(queue,store_id,report,row['retry_after'])
     return {**result,'status':reason,'retry_after':row['retry_after'],
             'failure_scope':'source' if blocked else scope}
 

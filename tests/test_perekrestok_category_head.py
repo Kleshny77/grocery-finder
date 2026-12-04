@@ -89,6 +89,116 @@ async def seed_category(runtime):
     return only_category(CatalogQueue(runtime))
 
 
+async def start_section(api, *, key="perekrestok-start-117", store_id="410", category_id=117):
+    response = await api.post("/api/catalog-queue/continue", headers={"Idempotency-Key":key},
+                              json={"perekrestok_category":{"store_id":store_id,"category_id":category_id},"max_requests":6})
+    result = response.raise_for_status().json()
+    job_id = result.get("job_id")
+    while result["status"]=="running":
+        result = (await api.get(f"/api/catalog-queue/jobs/{job_id}")).raise_for_status().json()
+    return result | {"job_id":job_id}
+
+
+@pytest.mark.asyncio
+async def test_api_starts_first_page_and_resumes_after_reopen(tmp_path, monkeypatch):
+    workers = install_reader(monkeypatch)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            initial = await start_section(api)
+        first_page = raw_category(tmp_path)
+        assert initial["status"] == "started" and initial["next_position"] == 48
+        assert initial["request_budget"]["used"] == 5
+        assert initial["read_skus"] == len(first_page["ids"]) == 48
+    finally:
+        await engine.transport.close()
+
+    reopened = Engine(tmp_path)
+    try:
+        async with category_api(reopened) as api:
+            replay = await start_section(api)
+            assert replay == initial
+            conflict = await api.post("/api/catalog-queue/continue",
+                headers={"Idempotency-Key":"perekrestok-start-117"},
+                json={"perekrestok_category":{"store_id":"410","category_id":118},"max_requests":6})
+            assert conflict.status_code == 409
+            row = only_category(reopened.catalog_queue)
+            assert row["id"] == initial["queue_id"] and raw_category(tmp_path) == first_page
+            second = await continue_category(api,row)
+            assert second["next_position"] == 96
+            duplicate = await start_section(api,key="perekrestok-resume-duplicate")
+            assert duplicate["status"] == "already_started" and duplicate["request_budget"]["used"] == 0
+            assert duplicate["queue_id"] == initial["queue_id"] and duplicate["next_position"] == 96
+            terminal = await continue_category(api,only_category(reopened.catalog_queue))
+            summary = (await api.get("/api/catalog-progress")).raise_for_status().json()
+        assert terminal["status"] == "continued" and terminal["next_position"] is None
+        public, = [entry for entry in summary["passes"] if entry["scope"]=="selected_store_category_feed"]
+        assert public["unique_products_read"] == 100 and public["end_reached"]
+        assert public["total"] is None and not public["full_assortment_verified"]
+        assert all(raw_category(tmp_path)["sku_prices"][sku]==price for sku,price in first_page["sku_prices"].items())
+    finally:
+        await reopened.transport.close()
+    assert [worker.feed_pages for worker in workers] == [[1],[1,2],[2,3,1]]
+
+
+@pytest.mark.asyncio
+async def test_first_page_does_not_replace_category_saved_during_read(tmp_path, monkeypatch):
+    reader = CategoryReader()
+    initial = await catalog.read_category_products(reader,"410",117,max_pages=1)
+
+    async def raced_read(*args, **kwargs):
+        assert kwargs["max_requests"] == 6
+        await seed_category(tmp_path)
+        return initial
+
+    monkeypatch.setattr(catalog,"inspect_catalog",raced_read)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = await start_section(api)
+        saved = only_category(engine.catalog_queue)
+        assert response["status"] == "already_started" and response["queue_id"] == saved["id"]
+        assert response["next_position"] == 96
+        assert len(raw_category(tmp_path)["ids"]) == 96
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["source","branch"])
+async def test_cold_start_preserves_access_pause_without_fake_progress(tmp_path, monkeypatch, scope):
+    calls = []
+
+    async def blocked(transport, store_id, **kwargs):
+        calls.append(store_id)
+        return {"source":"perekrestok","status":"network_blocked","error_code":"http_forbidden",
+                "failure_scope":scope,"http_status":403}
+
+    monkeypatch.setattr(catalog,"inspect_catalog",blocked)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            denied = await start_section(api)
+        assert denied["status"] == "http_forbidden" and denied["failure_scope"] == scope
+        assert not engine.catalog_queue.rows()
+    finally:
+        await engine.transport.close()
+
+    reopened = Engine(tmp_path)
+    try:
+        async with category_api(reopened) as api:
+            same_branch = await start_section(api,key="perekrestok-second-attempt",category_id=118)
+            other_branch = await start_section(api,key="perekrestok-other-branch",store_id="998")
+            public = (await api.get("/api/catalog-progress")).raise_for_status().json()
+        assert same_branch["status"] == "backoff" and same_branch["retry_after"] == denied["retry_after"]
+        assert same_branch["request_budget"]["used"] == 0
+        assert other_branch["status"] == ("backoff" if scope=="source" else "http_forbidden")
+        assert not public["passes"] and not reopened.catalog_queue.rows()
+    finally:
+        await reopened.transport.close()
+    assert calls == (["410"] if scope=="source" else ["410","998"])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [None, "changed_head", "head_budget", "head_forbidden", "final_context"])
 async def test_terminal_category_checks_original_head_before_committing_tail(tmp_path, monkeypatch, fault):

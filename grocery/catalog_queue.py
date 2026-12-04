@@ -21,7 +21,8 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
-from .perekrestok_progress import SOURCE as PEREKRESTOK, category_cursor_scope as perekrestok_cursor_scope
+from .perekrestok_progress import (SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
+                                   category_cursor_scope as perekrestok_cursor_scope)
 from .winelab import published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
@@ -980,6 +981,8 @@ class CatalogQueue:
                 batch_id TEXT PRIMARY KEY, payload TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_source_pauses(
                 source TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_branch_pauses(
+                store_id TEXT PRIMARY KEY, retry_after REAL NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
                 cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
                 identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
@@ -1011,6 +1014,17 @@ class CatalogQueue:
     def source_retry_after(self, source):
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?', (source,)).fetchone()
+        return row[0] if row else 0
+
+    def pause_perekrestok_branch(self, store_id, retry_after):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('''INSERT INTO perekrestok_branch_pauses VALUES(?, ?)
+                          ON CONFLICT(store_id) DO UPDATE SET retry_after=max(retry_after, excluded.retry_after)''',
+                       (store_id,retry_after))
+
+    def perekrestok_branch_retry_after(self, store_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute('SELECT retry_after FROM perekrestok_branch_pauses WHERE store_id=?',(store_id,)).fetchone()
         return row[0] if row else 0
 
     @staticmethod
@@ -1231,13 +1245,33 @@ class CatalogQueue:
         row['state'].setdefault('read_at',row['last_attempt'])
         return row
 
+    @staticmethod
+    def _perekrestok_category(db, store_id, category_id):
+        row = db.execute('''SELECT data FROM cursors
+            WHERE json_extract(data,'$.source')=?
+              AND json_extract(data,'$.state.scope')=?
+              AND json_extract(data,'$.state.sales_channel')='direct'
+              AND json_extract(data,'$.state.store.id')=?
+              AND json_extract(data,'$.state.perekrestok_category.category_id')=?
+            ORDER BY updated DESC,id LIMIT 1''',(PEREKRESTOK,PEREKRESTOK_CATEGORY_SCOPE,store_id,category_id)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def perekrestok_category(self, store_id, category_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._perekrestok_category(db,store_id,category_id)
+
     def save_perekrestok_category(self, request, state, depth=None, *, expected=None, error=None,
-                                 restart=False, source_blocked=False):
+                                 restart=False, source_blocked=False, require_unstarted=False):
         key = self.key(state,request)
         stamp = time.time()
         observed_at = state['read_at']
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
+            if require_unstarted:
+                # The request is keyed by public branch ID and category, before the worker learns the SAP.
+                category = state['perekrestok_category']['category_id']
+                if existing := self._perekrestok_category(db,state['store']['id'],category):
+                    return existing
             old = self._find(db,state,request)
             if expected is not None and old.get('last_attempt') != expected:
                 return None
@@ -1941,9 +1975,13 @@ class CatalogQueue:
         today=observation_day(clock)
         with closing(sqlite3.connect(self.path)) as db:
             pauses=dict(db.execute('SELECT source,retry_after FROM catalog_source_pauses WHERE retry_after>?',(clock,)))
+            perekrestok_pauses=dict(db.execute('SELECT store_id,retry_after FROM perekrestok_branch_pauses WHERE retry_after>?',(clock,)))
             rows=[self._read_row(data,today) for data, in db.execute('SELECT data FROM cursors ORDER BY updated')]
         for row in rows:
-            if retry_after := pauses.get(row['source']):
+            retry_after = pauses.get(row['source'],0)
+            if row['source']==PEREKRESTOK:
+                retry_after = max(retry_after,perekrestok_pauses.get((row['state'].get('store') or {}).get('id'),0))
+            if retry_after:
                 row['retry_after'] = max(row.get('retry_after', 0), retry_after)
         return rows
 
