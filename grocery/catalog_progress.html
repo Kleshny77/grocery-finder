@@ -20,7 +20,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <div class="scroll"><table>
 <thead><tr><th>Сеть</th><th>Чтений страниц сегодня</th><th>Запросов со страницами впереди</th><th>Неподтверждённые цены</th></tr></thead>
 <tbody id="sources"></tbody></table></div>
-<h2>Прочитанные страницы</h2>
+<h2 id="rows-title">Прочитанные страницы</h2>
 <div class="scroll"><table>
 <thead><tr><th>Филиал и канал</th><th>Прочитано</th><th>Время</th><th>Что осталось</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
@@ -178,13 +178,14 @@ function globusMenu(menu){
  if(!menu)return '';
  const store=menu.store||{},counts=menu.entry_statuses||{};
  const scopeCounts=menu.read_scope_statuses||{};
- const statusLine=(label,status)=>'<small>'+esc(label)+' · завершено '+esc(status.complete??0)
+ const statusLine=(label,status,sections)=>'<small>'+esc(label)+' · завершено '+esc(sections?.completed??status.complete??0)
+  +(sections?' из '+esc(sections.total):'')
   +' · ожидают '+esc(status.pending??0)+' · на паузе '+esc(status.paused??0)
   +' · ещё не в очереди '+esc(status.not_queued??0)+'</small>';
  return '<h2>Меню «Глобуса»</h2><p><b>'+esc(store.name||'Глобус')+' №'+esc(store.id)+'</b>'
   +(store.address?' · '+esc(store.address):'')+'<small>Меню получено: '+esc(globusObservedTime(menu.observed_at))+'</small></p>'
   +'<p>Знаменатель меню — '+esc(menu.navigation_entries)+' опубликованных URL.'
-  +statusLine('Обычные разделы',scopeCounts.category_path||counts)
+  +statusLine('Обычные разделы',scopeCounts.category_path||{},menu.ordinary_sections)
   +(scopeCounts.promotion_group?statusLine('Разделы акций',scopeCounts.promotion_group):'')
   +'<small>Границы фильтров ещё не подтверждены для '+esc(counts.grouped_facet_unverified??0)+' узлов меню.</small></p>'
   +'<p>Уникальных SKU в прочитанных разделах: '+esc(menu.unique_catalog_skus_observed)
@@ -201,8 +202,10 @@ function globusFields(x){
   +' · статус неизвестен '+esc(counts.unknown??0)+'. Наличие на полке не проверено.</small>';
  if(fields){
   const labels={price:'Цена',availability:'Онлайн-статус',nutrition:'КБЖУ',exact_name:'Точное название',working_photo:'Проверенное фото',complete_card:'Все поля карточки'};
-  result+='<small>Поля среди прочитанных SKU: '+Object.entries(labels).map(([key,label])=>
-   esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')).join(' · ')+'</small>';
+  const bases=fields.nutrition?.bases;
+  result+='<small>Поля среди прочитанных SKU · '+Object.entries(labels).map(([key,label])=>
+   esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')+
+   (key==='nutrition'&&bases?' (на 100 г · '+esc(bases['100g'])+', на 100 мл · '+esc(bases['100ml'])+')':'')).join(' · ')+'</small>';
  }
  if(x.field_audit?.pending)result+='<small>Осталось проверить карточки или фото у '+esc(x.field_audit.pending)+' SKU.</small>';
  if(x.field_audit?.reused_from_other_category)result+='<small>Данные из других разделов того же филиала · '
@@ -214,7 +217,8 @@ async function load(){
   const parameters=new URLSearchParams(location.search),fixpriceStore=parameters.get('fixprice_store_id');
   const selected=new URLSearchParams();
   if(fixpriceStore)selected.set('fixprice_store_id',fixpriceStore);
-  if(parameters.get('globus_store_id'))selected.set('globus_store_id',parameters.get('globus_store_id'));
+  const globusStore=parameters.get('globus_store_id');
+  if(globusStore)selected.set('globus_store_id',globusStore);
   const query=selected.toString()?'?'+selected:'';
   const response=await fetch('/api/catalog-progress'+query,{cache:'no-store'});
   if(!response.ok)throw Error(response.status);
@@ -263,10 +267,13 @@ async function load(){
   $('sources').innerHTML=data.sources.map(x=>'<tr><td>'+esc(names[x.source]||x.source)+'</td><td>'+x.pages_read+'</td><td>'
    +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
-  $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
+  const categoryPasses=globusStore?data.globus_menu?.category_passes||[]:data.passes;
+  $('rows-title').textContent=globusStore?'Разделы выбранного филиала «Глобуса»':'Прочитанные страницы';
+  $('rows').innerHTML=categoryPasses.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
    +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
      x.scope==='published_city_category'&&x.published_category?.title?scopes[x.scope]+' · '+x.published_category.title:
      x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
+   +(x.source==='globus'&&x.published_category?.read_scope==='promotion_group'?'<small>Группа акций</small>':'')
    +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
    +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '
      +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
