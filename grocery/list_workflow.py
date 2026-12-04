@@ -99,6 +99,7 @@ def visit_review(route, field, observations, receipt_docs, visits):
 
 
 def list_view(engine,list_id):
+    from .globus_gallery import PROJECTION_KEY
     from .store_hours import route_access
     data=engine.shopping.list_view(list_id)
     wishes=getattr(engine,'wishlist',None)
@@ -122,7 +123,9 @@ def list_view(engine,list_id):
         unresolved = o.source == 'globus' and o.sales_channel == 'direct' and assorted_product(o.name)
         lenta_changed = o.source=='lenta' and o.sales_channel=='lenta_online_pickup' and any(
             saved_metrics.get(key)!=o.metrics.get(key) for key in ('nutrition_evidence','nutrition_observation'))
-        if unresolved or lenta_changed or (origin and origin != saved_metrics.get('nutrition_observation')):
+        gallery_changed = ((PROJECTION_KEY in saved_metrics or PROJECTION_KEY in o.metrics)
+                           and saved_metrics.get('product_photo') != o.metrics.get('product_photo'))
+        if unresolved or lenta_changed or gallery_changed or (origin and origin != saved_metrics.get('nutrition_observation')):
             x['offer'] = {**x['offer'], 'nutrition': o.nutrition.model_dump(), 'metrics': o.metrics,'warnings':o.warnings}
     candidates=[o for o,x in zip(models,data['items']) if x['recommendation_eligible']]
     candidates += [Offer.model_validate(r['current']) for r in reviewed if r.get('current') and r.get('recommendation_eligible') and allowed(Offer.model_validate(r['current']))]
@@ -226,7 +229,15 @@ class Media:
         self.root.mkdir(exist_ok=True)
 
     def key(self,o):
-        return hashlib.sha256(json.dumps([o.source,o.id,o.name,o.amount,o.amount_unit],ensure_ascii=False).encode()).hexdigest()
+        from .globus_gallery import PROJECTION_KEY
+        from .product_media import saved_photo
+        from .ranking import normalized_address
+
+        identity = [o.source,o.id,o.name,o.amount,o.amount_unit]
+        if PROJECTION_KEY in o.metrics and o.store and (photo := saved_photo(o)):
+            if proof := photo.get('verification'):
+                identity.extend([o.store.id,normalized_address(o.store.address),proof['url'],proof['sha256']])
+        return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
     def cached(self,o):
         from .product_media import package_matches,photo_binding,saved_photo

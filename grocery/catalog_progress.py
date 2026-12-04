@@ -551,6 +551,8 @@ class CatalogProgress:
             return row
 
     def globus_field_candidates(self, target, skus):
+        from .globus_gallery import conflicting_photo
+
         if not skus:
             return
         with closing(sqlite3.connect(self.path)) as db:
@@ -563,7 +565,7 @@ class CatalogProgress:
                     AND json_extract(p.data,'$.channel')='direct'
                     AND json_extract(p.data,'$.store.id')=?
                     AND json_extract(f.data,'$.detail.status') IN ('observed','label_missing')
-                    AND json_extract(f.data,'$.photo.state')='working'
+                    AND json_extract(f.data,'$.photo.state') IN ('working','ambiguous_shared')
                     AND json_extract(f.data,'$.reused_from') IS NULL
                     AND NOT EXISTS (
                         SELECT 1 FROM globus_field_observations other
@@ -571,10 +573,15 @@ class CatalogProgress:
                             AND json_extract(other.data,'$.photo.state')='working'
                             AND json_extract(other.data,'$.photo.sha256')=json_extract(f.data,'$.photo.sha256')
                     )
-                ORDER BY json_extract(f.data,'$.photo.checked_at') DESC, f.pass_key, f.sku
+                ORDER BY json_extract(f.data,'$.photo.state')='working' DESC,
+                         json_extract(f.data,'$.photo.checked_at') DESC, f.pass_key, f.sku
             ''',(json.dumps(skus),target['key'],target['store']['id']))
             for sku, evidence, source in rows:
-                yield sku, json.loads(evidence), json.loads(source)
+                entry = json.loads(evidence)
+                photo = entry['photo']
+                if photo.get('gallery') and conflicting_photo(db,sku,target['store']['id'],photo):
+                    continue
+                yield sku, entry, json.loads(source)
 
     def record_globus_fields(self, target, observations):
         from .globus_fields import field_anchors
