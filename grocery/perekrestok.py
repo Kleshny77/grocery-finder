@@ -256,9 +256,11 @@ def search_result_counts(rows):
 class Perekrestok(BackgroundX5):
     id,name='perekrestok','Перекрёсток'
     async def rpc(self,route,method='GET',body=None):
-        if getattr(self, 'access_blocked', False):
-            raise NetworkBlocked('Перекрёсток: проверка доступа; повторные запросы остановлены')
         async with self.rpc_lock:
+            if getattr(self, 'access_blocked', False):
+                raise NetworkBlocked('Перекрёсток: проверка доступа; повторные запросы остановлены')
+            self.access_scope = 'source' if route=='shop/points' else 'branch'
+            self.access_http_status = None
             from .budget import consume
             consume()
             # Keep requests below an ordinary page interaction cadence.
@@ -271,9 +273,7 @@ class Perekrestok(BackgroundX5):
                 from .worker_limit import add_worker_time
                 add_worker_time('worker_read_seconds', started)
         status = raw.get('status')
-        self.access_http_status = None
         if status != 200 or not isinstance(raw.get('data'),dict):
-            self.access_scope = 'source' if route=='shop/points' else 'branch'
             self.access_http_status = status if type(status) is int and 100 <= status <= 599 else None
             self.access_blocked = self.access_http_status in {401,403,429}
             raise NetworkBlocked('Перекрёсток: '+route+' HTTP '+str(status if status is not None else 'transport_error'))

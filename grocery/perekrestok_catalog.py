@@ -28,6 +28,10 @@ CONTAINERS = {"items", "catalogs", "sections", "categories", "children", "catego
 PUBLIC_FIELDS = {"id", "name", "title", "parentId", "isAdultContent", "hasAvailableProducts",
                  "productCount", "totalCount"}
 CATEGORY_PAGE_SIZE = 48
+CATALOG_INSPECTION_MAX_REQUESTS = 6
+LABEL_INSPECTION_MAX_REQUESTS = 16
+LABEL_CHECKPOINT_SIZE = 4
+LABEL_SELECTION_REQUESTS = 3
 PAGE_COUNTER_FIELDS = {"current", "firstPage", "lastPage", "perPage", "total", "totalCount", "totalItems", "itemsCount",
                        "nextPageExists", "prevPageExists", "step"}
 PRICE_TERM_FIELDS = {"price", "grossPrice", "pricePerQuantum", "grossPricePerQuantum", "discountMinimumAmount",
@@ -379,13 +383,9 @@ def label_queue_result(queue, attempts, new_requests=0):
     }
 
 
-async def read_category_labels(reader, queue, attempts, limit):
-    store, sap = await select_catalog_store(reader, queue["store_id"])
-    if sap != queue["sap_id"] or normalized_address(store.address) != normalized_address(queue["store_address"]):
-        raise ValueError("label_category_branch_changed")
+async def read_label_checkpoint(reader, queue, store, sap, candidates):
     details = []
-    pending = list(queue["candidates"].items())[len(attempts):len(attempts) + limit]
-    for sku, name in pending:
+    for sku, name in candidates:
         try:
             data = await reader.rpc("catalog/product/plu" + sku)
         except NetworkBlocked:
@@ -404,7 +404,20 @@ async def read_category_labels(reader, queue, attempts, limit):
         else:
             attempt = product_detail_evidence(data, store, sap, sku, name, observed_at, context_checked_at)
         accepted.append(label_checkpoint(attempt | {"expected_name": name}, queue, sku, name))
-    return label_queue_result(queue, attempts + accepted, len(details))
+    return accepted
+
+
+async def read_category_labels(reader, queue, attempts, limit):
+    store, sap = await select_catalog_store(reader, queue["store_id"])
+    if sap != queue["sap_id"] or normalized_address(store.address) != normalized_address(queue["store_address"]):
+        raise ValueError("label_category_branch_changed")
+    first_pending = len(attempts)
+    pending = list(queue["candidates"].items())[first_pending:first_pending + limit]
+    for offset in range(0, len(pending), LABEL_CHECKPOINT_SIZE):
+        candidates = pending[offset:offset + LABEL_CHECKPOINT_SIZE]
+        # A failed read or context check leaves the previous verified prefix available.
+        attempts.extend(await read_label_checkpoint(reader, queue, store, sap, candidates))
+    return label_queue_result(queue, attempts, len(attempts) - first_pending)
 
 
 async def category_page(reader, store, sap, category_id, page):
@@ -624,7 +637,8 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     """Reuse the configured source policy, worker lock and normal failure backoff."""
     if not source_enabled():
         return {"source": "perekrestok", "status": "disabled", "error_code": "excluded_source"}
-    if not 10 <= budget_seconds <= 60 or not 1 <= max_requests <= 6:
+    request_limit = LABEL_INSPECTION_MAX_REQUESTS if labels_from is not None else CATALOG_INSPECTION_MAX_REQUESTS
+    if not 10 <= budget_seconds <= 60 or not 1 <= max_requests <= request_limit:
         raise ValueError("catalog_inspection_budget_invalid")
     if not re.fullmatch(r"[1-9][0-9]{0,11}", str(store_id)):
         raise ValueError("invalid_store_id")
@@ -651,7 +665,11 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
             raise ValueError("category_labels_require_separate_request")
         queue = category_label_queue(labels_from, store_id)
         attempts = category_label_resume(labels_previous, queue)
-        if len(attempts) == len(queue["candidates"]) or max_requests <= 4:
+        initial_attempts = len(attempts)
+        # Reserve one confirmation request per group in addition to selecting the branch once.
+        groups, remainder = divmod(max(0, max_requests - LABEL_SELECTION_REQUESTS), LABEL_CHECKPOINT_SIZE + 1)
+        detail_limit = groups * LABEL_CHECKPOINT_SIZE + max(0, remainder - 1)
+        if initial_attempts == len(queue["candidates"]) or not detail_limit:
             result = label_queue_result(queue, attempts)
             if result["pending_skus"]:
                 result.update(status="partial", error_code="request_budget")
@@ -668,7 +686,7 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
     async def read():
         try:
             if queue is not None:
-                return await read_category_labels(reader, queue, attempts, max_requests - 4)
+                return await read_category_labels(reader, queue, attempts, detail_limit)
             if product_id is not None:
                 return await read_product_detail(reader, store_id, product_id, expected_name)
             if category_id is not None:
@@ -708,5 +726,5 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
         current_budget.reset(token)
         await reader.close()
     if queue is not None and result.get("scope") != "category_product_labels":
-        result = label_queue_result(queue, attempts) | result
+        result = label_queue_result(queue, attempts, len(attempts) - initial_attempts) | result
     return result | {"request_budget": {"used": budget.used, "limit": budget.limit}}

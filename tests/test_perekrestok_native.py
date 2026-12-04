@@ -1095,6 +1095,119 @@ async def test_e06_category_label_queue_reuses_context_and_resumes_without_repea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_block_failure", [None, "http_forbidden", "context_unverified", "timeout"],
+                         ids=["both-blocks-confirmed", "second-check-403", "second-check-wrong-sap", "404-then-timeout"])
+async def test_e06_category_labels_use_two_confirmed_blocks_in_one_worker(tmp_path, monkeypatch, second_block_failure):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from itertools import count
+
+    extras = {str(4400000 + index): f"Творог контрольный {index}, 180г" for index in range(5)}
+    titles = LABEL_SKUS | extras
+    sku_order = list(titles)
+    seed = label_queue_seed()
+    page = seed["pages"][0]
+    page["sku_rows"].extend(extras)
+    page["product_observations"].extend({"sku": sku, "name": name} for sku, name in extras.items())
+    (tmp_path / "background-x5.json").write_text(json.dumps({
+        "enabled": True, "python": "fixture-python", "browser": "fixture-browser",
+    }))
+
+    launches = []
+
+    class Input:
+        def __init__(self):
+            self.requests = []
+
+        def write(self, data):
+            self.requests.append(json.loads(data))
+
+        async def drain(self):
+            pass
+
+    async def spawn(*args, **kwargs):
+        output = Input()
+        launches.append(output.requests)
+        return SimpleNamespace(stdin=output, returncode=0)
+
+    async def receive(self, timeout):
+        calls = self.process.stdin.requests
+        if not calls:
+            return {"ready": True}
+        route = calls[-1]["route"]
+        if route == "shop/points":
+            content = {"items": [{"id": 410, "location": {"coordinates": [STORE.longitude, STORE.latitude]}}]}
+        elif route in {"delivery/mode/pickup/410", "user/current"}:
+            content = deepcopy(CATALOG_TREE_CONTEXT)
+            if route == "user/current" and len(launches) == 1 and len(calls) == 13:
+                if second_block_failure == "http_forbidden":
+                    return {"status": 403, "data": {"private": "private-fixture-sentinel"}}
+                if second_block_failure == "context_unverified":
+                    content["shop"]["sapId"] = "OTHER"
+        else:
+            prefix = "catalog/product/plu"
+            assert route.startswith(prefix)
+            sku = route.removeprefix(prefix)
+            if second_block_failure == "timeout" and len(launches) == 1:
+                if sku == sku_order[4]:
+                    return {"status": 404, "data": None}
+                if sku == sku_order[5]:
+                    raise asyncio.TimeoutError
+            content = DETAIL_FIXTURE | {"plu": sku, "title": titles[sku],
+                                        "masterData": DETAIL_FIXTURE["masterData"] | {"plu": sku}}
+        return {"status": 200, "data": {"content": content}}
+
+    async def no_wait(_seconds):
+        pass
+
+    clock = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    ticks = count()
+    monkeypatch.setattr(catalog, "now", lambda: (clock + timedelta(seconds=next(ticks))).isoformat())
+    monkeypatch.setattr(Perekrestok, "receive", receive)
+    monkeypatch.setattr("grocery.perekrestok.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("grocery.perekrestok.asyncio.sleep", no_wait)
+
+    selection = ["shop/points", "delivery/mode/pickup/410", "user/current"]
+    product_routes = [f"catalog/product/plu{sku}" for sku in sku_order]
+    transport = SimpleNamespace(runtime=tmp_path)
+    first = await catalog.inspect_catalog(transport, "410", max_requests=13, labels_from=seed)
+    requested = 10 if second_block_failure == "timeout" else 13
+    assert first["request_budget"] == {"used": requested, "limit": 13}
+    assert first["scope"] == "category_product_labels" and first["eligible_skus"] == 8
+    assert first["missing_exact_variant"] == 1 and first["full_assortment_verified"] is False
+    expected_routes = [*selection, *product_routes[:4], "user/current", *product_routes[4:], "user/current"]
+    assert [[call["route"] for call in run] for run in launches] == [expected_routes[:requested]]
+    accepted_count = 4 if second_block_failure else 8
+    assert first["pending_skus"] == 8 - accepted_count
+    assert first["nutrition_verified_skus"] == accepted_count
+    assert [attempt["sku"] for attempt in first["attempts"]] == sku_order[:accepted_count]
+    assert all(attempt["nutrition_observed_at"] == attempt["observed_at"] for attempt in first["attempts"])
+    if second_block_failure is None:
+        assert first["status"] == "observed" and first["new_detail_requests"] == 8
+        assert first["attempts"][3]["context_checked_at"] < first["attempts"][4]["observed_at"]
+        return
+
+    assert first["error_code"] == second_block_failure and first["failure_scope"] == "branch"
+    if second_block_failure == "http_forbidden":
+        assert first["status"] == "network_blocked" and first["http_status"] == 403
+    else:
+        expected_status = "network_blocked" if second_block_failure == "timeout" else "partial"
+        assert first["status"] == expected_status and "http_status" not in first
+    assert "private-fixture-sentinel" not in json.dumps(first)
+    accepted = deepcopy(first["attempts"])
+    resumed = await catalog.inspect_catalog(transport, "410", max_requests=13, labels_from=seed, labels_previous=first)
+    assert resumed["status"] == "observed" and resumed["request_budget"] == {"used": 8, "limit": 13}
+    assert resumed["pending_skus"] == 0 and resumed["nutrition_verified_skus"] == 8
+    assert resumed["seed_fingerprint"] == first["seed_fingerprint"]
+    assert len(launches) == 2 and [call["route"] for call in launches[-1]] == [
+        *selection, *product_routes[4:], "user/current",
+    ]
+    assert resumed["attempts"][:4] == first["attempts"] == accepted
+    assert [attempt["sku"] for attempt in resumed["attempts"]] == sku_order
+    assert resumed["attempts"][4]["observed_at"] > accepted[-1]["context_checked_at"]
+
+
+@pytest.mark.asyncio
 async def test_e06_category_label_404_preserves_other_labels_but_denial_stops_reads():
     queue = catalog.category_label_queue(label_queue_seed(), "410")
     reader = LabelQueueWorker()
