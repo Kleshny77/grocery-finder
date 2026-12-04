@@ -657,6 +657,9 @@ class Engine:
             # Continuations and saved searches can predate the local field audit.
             from .dixy_field_store import DixyProductFields
             offers = DixyProductFields(self.transport.runtime).apply_offers(offers)
+        if any(offer.source == "perekrestok" and offer.sales_channel == "direct" for offer in offers):
+            from .perekrestok_photos import PerekrestokPhotos
+            offers = PerekrestokPhotos(self.transport.runtime).apply_offers(offers)
         from .field_feedback import FieldFeedback
         FieldFeedback(self.transport.runtime).decorate(offers)
         ranked = rank(offers, req)

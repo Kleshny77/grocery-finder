@@ -16,7 +16,9 @@ def apply_product_labels(runtime, offers):
     sources = {offer.source for offer in offers if supports_product_fields(offer.source,offer.sales_channel)}
     if "perekrestok" in sources:
         from .perekrestok_labels import PerekrestokLabels
+        from .perekrestok_photos import PerekrestokPhotos
         offers = PerekrestokLabels(runtime).apply_offers(offers)
+        offers = PerekrestokPhotos(runtime).apply_offers(offers)
     if "globus" in sources:
         from .globus_label_store import GlobusLabels
         offers = GlobusLabels(runtime).apply_offers(offers)
