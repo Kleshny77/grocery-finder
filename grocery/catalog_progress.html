@@ -131,6 +131,17 @@ function cardAvailability(x){
   +(stock.seller_preorder?' · предзаказ: '+stock.seller_preorder:'')
   +' · физический остаток неизвестен</small>';
 }
+function dixyCards(x){
+ const cards=x.dixy_card_observations;
+ if(!cards)return '';
+ return '<small>Точные названия в карточках филиала · '+cards.exact_cards+' из '+x.unique_products_read
+  +' · полное КБЖУ '+cards.with_complete_nutrition+' · ссылки на фото '+cards.with_photo_candidate
+  +' (загрузка не проверялась)</small>'
+  +'<small>Возможность покупки на сайте · '+cards.website_buyable+' разрешена · '
+  +cards.website_not_buyable+' недоступна · '+cards.website_buyability_unknown+' без подтверждения'
+  +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
+  +' · остаток на полке неизвестен</small>';
+}
 function globusObservedTime(value){
  if(value==null||value==='')return 'время не указано';
  const date=new Date(typeof value==='number'?value*1000:value);
@@ -239,6 +250,7 @@ async function load(){
      +x.sku_nutrition_observations.with_complete_macros+' полных из '+x.sku_nutrition_observations.priced_skus
      +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
+   +dixyCards(x)
    +globusFields(x)
    +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')

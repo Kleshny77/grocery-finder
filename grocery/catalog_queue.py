@@ -162,6 +162,35 @@ def dixy_price_evidence(state, result, verified):
     return evidence
 
 
+def dixy_address_card_evidence(state, result, processed, observed_at):
+    from .dixy import same_address
+
+    channel = cursor_channel(state)
+    if (state.get('scope') != 'network_index_then_store_article_prices'
+            or result.status not in {'ok','partial'}
+            or (channel, result.read_method) not in {('dixy_http_store','api'), ('dixy_web_store','native_browser')}):
+        return None
+    store = state['store']
+    if not any(loc.id == store['id'] and same_address(loc.address, store.get('address'))
+               and loc.latitude == store.get('latitude') and loc.longitude == store.get('longitude')
+               for loc in result.stores):
+        return None
+    cards = state.get('dixy_card_observations')
+    if not isinstance(cards,dict):
+        return None
+    accepted = {}
+    for sku in set(processed) & cards.keys():
+        card = cards[sku]
+        if not isinstance(card,dict):
+            continue
+        stamp = card_observed_time(card.get('observed_at'))
+        if (card.get('sku') == sku and card.get('store_id') == store['id']
+                and same_address(card.get('store_address'), store.get('address'))
+                and stamp is not None and 0 <= observed_at-stamp <= 300):
+            accepted[sku] = card
+    return accepted
+
+
 def price_sku(offer):
     if offer.source == 'fixprice':
         return offer.id
@@ -1322,6 +1351,7 @@ class CatalogQueue:
                     if recheck:
                         row['dixy_retry_recheck'] = sorted(recheck)
                 row['state'].pop('dixy_article_anchors',None)
+                row['state'].pop('dixy_card_observations',None)
             if old_key and old_key!=key:
                 db.execute('DELETE FROM cursors WHERE id=?',(old_key,))
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
@@ -1408,6 +1438,9 @@ class CatalogQueue:
                     if result is not None and not result.cache_hit and result.source=='dixy':
                         verified = set(processed) - set(state['unresolved_product_ids'])
                         depth['sku_prices'] = dixy_price_evidence(state,result,verified)
+                        cards = dixy_address_card_evidence(state,result,processed,observed_at)
+                        if cards is not None:
+                            depth['sku_card_observations'] = cards
                         failures = state.get('unresolved_reasons') or {}
                         depth['sku_price_gaps'] = {
                             sku:failures.get(sku) or 'price_evidence_missing'

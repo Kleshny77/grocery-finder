@@ -629,6 +629,19 @@ class CatalogProgress:
                 r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
+            if r['source']=='dixy' and (cards := r.pop('sku_card_observations',None)) is not None:
+                buyable = sum(card.get('website_buyable') is True for card in cards.values())
+                not_buyable = sum(card.get('website_buyable') is False for card in cards.values())
+                r['dixy_card_observations'] = {
+                    'exact_cards':len(cards),
+                    'website_buyable':buyable, 'website_not_buyable':not_buyable,
+                    'website_buyability_unknown':len(r['ids'])-buyable-not_buyable,
+                    'with_order_step':sum('order_step' in card for card in cards.values()),
+                    'with_complete_nutrition':sum(all(key in card.get('nutrition',{}) for key in
+                                                      ('basis','kcal','protein','fat','carbs')) for card in cards.values()),
+                    'with_photo_candidate':sum(bool(card.get('photo_candidates')) for card in cards.values()),
+                    'physical_stock_verified':False,
+                }
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
             if category := r.get('published_category'):
                 category.pop('pfm',None)

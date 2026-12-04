@@ -5,8 +5,9 @@ import httpx
 from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError,
                                 CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded
-from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, article_failure, matches_article, price_retry_evidence,
-                   dixy_retry_discovery, dixy_unresolved_anchors, read_failure_details, same_address, split_store_contexts)
+from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, addressed_card_observations, article_failure,
+                   matches_article, price_retry_evidence, dixy_retry_discovery, dixy_unresolved_anchors,
+                   read_failure_details, same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
 from .transport import NetworkBlocked
@@ -209,6 +210,7 @@ class DixyNative(BackgroundCatalogWorker):
                     next_offset=end if end < discovery['total'] else None,
                     total_index_hits=discovery['total'], product_ids=attempted,
                     unresolved_product_ids=unresolved, sku_categories=categories,
+                    dixy_card_observations=addressed_card_observations(store, products) if continuation else {},
                     dixy_article_anchors=dixy_unresolved_anchors(discovery, attempted, unresolved),
                     unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
