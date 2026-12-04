@@ -589,11 +589,12 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
             'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
-    from .catalog_labels import LABEL_SCOPES, apply_product_labels
+    from .catalog_labels import apply_product_labels, supports_product_fields
     positions=[i for i,row in enumerate(output) if row['current']
-               and row['current']['source'] in LABEL_SCOPES and row['current']['sales_channel']=='direct']
-    if positions:
-        enriched=apply_product_labels(engine.transport.runtime,
+               and supports_product_fields(row['current']['source'], row['current']['sales_channel'])]
+    runtime = getattr(engine.transport,'runtime',None)
+    if positions and runtime is not None:
+        enriched=apply_product_labels(runtime,
             [Offer.model_validate(output[i]['current']) for i in positions])
         for i,current in zip(positions,enriched,strict=True):
             output[i]['current']=current.model_dump()

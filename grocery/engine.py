@@ -368,12 +368,12 @@ class Engine:
         return summary
 
     def _apply_product_labels(self, result):
-        from .catalog_labels import LABEL_SCOPES, apply_product_labels
+        from .catalog_labels import LABEL_SCOPES, apply_product_labels, supports_product_fields
         if (result.source not in LABEL_SCOPES or result.status not in SUCCESS_STATUSES
                 or result.read_method == 'access_check'):
             return result
         positions = [index for index, offer in enumerate(result.offers)
-                     if offer.source == result.source and offer.sales_channel == 'direct']
+                     if offer.source == result.source and supports_product_fields(offer.source, offer.sales_channel)]
         if positions:
             try:
                 # Read once for the batch; a damaged local label must not discard live prices.
@@ -653,6 +653,10 @@ class Engine:
                   if catalog_capable(registry.get(result.source, {}), result.source in self.providers, result.read_method)
                   and result.status in SUCCESS_STATUSES and result.read_method != "access_check"
                   for offer in result.offers if offer.source == result.source and offer.sales_channel not in EXCLUDED_SALES_CHANNELS]
+        if any(offer.source == "dixy" for offer in offers):
+            # Continuations and saved searches can predate the local field audit.
+            from .dixy_field_store import DixyProductFields
+            offers = DixyProductFields(self.transport.runtime).apply_offers(offers)
         from .field_feedback import FieldFeedback
         FieldFeedback(self.transport.runtime).decorate(offers)
         ranked = rank(offers, req)

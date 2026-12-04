@@ -214,5 +214,11 @@ async def test_dixy_audit_verifies_an_unpriced_exact_branch_card_photo(tmp_path,
     resumed = await audit.run(args)
     assert resumed['last_run']['requests'] == 0 and len(calls) == 4
     assert resumed['catalog_fields'] == fields
+    before_publication = args.report.read_bytes()
+    args.publish_to = tmp_path / 'service'
+    assert (await audit.run(args))['published'] == 3
+    assert (await audit.run(args))['published'] == 0
+    assert args.report.read_bytes() == before_publication
+    assert len(calls) == 4 and len(transports) == 2
     assert all(transport.http.is_closed for transport in transports)
     assert ledger.read_bytes() == original

@@ -1,0 +1,204 @@
+"""Reuse proven Dixy product fields independently of store price and stock."""
+from contextlib import closing
+from math import isfinite
+from pathlib import Path
+import json
+import re
+import sqlite3
+import time
+from urllib.parse import urljoin, urlsplit
+
+from .catalog_progress import card_observed_time
+from .deep_catalog import kbju_complete
+from .dixy import BASE, article_code, dixy_article_anchor, linked_article
+from .market import canonical_text
+from .models import Nutrition
+from .normalize import amount_from_name, assorted_product, clean
+from .product_media import photo_binding, saved_photo, verified_photo
+
+
+LABEL_SCOPE = 'dixy_product_label'
+FIELD_MAX_AGE = 30 * 24 * 60 * 60
+CHANNELS = frozenset({'direct', 'dixy_web_store'})
+
+
+def product_key(article, product_id, title, url):
+    suffix = linked_article({'url':url})
+    if (not suffix or not isinstance(product_id,str) or not re.fullmatch(r'[1-9][0-9]{0,19}',product_id)
+            or not isinstance(title,str) or not 1 <= len(title) <= 500 or assorted_product(title)):
+        return None
+    title = clean(title)
+    if not title or article is not None and (dixy_article_anchor({'id':article, 'name':title}) is None
+                                            or article_code(article) != suffix):
+        return None
+    url = urlsplit(urljoin(BASE,url))._replace(query='',fragment='').geturl()
+    return suffix, product_id, canonical_text(title), url
+
+
+def offer_key(offer):
+    if (offer.source != 'dixy' or offer.sales_channel not in CHANNELS or offer.fulfillment != 'pickup'
+            or not offer.store_context_verified or offer.store is None):
+        return None
+    evidence = offer.metrics.get('catalog_read')
+    article = evidence.get('network_index_article') if isinstance(evidence,dict) else None
+    if offer.amount is not None and amount_from_name(offer.name) != (offer.amount, offer.amount_unit):
+        return None
+    return product_key(article, offer.catalog_product_id or offer.id, offer.name, offer.url)
+
+
+def current_field(stamp, read_at):
+    observed = card_observed_time(stamp)
+    return observed if observed is not None and 0 <= read_at-observed <= FIELD_MAX_AGE else None
+
+
+def audited_fields(article, anchor, observation, read_at):
+    if not isinstance(anchor,dict) or not isinstance(observation,dict):
+        return None
+    url, product_id = anchor.get('url'), anchor.get('product_id')
+    key = product_key(article, product_id, anchor.get('title'), url)
+    if (key is None or url != key[3] or observation.get('identity') !=
+            {'article':article, 'product_id':product_id, 'source_url':url}
+            or product_key(article,product_id,observation.get('exact_name'),url) != key):
+        return None
+    origin = observation.get('observed_at')
+    observed = card_observed_time(origin)
+    address_stamp = anchor.get('address_observed_at')
+    earliest = max(card_observed_time(anchor.get(field)) or 0
+                   for field in ('address_observed_at','price_observed_at'))
+    public = observation.get('status') == 'verified'
+    addressed = (observation.get('exact_name_source') == 'address_card'
+                 and card_observed_time(address_stamp) is not None
+                 and observation.get('exact_name_observed_at') == address_stamp)
+    if observed is None or not earliest <= observed <= read_at or not (public or addressed):
+        return None
+
+    label = observation.get('nutrition') if public else None
+    if not kbju_complete(label) and address_stamp:
+        label, origin = anchor.get('address_nutrition'), address_stamp
+    nutrition_time = current_field(origin,read_at) if kbju_complete(label) else None
+    nutrition = None
+    if nutrition_time is not None:
+        values = {field:label[field] for field in ('basis','kcal','protein','fat','carbs')}
+        fiber = label.get('fiber')
+        if type(fiber) in (float,int) and isfinite(fiber) and fiber >= 0:
+            values['fiber'] = fiber
+        try:
+            nutrition = {'stamp':origin, 'values':Nutrition.model_validate(values,strict=True).model_dump(exclude_none=True)}
+        except ValueError:
+            nutrition_time = None
+
+    photo = verified_photo('dixy',observation.get('photo'))
+    photo_time = current_field(photo['checked_at'],read_at) if photo else None
+    address_photos = anchor.get('address_photo_candidates')
+    if not isinstance(address_photos,list):
+        address_photos = ()
+    if photo_time is None or photo_time < observed or not public and photo['url'] not in address_photos:
+        photo, photo_time = None, None
+    if nutrition is None and photo is None:
+        return None
+    return (*key, nutrition_time, json.dumps(nutrition) if nutrition else None,
+            photo_time, json.dumps(photo) if photo else None)
+
+
+class DixyProductFields:
+    def __init__(self, runtime):
+        self.path = Path(runtime)/'dixy-product-fields.sqlite3'
+
+    def publish(self, anchors, observations):
+        read_at = time.time()
+        records = [row for article, observation in observations.items() if article in anchors
+                   and (row := audited_fields(article,anchors[article],observation,read_at))]
+        if not records:
+            return 0
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        with closing(sqlite3.connect(self.path,timeout=0.25)) as db, db:
+            self.path.chmod(0o600)
+            db.execute('''CREATE TABLE IF NOT EXISTS product_fields (
+                article TEXT NOT NULL, product_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+                nutrition_time REAL, nutrition TEXT, photo_time REAL, photo TEXT,
+                PRIMARY KEY (article, product_id, title, url))''')
+            return db.executemany('''INSERT INTO product_fields VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT (article,product_id,title,url) DO UPDATE SET
+                    nutrition_time=CASE WHEN excluded.nutrition_time>COALESCE(product_fields.nutrition_time,0)
+                        THEN excluded.nutrition_time ELSE product_fields.nutrition_time END,
+                    nutrition=CASE WHEN excluded.nutrition_time>COALESCE(product_fields.nutrition_time,0)
+                        THEN excluded.nutrition ELSE product_fields.nutrition END,
+                    photo_time=CASE WHEN excluded.photo_time>COALESCE(product_fields.photo_time,0)
+                        THEN excluded.photo_time ELSE product_fields.photo_time END,
+                    photo=CASE WHEN excluded.photo_time>COALESCE(product_fields.photo_time,0)
+                        THEN excluded.photo ELSE product_fields.photo END
+                WHERE excluded.nutrition_time>COALESCE(product_fields.nutrition_time,0)
+                    OR excluded.photo_time>COALESCE(product_fields.photo_time,0)''',records).rowcount
+
+    def _lookup(self, keys, read_at):
+        matches = {}
+        if not keys or not self.path.is_file():
+            return matches
+        try:
+            with closing(sqlite3.connect(f'{self.path.resolve().as_uri()}?mode=ro',uri=True,timeout=0.1)) as db:
+                # Bound SQLite parameter use and only fetch exact product keys.
+                for start in range(0,len(keys),100):
+                    window = keys[start:start+100]
+                    columns = ','.join('(?,?,?,?)' for _ in window)
+                    rows = db.execute(f'''SELECT article,product_id,title,url,nutrition,photo FROM product_fields
+                        WHERE (article,product_id,title,url) IN (VALUES {columns})
+                        AND (nutrition_time BETWEEN ? AND ? OR photo_time BETWEEN ? AND ?)''',
+                        (*[value for key in window for value in key],
+                         read_at-FIELD_MAX_AGE,read_at,read_at-FIELD_MAX_AGE,read_at))
+                    matches.update({tuple(row[:4]):row[4:] for row in rows})
+        except (OSError, sqlite3.Error):
+            return {}
+        return matches
+
+    def apply_offers(self, offers):
+        read_at = time.time()
+        identities = [offer_key(offer) for offer in offers]
+        found = self._lookup(list(dict.fromkeys(key for key in identities if key)),read_at)
+        return [apply_fields(offer,key,found.get(key,(None,None)),read_at) if key else offer
+                for offer,key in zip(offers,identities,strict=True)]
+
+
+def apply_fields(offer, key, saved, read_at):
+    """Keep live label evidence and replace only fields from this supplement."""
+    updates = {}
+    metrics = dict(offer.metrics)
+    source_label = metrics.get('nutrition_observation')
+    from_audit = isinstance(source_label,dict) and source_label.get('scope') == LABEL_SCOPE
+    previous_label = (current_field(source_label.get('observed_at'),read_at)
+                      if from_audit and source_label.get('source_url') == key[3] else None)
+    if from_audit and previous_label is None:
+        updates['nutrition'] = Nutrition()
+        metrics.pop('nutrition_observation')
+
+    raw_nutrition, raw_photo = saved
+    if raw_nutrition and (offer.nutrition.basis == 'unknown' or from_audit):
+        try:
+            stored = json.loads(raw_nutrition)
+            stamp = current_field(stored['stamp'],read_at)
+            if stamp is not None and (previous_label is None or stamp >= previous_label) and kbju_complete(stored['values']):
+                updates['nutrition'] = Nutrition.model_validate(stored['values'],strict=True)
+                metrics['nutrition_observation'] = {'scope':LABEL_SCOPE, 'observed_at':stored['stamp'],
+                                                     'source_url':key[3], 'cache_hit':True}
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    raw_binding = metrics.get('product_photo')
+    binding = saved_photo(offer)
+    existing = ((binding or {}).get('verification') or {}).get('checked_at')
+    previous_photo = current_field(existing,read_at)
+    if isinstance(raw_binding,dict) and 'verification' in raw_binding and previous_photo is None:
+        metrics['product_photo'] = {field:value for field,value in raw_binding.items() if field != 'verification'}
+    if raw_photo:
+        try:
+            photo = verified_photo('dixy',json.loads(raw_photo))
+        except (ValueError, TypeError):
+            photo = None
+        stamp = current_field(photo['checked_at'],read_at) if photo else None
+        if stamp is not None and (previous_photo is None or stamp >= previous_photo):
+            bound = photo_binding(offer,key[1],offer.name,[photo['url']],photo['checked_at'])
+            if bound:
+                metrics['product_photo'] = bound | {'verification':photo}
+
+    if metrics != offer.metrics:
+        updates['metrics'] = metrics
+    return offer.model_copy(update=updates) if updates else offer

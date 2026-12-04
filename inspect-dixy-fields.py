@@ -30,22 +30,26 @@ from grocery.transport import Transport
 
 SOURCE = 'dixy'
 CHANNEL = 'dixy_http_store'
+PRICE_CONTEXT = {
+    'dixy_http_store':('direct','dixy_http_address_card'),
+    'dixy_web_store':('dixy_web_store','native_store_directory_and_product_address'),
+}
 ANCHOR_SCOPE = 'network_index_then_store_article_prices'
 REPORT_SCOPE = 'public_fields_on_archived_branch_articles'
 MAX_HTML_BYTES = 2 * 1024 * 1024
 REQUEST_INTERVAL = 1.0
 
 
-def load_sample(runtime, store_id, query):
+def load_sample(runtime, store_id, query, channel=CHANNEL):
     database = (runtime / 'catalog-progress.sqlite3').as_uri()
     with closing(sqlite3.connect(f'{database}?mode=ro', uri=True)) as db:
         saved = db.execute('SELECT data FROM passes WHERE key=?',
-                           (pass_key(SOURCE, store_id, CHANNEL, query),)).fetchone()
+                           (pass_key(SOURCE, store_id, channel, query),)).fetchone()
     if saved is None:
         raise ValueError('Адресный проход «Дикси» для этого филиала и запроса не найден.')
     row = json.loads(saved[0])
     store = row['store']
-    if (row.get('source') != SOURCE or row.get('channel') != CHANNEL or row.get('scope') != ANCHOR_SCOPE
+    if (row.get('source') != SOURCE or row.get('channel') != channel or row.get('scope') != ANCHOR_SCOPE
             or row.get('query') != query or str(store.get('id')) != store_id or not store.get('address')):
         raise ValueError('Архив не подтверждает контекст выбранного филиала.')
 
@@ -53,8 +57,8 @@ def load_sample(runtime, store_id, query):
     indexed = set(row['ids'])
     for article, evidence in sorted(row.get('sku_prices', {}).items()):
         price = evidence.get('price_rub')
-        if (article not in indexed or evidence.get('price_context_method') != 'dixy_http_address_card'
-                or evidence.get('sales_channel') != 'direct' or evidence.get('price_basis') != 'package'
+        if (article not in indexed or (evidence.get('sales_channel'), evidence.get('price_context_method')) != PRICE_CONTEXT[channel]
+                or evidence.get('price_basis') != 'package'
                 or evidence.get('price_audience') != 'public' or type(price) not in (int, float)
                 or not isfinite(price) or price <= 0 or card_observed_time(evidence.get('observed_at')) is None
                 or not re.fullmatch(r'[0-9]+', str(evidence.get('id', '')))
@@ -93,7 +97,7 @@ def load_sample(runtime, store_id, query):
         raise ValueError('В проходе нет точных адресных карточек с публичными ссылками.')
 
     anchors = dict(sorted(anchors.items()))
-    context = {'source': SOURCE, 'branch_id': store_id, 'channel': CHANNEL, 'query': query,
+    context = {'source': SOURCE, 'branch_id': store_id, 'channel': channel, 'query': query,
                'anchor_day': row['day'], 'anchor_scope': ANCHOR_SCOPE, 'network_index_candidates': row['total'],
                'network_index_candidates_read': len(indexed), 'anchor_skus': len(anchors)}
     payload = json.dumps([context, store['address'], anchors], sort_keys=True, ensure_ascii=False)
@@ -238,8 +242,9 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
 
 
 async def run(args):
-    context, anchors = load_sample(args.runtime, args.store, args.query)
+    context, anchors = load_sample(args.runtime, args.store, args.query, getattr(args,'channel',CHANNEL))
     path = args.report
+    destination = getattr(args,'publish_to',None)
     if path.is_relative_to(args.runtime):
         raise ValueError('Сохраняйте измерение за пределами исходного архива SQLite.')
     with path.with_suffix(path.suffix + '.lock').open('a') as lock:
@@ -251,9 +256,15 @@ async def run(args):
                 raise ValueError('Выходной отчёт относится к другому проходу «Дикси».')
             if not observations_match(anchors, report.get('observations')):
                 raise ValueError('Наблюдения в отчёте расходятся с сохранёнными артикулами.')
+            if destination:
+                from grocery.dixy_field_store import DixyProductFields
+                published = DixyProductFields(destination).publish(anchors,report['observations'])
+                return {'published':published, 'context':context}
             if report.get('last_run', {}).get('status') == 'source_restricted':
                 raise ValueError('Источник ограничил этот проход. Сохранённое измерение оставлено без изменений.')
         else:
+            if destination:
+                raise ValueError('Сначала нужен сохранённый отчёт проверки полей «Дикси».')
             report = {'scope': REPORT_SCOPE, 'context': context, 'anchors': anchors, 'observations': {},
                       'price_is_archived': True, 'branch_catalog_total_known': False, 'shelf_reference': 'missing'}
         transport = Transport(args.runtime)
@@ -269,13 +280,17 @@ def main():
     parser = argparse.ArgumentParser(description='КБЖУ и фото точных артикулов архивного прохода «Дикси».')
     parser.add_argument('--runtime', type=Path, required=True, help='Архив с catalog-progress.sqlite3, только чтение.')
     parser.add_argument('--store', required=True)
+    parser.add_argument('--channel', choices=PRICE_CONTEXT, default=CHANNEL, help='Канал сохранённого адресного прохода.')
     parser.add_argument('--query', required=True)
     parser.add_argument('--report', type=Path, required=True, help='Отдельный JSON, используется для продолжения.')
     parser.add_argument('--max-cards', type=int, default=8, choices=range(1, 21), metavar='1..20')
     parser.add_argument('--seconds', type=int, default=45, choices=range(10, 91), metavar='10..90')
+    parser.add_argument('--publish-to', type=Path, help='Перенести проверенные поля из готового отчёта. Без запросов в магазин.')
     args = parser.parse_args()
     args.runtime = args.runtime.expanduser().resolve()
     args.report = args.report.expanduser().resolve()
+    if args.publish_to:
+        args.publish_to = args.publish_to.expanduser().resolve()
     try:
         result = asyncio.run(run(args))
     except (OSError, sqlite3.Error, ValueError) as failure:
