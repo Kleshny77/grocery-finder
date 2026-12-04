@@ -13,6 +13,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <p id="background-status"></p>
 <p id="last-checks"></p>
 <p id="fixprice-parent" hidden></p>
+<section id="globus-menu" hidden></section>
 <h2>Очередь по сетям</h2>
 <p>Один артикул может встречаться в нескольких запросах и филиалах.</p>
 <div class="scroll"><table>
@@ -37,6 +38,7 @@ Object.assign(scopes,{published_city_category:'Категория в город�
  city_category_then_mobile_store_prices:'Цены филиала по городскому списку'});
 const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
 const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
+names.globus='Глобус';
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
  category_context_unverified:'Раздел каталога не подтвердился',
@@ -125,10 +127,46 @@ function cardAvailability(x){
   +(stock.seller_preorder?' · предзаказ: '+stock.seller_preorder:'')
   +' · физический остаток неизвестен</small>';
 }
+function globusObservedTime(value){
+ if(value==null||value==='')return 'время не указано';
+ const date=new Date(typeof value==='number'?value*1000:value);
+ return Number.isNaN(date.getTime())?'время не указано':date.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
+}
+function globusMenu(menu){
+ if(!menu)return '';
+ const store=menu.store||{},counts=menu.entry_statuses||{};
+ return '<h2>Меню «Глобуса»</h2><p><b>'+esc(store.name||'Глобус')+' №'+esc(store.id)+'</b>'
+  +(store.address?' · '+esc(store.address):'')+'<small>Меню получено: '+esc(globusObservedTime(menu.observed_at))+'</small></p>'
+  +'<p>Знаменатель меню — '+esc(menu.navigation_entries)+' опубликованных URL.'
+  +'<small>Чтение завершено: '+esc(counts.complete??0)+' · ожидают: '+esc(counts.pending??0)
+  +' · на паузе: '+esc(counts.paused??0)+' · ещё не в очереди: '+esc(counts.not_queued??0)+'</small>'
+  +'<small>Групповые фильтры: '+esc(counts.grouped_facet_unverified??0)+' — чтение отключено, границы не подтверждены.</small></p>'
+  +'<p>Уникальных SKU в прочитанных разделах: '+esc(menu.unique_catalog_skus_observed)
+  +'<small>Повторных включений SKU в разделы: '+esc(menu.overlapping_memberships)
+  +'. Счётчики категорий не складываются в ассортимент магазина.</small>'
+  +'<small>Полнота ассортимента и наличие на физической полке не подтверждены.</small></p>';
+}
+function globusFields(x){
+ if(x.source!=='globus')return '';
+ const counts=x.catalog_availability_counts,fields=x.catalog_field_coverage;
+ let result='';
+ if(counts)result+='<small>Онлайн-витрина: доступно '+esc(counts.available??0)
+  +' · временно недоступно '+esc(counts.temporarily_unavailable??0)+' · недоступно '+esc(counts.unavailable??0)
+  +' · статус неизвестен '+esc(counts.unknown??0)+'. Наличие на полке не проверено.</small>';
+ if(fields){
+  const labels={price:'Цена',availability:'Онлайн-статус',nutrition:'КБЖУ',exact_name:'Точное название',working_photo:'Проверенное фото',complete_card:'Все поля карточки'};
+  result+='<small>Поля среди прочитанных SKU: '+Object.entries(labels).map(([key,label])=>
+   esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')).join(' · ')+'</small>';
+ }
+ return result;
+}
 async function load(){
  try{
-  const fixpriceStore=new URLSearchParams(location.search).get('fixprice_store_id');
-  const query=fixpriceStore?'?'+new URLSearchParams({fixprice_store_id:fixpriceStore}):'';
+  const parameters=new URLSearchParams(location.search),fixpriceStore=parameters.get('fixprice_store_id');
+  const selected=new URLSearchParams();
+  if(fixpriceStore)selected.set('fixprice_store_id',fixpriceStore);
+  if(parameters.get('globus_store_id'))selected.set('globus_store_id',parameters.get('globus_store_id'));
+  const query=selected.toString()?'?'+selected:'';
   const response=await fetch('/api/catalog-progress'+query,{cache:'no-store'});
   if(!response.ok)throw Error(response.status);
   const data=await response.json();
@@ -140,6 +178,9 @@ async function load(){
       (parent.compared_to_all_leaves?' · Только в общей витрине: '+parent.root_only_keys+' · Только в разделах: '+parent.leaf_only_keys:'')
       :' · Общая витрина ещё не прочитана');
   }
+  const globusStatus=$('globus-menu');
+  globusStatus.hidden=!data.globus_menu;
+  globusStatus.innerHTML=globusMenu(data.globus_menu);
   const counts=data.queue_counters;
   $('status').textContent=counts?'Готовы к чтению · '+counts.ready+' запросов. Готовы к перепроверке цен · '+counts.ready_price_retries+
    (counts.next_attempt_after?' · Ближайшее окончание паузы '+time(counts.next_attempt_after):'')+'. '+data.note:data.note;
@@ -183,6 +224,7 @@ async function load(){
      +x.sku_nutrition_observations.with_complete_macros+' полных из '+x.sku_nutrition_observations.priced_skus
      +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
+   +globusFields(x)
    +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')

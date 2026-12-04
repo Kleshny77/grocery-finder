@@ -70,9 +70,17 @@ class MagnoliaCategoryPlan(BaseModel):
     selectors:list[Annotated[str,Field(min_length=1,max_length=256)]]=Field(min_length=1,max_length=12)
 
 
+class GlobusCategoryPlan(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    store_id:str=Field(pattern=r'^[1-9][0-9]{0,9}$')
+    location:Location
+    paths:list[Annotated[str,Field(min_length=1,max_length=256)]]|None=Field(default=None,min_length=1,max_length=12)
+
+
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
+    globus_categories:GlobusCategoryPlan|None=None
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
     retry_prices:bool=False
     repair_price_evidence:bool=False
@@ -84,6 +92,10 @@ class QueueRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_category_mode(self):
+        if self.globus_categories and (self.magnolia_categories or self.queue_id is not None or self.retry_prices
+                                       or self.repair_price_evidence or self.expected_last_attempt is not None
+                                       or self.magnolia_field_limit is not None):
+            raise ValueError('Укажите либо категории «Глобуса», либо другую операцию очереди.')
         if self.magnolia_categories and (self.queue_id is not None or self.retry_prices
                                          or self.repair_price_evidence or self.expected_last_attempt is not None
                                          or self.magnolia_field_limit is not None):
@@ -100,6 +112,8 @@ class QueueRequest(BaseModel):
             payload.pop('repair_price_evidence',None)
         if self.magnolia_categories is None:
             payload.pop('magnolia_categories',None)
+        if self.globus_categories is None:
+            payload.pop('globus_categories',None)
         if self.magnolia_field_limit is None:
             payload.pop('magnolia_field_limit',None)
         return payload
@@ -116,7 +130,7 @@ def install(app,engine,jobs):
     async def capabilities():
         return {'saved_lists':True,'quantity_comparison':True,'basket_max_stores':3,'basket_max_candidates':12,
             'personal_preferences':True,'alternatives':'Только уже найденные товары с явными обязательными признаками',
-            'selected_refresh':{'krasnoe_beloe':'native_mobile','pyaterochka':'direct','perekrestok':'exact_sku_selected_store_search','magnit':'magnit_in_store','ozon_fresh':'selected_address','dixy':'exact_article_selected_store','lenta':'exact_sku_pickup','magnolia':'exact_product_selected_pickup'},
+            'selected_refresh':{'krasnoe_beloe':'native_mobile','pyaterochka':'direct','perekrestok':'exact_sku_selected_store_search','magnit':'magnit_in_store','ozon_fresh':'selected_address','dixy':'exact_article_selected_store','lenta':'exact_sku_pickup','magnolia':'exact_product_selected_pickup','globus':'exact_sku_selected_store'},
             'selected_refresh_max_items':50,'selected_refresh_async':True,'notification_delivery':'durable_outbox_with_user_receipt',
             'pagination':list(SUPPORTED_SOURCES),'review_texts':['krasnoe_beloe','ozon_fresh','magnit','perekrestok'],
             'rating_only':['pyaterochka'],
@@ -125,14 +139,17 @@ def install(app,engine,jobs):
                 'fixprice':'Запрос «категория Кондитерские изделия» выбирает раздел по названию из проверенного меню филиала. Путь раздела также подходит. /api/catalog-progress?fixprice_store_id=… показывает дочитанные разделы текущего меню. Цены, КБЖУ и наличие по данным продавца учитываются отдельно.',
                 'bristol':'Запрос «категория 135» или точное название выбирает раздел из меню филиала. «Категория 367» читает детское питание, «категория 477» — сладости из раздела «Для детей». Сводка по меню доступна в /api/catalog-progress?bristol_store_id=…. Если размер выдачи не опубликован, достижение её конца не даёт процента покрытия.',
                 'amwine':'Запрос «категория шоколада» читает официальный раздел выбранных филиалов. Очередь дочитывает список и отдельно сохраняет числовую цену и статус наличия, опубликованный в карточке. Физический остаток неизвестен.',
-                'magnolia':'Запрос «категория Молоко» или путь раздела выбирает опубликованную категорию. Очередь читает страницы самовывоза выбранного филиала. Конец списка фиксируется отдельно. Процент рассчитывается только при опубликованном числе товаров.'},
+                'magnolia':'Запрос «категория Молоко» или путь раздела выбирает опубликованную категорию. Очередь читает страницы самовывоза выбранного филиала. Конец списка фиксируется отдельно. Процент рассчитывается только при опубликованном числе товаров.',
+                'globus':'Очередь читает опубликованные разделы выбранного филиала. Сводка меню доступна в /api/catalog-progress?globus_store_id=…. Онлайн-статусы и физическое наличие учитываются отдельно.'},
             'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
                 'dixy_store_assortment':'Прямой listing-json.php отвечает 403. Постраничный поиск работает через индекс сети и адресные цены; часть индексных артикулов не разрешается в карточку магазина.',
                 'other_selected_refresh':'Точечное обновление остальных источников пока не подключено'},
             'budgets':{'time_seconds':[10,300],'adapter_requests':[1,1000],'cancellation_preserves_completed_sources':True,
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
             'catalog_category_queue':{'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
-                                                   'max_selectors':12,'field_audit_limit':'magnolia_field_limit'}},
+                                                   'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
+                                      'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
+                                                'max_explicit_paths':12,'omitted_paths':'all_normal_category_paths'}},
             'background_only':True,'model_calls_on_search':False}
 
     async def checked(call):
@@ -317,11 +334,52 @@ def install(app,engine,jobs):
                 return {'status':reason}
         return {'status':'categories_queued','store_id':store.id,'categories':queued}
 
+    async def queue_globus_categories(plan):
+        from .background_maintenance import read_status
+        from .budget import current_budget
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+        from .globus_catalog import NAVIGATION_REQUESTS, inspect_navigation
+        from .preferences import sales_scope_allowed
+        from .providers import store_model
+
+        if not sales_scope_allowed('globus','direct'):
+            return {'status':'excluded_channel'}
+        req=SearchRequest(query='категория',location=plan.location,sources=['globus'])
+        async with engine.search_lock:
+            queue=engine.catalog_queue
+            pause=max(read_status(engine.transport.runtime).get('source_paused_until',{}).get('globus',0),
+                      queue.source_retry_after('globus'))
+            if pause>time.time():
+                return {'status':'backoff','retry_after':pause}
+            if (budget := current_budget.get()) and budget.remaining() < NAVIGATION_REQUESTS:
+                return {'status':'request_budget'}
+            report=await inspect_navigation(engine.transport,plan.store_id,charge_parent=True)
+            if report.get('status')!='observed':
+                reason=report.get('error_code') or 'globus_navigation_unverified'
+                evidence={key:report[key] for key in ('http_status','retry_after','request_budget') if key in report}
+                if reason in {'http_forbidden','rate_limited','network_blocked','needs_login'}:
+                    pause=max(time.time()+CURSOR_FAILURE_COOLDOWN,evidence.get('retry_after',0))
+                    queue.pause_source('globus',pause)
+                    evidence['retry_after']=pause
+                return {'status':reason,**evidence}
+            store=store_model(plan.store_id,report['store_name'],report.get('store_address'),
+                              report.get('store_latitude'),report.get('store_longitude'),req)
+            if not store.address or store.distance_m is None:
+                return {'status':'globus_store_not_verified'}
+            try:
+                categories=queue.register_globus_categories(req,store,report,plan.paths)
+            except ValueError as error:
+                return {'status':str(error)}
+        return {'status':'categories_queued','store_id':store.id,'categories':categories,
+                'menu':queue.globus_menu_progress(store.id),'request_budget':report['request_budget']}
+
     async def run_cursor(request):
         from .continuation import retry_prices
         from .progress import current_progress
         if request.magnolia_categories:
             return await queue_magnolia_categories(request.magnolia_categories)
+        if request.globus_categories:
+            return await queue_globus_categories(request.globus_categories)
         if request.magnolia_field_limit is not None:
             from .magnolia_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,
@@ -358,7 +416,8 @@ def install(app,engine,jobs):
             if row is None:
                 return {'status':'cursor_expired'}
             following=cursor_position(row['state'],following=True)
-            if following!=origin['position']:
+            if following!=origin['position'] or (origin.get('globus_generation') is not None
+                    and row['state'].get('globus_generation') != origin['globus_generation']):
                 return {'status':'cursor_already_advanced','next_position':following,
                         'message':'Страница была сохранена до перезапуска. Очередь продолжится со следующей позиции.'}
         elif request.queue_id:
@@ -375,6 +434,8 @@ def install(app,engine,jobs):
         if progress is not None and not origin:
             progress['catalog_origin']={'id':row['id'],'canonical_id':queue.key(state,req),
                                         'position':cursor_position(state,following=True)}
+            if row['source']=='globus':
+                progress['catalog_origin']['globus_generation'] = state['globus_generation']
             if save:=save_progress.get():
                 save()
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
@@ -390,7 +451,8 @@ def install(app,engine,jobs):
         return HTMLResponse(Path(__file__).with_name('catalog_progress.html').read_text(),headers={'Cache-Control':'no-store'})
 
     @router.get('/catalog-progress')
-    async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None):
+    async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
+                               globus_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -408,7 +470,7 @@ def install(app,engine,jobs):
         pending=[]
         for row in rows:
             saved=row['state']
-            if row['status']=='complete' and not row.get('unresolved_ids'):
+            if saved.get('globus_in_menu') is False or row['status']=='complete' and not row.get('unresolved_ids'):
                 continue
             retry=row.get('price_retry')
             if retry:
@@ -452,6 +514,8 @@ def install(app,engine,jobs):
             result['fixprice_menu']=progress.fixprice_menu_progress(fixprice_store_id) if sales_scope_allowed('fixprice','direct') else None
         if bristol_store_id is not None:
             result['bristol_menu']=progress.bristol_menu_progress(bristol_store_id) if sales_scope_allowed('bristol','direct') else None
+        if globus_store_id is not None:
+            result['globus_menu']=engine.catalog_queue.globus_menu_progress(globus_store_id) if sales_scope_allowed('globus','direct') else None
         return result
 
     @router.get('/catalog-queue')

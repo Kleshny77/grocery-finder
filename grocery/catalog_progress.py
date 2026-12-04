@@ -178,7 +178,9 @@ class CatalogProgress:
                 previous_bristol_menu = previous_category.get('bristol_food_menu') or {}
                 bristol_menu = published_category.get('bristol_food_menu') or {}
                 menu_changed = (previous_bristol_menu.get('fingerprint') != bristol_menu.get('fingerprint'))
-            reset=(not old or old['day']!=day or starts_at_zero or context_changed
+            same_globus_generation = (source == 'globus' and previous_category.get('generation')
+                and previous_category['generation'] == (published_category or {}).get('generation'))
+            reset=(not old or (old['day']!=day and not same_globus_generation) or starts_at_zero or context_changed
                    or menu_changed or old.get('scope')!=scope or old.get('accounting_version')!=2)
             r={'key':k,'source':source,'store':store,'channel':channel,'query':query,'day':day,'started_at':stamp,
                'ids':[],'pages':0,'starts_at_zero':starts_at_zero,'total':total,'scope':scope,'accounting_version':2,
@@ -478,6 +480,7 @@ class CatalogProgress:
 
     def rows(self):
         from .edadeal import PUBLISHED_WINDOW_LIMIT
+        from .catalog_fields import catalog_field_coverage
         from .magnolia_fields import field_summary
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('BEGIN')
@@ -494,6 +497,17 @@ class CatalogProgress:
                 r.update(field_summary(r))
                 r.pop('variant_anchors',None)
                 r.pop('sku_fields',None)
+            if r['source']=='globus' and r.get('published_category'):
+                variants = r.pop('variant_anchors',{})
+                exact_names = {sku for sku, variant in variants.items() if variant.get('exact_variant') is True}
+                cards = r.pop('sku_card_observations',{})
+                r['catalog_availability_counts'] = dict(Counter(card['published_availability'] for card in cards.values()))
+                r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
+                r['catalog_field_coverage'] = catalog_field_coverage(r['ids'], reported_total=r.get('total'),
+                    price=r.get('sku_prices',{}), exact_name=exact_names,
+                    availability=(sku for sku, card in cards.items() if card.get('exact_variant')))
+                r['physical_shelf_verified'] = False
+                r['single_retailer_revision_verified'] = False
             r['unique_products_read']=len(r.pop('ids'));r['age_seconds']=now-r.get('last_observed_at',r['started_at'])
             if category := r.get('published_category'):
                 category.pop('pfm',None)
