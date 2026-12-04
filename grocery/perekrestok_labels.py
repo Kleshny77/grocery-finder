@@ -8,7 +8,7 @@ import sqlite3
 
 from .models import Nutrition
 from .normalize import amount_from_name, clean
-from .perekrestok import API
+from .perekrestok import API, retail_weight_unit
 from .ranking import normalized_address
 
 
@@ -24,10 +24,14 @@ def timestamp(value):
     return time.astimezone(timezone.utc)
 
 
-def exact_identity(sku, title):
+def exact_identity(sku, title, *, weighted=False):
     if not isinstance(sku, str) or not SKU.fullmatch(sku) or not isinstance(title, str) or not 1 <= len(title) <= 500:
         return None
     title = clean(title)
+    if weighted:
+        # A separate storage key in the legacy non-null amount/unit columns.
+        # This marker never becomes a package amount on the public offer.
+        return (sku, title.casefold(), 0, "kg") if title else None
     amount, unit = amount_from_name(title)
     if amount is None or unit not in ("g", "ml"):
         return None
@@ -51,19 +55,30 @@ def observed_nutrition(value):
     return label
 
 
+def detail_sale_basis_verified(attempt, weighted):
+    units = attempt.get("source_units")
+    if weighted:
+        return attempt.get("sale_basis") == "kg" and retail_weight_unit(units) and "package" not in attempt
+    return attempt.get("sale_basis") != "kg" and (not isinstance(units,dict) or units.get("unitName") != "кг")
+
+
 def label_record(attempt):
     if (attempt.get("source") != "perekrestok" or attempt.get("sales_channel") != "direct"
             or attempt.get("status") != "observed" or attempt.get("product_identity_verified") is not True
             or attempt.get("variant_verified") is not True or attempt.get("nutrition_verified") is not True
             or attempt.get("selected_store_verified") is not True):
         return None
-    identity = exact_identity(attempt.get("sku"), attempt.get("title"))
+    weighted = attempt.get("expected_weighted") is True
+    if not detail_sale_basis_verified(attempt,weighted):
+        return None
+    identity = exact_identity(attempt.get("sku"), attempt.get("title"), weighted=weighted)
     if identity is None or attempt.get("requested_sku") != identity[0]:
         return None
     url = API + "catalog/product/plu" + identity[0]
     if attempt.get("source_url") != url or attempt.get("nutrition_observed_at") != attempt.get("observed_at"):
         return None
-    if "expected_name" in attempt and exact_identity(identity[0], attempt["expected_name"]) != identity:
+    if ("expected_name" in attempt
+            and exact_identity(identity[0], attempt["expected_name"], weighted=weighted) != identity):
         return None
     checked = timestamp(attempt["context_checked_at"])
     observed = timestamp(attempt["nutrition_observed_at"])
@@ -85,16 +100,24 @@ def label_record(attempt):
     return (*identity, context, observed.isoformat(), label.model_dump_json(exclude_none=True))
 
 
-def offer_identity(offer):
+def exact_offer_identity(offer):
     if offer.source != "perekrestok" or offer.sales_channel != "direct":
         return None
-    # Prefer the source's in-response label. Never combine fields from two labels.
-    if offer.nutrition.basis != "unknown":
+    if offer.price_basis == "kg":
+        if (offer.store_context_verified and offer.store and offer.amount is None and offer.amount_unit == "unknown"):
+            return exact_identity(offer.catalog_product_id, offer.name, weighted=True)
+        return None
+    if offer.price_basis != "package":
         return None
     identity = exact_identity(offer.catalog_product_id, offer.name)
     if identity and identity[2:] == (offer.amount, offer.amount_unit):
         return identity
     return None
+
+
+def offer_identity(offer):
+    # Prefer the source's in-response label. Never combine fields from two labels.
+    return exact_offer_identity(offer) if offer.nutrition.basis == "unknown" else None
 
 
 def verified_label(found, identity, branch, read_at):
