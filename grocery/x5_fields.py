@@ -110,6 +110,9 @@ async def read_saved_batch(reader, queue, queue_id, generation, records, store, 
         detail.update(verified_name=title, fields_retry=True)
         if nutrition["basis"] in ("100g", "100ml") and len(nutrition) > 1:
             detail["nutrition"] = nutrition
+            basis = data.get('_published_label_basis')
+            if isinstance(basis,dict) and basis.get('basis') == nutrition['basis']:
+                detail['basis_source_url'] = basis.get('evidence_url')
         # A cancellation during the separately budgeted photo read must keep the actual label.
         if not queue.save_x5_detail(queue_id, generation, record, detail):
             return {"status": "catalog_generation_changed"}

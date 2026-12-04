@@ -147,6 +147,10 @@ def x5_detail_value(anchor, detail, clock, *, after_listing=True):
                 or any(value is not None and not math.isfinite(value) for value in values)):
             return None
         result['nutrition'] = label.model_dump(exclude_none=True)
+        from .catalog_labels import X5_BASIS_URL
+        basis_url = detail.get('basis_source_url')
+        if label.basis == '100g' and isinstance(basis_url,str) and X5_BASIS_URL.fullmatch(basis_url):
+            result['basis_source_url'] = basis_url
     if detail.get('photo') is not None:
         photo = verified_photo('pyaterochka',detail['photo'])
         checked = card_observed_time(photo.get('checked_at')) if photo else None
@@ -1143,6 +1147,9 @@ class CatalogQueue:
                     for field in ('nutrition','photo'):
                         if field not in incoming and field in previous:
                             saved[field] = previous[field]
+                    if (not saved.get('basis_source_url') and previous.get('basis_source_url')
+                            and saved.get('nutrition')==previous.get('nutrition')):
+                        saved['basis_source_url'] = previous['basis_source_url']
                     if (previous.get('fields_checked') is True and not previous.get('fields_retry')
                             and incoming.get('fields_retry') is True):
                         saved['fields_checked'] = True

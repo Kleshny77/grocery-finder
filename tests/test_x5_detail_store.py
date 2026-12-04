@@ -8,10 +8,15 @@ import sqlite3
 from threading import Barrier
 import time
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from grocery.catalog_queue import CatalogQueue
-from grocery.models import SearchRequest, SourceResult, Store
+from grocery.engine import Engine
+from grocery.models import Offer, SearchRequest, SourceResult, Store
+from grocery.x5_field_store import X5ProductFields
+from tests.test_globus_label_routes import install_search_product_route
 from grocery.x5 import x5_detail_identity
 
 
@@ -228,3 +233,65 @@ def test_x5_field_store_rejects_unverified_fields_without_mutation(saved,bad):
     before = untouched(queue)
     assert not queue.save_x5_detail(key,selected['generation'],record,detail(record,**bad))
     assert untouched(queue)==before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['exact','wrong_branch','wrong_variant','legacy_label','expired','identity_rejected'])
+async def test_x5_saved_fields_apply_only_to_the_current_exact_offer(saved, case, monkeypatch):
+    queue, key, request = saved
+    selected = queue.select_x5_details(key,1)
+    record, = selected['records']
+    label = {'basis':'100g','kcal':120,'protein':15,'fat':3,'carbs':4}
+    basis_url = 'https://5ka-cdn.x5static.net/_next/static/chunks/pages/product/exact-fixture.js'
+    photos = {'state':'working','url':'https://catalog-images.x5static.net/product/exact-fixture.jpeg',
+              'mime':'image/jpeg','sha256':'a'*64,'checked_at':iso(time.time())}
+    observed = detail(record, nutrition=label, fields_checked=True, photo=photos)
+    if case!='legacy_label':
+        observed['basis_source_url'] = basis_url
+    assert queue.save_x5_detail(key,selected['generation'],record,observed)
+    if case=='identity_rejected':
+        assert queue.save_x5_detail(key,selected['generation'],record,detail(record,state='variant_unverified'))
+    if case=='expired':
+        monkeypatch.setattr('grocery.x5_field_store.MAX_AGE',0)
+
+    store = Store.model_validate(selected['store'])
+    if case=='wrong_branch':
+        store = store.model_copy(update={'address':'Москва, Другая улица, 9'})
+    sku = record['sku']
+    original = Offer(id=sku,catalog_product_id=sku,source='pyaterochka',name=record['name'],store=store,
+                     store_context_verified=True,fulfillment='pickup',price_rub=70.99,
+                     price_basis='package',amount=record['amount'],amount_unit=record['amount_unit'],
+                     availability='unknown',observed_at=iso(time.time()))
+    if case=='wrong_variant':
+        original = original.model_copy(update={'name':'Творог с изюмом 200 г'})
+    engine = Engine(queue.path.parent)
+    try:
+        async def live_source(source, search_request):
+            assert source=='pyaterochka'
+            return SourceResult(source=source,status='partial',read_method='api',offers=[original],stores=[store])
+
+        monkeypatch.setattr(engine,'_fetch_source',live_source)
+        fresh = await engine.run_source('pyaterochka',request)
+        search_id = engine._save_snapshot(request,[fresh])
+        app = FastAPI()
+        install_search_product_route(app,engine)
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as api:
+            response = await api.get(f'/api/search/{search_id}/product',params={'source':'pyaterochka','offer_id':sku})
+        returned = response.raise_for_status().json()['product']
+        assert returned['price_rub']==original.price_rub and returned['observed_at']==original.observed_at
+        assert returned['stock'] is None and returned['availability']=='unknown'
+        if case=='exact':
+            assert returned['nutrition']['kcal']==120
+            origin = returned['metrics']['nutrition_observation']
+            assert origin['basis_source_url']==basis_url and origin['observed_at']==observed['observed_at']
+            assert origin['cache_hit'] is True
+        else:
+            assert returned['nutrition']['basis']=='unknown' and 'nutrition_observation' not in returned['metrics']
+        if case in ('exact','legacy_label'):
+            assert returned['metrics']['product_photo']['verification']==photos
+            retained, = X5ProductFields(queue.path.parent).apply_offers(fresh.offers)
+            assert retained.metrics['product_photo']['verification']==photos
+        else:
+            assert 'product_photo' not in returned['metrics']
+    finally:
+        await engine.transport.close()

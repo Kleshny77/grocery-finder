@@ -98,16 +98,17 @@ async def test_x5_saved_field_job_only_reads_pending_variant_and_never_reprices(
         status, = (await progress(engine))["x5_details"]
         details = next(item for item in status["records"] if item["sku"] == pending)
         assert status["verified_details"] == 13 and status["index_skus"] == 13
+        assert details['detail']['basis_source_url'] == native.card['_published_label_basis']['evidence_url']
         assert not {"price_rub", "stock", "availability"} & details.keys()
         if photo_blocked:
             assert result["status"] == "rate_limited" and result["retry_after"] > time.time() + 1100
             assert result["read_failure"]["stage"] == "photo"
-            assert status["full_kbju"] == 1 and status["working_photo"] == 0
+            assert status["full_kbju"] == 13 and status["working_photo"] == 0
             again = await run_field_job(engine, cursor)
             assert again["status"] == "backoff" and len(api_calls) == 2 and photos == [PHOTO]
         else:
             assert result["status"] == "fields_observed" and status["working_photo"] == 1
-            assert status["full_kbju"] == 1
+            assert status["full_kbju"] == 13
         assert engine.catalog_queue.get(cursor["id"]) == cursor
         with engine.price_history.connect() as db:
             assert db.execute("SELECT * FROM prices ORDER BY identity").fetchall() == price_history
