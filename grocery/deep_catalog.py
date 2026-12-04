@@ -282,6 +282,52 @@ def pictured_package_evidence(source, row, detail, labels):
     return result
 
 
+def snapshot_nutrition_evidence(row, page, detail, package, inherited):
+    """Resolve one exact variant without crediting contradictory evidence."""
+    from .catalog_category_fields import nutrition_agrees
+
+    if row.get('price_state') == 'excluded_adult' or not row.get('name'):
+        return {'state':'unknown'}
+    conflicts = unresolved_detail_conflicts(detail)
+    if (conflicts & {'identity','nutrition','nutrition_blocks'}
+            or 'conflicting_package_identities' in package or 'conflicting_package_labels' in package):
+        return {'state':'conflicting'}
+    if detail.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
+        return {'state':'unknown'}
+
+    detail_at = detail.get('nutrition_observed_at')
+    direct = (detail.get('nutrition')
+              if detail_at and canonical_text(detail.get('verified_name',''))==canonical_text(row['name'])
+              and detail_field_matches_variant(detail,detail_at) else None)
+    listed = (row.get('offer') or {}).get('nutrition')
+    catalog = None
+    if kbju_complete(direct):
+        catalog = {'source':'catalog_detail','values':direct,'observed_at':detail_at}
+    elif kbju_complete(listed):
+        catalog = {'source':'catalog_listing','values':listed,'observed_at':page['observed_at']}
+    elif inherited and kbju_complete(inherited.get('value')):
+        catalog = {'source':'catalog_parent','values':inherited['value'],'observed_at':inherited.get('observed_at')}
+    if catalog and not all(nutrition_agrees(catalog['values'],other) for other in (direct,listed)):
+        return {'state':'conflicting'}
+    if catalog:
+        catalog['values'] = {field:catalog['values'][field] for field in ('basis',*NUTRITION_FIELDS)}
+
+    if label := package.get('pictured_package_nutrition'):
+        if label['branch_comparison']['state'] not in {'agrees','agrees_on_published_fields','not_published'}:
+            return {'state':'conflicting'}
+        values = label['nutrition']
+        pictured = {'source':'package_photo','values':values,
+                    'observed_at':label.get('nutrition_recorded_at',label['recorded_at'])}
+        if not catalog:
+            return {'state':'package_only',**pictured}
+        if not nutrition_agrees(catalog['values'],values):
+            return {'state':'conflicting'}
+        return {'state':'agree','source':'catalog_and_package','values':values,'catalog':catalog,'package':pictured}
+    if catalog:
+        return {'state':'catalog_only',**catalog}
+    return {'state':'unknown'}
+
+
 def detail_excluded_adult(detail):
     identity = (detail.get('last_conflicts') or {}).get('identity', {})
     return (detail.get('last_attempt_state',detail['state']) == 'excluded_adult'
@@ -711,6 +757,7 @@ class CatalogSnapshots:
         conditional_prices = Counter()
         priced, stock, exact_names, photos = set(), set(), set(), set()
         nutrition_bases = {}
+        nutrition_states, resolved_nutrition = Counter(), {}
         package_labels = self.package_labels(ident)
         package_comparisons = Counter()
         package_conflicts = 0
@@ -758,6 +805,11 @@ class CatalogSnapshots:
                 exact_names.add(sku)
             if sku in reused and 'photo' in reused[sku]:
                 photos.add(sku)
+            resolved = snapshot_nutrition_evidence(row,page,detail,package,reused.get(sku,{}).get('nutrition'))
+            nutrition_states[resolved['state']] += 1
+            if 'values' in resolved:
+                resolved_nutrition[sku] = resolved['values']['basis']
+        resolved_bases = Counter(resolved_nutrition.values())
         freshness = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         freshness.update({field: {state: counts[state] for state in ('fresh', 'stale', 'expired', 'unknown')}
                           for field, counts in fresh.items()})
@@ -782,6 +834,14 @@ class CatalogSnapshots:
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
+            'nutrition_evidence':{
+                'confirmed':len(resolved_nutrition),'total':len(ids),
+                **{state:nutrition_states[state] for state in ('catalog_only','package_only','agree','conflicting')},
+                'unknown':len(ids)-len(resolved_nutrition)-nutrition_states['conflicting'],
+                'bases':{basis:resolved_bases[basis] for basis in ('100g','100ml')},
+                'complete_card':{'confirmed':len(resolved_nutrition.keys() & priced & stock & exact_names & photos),
+                                 'total':len(ids)},
+            },
             **({'reused_variant_evidence': reuse_summary(parent, reused)} if parent else {}),
             'pictured_package_identity_coverage':{'confirmed':package_identities,'total':len(ids),
                 'total_basis':'observed_skus','conflicting_skus':package_identity_conflicts},
@@ -845,6 +905,8 @@ class CatalogSnapshots:
         else:
             state = 'comparable_price'
         assorted = unresolved_assortment_variant(context['source'],row,detail or {})
+        resolved = (snapshot_nutrition_evidence(row,page,detail or {},package_projection,reused.get(sku,{}).get('nutrition'))
+                    if not assorted else {'state':'unknown'})
         if assorted and detail:
             variant_fields = {'verified_name','name_observed_at','nutrition','nutrition_observed_at',
                               'photo_observation','photo_gallery','photo_gallery_observations'}
@@ -858,6 +920,7 @@ class CatalogSnapshots:
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
                 **({'verified_quantity_price':conditional} if conditional else {}),
                 **package_projection,
+                'nutrition_evidence':resolved,
                 **({'reused_variant_evidence': {'parent_snapshot_id': parent, **reused[sku]}}
                    if not assorted and sku in reused else {}),
                 **({'variant_state':'assortment_unspecified'} if assorted else {}),
