@@ -74,7 +74,8 @@ async def test_x5_exact_native_label_survives_cached_media_in_normal_list_api(tm
         assert engine.shopping.read('lists', 'native') == before
         assert cache.read_bytes() == cached_bytes
         assert old.observed_at == previous and old.nutrition.basis == 'unknown'
-        assert not supports_product_fields('pyaterochka', 'direct')
+        assert supports_product_fields('pyaterochka', 'direct')
+        assert not supports_product_fields('pyaterochka', 'yandex_eda')
 
         # A marker must remain tied to this exact branch, package and renderer.
         assert verified_label_origin(current) is not None

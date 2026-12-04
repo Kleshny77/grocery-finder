@@ -322,6 +322,7 @@ class ScopedX5Catalog(X5Read):
             if name is not None:
                 event['verified_name'] = name
             detail_observations.setdefault(store_id,{})[sku] = event
+            return event
 
         async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
             nonlocal detail_failure
@@ -395,11 +396,12 @@ class ScopedX5Catalog(X5Read):
                         result.store_context_verified = True
                     result.evidence_urls.append(detail_url)
                     result.name = title
+                    detail_event = None
                     if self.id == 'pyaterochka':
                         actual_title = package_title(detail_name,detail) if detail_name else None
                         if (result.store_context_verified and detail.get('uom') == 'шт' and actual_title
                                 and amount_from_name(actual_title) == amount_from_name(title)):
-                            observed_detail(store.id,product_id,'verified',detail_observed_at,name=actual_title)
+                            detail_event = observed_detail(store.id,product_id,'verified',detail_observed_at,name=actual_title)
                         else:
                             observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                     latest_price = ordinary_price(detail.get("prices"))
@@ -427,6 +429,10 @@ class ScopedX5Catalog(X5Read):
                     result = finalize_offer(result)
                     if detail_name:
                         attach_x5_label_origin(result, detail.get('_published_label_basis'), detail_url, detail_observed_at)
+                    if detail_event is not None and (origin := result.metrics.get('nutrition_observation')):
+                        detail_event['basis_source_url'] = origin['basis_source_url']
+                        detail_event['nutrition'] = result.nutrition.model_dump(
+                            include={'basis','kcal','protein','fat','carbs','fiber'},exclude_none=True)
                     attach_photo(result,detail_id,title,x5_image_urls(detail),detail_observed_at)
             except Exception:
                 result.warnings.append("Подробная карточка не получена; использованы цена и наличие текущего поиска. КБЖУ неизвестны.")

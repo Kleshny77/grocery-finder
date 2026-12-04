@@ -4,7 +4,11 @@ import math
 import re
 
 
+X5_BASIS_URL = re.compile(r"https://5ka-cdn\.x5static\.net/_next/static/chunks/pages/product/[A-Za-z0-9_%.-]+\.js")
+
+
 LABEL_SCOPES = {
+    "pyaterochka": {"x5_store_product_detail"},
     "perekrestok": {"general_product_detail", "selected_store_product_detail", "perekrestok_product_label"},
     "globus": {"globus_product_label"},
     "dixy": {"general_product_detail", "dixy_product_label"},
@@ -19,6 +23,9 @@ def supports_product_fields(source, sales_channel):
 
 def apply_product_labels(runtime, offers):
     sources = {offer.source for offer in offers if supports_product_fields(offer.source,offer.sales_channel)}
+    if "pyaterochka" in sources:
+        from .x5_field_store import X5ProductFields
+        offers = X5ProductFields(runtime).apply_offers(offers)
     if "perekrestok" in sources:
         from .perekrestok_labels import PerekrestokLabels
         from .perekrestok_photos import PerekrestokPhotos
@@ -53,19 +60,18 @@ def _x5_label_identity(offer):
             'amount_unit':offer.amount_unit, 'store_id':offer.store.id}
 
 
-def attach_x5_label_origin(offer, basis, source_url, observed_at):
+def attach_x5_label_origin(offer, basis, source_url, observed_at, *, cache_hit=False):
     """Keep provenance after the caller has matched the store and variant."""
     if not offer.store or not isinstance(basis, dict) or basis.get('basis') != '100g':
         return
     origin = {'scope':'x5_store_product_detail', 'source_url':source_url, 'observed_at':observed_at,
-              'cache_hit':False, 'basis_source_url':basis.get('evidence_url'),
+              'cache_hit':cache_hit, 'basis_source_url':basis.get('evidence_url'),
               'identity':_x5_label_identity(offer)}
     if _x5_label_origin(offer, origin):
         offer.metrics['nutrition_observation'] = origin
 
 
 def _x5_label_origin(offer, origin):
-    # Native detail provenance does not enable a product-label cache for X5.
     if (not isinstance(origin, dict) or offer.source != 'pyaterochka' or offer.sales_channel != 'direct'
             or not offer.store_context_verified or not offer.store
             or offer.catalog_product_id != offer.id or not re.fullmatch(r'[0-9]+', offer.id)
@@ -76,9 +82,7 @@ def _x5_label_origin(offer, origin):
     expected_url = f'https://5d.5ka.ru/api/catalog/v2/stores/{offer.store.id}/products/{offer.id}'
     basis_url = origin.get('basis_source_url')
     if (origin.get('identity') != _x5_label_identity(offer) or origin.get('source_url') != expected_url
-            or not isinstance(basis_url, str) or not re.fullmatch(
-                r'https://5ka-cdn\.x5static\.net/_next/static/chunks/pages/product/[A-Za-z0-9_%.-]+\.js',
-                basis_url)):
+            or not isinstance(basis_url, str) or not X5_BASIS_URL.fullmatch(basis_url)):
         return None
     try:
         observed = datetime.fromisoformat(origin['observed_at'])
