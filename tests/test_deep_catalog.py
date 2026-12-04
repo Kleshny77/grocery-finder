@@ -283,8 +283,18 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
         with pytest.raises(ValueError,match=f'package_label_{error}'):
             snapshots.record_package_label(ident,sku,digest,**(reading | change))
 
+    identity_only = {key:value for key,value in reading.items() if key!='nutrition'}
+    assert snapshots.record_package_label(ident,sku,photo['sha256'],**identity_only)
+    first = snapshots.trace(ident,sku)
+    assert first['pictured_package_identity']['gtin'] == reading['gtin']
+    assert 'pictured_package_nutrition' not in first
+    before_upgrade = snapshots.manifest(ident)
+    assert before_upgrade['pictured_package_identity_coverage']['confirmed'] == 1
+    assert before_upgrade['pictured_package_nutrition_coverage']['confirmed'] == 0
+    assert before_upgrade['field_coverage'] == baseline
     assert snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
     assert not snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
+    assert not snapshots.record_package_label(ident,sku,photo['sha256'],**identity_only)
     with pytest.raises(ValueError,match='package_label_observation_conflict'):
         snapshots.record_package_label(ident,sku,photo['sha256'],**(reading | {'nutrition':nutrition | {'protein':16}}))
 
@@ -293,6 +303,8 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     assert trace['detail_observation']['nutrition'] == saved['nutrition']
     label = trace['pictured_package_nutrition']
     assert label['nutrition'] == nutrition
+    assert label['recorded_at'] == first['pictured_package_identity']['recorded_at']
+    assert label['nutrition_recorded_at'] >= label['recorded_at']
     assert label['branch_comparison'] == {'state':'conflict','different_fields':['protein']}
     manifest = reopened.manifest(ident)
     assert manifest['field_coverage'] == baseline
@@ -302,7 +314,8 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     }
 
     second_url = 'https://images-foodtech.magnit.ru/back2.webp'
-    gallery = {'urls':[photo['url'],second_url],'observed_at':'2026-12-03T00:00:10+00:00'}
+    third_url = 'https://images-foodtech.magnit.ru/back3.webp'
+    gallery = {'urls':[photo['url'],second_url,third_url],'observed_at':'2026-12-03T00:00:10+00:00'}
     snapshots.record_detail(ident,sku,saved | {'photo_gallery':gallery},gallery['observed_at'])
     second_photo = photo | {'url':second_url,'sha256':'b'*64,'checked_at':'2026-12-03T00:00:20+00:00'}
     assert snapshots.record_gallery_photo(ident,sku,gallery,second_photo,gallery_url=second_url)
@@ -311,11 +324,23 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     conflict = reopened.trace(ident,sku)
     assert 'pictured_package_nutrition' not in conflict
     assert [row['nutrition']['carbs'] for row in conflict['conflicting_package_labels']] == [0,1]
+    assert conflict['pictured_package_identity']['gtin'] == reading['gtin']
     coverage = reopened.manifest(ident)['pictured_package_nutrition_coverage']
     assert [coverage['confirmed'],coverage['conflicting_skus']] == [0,1]
     gone = {'state':'not_found','checked_at':'2026-12-03T00:00:30+00:00'}
     assert snapshots.record_gallery_photo(ident,sku,gallery,gone,gallery_url=second_url)
     assert reopened.trace(ident,sku)['pictured_package_nutrition'] == label
+
+    other_package = photo | {'url':third_url,'sha256':'c'*64,'checked_at':'2026-12-03T00:00:40+00:00'}
+    assert snapshots.record_gallery_photo(ident,sku,gallery,other_package,gallery_url=third_url)
+    assert snapshots.record_package_label(ident,sku,other_package['sha256'],
+                                          **(identity_only | {'gtin':'4607958074907'}))
+    conflict = reopened.trace(ident,sku)
+    assert 'pictured_package_identity' not in conflict and 'pictured_package_nutrition' not in conflict
+    assert [row['gtin'] for row in conflict['conflicting_package_identities']] == [reading['gtin'],'4607958074907']
+    manifest = reopened.manifest(ident)
+    assert manifest['pictured_package_identity_coverage']['conflicting_skus'] == 1
+    assert manifest['pictured_package_nutrition_coverage']['confirmed'] == 0
 
     later = '2026-12-03T00:01:00+00:00'
     snapshots.record_detail(ident,sku,saved | {

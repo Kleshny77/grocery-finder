@@ -13,7 +13,8 @@ def main():
     parser.add_argument('snapshot')
     parser.add_argument('sku')
     parser.add_argument('photo', type=Path, help='Original bytes of the inspected gallery photo')
-    parser.add_argument('reading', type=Path, help='JSON transcription of name, package_amount, package_unit, gtin and nutrition')
+    parser.add_argument('reading', type=Path,
+                        help='JSON transcription of name, package_amount, package_unit, gtin and optional nutrition')
     args = parser.parse_args()
     if not args.database.is_file():
         parser.error('snapshot database missing')
