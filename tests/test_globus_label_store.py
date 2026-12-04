@@ -86,6 +86,21 @@ def test_identity_cleans_name_and_canonicalizes_only_the_official_path(tmp_path)
     assert labels.apply(historical).nutrition.protein == 5
 
 
+def test_unresolved_variant_fields_are_hidden_from_saved_offer_projection(tmp_path):
+    labels = GlobusLabels(tmp_path)
+    name = "Кофе чёрный, в ассортименте, 200мл"
+    assert labels.publish([attempt(name=name)]) == 0
+    assert not labels.path.exists()
+    row = offer(name=name, nutrition=Nutrition(basis="100g", kcal=2),
+                metrics={"product_photo": {"status": "exact_package"},
+                         "nutrition_observation": {"scope": LABEL_SCOPE}, "sentinel": True})
+    previous = row.model_dump()
+    visible = labels.apply(row)
+    assert visible.nutrition.basis == "unknown" and visible.metrics == {"sentinel": True}
+    assert visible.model_dump(exclude={"nutrition", "metrics"}) == row.model_dump(exclude={"nutrition", "metrics"})
+    assert row.model_dump() == previous
+
+
 @pytest.mark.parametrize("changes", [
     {"source": "other"}, {"sales_channel": "partner"}, {"scope": "selected_store_category"},
     {"source_url": LABEL_SOURCE_URL + "?other=1"}, {"status": "label_missing"},

@@ -13,7 +13,7 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .globus_catalog import category_arguments, directory_store, read_saved_pages, same_directory_store
 from .models import Nutrition, now
-from .normalize import clean, number
+from .normalize import assorted_product, clean, number
 from .perekrestok_labels import timestamp
 from .preferences import sales_scope_allowed, source_policy
 from .product_links import globus_product_path
@@ -119,7 +119,7 @@ def restore_labels(previous, store_id, fingerprint, positions):
                 or not timestamp(catalogue_stamp) <= timestamp(observed) <= timestamp(checked) <= datetime.now(timezone.utc)):
             raise ValueError("globus_label_resume_unverified")
         status = attempt.get("status")
-        if status in ("observed", "label_missing"):
+        if status in ("observed", "label_missing", "variant_unresolved"):
             if attempt.get("returned_sku") != sku or attempt.get("returned_product_path") != path:
                 raise ValueError("globus_label_resume_unverified")
             if "returned_name" in attempt and (not isinstance(attempt["returned_name"], str)
@@ -127,6 +127,8 @@ def restore_labels(previous, store_id, fingerprint, positions):
                 raise ValueError("globus_label_resume_unverified")
             if status == "observed":
                 validated_nutrition(attempt.get("nutrition"))
+            if status == "variant_unresolved" and not assorted_product(name):
+                raise ValueError("globus_label_resume_unverified")
         elif status not in ("product_missing", "identity_unverified"):
             raise ValueError("globus_label_resume_unverified")
         if status != "observed" and "nutrition" in attempt:
@@ -163,13 +165,17 @@ def product_label_evidence(product, sku, name, path, stamp):
         return {"status": "identity_unverified", "observed_at": stamp}
     common = {"returned_sku": str(returned_sku), "returned_product_path": returned_path,
               "observed_at": stamp, "returned_name": clean(product["name"])}
+    if assorted_product(name):
+        return common | {"status": "variant_unresolved"}
     if nutrition := parse_nutrition(product):
         return common | {"status": "observed", "nutrition": nutrition.model_dump(exclude_none=True)}
     return common | {"status": "label_missing"}
 
 
 def nutrition_report(seed, store_id, positions, observed, fingerprint, attempts, budget, error=None):
-    nutrition = {row["sku"]: "100g" for row in attempts if row["status"] == "observed" and complete_nutrition(row["nutrition"])}
+    unresolved = {sku for sku, row in observed.items() if assorted_product(row.get("name"))}
+    measured = [row for row in attempts if row["status"] == "observed" and row["sku"] not in unresolved]
+    nutrition = {row["sku"]: "100g" for row in measured if complete_nutrition(row["nutrition"])}
     complete_ranges = sum(row["sku"] in nutrition and bool(row["nutrition"].get("ranges")) for row in attempts)
     total = seed["pages"][0]["pagination"]["total"]
     return {"source": "globus", "scope": "globus_category_labels", "store_id": store_id,
@@ -177,12 +183,14 @@ def nutrition_report(seed, store_id, positions, observed, fingerprint, attempts,
             "status": "partial" if error or len(attempts) != len(observed) else "observed",
             "attempts": attempts, "label_candidates": len(positions), "pending_skus": len(positions) - len(attempts),
             "missing_product_paths": len(observed) - len(positions),
-            "label_results_without_values": sum(row["status"] != "observed" for row in attempts),
-            "label_values_observed": sum(row["status"] == "observed" for row in attempts),
+            "label_results_without_values": len(attempts) - len(measured),
+            "label_values_observed": len(measured),
+            "unresolved_variant_skus": sorted(unresolved),
             "complete_labels_with_ranges": complete_ranges,
             "catalog_field_coverage": catalog_field_coverage(observed, reported_total=total,
                 price=(sku for sku, row in observed.items() if row.get("ordinary_price_rub") is not None),
-                exact_name=(sku for sku, row in observed.items() if row.get("name")), nutrition=nutrition),
+                exact_name=(sku for sku, row in observed.items() if row.get("name") and sku not in unresolved),
+                nutrition=nutrition),
             "published_category_read_complete": len(observed) == total,
             "physical_shelf_verified": False, "request_budget": {"used": budget.used, "limit": budget.limit}} | (error or {})
 

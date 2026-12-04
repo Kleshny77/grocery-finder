@@ -12,6 +12,10 @@ def clean(value) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
 
 
+def assorted_product(name):
+    return bool(re.search(r"\bв ассортименте\b", clean(name).casefold()))
+
+
 def number(value) -> float | None:
     if value is None or isinstance(value, bool):
         return None

@@ -73,6 +73,46 @@ class CatalogTransport:
         return {"data": data}
 
 
+class NavigationTransport(CatalogTransport):
+    async def json(self, url, *, method="GET", headers=None, json=None, **kwargs):
+        if not url.endswith("/header"):
+            return await super().json(url, method=method, headers=headers, json=json, **kwargs)
+        consume()
+        assert self.selected and headers["X-App-Id"] in self.app_ids
+        assert method == "POST" and json == {"include": ["dropdown", "menu"]}
+        assert kwargs["follow_redirects"] is False
+        self.calls.append(("header", method, deepcopy(json)))
+        self.list_pages.append(1)  # Enable the context-change fixture after the header.
+        root = {"id": 10121409, "name": "Собственное производство",
+                "url": "/catalog/sobstvennoe-proizvodstvo-10121409/", "categories": [
+                    {"id": 20121411, "name": "Кулинария",
+                     "url": "/catalog/sobstvennoe-proizvodstvo-10121409/kulinariya-20121411"},
+                    {"id": 2020121411, "name": "Кулинария",
+                     "url": "/catalog/sobstvennoe-proizvodstvo-2010121409/kulinariya-2020121411/"}]}
+        return {"data": {"menu": {"catalog": [root]}, "dropdown": {"hidden": "never saved"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_after", [False, True])
+async def test_navigation_uses_only_readback_verified_store_and_preserves_distinct_paths(wrong_after):
+    transport = NavigationTransport(wrong_after=wrong_after)
+    result = await catalog.inspect_navigation(transport, "5017")
+    assert [route for route, *_ in transport.calls] == [
+        "directories/stores", "context", "context", "context", "header", "context"]
+    assert result["selected_context_verified"] is not wrong_after
+    assert result["request_budget"] == {"used": 6, "limit": 6}
+    assert not result["category_exhaustiveness_verified"] and not result["category_revision_verified"]
+    if wrong_after:
+        assert result["nodes"] == [] and result["status"] == "partial"
+        assert result["error_code"] == "globus_context_unverified"
+    else:
+        assert result["status"] == "observed" and result["navigation_roots"] == 1
+        assert result["navigation_rows"] == 3 and "never saved" not in str(result)
+        first, second = result["nodes"][1:]
+        assert first["name"] == second["name"] and first["url"] != second["url"]
+        assert first["parent_ids"] == second["parent_ids"] == [10121409]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("total", [45, 0])
 async def test_exact_native_category_reads_40_plus_5_or_explicit_zero(total):
@@ -96,6 +136,20 @@ async def test_exact_native_category_reads_40_plus_5_or_explicit_zero(total):
     for field in ("availability", "working_photo", "nutrition", "complete_card"):
         assert fields[field]["confirmed"] == 0
     assert result["photo_url_candidates"] == total and result["display_prices_observed"] == total
+
+
+@pytest.mark.asyncio
+async def test_assorted_listing_counts_towards_published_rows_without_exact_title_or_photo():
+    def assortment(_page, data):
+        data["products"]["items"][0]["name_optional"] = "Чай в ассортименте,"
+
+    result = await catalog.inspect_category(CatalogTransport(2, mutate=assortment), "5017", PATH)
+    fields = result["catalog_field_coverage"]
+    assert result["published_category_read_complete"]
+    assert fields["assortment"]["confirmed"] == fields["price"]["confirmed"] == 2
+    assert fields["exact_name"] == {"confirmed": 1, "total": 2}
+    assert result["photo_url_candidates"] == 1
+    assert result["unresolved_variant_skus"] == ["10000"]
 
 
 @pytest.mark.asyncio

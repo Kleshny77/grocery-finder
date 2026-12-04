@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlparse, parse_qs
 from .budget import BudgetExceeded, current_budget
 from .normalize import radius_bounds
 from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
-from .normalize import amount_from_name, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
+from .normalize import amount_from_name, assorted_product, clean, convert_amount, distance, finalize_offer, number, nutrition_from_text
 from .transport import NeedsLogin, Transport
 from .product_intent import commodity_relevance, identifier_query, is_sweet_potato_query
 from .product_links import magnit_product_url, live_magnit_url
@@ -822,11 +822,14 @@ class Globus(Provider):
                       price_basis="kg" if weighted else "package",
                       fulfillment="pickup" if near else "catalog", availability="unavailable" if p.get("active") is False else "unknown",
                       url="https://www.globus.ru" + p["url"] if p.get("url", "").startswith("/") else p.get("url"))
-            o.nutrition = extract_nutrition(p)
             if weighted:
                 o.metrics["weight_price"] = weight_price_details(p, displayed, grams, price)
-            if url := self.product_image(p):
-                attach_photo(o, o.catalog_product_id, o.name, [url], observed)
+            if assorted_product(name):
+                o.warnings.append("Витрина не уточнила конкретный вариант товара.")
+            else:
+                o.nutrition = extract_nutrition(p)
+                if url := self.product_image(p):
+                    attach_photo(o, o.catalog_product_id, o.name, [url], observed)
             if reference:
                 o.warnings.append("Витрина не подтвердила обычную цену и условия покупки.")
             if not near:

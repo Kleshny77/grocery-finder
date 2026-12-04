@@ -10,7 +10,7 @@ from PIL import Image, UnidentifiedImageError
 
 from .market import canonical_text
 from .models import now
-from .normalize import amount_from_name
+from .normalize import amount_from_name, assorted_product
 
 
 PHOTO_HOSTS = {
@@ -121,6 +121,8 @@ def x5_image_urls(data):
 
 
 def package_matches(offer, sku, title):
+    if offer.source == 'globus' and assorted_product(offer.name):
+        return False
     if str(sku)!=str(offer.catalog_product_id or offer.id) or canonical_text(title)!=canonical_text(offer.name):
         return False
     amount,unit=amount_from_name(title)

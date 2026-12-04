@@ -9,7 +9,7 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .globus_prices import has_weight_fields, rubles_per_kg, weight_display, weight_price_details
 from .models import now
-from .normalize import clean
+from .normalize import assorted_product, clean
 from .preferences import sales_scope_allowed, source_policy
 from .product_links import globus_product_path
 from .product_media import image_url
@@ -18,6 +18,8 @@ from .providers import Globus
 CATEGORY_ROUTE = "catalog:product-list"
 PAGE_SIZE = 40
 MAX_REQUESTS = 8
+NAVIGATION_REQUESTS = 6
+NAVIGATION_ROUTE = "header"
 CATEGORY_PATH = re.compile(r"/catalog(?:/[a-z0-9-]+-[1-9][0-9]{0,11}){1,5}/?")
 SKU = re.compile(r"[A-Za-z0-9_]{1,48}")
 
@@ -131,6 +133,7 @@ async def category_page(globus, headers, arguments, page):
 
 def report(store_id, arguments, pages, budget, directory, error=None):
     products = [item for page in pages for item in page["products"]]
+    unresolved = {item["sku"] for item in products if assorted_product(item.get("name"))}
     total = pages[0]["pagination"]["total"] if pages else None
     reached_end = bool(pages) and len(pages) == max(pages[0]["pagination"]["total_page"], 1)
     result = {
@@ -143,10 +146,12 @@ def report(store_id, arguments, pages, budget, directory, error=None):
         "physical_shelf_verified": False,
         "catalog_field_coverage": catalog_field_coverage((item["sku"] for item in products), reported_total=total,
             price=(item["sku"] for item in products if item.get("ordinary_price_rub") is not None),
-            exact_name=(item["sku"] for item in products if item.get("name"))),
+            exact_name=(item["sku"] for item in products if item.get("name") and item["sku"] not in unresolved)),
+        "unresolved_variant_skus": sorted(unresolved),
         "display_prices_observed": sum("display_price_rub" in item for item in products),
         "price_conditions_unverified": sum(item.get("price_conditions_unverified") is True for item in products),
-        "photo_url_candidates": sum(bool(image_url("globus", item.get("photo_url"))) for item in products),
+        "photo_url_candidates": sum(item["sku"] not in unresolved and bool(image_url("globus", item.get("photo_url")))
+                                    for item in products),
     }
     return result | (error or {})
 
@@ -166,6 +171,73 @@ async def directory_store(transport, headers, store_id):
 def same_directory_store(selected, previous):
     return (selected["store_name"] == previous.get("store_name")
             and (not previous.get("store_address") or selected["store_address"] == previous["store_address"]))
+
+
+def navigation_nodes(response):
+    data = response.get("data") if isinstance(response, dict) and not response.get("errors") else None
+    menu = data.get("menu") if isinstance(data, dict) else None
+    roots = menu.get("catalog") if isinstance(menu, dict) else None
+    if not isinstance(roots, list) or not roots:
+        raise ValueError("globus_navigation_unverified")
+    pending = [(node, ()) for node in reversed(roots)]
+    nodes = []
+    seen = set()
+    while pending:
+        node, parents = pending.pop()
+        if not isinstance(node, dict):
+            raise ValueError("globus_navigation_unverified")
+        node_id = node.get("id")
+        name = node.get("name")
+        children = node.get("categories")
+        if (type(node_id) is not int or node_id in seen or not isinstance(name, str) or not clean(name)
+                or (children is not None and not isinstance(children, list)) or len(parents) >= 5):
+            raise ValueError("globus_navigation_unverified")
+        args = category_arguments(node.get("url"))
+        if args["category_id"] != node_id:
+            raise ValueError("globus_navigation_unverified")
+        nodes.append({"id": node_id, "name": clean(name), "url": args["url"],
+                      "parent_ids": list(parents), "child_rows": len(children or ())})
+        seen.add(node_id)
+        pending.extend((child, (*parents, node_id)) for child in reversed(children or ()))
+    return nodes, len(roots)
+
+
+async def inspect_navigation(transport, store_id):
+    if not isinstance(store_id, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", store_id):
+        raise ValueError("globus_store_id_invalid")
+    if not source_policy("globus")["search_allowed"] or not sales_scope_allowed("globus", "direct"):
+        return {"source": "globus", "status": "disabled", "error_code": "excluded_source"}
+    globus = Globus(transport)
+    budget = Budget(NAVIGATION_REQUESTS)
+    headers = {"X-App-Id": str(uuid.uuid4())}
+    report = {"source": "globus", "scope": "selected_store_navigation", "store_id": store_id,
+              "source_url": Globus.base + NAVIGATION_ROUTE, "selected_context_verified": False,
+              "category_exhaustiveness_verified": False, "category_revision_verified": False,
+              "navigation_rows": 0, "nodes": [], "status": "partial"}
+    token = current_budget.set(budget)
+    try:
+        async with asyncio.timeout(30):
+            directory = await directory_store(transport, headers, store_id)
+            await globus.guest_context(headers, allow_new=True)
+            await globus.select_store_context(headers, store_id)
+            response = await transport.json(Globus.base + NAVIGATION_ROUTE, method="POST", headers=headers,
+                                            json={"include": ["dropdown", "menu"]}, follow_redirects=False)
+            nodes, roots = navigation_nodes(response)
+            await globus.confirm_store_context(headers, store_id)
+            report.update(directory, status="observed", selected_context_verified=True, observed_at=now(),
+                          navigation_roots=roots, navigation_rows=len(nodes), nodes=nodes)
+    except ValueError as exc:
+        reason = str(exc)
+        report["error_code"] = reason if re.fullmatch(r"globus_[a-z_]+", reason) else "globus_context_unverified"
+    except PermissionError:
+        report["error_code"] = "globus_guest_context_unverified"
+    except httpx.HTTPStatusError as exc:
+        report.update(error_code="globus_source_unavailable", http_status=exc.response.status_code)
+    except (TimeoutError, httpx.RequestError, BudgetExceeded):
+        report["error_code"] = "globus_source_unavailable"
+    finally:
+        current_budget.reset(token)
+    return report | {"request_budget": {"used": budget.used, "limit": budget.limit}}
 
 
 async def inspect_category(transport, store_id, category_path, *, max_requests=8, previous=None):

@@ -7,7 +7,8 @@ import re
 import sqlite3
 
 from .globus_nutrition import label_title, validated_nutrition
-from .normalize import amount_from_name, clean
+from .models import Nutrition
+from .normalize import amount_from_name, assorted_product, clean
 
 
 LABEL_SCOPE = "globus_product_label"
@@ -36,7 +37,7 @@ def _identity(sku, name, path):
         return None
     name = clean(name)
     canonical = globus_product_path(path)
-    if name and canonical:
+    if name and canonical and not assorted_product(name):
         return sku, name.casefold(), canonical
     return None
 
@@ -78,6 +79,16 @@ def _offer_identity(offer):
     return identity
 
 
+def _without_unresolved_variant_fields(offer):
+    if offer.source != "globus" or offer.sales_channel != "direct" or not assorted_product(offer.name):
+        return offer
+    fields = {"product_photo", "nutrition_observation"}
+    if offer.nutrition == Nutrition() and fields.isdisjoint(offer.metrics):
+        return offer
+    return offer.model_copy(update={"nutrition": Nutrition(),
+        "metrics": {key: value for key, value in offer.metrics.items() if key not in fields}})
+
+
 class GlobusLabels:
     def __init__(self, runtime):
         self.path = Path(runtime) / "globus-labels.sqlite3"
@@ -113,6 +124,7 @@ class GlobusLabels:
             return 0
 
     def apply_offers(self, offers):
+        offers = [_without_unresolved_variant_fields(offer) for offer in offers]
         identities = [_offer_identity(offer) for offer in offers]
         skus = list(dict.fromkeys(identity[0] for identity in identities if identity))
         if not skus or not self.path.is_file():

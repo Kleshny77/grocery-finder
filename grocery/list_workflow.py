@@ -31,6 +31,7 @@ from .purchase_mode import PurchaseMode,purchase_channel
 from .route_validation import REASONS,item_issue,route_current,verify_magnit
 from .shopping import SelectionConflict
 from .discounts import checkout_prices, legacy_globus_weight_price
+from .normalize import assorted_product
 
 
 def resolve_saved_offers(engine, values):
@@ -117,9 +118,9 @@ def list_view(engine,list_id):
     models=resolve_saved_offers(engine,[x['offer'] for x in data['items']])
     for x,o in zip(data['items'],models):
         origin=o.metrics.get('nutrition_observation')
-        if origin and origin!=(x['offer'].get('metrics') or {}).get('nutrition_observation'):
-            x['offer']={**x['offer'],'nutrition':o.nutrition.model_dump(),
-                        'metrics':(x['offer'].get('metrics') or {}) | {'nutrition_observation':origin}}
+        unresolved = o.source == 'globus' and o.sales_channel == 'direct' and assorted_product(o.name)
+        if unresolved or (origin and origin != (x['offer'].get('metrics') or {}).get('nutrition_observation')):
+            x['offer'] = {**x['offer'], 'nutrition': o.nutrition.model_dump(), 'metrics': o.metrics}
     candidates=[o for o,x in zip(models,data['items']) if x['recommendation_eligible']]
     candidates += [Offer.model_validate(r['current']) for r in reviewed if r.get('current') and r.get('recommendation_eligible') and allowed(Offer.model_validate(r['current']))]
     for o in models:o.metrics['market']={'status':'no_exact_current_match','other_chain_min_rub':None}
