@@ -191,6 +191,8 @@ class CatalogProgress:
                 PRIMARY KEY(pass_key,generation))''')
             db.execute('''CREATE INDEX IF NOT EXISTS perekrestok_category_archives_date
                 ON perekrestok_category_archives(pass_key,replaced_at)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS amwine_photo_audit_receipts (
+                job_id TEXT PRIMARY KEY, result TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
                 pass_key TEXT PRIMARY KEY, address TEXT NOT NULL, observed REAL NOT NULL,
                 snapshot TEXT NOT NULL, summary TEXT NOT NULL)''')
@@ -201,6 +203,54 @@ class CatalogProgress:
             found = db.execute('SELECT data FROM passes WHERE key=?',
                                (pass_key(source,store_id,channel,query,context),)).fetchone()
         return json.loads(found[0]) if found else None
+
+    def amwine_photo_audit_receipt(self, job_id):
+        if not job_id:
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?', (job_id,)).fetchone()
+        return json.loads(found[0]) if found else None
+
+    def save_amwine_photos(self, target, selected, outcomes, result, job_id):
+        from .product_media import verified_photo
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if job_id and (receipt := db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?',
+                                                 (job_id,)).fetchone()):
+                return json.loads(receipt[0])
+            row = db.execute('SELECT data FROM passes WHERE key=?', (target['key'],)).fetchone()
+            if not row:
+                return None
+            saved = json.loads(row[0])
+            cards = saved.get('sku_card_observations', {})
+            if (any(saved.get(key) != target.get(key) for key in ('store','day','started_at','last_observed_at',
+                                                                 'last_attempt_at','next_offset','ids','scope'))
+                    or any(cards.get(sku) != selected[sku] for sku in outcomes)):
+                return None
+
+            urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
+            observations, written = {}, 0
+            for sku, outcome in outcomes.items():
+                card = cards[sku]
+                url = card['photo_candidate']
+                if urls[url] != 1:
+                    continue
+                photo = verified_photo('amwine', outcome)
+                if photo and photo['url'] == url:
+                    card['photo'] = photo
+                    written += 1
+                card['photo_attempt'] = {key:outcome[key] for key in ('state','checked_at','retry_after')}
+                observations[sku] = outcome['state']
+            result = result | {'field_audit': result['field_audit'] | {
+                'attempted': len(observations), 'photos_written': written, 'outcomes': observations,
+            }, 'field_coverage': amwine_card_fields(saved)}
+            if observations:
+                db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(saved,ensure_ascii=False),target['key']))
+            if job_id:
+                db.execute('INSERT INTO amwine_photo_audit_receipts VALUES (?,?)',
+                           (job_id, json.dumps(result,ensure_ascii=False)))
+            return result
 
     def saved_boundary(self, source, store, channel, query, offset):
         from .ranking import normalized_address

@@ -1,6 +1,7 @@
 """Local shopping workflow routes shared by chat tools and HTTP clients."""
 import asyncio
 import time
+from math import isfinite
 from typing import Annotated,Literal
 
 import httpx
@@ -133,6 +134,7 @@ class QueueRequest(BaseModel):
     x5_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
     perekrestok_label_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     perekrestok_label_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{64}$')
+    amwine_photo_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     retry_prices:bool=False
     repair_price_evidence:bool=False
     max_pages:int=Field(default=1,ge=1,le=3)
@@ -144,7 +146,8 @@ class QueueRequest(BaseModel):
     @model_validator(mode='after')
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
-                       self.x5_field_limit is not None, self.perekrestok_label_limit is not None)
+                       self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
+                       self.amwine_photo_limit is not None)
         if (self.perekrestok_category or self.perekrestok_menu) and (
                 self.perekrestok_category and self.perekrestok_menu
                 or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -171,6 +174,11 @@ class QueueRequest(BaseModel):
             raise ValueError('Для проверки полей «Пятёрочки» укажите лимит и поколение адресной выдачи.')
         if (self.perekrestok_label_limit is None) != (self.perekrestok_label_generation is None):
             raise ValueError('Для проверки КБЖУ «Перекрёстка» укажите лимит и поколение адресной выдачи.')
+        if self.amwine_photo_limit is not None:
+            if (self.expected_last_attempt is None or not isfinite(self.expected_last_attempt)
+                    or self.expected_last_attempt <= 0 or self.max_pages != 1 or self.max_requests < 1):
+                raise ValueError('Для проверки фото «Ароматного мира» укажите версию позиции очереди и бюджет проверки фото.')
+            self.max_requests = min(self.max_requests, 4)
         return self
 
     @model_serializer(mode='wrap')
@@ -201,6 +209,8 @@ class QueueRequest(BaseModel):
         if self.perekrestok_label_limit is None:
             payload.pop('perekrestok_label_limit',None)
             payload.pop('perekrestok_label_generation',None)
+        if self.amwine_photo_limit is None:
+            payload.pop('amwine_photo_limit',None)
         return payload
 
 
@@ -241,6 +251,8 @@ def install(app,engine,jobs):
                                                      'refresh_completed_field':'refresh_completed',
                                                      'field_audit_limit':'perekrestok_label_limit',
                                                      'field_generation':'perekrestok_label_generation'},
+                                      'amwine':{'endpoint':'/api/catalog-queue/continue',
+                                                'field_audit_limit':'amwine_photo_limit'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
@@ -521,6 +533,10 @@ def install(app,engine,jobs):
             return await audit_labels(engine,request.queue_id,request.perekrestok_label_limit,request.budget_seconds,
                 expected_last_attempt=request.expected_last_attempt,expected_generation=request.perekrestok_label_generation,
                 idle_only=request.idle_only)
+        if request.amwine_photo_limit is not None:
+            from .amwine_photo_audit import audit_photos
+            return await audit_photos(engine,request.queue_id,request.amwine_photo_limit,request.budget_seconds,
+                expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)
