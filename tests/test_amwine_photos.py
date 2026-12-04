@@ -10,7 +10,7 @@ from tests.test_magnolia_category import category_api
 
 
 FIRST_PHOTO = "/upload/iblock/abc/first.png"
-SECOND_PHOTO = "/upload/iblock/def/second.png"
+SECOND_PHOTO = "/upload/resize_cache/iblock/def/920_920_1/second.png"
 
 
 @pytest.mark.asyncio

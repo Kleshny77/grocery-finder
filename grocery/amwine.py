@@ -250,7 +250,7 @@ def native_card(product, candidate, store, internal_id, url, *, category=None, q
         if isinstance(candidate_image,dict):
             candidate_image = candidate_image.get("url")
         if isinstance(candidate_image,str):
-            source_url = BASE+candidate_image if candidate_image.startswith("/upload/iblock/") else candidate_image
+            source_url = BASE+candidate_image if candidate_image.startswith("/upload/") else candidate_image
             if candidate_url := image_url("amwine",source_url):
                 observation["photo_candidate"] = candidate_url
                 break

@@ -105,7 +105,8 @@ def image_url(source, url):
         if source == 'globus' and not p.path.startswith('/mobile/'):
             return None
         if source == 'amwine' and (p.query or p.fragment or not re.fullmatch(
-                r'/upload/iblock/[a-f0-9]{3}/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)', p.path, re.I)):
+                r'/upload/(?:iblock/[a-f0-9]{3}/|resize_cache/iblock/[a-f0-9]{3}/[0-9]+_[0-9]+_[01]/)'
+                r'[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)', p.path, re.I)):
             return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):
