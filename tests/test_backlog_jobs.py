@@ -48,7 +48,8 @@ async def test_wishlist_resumes_after_restart_without_rechecking_saved_chunk(tmp
 
 
 @pytest.mark.asyncio
-async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_path,monkeypatch):
+@pytest.mark.parametrize("same_position", [False, True])
+async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_path,monkeypatch,same_position):
     from fastapi import FastAPI
     import httpx
     from grocery.engine import Engine
@@ -63,10 +64,14 @@ async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_pa
     saved=asyncio.Event()
     calls=[]
 
-    async def more(*args):
+    async def more(*args, expected_last_attempt):
         assert args[-1].max_pages==3
+        assert expected_last_attempt==first['last_attempt']
         calls.append(True)
-        queue.record(req,{**state,'offset':10,'next_offset':20,'product_ids':['b']},advance=True)
+        if same_position:
+            queue.record(req,{**state,'product_ids':['b']},advance=True,restart_index=True)
+        else:
+            queue.record(req,{**state,'offset':10,'next_offset':20,'product_ids':['b']},advance=True)
         saved.set()
         await asyncio.Event().wait()
 
@@ -83,7 +88,8 @@ async def test_resumed_cursor_does_not_consume_a_second_page_after_commit(tmp_pa
         install(after,engine,SearchJobs(engine.search))
         after.state.cursor_jobs.recover()
         result=await after.state.cursor_jobs.poll(started['job_id'],wait_seconds=2)
-        assert result['status']=='cursor_already_advanced' and result['next_position']==20
+        assert result['status']=='cursor_already_advanced'
+        assert result['next_position']==(10 if same_position else 20)
         assert len(calls)==1
     finally:
         await primary.state.cursor_jobs.close()
