@@ -259,16 +259,20 @@ def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation
     assert not snapshots.detail_candidates(ident,retry=True,verify_photos=True)
 
 
-def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_nutrition(tmp_path):
+@pytest.mark.parametrize(('name','amount','unit'),[
+    ('Ветчина индейки 120 г',120,'g'),
+    ('Яйца куриные С0 10 шт',10,'piece'),
+])
+def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_nutrition(tmp_path,name,amount,unit):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
-    row = dict(ROW, name='Ветчина индейки 120 г')
+    row = dict(ROW, name=name)
     sku = row['sku']
     record(snapshots,ident,0,1,[row])
     photo = {'state':'working','url':'https://images-foodtech.magnit.ru/back.webp',
              'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
     nutrition = {'basis':'100g','kcal':100,'protein':17,'fat':2,'carbs':0}
-    reading = {'name':row['name'],'gtin':'4640167418681','package_amount':120,'package_unit':'g','nutrition':nutrition}
+    reading = {'name':row['name'],'gtin':'4640167418681','package_amount':amount,'package_unit':unit,'nutrition':nutrition}
     saved = {'state':'verified','verified_name':row['name'],
              'nutrition':{'basis':'100g','kcal':100,'protein':16,'fat':2},
              'photo_observation':photo,'photo_gallery':{'urls':[photo['url']],'observed_at':STAMP}}
@@ -277,7 +281,8 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     for digest, change, error in (
         ('b'*64, {}, 'photo_unverified'),
         (photo['sha256'], {'gtin':'4640167418682'}, 'gtin_invalid'),
-        (photo['sha256'], {'package_amount':150}, 'variant_mismatch'),
+        (photo['sha256'], {'package_amount':amount+1}, 'variant_mismatch'),
+        (photo['sha256'], {'package_unit':'g' if unit=='piece' else 'piece'}, 'variant_mismatch'),
         (photo['sha256'], {'nutrition':nutrition | {'carbs':None}}, 'nutrition_incomplete'),
     ):
         with pytest.raises(ValueError,match=f'package_label_{error}'):
