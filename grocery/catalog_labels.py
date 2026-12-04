@@ -13,6 +13,7 @@ LABEL_SCOPES = {
     "globus": {"globus_product_label"},
     "dixy": {"general_product_detail", "dixy_product_label"},
     "magnolia": {"selected_store_product_detail", "magnolia_product_label"},
+    "lenta": {"lenta_product_label"},
 }
 
 

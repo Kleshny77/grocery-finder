@@ -118,9 +118,12 @@ def list_view(engine,list_id):
     models=resolve_saved_offers(engine,[x['offer'] for x in data['items']])
     for x,o in zip(data['items'],models):
         origin=o.metrics.get('nutrition_observation')
+        saved_metrics = x['offer'].get('metrics') or {}
         unresolved = o.source == 'globus' and o.sales_channel == 'direct' and assorted_product(o.name)
-        if unresolved or (origin and origin != (x['offer'].get('metrics') or {}).get('nutrition_observation')):
-            x['offer'] = {**x['offer'], 'nutrition': o.nutrition.model_dump(), 'metrics': o.metrics}
+        lenta_changed = o.source=='lenta' and o.sales_channel=='lenta_online_pickup' and any(
+            saved_metrics.get(key)!=o.metrics.get(key) for key in ('nutrition_evidence','nutrition_observation'))
+        if unresolved or lenta_changed or (origin and origin != saved_metrics.get('nutrition_observation')):
+            x['offer'] = {**x['offer'], 'nutrition': o.nutrition.model_dump(), 'metrics': o.metrics,'warnings':o.warnings}
     candidates=[o for o,x in zip(models,data['items']) if x['recommendation_eligible']]
     candidates += [Offer.model_validate(r['current']) for r in reviewed if r.get('current') and r.get('recommendation_eligible') and allowed(Offer.model_validate(r['current']))]
     for o in models:o.metrics['market']={'status':'no_exact_current_match','other_chain_min_rub':None}
@@ -180,6 +183,9 @@ def list_view(engine,list_id):
 def verified_nutrition(o,content):
     from .catalog_labels import verified_label_origin
     from .models import Nutrition
+    evidence = o.metrics.get('nutrition_evidence')
+    if isinstance(evidence,dict) and evidence.get('state')=='conflicting':
+        return o.model_copy(update={'nutrition':Nutrition()})
     if verified_label_origin(o):
         return o
     data=(content or {}).get('nutrition')

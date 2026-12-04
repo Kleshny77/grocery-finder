@@ -1,4 +1,4 @@
-"""Keep conflicting nutrition readings separate from an offer's label."""
+"""Compare published nutrition with an exact photographed Lenta label."""
 from contextlib import closing
 import json
 from math import isfinite
@@ -9,13 +9,15 @@ import time
 from urllib.parse import urlsplit
 
 from .catalog_progress import card_observed_time
-from .lenta import PICKUP_CHANNEL
+from .lenta import NUTRITION_MISSING_WARNING, PICKUP_CHANNEL
 from .lenta_photos import LentaPhotos, photo_identity
-from .models import now
+from .models import Nutrition, now
 from .product_media import saved_photo
 
 
 NUTRIENTS = ('kcal','protein','fat','carbs')
+FIELD_SCOPE = 'lenta_product_label'
+OBSERVATION_TABLES = {'conflicting':'conflicts','agree':'agreements'}
 
 
 def reading(values):
@@ -50,11 +52,22 @@ def disputed_fields(pictured, published):
         for values in (observation['values'] for observation in published))]
 
 
+def readings_agree(pictured, published):
+    return bool(published and all(field in pictured for field in NUTRIENTS)
+                and all(item['values']==pictured for item in published))
+
+
 class LentaNutritionEvidence:
     def __init__(self, runtime):
         self.path = Path(runtime)/'lenta-nutrition.sqlite3'
 
     def record(self, store_id, sku, photo_url, photo_sha256, pictured, published):
+        return self._record('conflicting',store_id,sku,photo_url,photo_sha256,pictured,published)
+
+    def record_agreement(self, store_id, sku, photo_url, photo_sha256, pictured, published):
+        return self._record('agree',store_id,sku,photo_url,photo_sha256,pictured,published)
+
+    def _record(self, state, store_id, sku, photo_url, photo_sha256, pictured, published):
         proof = LentaPhotos(self.path.parent).label_photo(store_id,sku,photo_url,photo_sha256)
         if not proof:
             raise ValueError('Нет действующего доказательства для этой фотографии и филиала.')
@@ -64,20 +77,23 @@ class LentaNutritionEvidence:
             raise ValueError('Нужно от одного до восьми наблюдений публичной карточки.')
         records = [published_reading(sku,item,time.time()) for item in published]
         fields = disputed_fields(values,records)
-        if not fields:
+        if state=='conflicting' and not fields:
             raise ValueError('На совпадающей основе КБЖУ не расходится.')
+        if state=='agree' and not readings_agree(values,records):
+            raise ValueError('Для подтверждения должны совпасть все четыре значения КБЖУ на одной основе.')
         stamp = now()
         label = {'source':'package_photo','photo':photo,'read_at':stamp,'values':values}
+        table = OBSERVATION_TABLES[state]
         with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
             self.path.chmod(0o600)
-            db.execute('''CREATE TABLE IF NOT EXISTS conflicts(
+            db.execute(f'''CREATE TABLE IF NOT EXISTS {table}(
                 identity TEXT NOT NULL, url TEXT NOT NULL, digest TEXT NOT NULL,
                 pictured TEXT NOT NULL, published TEXT NOT NULL, recorded_at TEXT NOT NULL,
                 PRIMARY KEY(identity,url,digest,pictured,published))''')
-            changed = db.execute('''INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?)''',
+            changed = db.execute(f'''INSERT OR IGNORE INTO {table} VALUES(?,?,?,?,?,?)''',
                 (identity,photo['url'],photo['sha256'],json.dumps(values,sort_keys=True),
                  json.dumps(records,sort_keys=True),stamp)).rowcount
-        return {'inserted':bool(changed),'state':'conflicting','different_fields':fields,
+        return {'inserted':bool(changed),'state':state,'different_fields':fields,
                 'package_photo':label,'published_cards':records}
 
     def lookup(self, keys, photos):
@@ -88,28 +104,26 @@ class LentaNutritionEvidence:
         processed = set()
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
-                for start in range(0,len(keys),100):
-                    window = keys[start:start+100]
-                    placeholders = ','.join('?' for _ in window)
-                    rows = db.execute(f'''SELECT identity,url,digest,pictured,published,recorded_at FROM conflicts
-                        WHERE identity IN ({placeholders}) ORDER BY recorded_at DESC''',window)
-                    for key,url,digest,pictured,published,stamp in rows:
-                        anchor = (key,url,digest)
-                        photo = photos.get(anchor)
-                        dated = card_observed_time(stamp)
-                        if not photo or anchor in processed or dated is None or dated>read_at:
-                            continue
-                        try:
-                            values = reading(json.loads(pictured))
-                            sku = json.loads(key)[2]
-                            cards = [published_reading(sku,card,dated) for card in json.loads(published)]
-                        except (TypeError,ValueError,IndexError,OverflowError):
-                            continue
-                        if fields := disputed_fields(values,cards):
-                            processed.add(anchor)
-                            found.setdefault(key,[]).append({'state':'conflicting','different_fields':fields,
-                                'package_photo':{'source':'package_photo','photo':photo,'read_at':stamp,'values':values},
-                                'published_cards':cards})
+                existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for state,table in OBSERVATION_TABLES.items():
+                    if table not in existing:
+                        continue
+                    for start in range(0,len(keys),100):
+                        window = keys[start:start+100]
+                        placeholders = ','.join('?' for _ in window)
+                        rows = db.execute(f'''SELECT identity,url,digest,pictured,published,recorded_at FROM {table}
+                            WHERE identity IN ({placeholders}) ORDER BY recorded_at DESC''',window)
+                        for row in rows:
+                            key,url,digest,*_ = row
+                            anchor = (key,url,digest)
+                            photo = photos.get(anchor)
+                            if not photo or not (evidence := read_observation(row,state,photo,read_at)):
+                                continue
+                            values = evidence['package_photo']['values']
+                            proof_key = (state,anchor,tuple(sorted(values.items())) if state=='agree' else None)
+                            if proof_key not in processed:
+                                processed.add(proof_key)
+                                found.setdefault(key,[]).append(evidence)
         except (OSError,sqlite3.Error):
             return {}
         return found
@@ -119,18 +133,70 @@ class LentaNutritionEvidence:
         keys = list(dict.fromkeys(key for key in identities if key))
         verified = LentaPhotos(self.path.parent).lookup(keys,time.time())
         photos = {(key,photo['url'],photo['sha256']):photo for key,proofs in verified.items() for photo in proofs}
-        conflicts = self.lookup(keys,photos)
-        return [apply_conflict(offer,conflicts.get(key,())) for offer,key in zip(offers,identities,strict=True)]
+        evidence = self.lookup(keys,photos)
+        return [apply_evidence(offer,evidence.get(key,())) for offer,key in zip(offers,identities,strict=True)]
 
 
-def apply_conflict(offer, conflicts):
+def read_observation(row, state, photo, read_at):
+    key, _, _, pictured, published, stamp = row
+    dated = card_observed_time(stamp)
+    if dated is None or dated>read_at:
+        return None
+    try:
+        values = reading(json.loads(pictured))
+        sku = json.loads(key)[2]
+        cards = [published_reading(sku,card,dated) for card in json.loads(published)]
+    except (TypeError,ValueError,IndexError,OverflowError):
+        return None
+    fields = disputed_fields(values,cards)
+    if (state=='conflicting' and fields) or (state=='agree' and readings_agree(values,cards)):
+        return {'state':state,'different_fields':fields,
+                'package_photo':{'source':'package_photo','photo':photo,'read_at':stamp,'values':values},
+                'published_cards':cards}
+    return None
+
+
+def apply_evidence(offer, observations):
     if offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL:
         return offer
-    urls = (saved_photo(offer) or {}).get('images',()) if conflicts else ()
-    evidence = next((item for item in conflicts if item['package_photo']['photo']['url'] in urls),None)
-    if evidence == offer.metrics.get('nutrition_evidence'):
-        return offer
+    urls = (saved_photo(offer) or {}).get('images',()) if observations else ()
+    current = [item for item in observations if item['package_photo']['photo']['url'] in urls]
+    evidence = select_observation(current)
     metrics = {key:value for key,value in offer.metrics.items() if key!='nutrition_evidence'}
+    nutrition = offer.nutrition
+    warnings = offer.warnings
+    origin = metrics.get('nutrition_observation')
+    if isinstance(origin,dict) and origin.get('scope')==FIELD_SCOPE:
+        metrics.pop('nutrition_observation')
+        nutrition = Nutrition()
+        if NUTRITION_MISSING_WARNING not in warnings:
+            warnings = [*warnings,NUTRITION_MISSING_WARNING]
     if evidence:
         metrics['nutrition_evidence'] = evidence
-    return offer.model_copy(update={'metrics':metrics})
+        if (evidence['state']=='agree' and nutrition.basis=='unknown'
+                and all(getattr(nutrition,field) is None for field in NUTRIENTS)):
+            label = evidence['package_photo']
+            photo = label['photo']
+            nutrition = Nutrition(**label['values'])
+            metrics['nutrition_observation'] = {'scope':FIELD_SCOPE,'source_url':photo['url'],
+                'photo_sha256':photo['sha256'],'observed_at':label['read_at'],'cache_hit':True}
+            warnings = [warning for warning in warnings if warning!=NUTRITION_MISSING_WARNING]
+    if metrics == offer.metrics and nutrition == offer.nutrition and warnings == offer.warnings:
+        return offer
+    return offer.model_copy(update={'metrics':metrics,'nutrition':nutrition,'warnings':warnings})
+
+
+def select_observation(current):
+    if not current:
+        return None
+    if conflict := next((item for item in current if item['state']=='conflicting'),None):
+        return conflict
+    panels = {tuple(sorted(entry['package_photo']['values'].items())):entry for entry in reversed(current)}
+    if len(panels)==1:
+        return current[0]
+    values = [dict(panel) for panel in panels]
+    if len({panel['basis'] for panel in values})>1:
+        fields = ['basis']
+    else:
+        fields = [key for key in NUTRIENTS if len({panel[key] for panel in values})>1]
+    return {'state':'conflicting','different_fields':fields,'competing_labels':list(panels.values())}
