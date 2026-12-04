@@ -156,3 +156,76 @@ async def test_amwine_photo_job_honors_retry_after_and_preserves_a_completed_ima
         assert 'photo' in saved_passes(tmp_path)[PRICE_SCOPE]['sku_card_observations']['001']
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shape,expected_status', [
+    ('exact','photo_candidates_read'), ('repacked','photo_candidates_read'),
+    ('wrong_branch','store_context_unverified'), ('too_small','request_budget'),
+])
+async def test_amwine_recovery_rereads_only_missing_exact_cards(
+        tmp_path, monkeypatch, shape, expected_status):
+    engine = Engine(tmp_path)
+    try:
+        row = await store_unchecked_cards(engine,monkeypatch)
+        before = saved_passes(tmp_path)[PRICE_SCOPE]
+        source = AmwineCategoryAPI()
+        source.card_prices['003'] = 369
+        source.card_availability['003'] = 'https://schema.org/OutOfStock'
+        if shape == 'wrong_branch':
+            source.card_failure = 'store'
+        monkeypatch.setattr(amwine_photo_audit,'BudgetClient',source.client)
+        parse = amwine_photo_audit.product_from_html
+        recovery_image = '/upload/resize_cache/iblock/abc/920_920_1/third.jpeg'
+
+        def exact_card(html):
+            product = parse(html)
+            if shape == 'repacked':
+                product['name'] = 'Шоколад 003 80 г'
+            return product | {'image':recovery_image}
+
+        monkeypatch.setattr(amwine_photo_audit,'product_from_html',exact_card)
+
+        async def verify(http, source_id, url):
+            assert source_id == 'amwine' and url == amwine.BASE+recovery_image
+            return image_response(url)
+        monkeypatch.setattr(amwine_photo_audit,'verify_photo',verify)
+
+        async with category_api(engine) as client:
+            audited = await queue_request(client,'amwine-candidate-recovery', {
+                'queue_id':row['id'],'expected_last_attempt':row['last_attempt'],
+                'amwine_photo_limit':4,'amwine_photo_recover':True,
+                'max_requests':2 if shape == 'too_small' else 6,
+            })
+            assert audited['status'] == expected_status
+            after = saved_passes(tmp_path)[PRICE_SCOPE]
+            assert source.cards == ([] if shape == 'too_small' else ['003'])
+            if shape in {'wrong_branch','too_small'}:
+                assert before == after
+                return
+
+            assert audited['request_budget']['used'] == 3
+            assert audited['field_audit']['photos_written'] == 0
+            card = after['sku_card_observations']['003']
+            assert after['sku_prices'] == before['sku_prices']
+            assert {k:v for k,v in card.items() if k not in ('photo_candidate','photo_candidate_attempt')} == (
+                before['sku_card_observations']['003'])
+            assert card['photo_candidate_attempt']['state'] == ('found' if shape == 'exact' else 'variant_changed')
+            assert (card.get('photo_candidate') == amwine.BASE+recovery_image) == (shape == 'exact')
+            assert not amwine_photo_audit.field_plan(CatalogProgress(tmp_path),row,now=time.time(),recover=True)['ready']
+            assert audited['field_coverage']['working_photo'] == {'confirmed':0,'total':3}
+
+            if shape == 'exact':
+                # Only the recovered URL is ready after we defer the two older fixture candidates.
+                for sku in ('001','002'):
+                    after['sku_card_observations'][sku]['photo_attempt'] = {'retry_after':time.time()+3600}
+                with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db,db:
+                    db.execute('UPDATE passes SET data=? WHERE key=?',(json.dumps(after),after['key']))
+                verified = await queue_request(client,'amwine-recovered-candidate-proof', {
+                    'queue_id':row['id'],'expected_last_attempt':row['last_attempt'],
+                    'amwine_photo_limit':4,'max_requests':4,
+                })
+                assert verified['field_coverage']['working_photo'] == {'confirmed':1,'total':3}
+                assert saved_passes(tmp_path)[PRICE_SCOPE]['sku_prices'] == before['sku_prices']
+    finally:
+        await engine.transport.close()

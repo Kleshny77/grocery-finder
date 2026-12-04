@@ -102,6 +102,15 @@ def require_selected(html, store, internal_id):
         raise AmwineReadError("store_context_unverified")
 
 
+async def select_branch(client, store, internal_id):
+    response = await client.post(BASE+"/local/templates/design2025/ajax/shop/remember.php",data={"id":store.id})
+    response.raise_for_status()
+    home = await client.get(BASE+"/")
+    home.raise_for_status()
+    require_selected(home.text,store,internal_id)
+    return home
+
+
 def card_path(link):
     if not isinstance(link,str) or not link:
         return None
@@ -235,16 +244,15 @@ def native_offer(name, terms, observation, candidate, store, *, category=None, q
         evidence_urls=[SELECTOR,url],warnings=["Цена карточки выбранного магазина. Физический остаток неизвестен."]))
 
 
-def native_card(product, candidate, store, internal_id, url, *, category=None, query=None):
+def native_product_name(product, article):
     title = product.get("name")
     name = clean(title) if isinstance(title, str) else ""
-    if not name or str(product.get("sku"))!=candidate["article"]:
+    if not name or str(product.get("sku"))!=article:
         raise AmwineReadError("product_context_unverified")
-    terms = product.get("offers")
-    observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],name=name,
-        store_id=store.id,am_internal_id=internal_id,url=url,observed_at=now(),
-        published_availability=published_availability(terms),nutrition_basis="unknown",
-        nutrition_status="not_read",physical_stock_verified=False)
+    return name
+
+
+def native_photo_candidate(product, name):
     raw_image = None if assorted_product(name) else product.get("image")
     for candidate_image in raw_image if isinstance(raw_image,list) else [raw_image]:
         if isinstance(candidate_image,dict):
@@ -252,8 +260,19 @@ def native_card(product, candidate, store, internal_id, url, *, category=None, q
         if isinstance(candidate_image,str):
             source_url = BASE+candidate_image if candidate_image.startswith("/upload/") else candidate_image
             if candidate_url := image_url("amwine",source_url):
-                observation["photo_candidate"] = candidate_url
-                break
+                return candidate_url
+    return None
+
+
+def native_card(product, candidate, store, internal_id, url, *, category=None, query=None):
+    name = native_product_name(product,candidate["article"])
+    terms = product.get("offers")
+    observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],name=name,
+        store_id=store.id,am_internal_id=internal_id,url=url,observed_at=now(),
+        published_availability=published_availability(terms),nutrition_basis="unknown",
+        nutrition_status="not_read",physical_stock_verified=False)
+    if candidate_url := native_photo_candidate(product,name):
+        observation["photo_candidate"] = candidate_url
     return observation,native_offer(name,terms,observation,candidate,store,category=category,query=query)
 
 
@@ -419,11 +438,7 @@ class Amwine:
                 # Selection requires two reads before discovery or a product card.
                 raise BudgetExceeded
             async with BudgetClient(timeout=12,follow_redirects=True) as client:
-                response = await client.post(BASE+"/local/templates/design2025/ajax/shop/remember.php",data={"id":store.id})
-                response.raise_for_status()
-                home = await client.get(BASE+"/")
-                home.raise_for_status()
-                require_selected(home.text,store,internal_id)
+                home = await select_branch(client,store,internal_id)
                 if candidates is None:
                     if category:
                         candidates = await self.read_listing(client,store,internal_id,checkpoint,listing_pages)

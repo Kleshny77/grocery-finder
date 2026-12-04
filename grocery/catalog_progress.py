@@ -211,8 +211,8 @@ class CatalogProgress:
             found = db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?', (job_id,)).fetchone()
         return json.loads(found[0]) if found else None
 
-    def save_amwine_photos(self, target, selected, outcomes, result, job_id):
-        from .product_media import verified_photo
+    def save_amwine_photos(self, target, selected, outcomes, result, job_id, *, recover=False):
+        from .product_media import image_url, verified_photo
 
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -230,21 +230,30 @@ class CatalogProgress:
                 return None
 
             urls = Counter(card['photo_candidate'] for card in cards.values() if card.get('photo_candidate'))
-            observations, written = {}, 0
+            observations, written, recovered = {}, 0, 0
+            attempt_key = 'photo_candidate_attempt' if recover else 'photo_attempt'
             for sku, outcome in outcomes.items():
                 card = cards[sku]
-                url = card['photo_candidate']
-                if urls[url] != 1:
-                    continue
-                photo = verified_photo('amwine', outcome)
-                if photo and photo['url'] == url:
-                    card['photo'] = photo
-                    written += 1
-                card['photo_attempt'] = {key:outcome[key] for key in ('state','checked_at','retry_after')}
+                if recover:
+                    if url := image_url('amwine',outcome.get('candidate_url')):
+                        card['photo_candidate'] = url
+                        recovered += 1
+                else:
+                    url = card['photo_candidate']
+                    if urls[url] != 1:
+                        continue
+                    photo = verified_photo('amwine', outcome)
+                    if photo and photo['url'] == url:
+                        card['photo'] = photo
+                        written += 1
+                card[attempt_key] = {key:outcome[key] for key in ('state','checked_at','retry_after')}
                 observations[sku] = outcome['state']
-            result = result | {'field_audit': result['field_audit'] | {
+            audit = result['field_audit'] | {
                 'attempted': len(observations), 'photos_written': written, 'outcomes': observations,
-            }, 'field_coverage': amwine_card_fields(saved)}
+            }
+            if recover:
+                audit['candidates_written'] = recovered
+            result = result | {'field_audit':audit,'field_coverage':amwine_card_fields(saved)}
             if observations:
                 db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(saved,ensure_ascii=False),target['key']))
             if job_id:
