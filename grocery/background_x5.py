@@ -40,6 +40,13 @@ class BackgroundX5(PyaterochkaScoped):
     async def search_with_worker(self, request, callback=None):
         self.failed_stores = {}
         runtime = getattr(self.t, "runtime", None)
+        if runtime is not None and (runtime / 'catalog-queue.sqlite3').is_file():
+            from .catalog_queue import CatalogQueue
+            retry_after = CatalogQueue(runtime).source_retry_after(self.id)
+            if retry_after > time.time():
+                return SourceResult(source=self.id, status="network_blocked", error_code="backoff",
+                    read_method="access_check", browser_evidence={"failure_scope":"source", "retry_after":retry_after},
+                    message="Прямой каталог «Пятёрочки» на паузе после отказа доступа.")
         config_path = runtime / "background-x5.json" if runtime else None
         if not config_path or not config_path.is_file():
             if callback:return await callback(self)
@@ -130,10 +137,15 @@ class BackgroundX5(PyaterochkaScoped):
             if match:
                 self.failed_stores[match[1]] = 'catalog_read_failed'
             raise NetworkBlocked("Не удалось прочитать API X5")
-        if raw.get("status") != 200 or not isinstance(raw.get("data"), (dict, list)):
+        retry = raw.get("retry_after")
+        retry_headers = {"Retry-After": retry} if isinstance(retry, str) and len(retry) <= 64 else {}
+        if raw.get("status") != 200 or retry_headers or not isinstance(raw.get("data"), (dict, list)):
             if match:
-                self.failed_stores[match[1]] = access_code(raw.get("status"), 'schema_changed' if raw.get("status")==200 else 'catalog_read_failed')
-            response = httpx.Response(raw.get("status", 502), request=httpx.Request("GET", url))
+                reason = "rate_limited" if retry_headers else "schema_changed" if raw.get("status") == 200 else "catalog_read_failed"
+                self.failed_stores[match[1]] = access_code(raw.get("status"), reason)
+            response = httpx.Response(raw.get("status", 502), request=httpx.Request("GET", url), headers=retry_headers)
+            if retry_headers:
+                raise httpx.HTTPStatusError("X5 requested a pause", request=response.request, response=response)
             response.raise_for_status()
             raise ValueError("Некорректный ответ API X5")
         data = raw["data"]

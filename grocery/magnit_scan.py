@@ -16,7 +16,8 @@ from .normalize import clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
-from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches
+from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, listing_variant_fingerprint,
+                           ordered_listing_variants)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import published_minimum_price
 from .offer_state import evidence_age
@@ -123,6 +124,18 @@ async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sor
             'suffix_offset':offset + missing, 'suffix_rows':len(rows)}
 
 
+def replay_variant_evidence(rows, saved_rows):
+    """Keep SKU-only evidence for earlier rows whose name was unavailable."""
+    observed = ordered_listing_variants(
+        {'sku':str(row['id']),'name':row.get('name') if not row.get('isForAdults') else None} for row in rows)
+    expected = ordered_listing_variants(saved_rows)
+    if any(name and actual_name!=name for (_, name), (_, actual_name) in zip(expected,observed,strict=True)):
+        raise ValueError('snapshot_boundary_changed')
+    if observed==expected and (fingerprint := listing_variant_fingerprint(observed)):
+        return {'ordered_variants_sha256':fingerprint}
+    return {}
+
+
 async def check_snapshot_boundary(reader, store, store_type, previous, offset, sort, category=None):
     if previous is None:
         raise ValueError('snapshot_boundary_missing')
@@ -134,7 +147,8 @@ async def check_snapshot_boundary(reader, store, store_type, previous, offset, s
         raise ValueError('catalog_total_changed')
     if following != offset or [str(row['id']) for row in rows] != [row['sku'] for row in previous['rows']]:
         raise ValueError('snapshot_boundary_changed')
-    return {'offset':previous['offset'], 'next_offset':offset, 'rows':len(rows), 'observed_at':now()}
+    return {'offset':previous['offset'], 'next_offset':offset, 'rows':len(rows), 'observed_at':now(),
+            **replay_variant_evidence(rows,previous['rows'])}
 
 
 async def confirm_prefix_transition(reader, store, store_type, previous, rows, total, sort, category=None):
@@ -156,13 +170,14 @@ async def confirm_prefix_transition(reader, store, store_type, previous, rows, t
     return evidence
 
 
-async def check_category_head(reader, store, store_type, category, expected_ids, total, sort):
+async def check_category_head(reader, store, store_type, category, saved_rows, total, sort):
     data = await native_page(reader, store, store_type, 0, sort=sort, category=category)
     rows, _, reported_total = validated_page(data, store.id, 0, set())
     ids = [str(row['id']) for row in rows]
-    if data['pagination'].get('limit') != PAGE_SIZE or reported_total != total or ids != expected_ids:
+    if data['pagination'].get('limit') != PAGE_SIZE or reported_total != total or ids != [row['sku'] for row in saved_rows]:
         raise ValueError('snapshot_boundary_changed')
-    return {'category_id':category['id'],'total':total,'ordered_sku_ids':ids,'observed_at':now()}
+    return {'category_id':category['id'],'total':total,'ordered_sku_ids':ids,'observed_at':now(),
+            **replay_variant_evidence(rows,saved_rows)}
 
 
 def snapshot_row(raw, store, store_type, observed_at=None):
@@ -446,6 +461,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                         error = 'catalog_total_changed'
                     elif transition['status'] != 'confirmed':
                         error = 'snapshot_boundary_changed'
+            snapshot_rows = [snapshot_row(row,store,store_type,stamp) for row in rows]
             category_options = {}
             if category is not None:
                 category_options['category_echo'] = category_echo(data,category)
@@ -457,10 +473,9 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
                         error = 'budget'
                         break
                     saved_head = snapshots.page(ident,0)
-                    head_ids = [row['sku'] for row in saved_head['rows']] if saved_head else [str(row['id']) for row in rows]
+                    head_rows = saved_head['rows'] if saved_head else snapshot_rows
                     category_options['category_head_replay'] = await asyncio.wait_for(
-                        check_category_head(reader,store,store_type,category,head_ids,total,sort),remaining)
-            snapshot_rows = [snapshot_row(row,store,store_type,stamp) for row in rows]
+                        check_category_head(reader,store,store_type,category,head_rows,total,sort),remaining)
             snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
                              next_offset=following,rows=snapshot_rows,observed_at=stamp,
                              empty_prefix_probe=probe,resume_boundary=resume_boundary,prefix_transition=transition,

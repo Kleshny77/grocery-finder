@@ -285,6 +285,134 @@ async def test_x5_worker_keeps_source_access_scope_and_rejected_boundary_status(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('code,status,publisher_delay,terminal',[
+    ('needs_login',401,None,False),
+    ('http_forbidden',403,None,False),
+    ('rate_limited',429,None,False),
+    ('catalog_read_failed',503,3600,False),
+    ('catalog_read_failed',None,3600,False),
+    ('access_check',None,None,False),
+    ('needs_login',None,None,False),
+    ('http_forbidden',403,None,True),
+])
+async def test_x5_detail_access_stop_saves_index_prices_and_pauses_other_cursors(
+        tmp_path,monkeypatch,code,status,publisher_delay,terminal):
+    import time
+    from grocery.background_x5 import BackgroundX5
+    from grocery.catalog_queue import CatalogQueue
+
+    case = x5_boundary_snapshot(tmp_path)
+    stamp = now()
+    checked = time.time()
+    failure = {'stage':'detail','code':code,
+               **({'http_status':status} if status is not None else {}),
+               **({'retry_after':checked+publisher_delay} if publisher_delay is not None else {})}
+    new_offers = [case.old.model_copy(deep=True,update={
+        'id':sku,'catalog_product_id':sku,'price_rub':133.0,'observed_at':stamp}) for sku in case.ids[10:20]]
+    calls = []
+
+    async def blocked_detail(self,request):
+        calls.append(request.catalog_offset)
+        page = {**deepcopy(case.state),'offset':10,'next_offset':None if terminal else 20,
+                'product_ids':case.ids[10:20],'processed_product_ids':case.ids[10:20],
+                'previous_window_verified':True,'stop_reason':code,'read_failure':failure}
+        return SourceResult(source='pyaterochka',status='partial',error_code=code,read_method='native_browser',
+            offers=new_offers,stores=[case.old.store],browser_evidence={
+                'pagination':[page],'failure_scope':'source','read_failure':failure})
+
+    monkeypatch.setattr(BackgroundX5,'search',blocked_detail)
+    try:
+        case.engine.price_history.record(case.request,SourceResult(source='pyaterochka',status='ok',offers=[case.old]))
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001',max_pages=2))
+        assert calls == [10]
+        assert result['continuation']['pages_read'] == 1
+        assert result['continuation']['stop_reason'] == code
+        assert result['continuation']['failure_scope'] == 'source'
+        reopened = CatalogQueue(tmp_path)
+        saved = reopened.get(case.cursor_id)
+        assert saved['state']['next_offset'] == (None if terminal else 20)
+        assert saved['state']['processed_product_ids'] == case.ids[10:20]
+        assert saved['state']['read_failure'] == failure
+        assert saved['unique_products_read'] == 20 and saved['status'] == 'paused'
+        source_pause = reopened.source_retry_after('pyaterochka')
+        assert source_pause >= checked+900
+        if publisher_delay is not None:
+            assert source_pause >= checked+publisher_delay
+        assert result['retry_after'] == source_pause
+        offers = case.engine._get_snapshot(case.search_id).results[0].offers
+        by_id = {offer.id:offer for offer in offers}
+        assert by_id[case.old.id].price_rub == 91
+        assert by_id[case.old.id].observed_at == '2026-12-03T12:00:00+00:00'
+        assert all(by_id[offer.id].price_rub == 133 and by_id[offer.id].observed_at == stamp for offer in new_offers)
+        assert all(by_id[offer.id].nutrition.basis == 'unknown' for offer in new_offers)
+        with case.engine.price_history.connect() as db:
+            history = db.execute('SELECT observed,price FROM prices').fetchall()
+        assert ('2026-12-03T12:00:00+00:00',91.0) in history
+        assert (stamp,133.0) in history
+
+        # Another address cursor cannot bypass the persisted source refusal.
+        other = case.old.model_copy(deep=True)
+        other.store = other.store.model_copy(update={'id':'T002'})
+        other_state = {**deepcopy(case.state),'store':other.store.model_dump()}
+        other_request = case.request.model_copy(update={'pyaterochka_store':'T002'})
+        other_id = case.engine._save_snapshot(other_request,[SourceResult(source='pyaterochka',status='ok',
+            offers=[other],stores=[other.store],browser_evidence={'pagination':[other_state]})])
+        paused = await more(case.engine,other_id,ContinueRequest(source='pyaterochka',store_id='T002'))
+        assert paused['status'] == 'backoff' and paused['failure_scope'] == 'source'
+        assert paused['retry_after'] == source_pause and calls == [10]
+        assert reopened.next() is None
+        if terminal:
+            end = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+            assert end['status'] == 'no_next_page' and calls == [10]
+    finally:
+        await case.engine.transport.close()
+
+
+def test_x5_source_pause_requires_typed_access_or_retry_after():
+    from grocery.catalog_queue import x5_access_retry_after
+
+    state = {'source':'pyaterochka','stop_reason':'catalog_read_failed',
+             'read_failure':{'stage':'detail','code':'catalog_read_failed','http_status':503}}
+    assert x5_access_retry_after(state,'catalog_read_failed',1000) == 0
+    for publisher in (None,True,'2000',float('nan'),float('inf')):
+        state['read_failure']['retry_after'] = publisher
+        assert x5_access_retry_after(state,'catalog_read_failed',1000) == 0
+    state['read_failure']['retry_after'] = 2500
+    assert x5_access_retry_after(state,'catalog_read_failed',1000) == 2500
+    assert x5_access_retry_after(state,'request_budget',1000) == 0
+    assert x5_access_retry_after({**state,'source':'ozon_fresh'},'catalog_read_failed',1000) == 0
+
+
+@pytest.mark.asyncio
+async def test_x5_repeated_initial_detail_refusal_pauses_source_without_rewinding_live_cursor(tmp_path):
+    import time
+    from grocery.catalog_queue import CatalogQueue
+
+    case = x5_boundary_snapshot(tmp_path)
+    try:
+        advanced = {**deepcopy(case.state),'offset':10,'next_offset':20,
+                    'product_ids':case.ids[10:20],'processed_product_ids':case.ids[10:20],
+                    'read_at':time.time()}
+        case.engine.catalog_queue.record(case.request,advanced,advance=True,pages_read=1)
+        before = case.engine.catalog_queue.get(case.cursor_id)
+        assert before['state']['next_offset'] == 20
+        checked = time.time()
+        refusal = {'stage':'detail','code':'rate_limited','http_status':429,'retry_after':checked+3600}
+        initial = {**deepcopy(case.state),'stop_reason':'rate_limited','read_failure':refusal,'read_at':checked}
+        case.engine._save_snapshot(case.request,[SourceResult(source='pyaterochka',status='partial',
+            error_code='rate_limited',offers=[case.old],stores=[case.old.store],
+            browser_evidence={'pagination':[initial],'failure_scope':'source','read_failure':refusal})])
+        reopened = CatalogQueue(tmp_path)
+        assert reopened.get(case.cursor_id) == before
+        assert reopened.source_retry_after('pyaterochka') >= checked+3600
+        blocked = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert blocked['status'] == 'backoff' and blocked['failure_scope'] == 'source'
+        assert not case.calls and reopened.next() is None
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_ozon_continuation_checks_page_and_address_before_details():
     p=BackgroundOzon(SimpleNamespace());p.continuation_state={'next_page':2,'next_detail_offset':0}
     calls=[]

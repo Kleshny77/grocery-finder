@@ -284,6 +284,7 @@ class MultiCatalog:
                 message += " Доставка Яндекс Еды показана отдельно."
         native = direct_result if isinstance(direct_result, SourceResult) else None
         catalog_price_evidence = native.catalog_price_evidence if native else []
+        detail_failure = native.browser_evidence.get("read_failure") if self.id == "pyaterochka" and native else None
         evidence = {
             "direct_status": direct_status, "channel_limited": channel_limited,
             "failure_scope": native.browser_evidence.get("failure_scope") if native else None,
@@ -299,6 +300,9 @@ class MultiCatalog:
             ],
             "channel_failures": sum(not isinstance(r, SourceResult) or r.status not in ("ok", "partial") for r in results),
         }
+        if detail_failure and detail_failure.get("stage") == "detail":
+            evidence["read_failure"] = detail_failure
+            message += " Чтение подробных карточек прервано. В выдаче сохранены полученные цены."
         if not offers:
             message = "Товары не получены; по этому ответу нельзя судить об ассортименте магазина."
             if native and direct_status not in ("ok", "partial"):
@@ -311,7 +315,7 @@ class MultiCatalog:
             offers=list(offers.values()),
             stores=list(stores.values()), truncated=any(r.truncated for r in valid),
             observed_at=min((o.observed_at for o in offers.values()), default=now()),
-            message=message,
+            message=message, error_code=native.error_code if "read_failure" in evidence else None,
             browser_evidence=evidence)
 
 

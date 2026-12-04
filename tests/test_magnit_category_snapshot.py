@@ -77,6 +77,12 @@ class MagnitCategoryAPI:
         items = [{'id': str(sku), 'name': f'Яйца {sku} 10 шт', 'price': price, 'quantity': 3,
                   'storeCode': branch, 'catalogType': '1'}
                  for sku in range(1001 + offset, 1001 + min(41, offset + 40))]
+        if offset == 0:
+            image = 'updated' if self.resumed else 'original'
+            items[0]['gallery'] = [{'type': 'IMAGE', 'url': f'https://images-foodtech.magnit.ru/fixture/{image}.webp'}]
+            replay = {2: 'changed-resume-variant', 3: 'changed-head-variant'}.get(self.pages.count(0))
+            if replay is not None and self.bad_tail == replay:
+                items[0]['name'] = f'Яйца {FIRST_SKU} 20 шт'
         if offset == 40:
             items[0].update(price=8999, weighted={'isWeighted': False}, promotion={'isPromotion': True},
                             badges=[{'text': 'от 2 шт по карте'}])
@@ -207,8 +213,10 @@ async def test_magnit_localizes_empty_prefix_of_short_terminal_category_page(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad_tail', [None, 'foreign-echo', 'foreign-branch'],
-                         ids=['complete-category-listing', 'foreign-category-echo', 'foreign-store-row'])
+@pytest.mark.parametrize('bad_tail', [None, 'foreign-echo', 'foreign-branch',
+                                     'changed-resume-variant', 'changed-head-variant'],
+                         ids=['complete-category-listing', 'foreign-category-echo', 'foreign-store-row',
+                              'changed-resume-variant', 'changed-head-variant'])
 async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_root(tmp_path, bad_tail):
     upstream = MagnitCategoryAPI(bad_tail=bad_tail)
     path = CatalogProgress(tmp_path).path
@@ -234,7 +242,11 @@ async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_r
     upstream.resumed = True
     async with scan_client(tmp_path, upstream) as client:
         resumed = await submit_snapshot(client, {**BODY, 'snapshot_id': sid, 'page_offset': 40})
-        assert upstream.pages == ([0, 0, 40] if bad_tail else [0, 0, 40, 0])
+        assert upstream.pages == {
+            'foreign-echo': [0, 0, 40],
+            'foreign-branch': [0, 0, 40],
+            'changed-resume-variant': [0, 0],
+        }.get(bad_tail, [0, 0, 40, 0])
         manifest = (await client.get(f'/api/catalog-snapshots/{sid}')).raise_for_status().json()
         root_manifest = (await client.get(f'/api/catalog-snapshots/{root}')).raise_for_status().json()
         reopened = CatalogSnapshots(path)
@@ -249,19 +261,27 @@ async def test_magnit_category_snapshot_resumes_exact_scope_without_publishing_r
         assert category['reported_total'] == 41
         assert category['category_echo_verified_for_all_windows'] is True
         if bad_tail:
-            expected_reason = 'category_context_mismatch' if bad_tail == 'foreign-echo' else 'store_context_mismatch'
+            expected_reason = {
+                'foreign-echo': 'category_context_mismatch',
+                'foreign-branch': 'store_context_mismatch',
+            }.get(bad_tail, 'snapshot_boundary_changed')
             assert resumed['stop_reason'] == expected_reason
             assert manifest['pages'] == 1 and manifest['unique_skus'] == 40 and manifest['next_unread_offset'] == 40
             assert category['observed_unique_skus'] == 40 and not category['head_rechecked']
+            assert not category['head_variants_rechecked']
             assert category['declared_count_matched'] is False and reopened.page(sid, 40) is None
         else:
             assert resumed['stop_reason'] is None
             assert manifest['pages'] == 2 and manifest['unique_skus'] == 41 and manifest['verified_priced_skus'] == 40
             assert manifest['reached_tail'] and manifest['next_unread_offset'] is None
             assert category['observed_unique_skus'] == 41 and category['head_rechecked'] is True
+            assert category['head_variants_rechecked'] is True
             assert category['declared_count_matched'] is True
+            boundary, = manifest['resume_boundary_checks']
+            assert boundary['variants_rechecked'] is True
             tail = reopened.page(sid, 40)
             assert tail['category_echo'] == EGGS and tail['category_head_replay']
+            assert tail['category_head_replay']['ordered_variants_sha256'] == boundary['ordered_variants_sha256']
             conditional = (await client.get(f'/api/catalog-snapshots/{sid}',
                                             params={'sku': CONDITIONAL_SKU})).raise_for_status().json()
             assert conditional['state'] == 'no_comparable_price'
