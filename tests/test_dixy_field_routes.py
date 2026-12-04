@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from grocery import wishlist
+from grocery import dixy_field_store, wishlist
 from grocery.dixy_field_store import DixyProductFields
 from grocery.engine import Engine
 from grocery.models import Nutrition, Offer, SearchRequest, SourceResult, Store
@@ -95,20 +95,60 @@ def assert_trade_unchanged(current, original):
             if key not in {"nutrition_observation", "product_photo"}} == original.metrics
 
 
-def test_dixy_publishes_a_contradictory_new_label_without_filling_it_from_older_values(tmp_path):
+@pytest.mark.parametrize('kcal, retain_previous', [(100,False),(121,True)])
+def test_dixy_publication_keeps_an_older_full_label_only_when_new_partial_label_agrees(
+        tmp_path, monkeypatch, kcal, retain_previous):
     original = original_offer()
     store = DixyProductFields(tmp_path)
-    assert publish(tmp_path, original, days=2)[0] == 1
+    saved, full_stamp, _ = publish(tmp_path, original, days=2)
+    assert saved == 1
     before, = store.apply_offers([original])
     assert before.nutrition == NUTRITION
 
-    partial = Nutrition(basis="100g", kcal=100)
-    saved, label_stamp, _ = publish(tmp_path, original, nutrition=partial, address_label=NUTRITION)
+    partial = Nutrition(basis="100g", kcal=kcal)
+    saved, label_stamp, photo = publish(tmp_path, original, nutrition=partial)
     assert saved == 1
     after, = store.apply_offers([before])
-    assert after.nutrition == partial
-    assert after.metrics["nutrition_observation"]["observed_at"] == label_stamp
+    assert after.nutrition == (NUTRITION if retain_previous else partial)
+    assert after.metrics["nutrition_observation"]["observed_at"] == (full_stamp if retain_previous else label_stamp)
+    assert after.metrics['product_photo']['verification'] == photo
     assert_trade_unchanged(after, original)
+
+    monkeypatch.setattr(dixy_field_store, 'FIELD_MAX_AGE', 36 * 3600)
+    without_expired, = store.apply_offers([after])
+    assert without_expired.nutrition == partial
+    assert without_expired.metrics['nutrition_observation']['observed_at'] == label_stamp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('inline', 'related_url', 'archived'), [
+    (Nutrition(basis='100g', kcal=121), True, True),
+    (Nutrition(basis='100g', kcal=100), True, False),
+    (Nutrition(basis='100ml', kcal=121), True, False),
+    (Nutrition(basis='100g', fiber=2), True, False),
+    (Nutrition(basis='100g', kcal=121), False, False),
+    (Nutrition(basis='100g', kcal=121, protein=15, fat=0, carbs=3), True, False),
+])
+async def test_dixy_search_retains_verified_label_only_when_fresh_partial_label_agrees(
+        tmp_path, monkeypatch, inline, related_url, archived):
+    engine = Engine(tmp_path)
+    observed_at = stamp(0)
+    observation = {'scope':'general_product_detail', 'source_url':URL if related_url else URL + 'other/',
+                   'observed_at':observed_at, 'cache_hit':False}
+    original = original_offer(nutrition=inline, observed_at=observed_at)
+    original.metrics['nutrition_observation'] = observation
+    source_fixture(monkeypatch, engine, original)
+    try:
+        applied, archived_at, _ = publish(tmp_path, original_offer(), days=1)
+        assert applied == 1
+        result = await engine.run_source('dixy', SearchRequest(query='творог', sources=['dixy'], refresh=True))
+        offer, = result.offers
+        assert offer.nutrition == (NUTRITION if archived else inline)
+        verified = offer.metrics['nutrition_observation']
+        assert (verified['cache_hit'], verified['observed_at']) == (archived, archived_at if archived else observed_at)
+        assert offer.price_rub == original.price_rub and offer.observed_at == observed_at
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
