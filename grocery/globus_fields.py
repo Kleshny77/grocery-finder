@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+from datetime import datetime, timezone
 import re
 import time
 from uuid import uuid4
@@ -28,6 +29,7 @@ REQUEST_LIMIT = STORE_CONTEXT_REQUESTS + 2 * CHECKPOINT_SIZE
 VERIFIED_DETAILS = {'observed', 'label_missing'}
 SOURCE_STOPS = {'http_forbidden', 'rate_limited', 'needs_login', 'network_blocked'}
 DETAIL_RETRY = 'read_unverified'
+SHARED_FIELD_MAX_AGE = 24 * 3600
 
 
 def _exact_names(row):
@@ -108,6 +110,7 @@ def field_summary(row):
         'field_audit': {
             'eligible': len(anchors), 'without_variant_anchor': len(row['ids']) - len(anchors),
             'details_verified': len(verified), 'pending': sum(_pending(checked.get(sku)) for sku in anchors),
+            'reused_from_other_category': sum('reused_from' in entry for entry in verified.values()),
             'detail_failures': dict(sorted(failures.items())),
             'shared_photo_urls': sum(urls[anchor['photo_url']] > 1 for anchor in anchors.values()),
             'shared_photo_digests': sum(hashes[photo['sha256']] > 1 for photo in photos.values()),
@@ -132,6 +135,50 @@ def _initial_photo(detail, anchor, urls):
     if not url:
         return {'state': 'not_published'}
     return {'state': 'ambiguous_shared' if urls[url] > 1 else 'pending'}
+
+
+def _reusable_observations(progress, target, pending, anchors, urls):
+    from .catalog_progress import card_observed_time
+    from .continuation import same_branch
+    from .globus_label_store import label_record
+
+    target_store = Store.model_validate(target['store'])
+    clock = datetime.fromtimestamp(time.time(), timezone.utc)
+    latest = clock.timestamp()
+    earliest = latest - SHARED_FIELD_MAX_AGE
+    sources = {}
+    reused = {}
+    for sku, entry, source in progress.globus_field_candidates(target, pending):
+        if sku in reused or entry['variant_anchor'] != anchors[sku]:
+            continue
+        key = source['key']
+        if key not in sources:
+            if same_branch(Store.model_validate(source['store']), target_store):
+                sources[key] = field_anchors(source), _photo_counts(source)
+            else:
+                sources[key] = None
+        if (match := sources[key]) is None:
+            continue
+        source_anchors, source_urls = match
+        photo, detail = entry['photo'], entry['detail']
+        if (source_anchors.get(sku) != anchors[sku] or source_urls[anchors[sku]['photo_url']] != 1
+                or not _working_photo(photo, anchors[sku]) or detail['selected_store_id'] != target_store.id):
+            continue
+        detail_time = card_observed_time(detail.get('observed_at'))
+        photo_time = card_observed_time(photo.get('checked_at'))
+        if detail_time is None or photo_time is None or not earliest <= detail_time <= photo_time <= latest:
+            continue
+        try:
+            if not (label_record(detail, clock) and complete_nutrition(detail['nutrition'])):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        if urls[photo['url']] > 1:
+            photo = {'state': 'ambiguous_shared', 'checked_at': photo['checked_at']}
+        reused[sku] = {'variant_anchor': anchors[sku], 'detail': detail, 'photo': photo,
+                       'reused_from': {'source_category_id': source['published_category']['id'],
+                                       'source_generation': source['published_category']['generation']}}
+    return reused
 
 
 def _report(target, *, status=None, **extra):
@@ -183,12 +230,19 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
         pending = pending_field_skus(target)[:min(limit, CHECKPOINT_SIZE)]
         if not pending:
             return _report(target)
+
+        anchors = field_anchors(target)
+        urls = _photo_counts(target)
+        if reused := _reusable_observations(progress, target, pending, anchors, urls):
+            if not _save(progress, target, reused):
+                return {'status': 'catalog_generation_changed'}
+            pending = [sku for sku in pending if sku not in reused]
+            if not pending:
+                return _report(target)
         pause = max(queue.source_retry_after('globus'), row.get('retry_after', 0))
         if pause > time.time():
             return _report(target, status='backoff', retry_after=pause)
 
-        anchors = field_anchors(target)
-        urls = _photo_counts(target)
         budget = Budget(REQUEST_LIMIT, parent=current_budget.get())
         detail_limit = max(0, budget.remaining() - STORE_CONTEXT_REQUESTS)
         fields = target.get('sku_fields', {})
