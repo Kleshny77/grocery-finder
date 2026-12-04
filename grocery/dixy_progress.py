@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 from .catalog_fields import catalog_field_coverage
 from .catalog_progress import card_observed_time
 from .deep_catalog import kbju_complete
-from .dixy import BASE, article_code, card_category, dixy_article_anchor, linked_article, same_address
+from .dixy import BASE, article_code, card_category, category_name, dixy_article_anchor, linked_article, same_address
 from .dixy_detail_fields import dixy_photo_urls, preferred_nutrition
 from .dixy_field_store import DixyProductFields, current_field, explicit_label, product_key
 from .market import canonical_text
@@ -165,6 +165,7 @@ def branch_field_coverage(runtime, rows, read_at):
         prices, labels, photos = {}, {}, {}
         website, recent_website = Counter(), Counter()
         categories = defaultdict(set)
+        category_names = defaultdict(set)
         conflicting_categories = 0
         for key, observations in evidence.items():
             anchors = [anchor for anchor,_ in observations]
@@ -182,7 +183,10 @@ def branch_field_coverage(runtime, rows, read_at):
             recent_website[status if latest is not None and latest >= recent_cutoff else 'unknown'] += 1
             category_ids = {card_category({'section_id':card.get('category_id')}) for card in latest_cards}
             if len(category_ids) == 1 and None not in category_ids:
-                categories[next(iter(category_ids))].add(key)
+                category = next(iter(category_ids))
+                categories[category].add(key)
+                category_names[category].update(label for card in latest_cards
+                                                if (label := category_name(card.get('category_name'))))
             elif len(category_ids-{None}) > 1:
                 conflicting_categories += 1
 
@@ -212,7 +216,9 @@ def branch_field_coverage(runtime, rows, read_at):
             'website_buyability':{key:website[key] for key in website_names.values()},
             'website_buyability_last_24h':{key:recent_website[key] for key in website_names.values()},
             'published_categories':[
-                {'category_id':category,'catalog_field_coverage':catalog_field_coverage(keys,price=prices,exact_name=keys,
+                {'category_id':category,
+                 **({'category_name':next(iter(category_names[category]))} if len(category_names[category]) == 1 else {}),
+                 'catalog_field_coverage':catalog_field_coverage(keys,price=prices,exact_name=keys,
                     nutrition={key:labels[key] for key in keys & labels.keys()}, working_photo=working_photos),
                  'dated_price_last_24h':{'confirmed':len(keys & recent_prices),'total':len(keys)}}
                 for category,keys in sorted(categories.items())

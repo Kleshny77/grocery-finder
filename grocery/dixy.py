@@ -151,6 +151,10 @@ def card_category(row):
     return None
 
 
+def category_name(value):
+    return (clean(value) or None) if isinstance(value, str) else None
+
+
 def card_store_address(row):
     store = row.get('store')
     address = store.get('storeAddress') if isinstance(store, dict) else None
@@ -211,6 +215,8 @@ def addressed_card_observations(store, products):
             card['url'] = urlsplit(urljoin(BASE,row['url']))._replace(query='',fragment='').geturl()
         if category := card_category(row):
             card['category_id'] = category
+            if label := category_name(row.get('section')):
+                card['category_name'] = label
         if step := card_order_step(row):
             card['order_step'] = step
         if nutrition := card_nutrition(row):
@@ -517,7 +523,7 @@ class Dixy:
             if category:
                 evidence['category_id'] = category
                 evidence['category_scope'] = 'addressed_product_card'
-                if isinstance(raw.get('section'), str) and (label := clean(raw['section'])):
+                if label := category_name(raw.get('section')):
                     evidence['category_name'] = label
             amount, unit = amount_from_name(name)
             warnings = [note, "Точный остаток неизвестен; canBuy отражает доступность покупки на сайте выбранного магазина."]
