@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from .models import Offer, SearchRequest
+from .models import Nutrition, Offer, SearchRequest
 from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
 from .normalize import amount_from_name, clean, finalize_offer
 from .discounts import (apply_quantity_promotion, checkout_prices, discount_summary, distinct_offers,
@@ -145,7 +145,7 @@ def metrics(offer: Offer, request: SearchRequest) -> dict:
     out["catalog_only"] = request.catalog_only
     from .field_feedback import shelf_assessment
     out['shelf_assessment']=shelf_assessment(offer)
-    for key in ('field_feedback', 'catalog_read', 'nutrition_observation', 'weight_price'):
+    for key in ('field_feedback', 'catalog_read', 'nutrition_observation', 'nutrition_evidence', 'weight_price'):
         if offer.metrics.get(key):
             out[key] = offer.metrics[key]
     if catalog := catalog_availability_observation(offer.model_dump()):
@@ -195,6 +195,9 @@ def rank(offers: list[Offer], request: SearchRequest) -> dict:
             excluded += 1
             continue
         o = apply_quantity_promotion(o, request)
+        evidence = o.metrics.get('nutrition_evidence')
+        if isinstance(evidence,dict) and evidence.get('state') == 'conflicting':
+            o = o.model_copy(update={'nutrition':Nutrition()})
         if request.pyaterochka_store and not (
             o.source == "pyaterochka" and o.sales_channel in ("direct", "edadeal") and o.fulfillment == "pickup"
             and o.store_context_verified and o.store and (request.pyaterochka_store == "nearby" or o.store.id == request.pyaterochka_store)

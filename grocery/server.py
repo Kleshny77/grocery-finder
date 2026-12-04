@@ -286,13 +286,18 @@ async def search_walk(search_id: str, req: WalkRequest):
 
 
 @app.get('/api/search/{search_id}/product')
-def product_details(search_id: str, source: str, offer_id: str):
+def product_details(search_id: str, source: str, offer_id: str,
+                    store_id: str | None = None, sales_channel: str | None = None):
     try:
         snapshot = engine._get_snapshot(search_id)
         from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
         items = [o for r in snapshot.results for o in r.offers if o.source == source and o.id == offer_id
-                 and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS]
+                 and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS
+                 and (store_id is None or o.store is not None and o.store.id == store_id)
+                 and (sales_channel is None or o.sales_channel == sales_channel)]
         if not items: raise ValueError('Товар не найден в разрешённых результатах этого поиска.')
+        if len(items) > 1 and (store_id is not None or sales_channel is not None):
+            raise HTTPException(409, 'Найдено несколько карточек. Уточните филиал и канал цены.')
         evidence = snapshot.reviews.get((source, offer_id))
         from .catalog_labels import apply_product_labels, supports_product_fields
         offer = items[0]
@@ -304,6 +309,8 @@ def product_details(search_id: str, source: str, offer_id: str):
                 'reviews_status': evidence['status'] if evidence else 'not_requested',
                 'reviews': evidence.get('reviews', []) if evidence else [], 'review_evidence': evidence,
                 'note': 'Состав показан только при наличии в источнике. Отзывы читаются отдельно по запросу; цена не доказывает качество.'}
+        if nutrition_evidence := offer.metrics.get('nutrition_evidence'):
+            result['nutrition_evidence'] = nutrition_evidence
         if status := catalog_availability_observation(product):
             result['catalog_availability'] = status
         return result

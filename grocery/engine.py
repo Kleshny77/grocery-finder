@@ -666,8 +666,8 @@ class Engine:
             from .perekrestok_photos import PerekrestokPhotos
             offers = PerekrestokPhotos(self.transport.runtime).apply_offers(offers)
         if any(offer.source == "lenta" for offer in offers):
-            from .lenta_photos import LentaPhotos
-            offers = LentaPhotos(self.transport.runtime).apply_offers(offers)
+            from .catalog_labels import apply_lenta_fields
+            offers = apply_lenta_fields(self.transport.runtime,offers)
         from .field_feedback import FieldFeedback
         FieldFeedback(self.transport.runtime).decorate(offers)
         ranked = rank(offers, req)

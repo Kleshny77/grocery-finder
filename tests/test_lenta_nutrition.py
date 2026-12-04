@@ -1,0 +1,168 @@
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from grocery.budget import BudgetClient
+from grocery.engine import Engine
+from grocery.lenta_nutrition import LentaNutritionEvidence
+from grocery.lenta_photos import LentaPhotos
+from grocery.models import Nutrition, SearchRequest
+from grocery.ranking import rank
+from tests.test_globus_label_routes import install_search_product_route
+from tests.test_lenta_photos import IMAGE, SKU, STORE, TITLE, listed_offer, save_search
+from tests.test_product_media import png
+
+
+PICTURED = {"basis": "100g", "kcal": 350, "protein": 24, "fat": 28, "carbs": 0}
+
+
+def published(values, *, archived=False, sku=SKU):
+    days_ago = 30 if archived else 1
+    return {"source_url": f"https://lenta.com/product/syr-tomlenoe-moloko-{sku}/",
+            "read_at": (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat(),
+            "archived": archived, "values": values}
+
+
+def store_photo(runtime, offer, *, image=IMAGE, content=None):
+    proof = {"state": "working", "url": image, "mime": "image/png",
+             "sha256": sha256(png() if content is None else content).hexdigest(),
+             "checked_at": datetime.now(timezone.utc).isoformat()}
+    assert LentaPhotos(runtime).record(offer, proof, offer.observed_at)
+    return proof
+
+
+def test_lenta_nutrition_record_requires_current_photo_proof_bound_to_branch_and_sku(tmp_path):
+    original = listed_offer()
+    ledger = LentaNutritionEvidence(tmp_path)
+    cards = [published(PICTURED | {"kcal": 390})]
+    digest = sha256(png()).hexdigest()
+    with pytest.raises(ValueError, match="фотографии и филиала"):
+        ledger.record(STORE.id, SKU, IMAGE, digest, PICTURED, cards)
+    old_checked = datetime.now(timezone.utc) - timedelta(days=31)
+    old_listed = (old_checked - timedelta(minutes=1)).isoformat()
+    expired = {"state": "working", "url": IMAGE, "mime": "image/png", "sha256": digest,
+               "checked_at": old_checked.isoformat()}
+    assert LentaPhotos(tmp_path).record(listed_offer(stamp=old_listed), expired, old_listed)
+    with pytest.raises(ValueError, match="фотографии и филиала"):
+        ledger.record(STORE.id, SKU, IMAGE, digest, PICTURED, cards)
+    proof = store_photo(tmp_path, original)
+    other_sku = "527671"
+    for store_id, sku, url, photo_digest in (
+        ("327", SKU, IMAGE, digest),
+        (STORE.id, other_sku, IMAGE.replace(SKU, other_sku), digest),
+        (STORE.id, SKU, IMAGE.replace("package.png", "other.png"), digest),
+        (STORE.id, SKU, IMAGE, "a" * 64),
+    ):
+        with pytest.raises(ValueError, match="фотографии и филиала"):
+            ledger.record(store_id, sku, url, photo_digest, PICTURED, cards)
+    assert not ledger.path.exists()
+
+    seeded = ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)
+    assert seeded["inserted"] and seeded["different_fields"] == ["kcal"]
+    assert not ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)["inserted"]
+
+
+def test_lenta_nutrition_rejects_noncomparable_or_wrong_sku_readings(tmp_path):
+    ledger = LentaNutritionEvidence(tmp_path)
+    proof = store_photo(tmp_path, listed_offer())
+    for readings in (
+        [published(PICTURED)],
+        [published(PICTURED | {"basis": "100ml", "kcal": 390})],
+        [published({"basis": "100g", "kcal": 350, "carbs": None})],
+    ):
+        with pytest.raises(ValueError, match="основе КБЖУ не расходится"):
+            ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, readings)
+    wrong_sku = [published(PICTURED | {"kcal": 390}, sku="527671")]
+    with pytest.raises(ValueError, match="не подтверждает артикул"):
+        ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, wrong_sku)
+    assert not ledger.path.exists()
+
+
+def test_lenta_nutrition_surfaces_conflict_without_choosing_values_or_rebinding(tmp_path):
+    original = listed_offer()
+    proof = store_photo(tmp_path, original)
+    cards = [published(PICTURED | {"kcal": 390, "fat": 31}),
+             published(PICTURED | {"basis": "100ml", "protein": 20}, archived=True)]
+    ledger = LentaNutritionEvidence(tmp_path)
+    saved = ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, cards)
+    enriched, = ledger.apply_offers([original])
+    evidence = enriched.metrics["nutrition_evidence"]
+    assert evidence == {key: value for key, value in saved.items() if key != "inserted"}
+    assert evidence["state"] == "conflicting" and evidence["different_fields"] == ["kcal", "fat"]
+    assert evidence["package_photo"]["photo"] == proof and evidence["package_photo"]["values"] == PICTURED
+    assert evidence["published_cards"] == [{"source": "published_catalog", **card} for card in cards]
+    assert "nutrition_evidence" not in original.metrics and "values" not in evidence
+    assert enriched.nutrition.basis == "unknown"
+    assert enriched.model_dump(exclude={"metrics"}) == original.model_dump(exclude={"metrics"})
+    assert enriched.metrics == original.metrics | {"nutrition_evidence": evidence}
+
+    changed = [listed_offer(title=TITLE.replace("50%", "45%")),
+               listed_offer(image=IMAGE.replace("package.png", "replacement.png")),
+               listed_offer(store=STORE.model_copy(update={"id": "327"})),
+               listed_offer(store=STORE.model_copy(update={"address": "Москва, Измайловский проезд, 5"})),
+               original.model_copy(update={"store_context_verified": False})]
+    previously_enriched = [item.model_copy(update={"metrics": item.metrics | {"nutrition_evidence": evidence}})
+                           for item in changed]
+    assert ledger.apply_offers(previously_enriched) == changed
+    assert ledger.apply_offers([enriched]) == [enriched]
+
+    new_proof = store_photo(tmp_path, original, content=png(bytes((0, 0, 0, 0))))
+    assert new_proof["sha256"] != proof["sha256"]
+    assert ledger.apply_offers([enriched]) == [original]
+
+
+def test_lenta_nutrition_conflict_preserves_price_rank_and_excludes_nutrition_rank(tmp_path):
+    original = listed_offer().model_copy(update={"nutrition": Nutrition(**PICTURED)})
+    proof = store_photo(tmp_path, original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    ledger.record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED, [published(PICTURED | {"fat": 31})])
+    enriched, = ledger.apply_offers([original])
+    request = SearchRequest(query="сыр", sources=["lenta"], mode="nutrition", allow_loyalty=True,
+                            location={"address": STORE.address, "latitude": STORE.latitude,
+                                      "longitude": STORE.longitude, "radius_m": 100})
+
+    baseline = rank([original.model_copy(deep=True)], request)
+    assert baseline["winners"]["nutrition"]["kg"].id == SKU
+    result = rank([enriched], request)
+    assert result["winners"]["price"]["kg"].price_rub == original.price_rub
+    assert result["winners"]["nutrition"] == result["winners"]["balanced"] == {}
+    assert not rank([enriched], request.model_copy(update={"min_protein": 20}))["matched_offers"]
+    assert enriched.nutrition == original.nutrition
+
+
+@pytest.mark.asyncio
+async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(tmp_path):
+    engine = Engine(tmp_path)
+    await engine.transport.http.aclose()
+
+    def reject_retailer(request):
+        pytest.fail(f"Saved product details attempted retailer traffic to {request.url.host}")
+
+    engine.transport.http = BudgetClient(transport=httpx.MockTransport(reject_retailer))
+    original = listed_offer()
+    other_branch = listed_offer(store=STORE.model_copy(update={"id": "327"}))
+    proof = store_photo(tmp_path, original)
+    LentaNutritionEvidence(tmp_path).record(STORE.id, SKU, IMAGE, proof["sha256"], PICTURED,
+                                          [published(PICTURED | {"fat": 31}, archived=True)])
+    _, search_id, _ = save_search(engine, other_branch, original)
+    app = FastAPI()
+    install_search_product_route(app, engine)
+    route = f"/api/search/{search_id}/product"
+    parameters = {"source": "lenta", "offer_id": SKU, "sales_channel": original.sales_channel}
+    try:
+        async with httpx.AsyncClient(base_url="http://local", transport=httpx.ASGITransport(app=app)) as api:
+            matching = (await api.get(route, params=parameters | {"store_id": STORE.id})).raise_for_status().json()
+            different = (await api.get(route, params=parameters | {"store_id": "327"})).raise_for_status().json()
+            repeated = (await api.get(route, params=parameters | {"store_id": STORE.id})).raise_for_status().json()
+        product = matching["product"]
+        assert product["metrics"]["nutrition_evidence"]["different_fields"] == ["fat"]
+        assert product["nutrition"] == original.nutrition.model_dump()
+        assert product["observed_at"] == original.observed_at and product["price_rub"] == original.price_rub
+        assert "nutrition_evidence" not in different["product"]["metrics"]
+        assert matching == repeated
+        assert engine._get_snapshot(search_id).results[0].offers == [other_branch, original]
+    finally:
+        await engine.transport.close()

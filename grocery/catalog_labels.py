@@ -44,9 +44,15 @@ def apply_product_labels(runtime, offers):
         from .magnolia_field_store import MagnoliaProductFields
         offers = MagnoliaProductFields(runtime).apply_offers(offers)
     if "lenta" in sources:
-        from .lenta_photos import LentaPhotos
-        offers = LentaPhotos(runtime).apply_offers(offers)
+        offers = apply_lenta_fields(runtime,offers)
     return offers
+
+
+def apply_lenta_fields(runtime, offers):
+    from .lenta_nutrition import LentaNutritionEvidence
+    from .lenta_photos import LentaPhotos
+
+    return LentaNutritionEvidence(runtime).apply_offers(LentaPhotos(runtime).apply_offers(offers))
 
 
 def verified_label_origin(offer):

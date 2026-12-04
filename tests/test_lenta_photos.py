@@ -212,3 +212,41 @@ async def test_lenta_photo_audit_blocks_a_shared_image_across_audit_batches(tmp_
         assert second['items'][other_sku] == {'state':'proof_conflict'}
         assert all('verification' not in offer.metrics['product_photo']
                    for offer in LentaPhotos(tmp_path).apply_offers([first_proof,other]))
+
+
+@pytest.mark.asyncio
+async def test_gallery_proofs_keep_front_image_and_reuse_all_verified_angles(tmp_path):
+    from grocery.lenta_photos import LentaPhotos
+
+    urls = [IMAGE,IMAGE.replace('package.png','label.png'),IMAGE.replace('package.png','extra.png')]
+    photos = {url:png(bytes((0,index,255,255))) for index,url in enumerate(urls)}
+    calls = []
+
+    def upstream(request):
+        calls.append(str(request.url))
+        if request.url.host == INTEGRATION:
+            return httpx.Response(200,json=exact_card() | {'images':[{'pathLarge':url} for url in urls]})
+        return httpx.Response(200,content=photos[str(request.url)],headers={'Content-Type':'image/png'})
+
+    original = listed_offer()
+    original.metrics['product_photo']['images'] = urls
+    async with local_api(tmp_path,upstream) as (engine, api):
+        path, _, _ = save_search(engine,original)
+        body = {'items':[reference(original)]}
+        first = (await api.post(path,json=body)).raise_for_status().json()
+        assert first['retailer_requests'] == 2
+        assert first['items'][SKU]['photo']['url'] == IMAGE
+        gallery = (await api.post(path,json=body | {'gallery':True})).raise_for_status().json()
+        assert gallery['retailer_requests'] == 3
+        assert [photo['url'] for photo in gallery['items'][SKU]['photos']] == urls
+        assert gallery['items'][SKU]['state'] == 'working'
+        repeat = (await api.post(path,json=body | {'gallery':True})).raise_for_status().json()
+        assert repeat['items'][SKU]['state'] == 'reused'
+        assert repeat['retailer_requests'] == 0 and len(calls) == 5
+
+    store = LentaPhotos(tmp_path)
+    updated, = store.apply_offers([original])
+    assert updated.metrics['product_photo']['verification'] == first['items'][SKU]['photo']
+    proof = gallery['items'][SKU]['photos'][1]
+    assert store.label_photo(STORE.id,SKU,proof['url'],proof['sha256'])[1] == proof
+    assert store.label_photo('327',SKU,proof['url'],proof['sha256']) is None

@@ -14,7 +14,7 @@ from .budget import BudgetExceeded
 from .magnolia import Magnolia,category_http_failure
 from .models import Location,Offer,SearchRequest,SourceResult
 from .jobs import AttemptKey, SearchJobs
-from .lenta_photos import MAX_AUDIT_ITEMS, audit_lenta_photos, photo_identity
+from .lenta_photos import MAX_AUDIT_ITEMS, MAX_GALLERY_ITEMS, audit_lenta_photos, photo_identity
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
@@ -26,6 +26,13 @@ class RefreshRequest(BaseModel):
 class LentaPhotoAuditRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     items: list[Reference] = Field(min_length=1,max_length=MAX_AUDIT_ITEMS)
+    gallery: bool = False
+
+    @model_validator(mode='after')
+    def validate_gallery_size(self):
+        if self.gallery and len(self.items)>MAX_GALLERY_ITEMS:
+            raise ValueError('Для проверки галереи выберите не более двух товаров.')
+        return self
 
 
 class RefreshList(BaseModel):
@@ -368,7 +375,7 @@ def install(app,engine,jobs):
             if lenta_photo_lock.locked():
                 return {'status':'busy','retailer_requests':0,'items':{}}
             async with lenta_photo_lock:
-                return await audit_lenta_photos(engine,offers)
+                return await audit_lenta_photos(engine,offers,gallery=request.gallery)
         return await checked(run)
 
     @router.post('/search/{search_id}/quantity')
