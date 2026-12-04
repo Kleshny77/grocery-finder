@@ -5,6 +5,7 @@ No fuzzy/LLM joins: flavour, negations, form, fat and counts remain in identity.
 import re
 from collections import defaultdict
 from .discounts import product_key
+from .normalize import amount_from_name
 from .offer_state import fresh_observation
 from .purchase_mode import purchase_channel
 
@@ -26,6 +27,14 @@ def canonical_text(value):
     for pattern, after in ALIAS_PATTERNS:
         text = pattern.sub(after,text)
     return text
+
+
+def variant_name_tokens(name, package):
+    name = canonical_text(name)
+    suffix = re.search(r'(?<![a-zа-я0-9])\d+(?:\.\d+)?\s*(?:кг|г|мл|л|шт)\.?$', name)
+    if suffix and package[0] is not None and amount_from_name(suffix[0]) == package:
+        name = name[:suffix.start()]
+    return re.findall(r'[a-zа-я]+|\d+(?:\.\d+)?|%', name)
 
 
 BRAND_PATTERNS = [(brand,re.compile(r'(?<!\w)'+re.escape(brand)+r'(?!\w)'))

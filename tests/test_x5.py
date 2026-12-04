@@ -157,35 +157,53 @@ class NativeX5:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("detail_kind", ["matching", "other_variant", "other_store"])
+@pytest.mark.parametrize("detail_kind", ["matching", "matching_compact", "other_variant", "other_store"])
 async def test_pyaterochka_search_keeps_label_provenance_only_for_its_verified_variant(detail_kind):
     from grocery.catalog_labels import verified_label_origin
 
     class LabelTransport(NativeX5):
         async def json(self, url, **kwargs):
             data = await super().json(url, **kwargs)
+            if url.endswith("/search"):
+                data["products"][0]["image_links"] = {
+                    "normal": ["https://catalog-images.x5static.net/listing.jpg"]
+                }
+                return data
             if "/products/" not in url:
                 return data
             data["name"] = "Творог 200 г" if detail_kind != "other_variant" else "Творог с изюмом 200 г"
+            if detail_kind == "matching_compact":
+                data["name"] = "Творог 200г"
+            data["image_links"] = {"normal": ["https://catalog-images.x5static.net/detail.jpg"]}
             data["nutrients"] = [{"text": "белки", "value": "16"}]
             data["_published_label_basis"] = {
                 "basis": "100g", "evidence_url": "https://5ka-cdn.x5static.net/_next/static/chunks/pages/product/current.js"
             }
             data.pop("prices")
+            if detail_kind == "other_variant":
+                data.update(prices={"regular": 44}, stock=0, is_available=False, composition="Изюм")
             return {"data": data, "meta": {"store_id": "wrong" if detail_kind == "other_store" else data["store_id"]}}
 
     result = await PyaterochkaScoped(LabelTransport()).search(SearchRequest(query="творог"))
     assert len(result.offers) == 3
     for offer in result.offers:
         origin = verified_label_origin(offer)
-        if detail_kind == "matching":
+        if detail_kind in ("matching", "matching_compact"):
             assert offer.nutrition.protein == 16 and offer.price_rub == 60
             assert origin["identity"]["store_id"] == offer.store.id
             assert origin["observed_at"] > offer.observed_at
+            assert offer.metrics["product_photo"]["images"] == ["https://catalog-images.x5static.net/detail.jpg"]
         else:
             assert origin is None
         if detail_kind == "other_store":
             assert not offer.store_context_verified and offer.nutrition.basis == "unknown"
+        if detail_kind == "other_variant":
+            assert offer.store_context_verified and offer.price_rub == 60
+            assert offer.stock is None and offer.availability == "confirmed"
+            assert offer.nutrition.basis == "unknown" and offer.ingredients is None
+            assert offer.metrics["product_photo"]["images"] == ["https://catalog-images.x5static.net/listing.jpg"]
+            assert offer.live_catalog_url is None
+            assert len(offer.evidence_urls) == 1 and "/search?" in offer.evidence_urls[0]
 
 
 @pytest.mark.asyncio

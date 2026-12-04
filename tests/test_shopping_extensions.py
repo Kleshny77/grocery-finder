@@ -82,6 +82,208 @@ async def test_continuation_preserves_query_old_times_and_rejects_repeated_page(
     finally:await e.transport.close()
 
 
+def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offset=0):
+    """One exact SAP, an old window and mutable native search responses."""
+    from grocery.budget import consume
+
+    engine = Engine(tmp_path)
+    old = item('pyaterochka','T001',91,name='Напиток Кола 500мл')
+    old.id = old.catalog_product_id = '1000001'
+    old.observed_at = '2026-12-03T12:00:00+00:00'
+    ids = [str(1000001 + i) for i in range(30)]
+    live = ids[1:] if mutation == 'delete' else ids.copy()
+    if mutation == 'reorder':
+        live[0], live[1] = live[1], live[0]
+    request = SearchRequest(query='кола',sources=['pyaterochka'],pyaterochka_store='T001',per_source_limit=10)
+    state = {'source':'pyaterochka','store':old.store.model_dump(),'query':request.query,
+             'offset':0,'next_offset':10,'limit':10,'product_ids':ids[:10],
+             'processed_product_ids':ids[:10]}
+    search_id = engine._save_snapshot(request,[SourceResult(source='pyaterochka',status='ok',offers=[old],
+        stores=[old.store],browser_evidence={'pagination':[state]})])
+    cursor_id = engine.catalog_queue.rows()[0]['id']
+    calls = []
+
+    async def native(url, *, params):
+        consume()
+        calls.append((url,deepcopy(params)))
+        if '/cita/v1/stores/' in url:
+            return {'sap_code':old.store.id,
+                    'address':'Москва, другой адрес, 2' if mutation == 'address' else old.store.address,
+                    'lat':old.store.latitude,'lon':old.store.longitude}
+        if url.endswith('/search'):
+            if refusal is not None and params['offset'] == refusal_offset:
+                response = httpx.Response(refusal,request=httpx.Request('GET',url))
+                response.raise_for_status()
+            window = live[params['offset']:params['offset'] + params['limit']]
+            products = [{'plu':sku,'name':old.name,
+                'prices':{'regular':120},'is_available':True,'store_id':old.store.id} for sku in window]
+            if mutation == 'foreign_row' and params['offset'] == 10:
+                products[0]['store_id'] = 'T002'
+            return {'store_id':old.store.id,'products':products}
+        assert '/products/' in url
+        return {'plu':url.rsplit('/',1)[1],'name':old.name,'package_quantity':'500 мл',
+                'prices':{'regular':110},'is_available':True,'store_id':old.store.id}
+
+    engine.transport.x5_json = native
+    return SimpleNamespace(engine=engine,old=old,ids=ids,request=request,state=state,
+                           search_id=search_id,cursor_id=cursor_id,calls=calls)
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_rechecks_previous_window_before_each_continued_offset(tmp_path):
+    case = x5_boundary_snapshot(tmp_path)
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(
+            source='pyaterochka',store_id='T001',max_pages=2))
+        searches = [params for url,params in case.calls if url.endswith('/search')]
+        assert [params['offset'] for params in searches] == [0,10,10,20]
+        assert all(params['q']=='кола' and params['mode']=='store' and params['limit']==10 for params in searches)
+        assert result['continuation']['pages_read'] == 2
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['state']['next_offset'] == 30
+        assert saved['state']['previous_window_verified'] is True
+        assert saved['unique_products_read'] == 30
+        original = case.engine._get_snapshot(case.search_id).results[0].offers[0]
+        assert original.price_rub == 91 and original.observed_at == '2026-12-03T12:00:00+00:00'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mutation',['delete','reorder'])
+async def test_pyaterochka_changed_boundary_resets_without_skipping_sku_or_repricing(tmp_path,mutation):
+    case = x5_boundary_snapshot(tmp_path,mutation=mutation)
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(
+            source='pyaterochka',store_id='T001',max_pages=2))
+        assert [params['offset'] for url,params in case.calls if url.endswith('/search')] == [0]
+        assert not any('/products/' in url for url,_ in case.calls)
+        assert result['pages_read'] == 0 and result['status'] == 'index_restarted'
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['status'] == 'pending' and saved['state']['next_offset'] == 0
+        assert saved['unique_products_read'] == 0 and saved['state']['product_ids'] == []
+        assert 'processed_product_ids' not in saved['state']
+        original, = case.engine._get_snapshot(case.search_id).results[0].offers
+        assert original.price_rub == 91 and original.observed_at == '2026-12-03T12:00:00+00:00'
+        if mutation == 'delete':
+            # The next bounded job starts at zero and recovers SKU 11, which
+            # an unchecked offset 10 would have skipped after deleting SKU 1.
+            case.calls.clear()
+            resumed = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+            assert resumed['continuation']['pages_read'] == 1
+            assert [params['offset'] for url,params in case.calls if url.endswith('/search')] == [0]
+            current = case.engine.catalog_queue.get(case.cursor_id)
+            assert case.ids[10] in current['state']['processed_product_ids']
+            assert original.price_rub == 91 and original.observed_at == '2026-12-03T12:00:00+00:00'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status',[401,403,429])
+@pytest.mark.parametrize('offset',[0,10])
+async def test_pyaterochka_boundary_access_refusal_stops_before_further_reads(tmp_path,status,offset):
+    case = x5_boundary_snapshot(tmp_path,refusal=status,refusal_offset=offset)
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert [params['offset'] for url,params in case.calls if url.endswith('/search')] == ([0] if offset==0 else [0,10])
+        assert not any('/products/' in url for url,_ in case.calls)
+        expected = {401:'needs_login',403:'http_forbidden',429:'rate_limited'}[status]
+        assert result['pages_read'] == 0 and result['status'] == expected
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['state']['next_offset'] == 10 and saved['unique_products_read'] == 10
+        assert saved['status'] == 'paused' and saved['state']['read_failure']['http_status'] == status
+        original, = case.engine._get_snapshot(case.search_id).results[0].offers
+        assert original.price_rub == 91 and original.observed_at == '2026-12-03T12:00:00+00:00'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_boundary_requires_budget_and_same_branch(tmp_path):
+    from grocery.budget import Budget,current_budget
+
+    case = x5_boundary_snapshot(tmp_path)
+    token = current_budget.set(Budget(2))
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert result['pages_read'] == 0 and result['status'] == 'request_budget'
+        assert len(case.calls) == 1 and '/cita/v1/stores/' in case.calls[0][0]
+        assert case.engine.catalog_queue.get(case.cursor_id)['state']['next_offset'] == 10
+    finally:
+        current_budget.reset(token)
+        await case.engine.transport.close()
+
+    moved = x5_boundary_snapshot(tmp_path/'moved',mutation='address')
+    try:
+        result = await more(moved.engine,moved.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert result['pages_read'] == 0 and result['status'] == 'context_unverified'
+        assert len(moved.calls) == 1 and '/cita/v1/stores/' in moved.calls[0][0]
+        assert moved.engine.catalog_queue.get(moved.cursor_id)['state']['next_offset'] == 10
+    finally:
+        await moved.engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_new_window_with_foreign_row_cannot_commit_ids(tmp_path):
+    case = x5_boundary_snapshot(tmp_path,mutation='foreign_row')
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert result['status'] == 'context_unverified' and result['pages_read'] == 0
+        assert [params['offset'] for url,params in case.calls if url.endswith('/search')] == [0,10]
+        assert not any('/products/' in url for url,_ in case.calls)
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['state']['next_offset'] == 10 and saved['unique_products_read'] == 10
+        assert saved['state']['processed_product_ids'] == case.ids[:10]
+        assert saved['state']['read_failure']['stage'] == 'index'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code',['page_changed','needs_login','http_forbidden','rate_limited',None])
+async def test_x5_worker_keeps_source_access_scope_and_rejected_boundary_status(tmp_path,monkeypatch,code):
+    from grocery.background_x5 import BackgroundX5
+    from grocery.x5 import PyaterochkaScoped
+
+    binary = tmp_path/'unused-worker'
+    binary.touch()
+    (tmp_path/'background-x5.json').write_text(json.dumps({
+        'enabled':True,'python':str(binary),'browser':str(binary)}))
+    store = item('pyaterochka','T001').store
+    access = code in {'needs_login','http_forbidden','rate_limited'}
+    launches = []
+
+    async def create_process(*args,**kwargs):
+        launches.append(args)
+        return SimpleNamespace()
+
+    async def ready(self,*args):
+        return {'ready':True}
+
+    async def close(self):
+        self.process = None
+
+    async def scoped(self,request):
+        if access:
+            self.failed_stores = {store.id:code}
+        return SourceResult(source='pyaterochka',status='partial',error_code=code,stores=[store],
+            browser_evidence={'failure_scope':'source' if access else 'branch',
+                             **({'read_failure':{'stage':'boundary','code':code}} if code else {})})
+
+    monkeypatch.setattr(asyncio,'create_subprocess_exec',create_process)
+    monkeypatch.setattr(BackgroundX5,'receive',ready)
+    monkeypatch.setattr(BackgroundX5,'close',close)
+    monkeypatch.setattr(PyaterochkaScoped,'search',scoped)
+    reader = BackgroundX5(SimpleNamespace(runtime=tmp_path))
+    result = await reader.search_with_worker(SearchRequest(query='кола',sources=['pyaterochka'],pyaterochka_store='T001'))
+    assert len(launches) == 1
+    assert result.browser_evidence['failure_scope'] == ('source' if access else 'branch')
+    branch, = result.browser_evidence['branches']
+    assert branch['state'] == ('unavailable' if code else 'no_matches')
+    assert branch['matched'] == 0
+
+
 @pytest.mark.asyncio
 async def test_ozon_continuation_checks_page_and_address_before_details():
     p=BackgroundOzon(SimpleNamespace());p.continuation_state={'next_page':2,'next_detail_offset':0}

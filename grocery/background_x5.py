@@ -87,11 +87,15 @@ class BackgroundX5(PyaterochkaScoped):
                 result.read_method = "native_browser"
                 result.browser_evidence["transport"] = "headless_camoufox_api"
                 if self.failed_stores and req.pyaterochka_store in self.failed_stores:
-                    result.browser_evidence['failure_scope'] = 'branch'
+                    if result.browser_evidence.get('failure_scope') != 'source':
+                        result.browser_evidence['failure_scope'] = 'branch'
                     result.error_code = self.failed_stores[req.pyaterochka_store]
+                rejected_boundary = (bool(result.error_code)
+                    and isinstance(result.browser_evidence.get('read_failure'),dict)
+                    and result.browser_evidence['read_failure'].get('stage') in {'boundary','index'})
                 result.browser_evidence["branches"] = [
                     {"store_id": store.id, "address": store.address, "distance_m": store.distance_m,
-                     "state": "unavailable" if store.id in self.failed_stores else
+                     "state": "unavailable" if store.id in self.failed_stores or rejected_boundary else
                               "offers" if any(o.store and o.store.id == store.id for o in result.offers) else "no_matches",
                      "matched": sum(bool(o.store and o.store.id == store.id) for o in result.offers),
                      "sales_channel": "direct"} for store in result.stores
