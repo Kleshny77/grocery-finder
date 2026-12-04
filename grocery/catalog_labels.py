@@ -1,4 +1,8 @@
 """Read exact product labels without refreshing trade observations."""
+from datetime import datetime, timezone
+import math
+import re
+
 
 LABEL_SCOPES = {
     "perekrestok": {"general_product_detail", "selected_store_product_detail", "perekrestok_product_label"},
@@ -30,9 +34,56 @@ def apply_product_labels(runtime, offers):
 
 def verified_label_origin(offer):
     origin = offer.metrics.get("nutrition_observation")
+    if offer.source == 'pyaterochka':
+        return _x5_label_origin(offer, origin)
     if (supports_product_fields(offer.source,offer.sales_channel) and offer.nutrition.basis != "unknown"
             and isinstance(origin, dict)
             and isinstance(scope := origin.get("scope"), str) and scope in LABEL_SCOPES.get(offer.source, ())
             and origin.get("observed_at") and origin.get("source_url")):
         return origin
     return None
+
+
+def _x5_label_identity(offer):
+    return {'sku':offer.id, 'name':offer.name, 'amount':offer.amount,
+            'amount_unit':offer.amount_unit, 'store_id':offer.store.id}
+
+
+def attach_x5_label_origin(offer, basis, source_url, observed_at):
+    """Keep provenance after the caller has matched the store and variant."""
+    if not offer.store or not isinstance(basis, dict) or basis.get('basis') != '100g':
+        return
+    origin = {'scope':'x5_store_product_detail', 'source_url':source_url, 'observed_at':observed_at,
+              'cache_hit':False, 'basis_source_url':basis.get('evidence_url'),
+              'identity':_x5_label_identity(offer)}
+    if _x5_label_origin(offer, origin):
+        offer.metrics['nutrition_observation'] = origin
+
+
+def _x5_label_origin(offer, origin):
+    # Native detail provenance does not enable a product-label cache for X5.
+    if (not isinstance(origin, dict) or offer.source != 'pyaterochka' or offer.sales_channel != 'direct'
+            or not offer.store_context_verified or not offer.store
+            or offer.catalog_product_id != offer.id or not re.fullmatch(r'[0-9]+', offer.id)
+            or offer.price_basis != 'package' or not offer.amount or offer.amount <= 0
+            or offer.amount_unit not in {'g', 'ml', 'piece'} or offer.nutrition.basis != '100g'
+            or origin.get('scope') != 'x5_store_product_detail'):
+        return None
+    expected_url = f'https://5d.5ka.ru/api/catalog/v2/stores/{offer.store.id}/products/{offer.id}'
+    basis_url = origin.get('basis_source_url')
+    if (origin.get('identity') != _x5_label_identity(offer) or origin.get('source_url') != expected_url
+            or not isinstance(basis_url, str) or not re.fullmatch(
+                r'https://5ka-cdn\.x5static\.net/_next/static/chunks/pages/product/[A-Za-z0-9_%.-]+\.js',
+                basis_url)):
+        return None
+    try:
+        observed = datetime.fromisoformat(origin['observed_at'])
+        if observed.tzinfo is None or observed > datetime.now(timezone.utc):
+            return None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    values = [getattr(offer.nutrition, field) for field in ('kcal', 'protein', 'fat', 'carbs', 'fiber')]
+    if not any(value is not None for value in values) or any(
+            value is not None and (not math.isfinite(value) or value < 0) for value in values):
+        return None
+    return origin

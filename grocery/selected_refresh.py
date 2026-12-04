@@ -16,6 +16,7 @@ from .background_ozon import BackgroundOzon,selected_address,fresh_page
 from .ozon_fresh import BASE as OZON_BASE,parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
 from .product_media import attach_photo, saved_photo, x5_image_urls
+from .catalog_labels import attach_x5_label_origin
 from .offer_state import catalog_availability_observation, catalog_order_unavailable, observation
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
 from .transport import NetworkBlocked
@@ -85,7 +86,8 @@ async def read_x5(reader,old,request,stores_by_id=None):
         stores_by_id[old.store.id] = next((s for s in stores if s.id==old.store.id),None)
     selected=stores_by_id[old.store.id]
     if selected is None:return None
-    data=await reader.get(f'{reader.catalog_base}/catalog/v2/stores/{old.store.id}/products/{old.id}',mode='store',include_restrict='true')
+    endpoint = f'{reader.catalog_base}/catalog/v2/stores/{old.store.id}/products/{old.id}'
+    data=await reader.get(endpoint,mode='store',include_restrict='true')
     if not isinstance(data,dict) or conflicting_store(data,old.store.id):return None
     data=data.get('data',data)
     if (not isinstance(data,dict) or str(data.get('plu') or data.get('id'))!=old.id
@@ -123,6 +125,8 @@ async def read_x5(reader,old,request,stores_by_id=None):
             'taste':attributes.get('вкус/добавка') or attributes.get('вкус')}}}))
     if same_variant(old,offer):
         offer.catalog_product_id = old.id
+        if context_equal(old, offer):
+            attach_x5_label_origin(offer, data.get('_published_label_basis'), endpoint, stamp)
         attach_photo(offer,old.id,name,x5_image_urls(data),stamp)
         if 'product_photo' not in offer.metrics and (photo := saved_photo(old)):
             attach_photo(offer,photo['sku'],photo['name'],photo['images'],photo['observed_at'])

@@ -42,6 +42,38 @@ def test_nutrition_needs_current_renderer_basis_and_preserves_unknown_fiber():
     assert nutrition.fiber is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("renderer_verified", [False, True])
+async def test_worker_applies_renderer_basis_to_the_actual_product(wrapped, renderer_verified):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from grocery.background_x5 import BackgroundX5
+    from grocery.live_product import x5_product_content
+
+    product = json.loads((Path(__file__).parent / "fixtures/x5_selected_detail.json").read_text())
+    basis = product.pop("_published_label_basis")
+    if not renderer_verified:
+        # A field in the seller JSON cannot replace the worker's renderer check.
+        product["_published_label_basis"] = basis
+    data = {"data": product} if wrapped else product
+    reply = {"status": 200, "data": data}
+    if renderer_verified:
+        reply["published_label_basis"] = basis
+    reader = BackgroundX5(SimpleNamespace())
+    reader.process = SimpleNamespace(stdin=SimpleNamespace(write=Mock(), drain=AsyncMock()))
+    reader.receive = AsyncMock(return_value=reply)
+
+    detail = await reader.get(f"{reader.catalog_base}/catalog/v2/stores/37PB/products/3634908", mode="store")
+    label = x5_product_content(detail, "3634908")["nutrition"]
+    assert (label["basis"], label["protein"], label["kcal"]) == (
+        ("100g", 16.0, 157.0) if renderer_verified else ("unknown", None, None)
+    )
+
+
 @pytest.mark.parametrize('signature',['от 2 шт','от 3 шт.'])
 def test_native_multibuy_price_preserves_the_single_item_price(signature):
     prices=[{'value':'116.99','price_signature':signature,'placement_type':'promotional_primary'},
@@ -122,6 +154,38 @@ class NativeX5:
         return {"plu": "123", "prices": {"regular": self.detail_price},
                 "is_available": self.available, "stock": self.stock,
                 "store_id": self.detail_store_override or store_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail_kind", ["matching", "other_variant", "other_store"])
+async def test_pyaterochka_search_keeps_label_provenance_only_for_its_verified_variant(detail_kind):
+    from grocery.catalog_labels import verified_label_origin
+
+    class LabelTransport(NativeX5):
+        async def json(self, url, **kwargs):
+            data = await super().json(url, **kwargs)
+            if "/products/" not in url:
+                return data
+            data["name"] = "Творог 200 г" if detail_kind != "other_variant" else "Творог с изюмом 200 г"
+            data["nutrients"] = [{"text": "белки", "value": "16"}]
+            data["_published_label_basis"] = {
+                "basis": "100g", "evidence_url": "https://5ka-cdn.x5static.net/_next/static/chunks/pages/product/current.js"
+            }
+            data.pop("prices")
+            return {"data": data, "meta": {"store_id": "wrong" if detail_kind == "other_store" else data["store_id"]}}
+
+    result = await PyaterochkaScoped(LabelTransport()).search(SearchRequest(query="творог"))
+    assert len(result.offers) == 3
+    for offer in result.offers:
+        origin = verified_label_origin(offer)
+        if detail_kind == "matching":
+            assert offer.nutrition.protein == 16 and offer.price_rub == 60
+            assert origin["identity"]["store_id"] == offer.store.id
+            assert origin["observed_at"] > offer.observed_at
+        else:
+            assert origin is None
+        if detail_kind == "other_store":
+            assert not offer.store_context_verified and offer.nutrition.basis == "unknown"
 
 
 @pytest.mark.asyncio
