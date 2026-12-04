@@ -1444,6 +1444,7 @@ async def test_e06_photo_failures_do_not_create_exact_photo_coverage(case):
     {"url": "https://tsx.x5static.net/other-sku.png"},
     {"observed_at": "2026-12-02T15:22:30Z"},
     {"checked_at": "2026-12-02T15:22:30Z"},
+    {"evidence_listed_at": "2026-12-05T00:00:00Z"},
     {"sha256": "not-a-hash"}, {"mime": "text/html"}, {"state": "unverified"},
 ])
 def test_e06_photo_resume_rejects_replaced_candidate_or_unverified_bytes(change):

@@ -35,7 +35,8 @@ def photo_records(seed, report, store_id, read_at):
         stamp = card_observed_time(photo['checked_at'])
         identity = exact_identity(sku,queue['candidates'][sku],weighted=sku in queue['weighted_skus'])
         if identity and stamp is not None and 0 <= read_at-stamp <= PHOTO_MAX_AGE_SECONDS:
-            records.append((*identity,photo['url'],check['observed_at'],stamp,json.dumps(photo)))
+            listed_at = check.get('evidence_listed_at',check['observed_at'])
+            records.append((*identity,photo['url'],listed_at,stamp,json.dumps(photo)))
     return records
 
 
@@ -92,6 +93,20 @@ class PerekrestokPhotos:
         except (OSError, sqlite3.Error):
             return {}
         return found
+
+    def reuse_category_checks(self, queue, read_at):
+        from .perekrestok_labels import exact_identity
+
+        checks = queue['photo_checks']
+        pending = {sku:exact_identity(sku,queue['candidates'][sku],weighted=sku in queue['weighted_skus'])
+                   for sku in queue['photo_candidates'] if sku not in checks}
+        saved = self.lookup(list(dict.fromkeys(key for key in pending.values() if key)),read_at)
+        for sku,key in pending.items():
+            url,observed_at = queue['photo_candidates'][sku]
+            for listed_at,photo in saved.get(key,()):
+                if photo['url'] == url:
+                    checks[sku] = photo | {'observed_at':observed_at,'evidence_listed_at':listed_at}
+                    break
 
     def apply_offers(self, offers):
         read_at = time.time()

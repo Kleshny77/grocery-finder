@@ -1,3 +1,4 @@
+from copy import deepcopy
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ from fastapi import FastAPI
 from grocery import perekrestok_catalog, wishlist
 from grocery.budget import BudgetClient
 from grocery.engine import Engine
-from grocery.models import Nutrition, Offer, SearchRequest, SourceResult, Store
+from grocery.models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from grocery.perekrestok_photos import PerekrestokPhotos
 from grocery.product_media import attach_photo
 from tests.test_globus_label_routes import install_search_product_route, prices
@@ -88,6 +89,48 @@ def assert_photo_and_offer(current, previous, proof, listed_at):
     assert current.metrics["nutrition_observation"] == previous.metrics["nutrition_observation"]
     assert current.model_dump(exclude={"metrics", "cache_hit"}) == previous.model_dump(
         exclude={"metrics", "cache_hit"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same_variant_and_url", "new_url", "other_package"])
+async def test_category_photo_read_reuses_only_exact_recent_proof(tmp_path, change):
+    seed, report, proof = await verified_report()
+    photos = PerekrestokPhotos(tmp_path)
+    assert photos.publish(seed, report, STORE_ID) == 1
+    refreshed = deepcopy(seed)
+    page = refreshed["pages"][0]
+    page["observed_at"] = now()
+    assert page["observed_at"] > proof["checked_at"]
+    if change == "new_url":
+        page["product_observations"][0]["photo_urls"] = ["https://tsx.x5static.net/new-photo.png"]
+    if change == "other_package":
+        for item in (page["product_observations"][0], page["offers"][0]):
+            item["name"] = item["name"].replace("180г", "200г")
+    calls = []
+
+    def serve_image(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, headers={"Content-Type": "image/png"}, content=tiny_product_photo((20, 40, 60)))
+
+    async with BudgetClient(transport=httpx.MockTransport(serve_image)) as http:
+        transport = SimpleNamespace(runtime=tmp_path, http=http)
+        checked = await perekrestok_catalog.inspect_catalog(
+            transport, STORE_ID, labels_from=refreshed, verify_photos=True, max_requests=1)
+        projected = checked["photo_checks"][SKU]
+        assert projected["observed_at"] == page["observed_at"]
+        replay = await perekrestok_catalog.inspect_catalog(
+            transport, STORE_ID, labels_from=refreshed, labels_previous=checked, verify_photos=True, max_requests=1)
+        assert replay["request_budget"]["used"] == 0 and replay["photo_checks"] == checked["photo_checks"]
+
+    if change == "same_variant_and_url":
+        assert not calls and checked["request_budget"]["used"] == 0
+        assert projected["checked_at"] == proof["checked_at"] and projected["sha256"] == proof["sha256"]
+        assert projected["evidence_listed_at"] == seed["pages"][0]["observed_at"]
+        assert photos.publish(refreshed, checked, STORE_ID) == 0
+    else:
+        assert len(calls) == checked["request_budget"]["used"] == 1
+        assert projected["sha256"] != proof["sha256"] and "evidence_listed_at" not in projected
+        assert photos.publish(refreshed, checked, STORE_ID) == 1
 
 
 @pytest.mark.asyncio
