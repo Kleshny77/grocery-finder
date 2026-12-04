@@ -19,6 +19,8 @@ from .coverage import branch_groups
 from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
+from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
+from .globus_queue import cursor_scope as globus_cursor_scope
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .preferences import sales_scope_allowed, source_policy
@@ -113,37 +115,46 @@ def select_price_retry(rows, source_cooldowns, cursor_cooldowns, *, now, branch_
                                           row['last_attempt']), default=None)
 
 
-def field_work_key(queue_id, expected_last_attempt):
-    return f'{queue_id}:{expected_last_attempt}'
+def field_work_key(queue_id, expected_last_attempt, generation=None):
+    key = f'{queue_id}:{expected_last_attempt}'
+    return f'{key}:{generation}' if generation else key
 
 
 def select_field_audit(progress, rows, state, *, now):
-    if not source_policy('magnolia')['scheduled_discovery'] or not sales_scope_allowed('magnolia','direct'):
-        return None, False
+    ready_sources = {source for source in ('magnolia','globus') if source_policy(source)['scheduled_discovery']
+                     and sales_scope_allowed(source,'direct')}
     latest = {}
     for row in rows:
-        if row['source']!='magnolia':
+        source = row['source']
+        if source not in ready_sources:
             continue
         cursor = row['state']
-        category = magnolia_cursor_scope(cursor)
+        if source == 'globus' and cursor.get('globus_in_menu') is False:
+            continue
+        category = globus_cursor_scope(cursor) if source == 'globus' else magnolia_cursor_scope(cursor)
         store_id = (cursor.get('store') or {}).get('id')
         if not (category and store_id and cursor_channel(cursor)=='direct'):
             continue
-        key = store_id,category[1]
+        key = source,store_id,category if source == 'globus' else category[1]
         if key not in latest or row['last_attempt'] > latest[key]['last_attempt']:
             latest[key] = row
     attempts = state.get('field_attempts',{})
     def field_attempt(row):
-        return attempts.get(field_work_key(row['id'],row['last_attempt']),{})
+        return attempts.get(field_work_key(row['id'],row['last_attempt'],row['state'].get('globus_generation')),{})
 
     candidates = sorted(latest.items(),key=lambda entry: (field_attempt(entry[1]).get('attempted_at',0),
                                                            -entry[1]['last_attempt']))
     pending = False
-    for (_,path), row in candidates:
+    for (source,_,category), row in candidates:
         if row['status']!='complete':
             continue
-        target = catalogue_field_target(progress,row['state'],path)
-        if not target or not target['end_reached'] or not pending_field_skus(target):
+        if source == 'globus':
+            target = progress.saved_globus_category(row['state'])
+            pending_skus = globus_pending_fields(target) if target else []
+        else:
+            target = catalogue_field_target(progress,row['state'],category)
+            pending_skus = pending_field_skus(target) if target else []
+        if not target or not target['end_reached'] or not pending_skus:
             continue
         pending = True
         if max(catalog_cooldown(row,state),row.get('retry_after',0),field_attempt(row).get('retry_after',0)) <= now:
@@ -233,7 +244,7 @@ def finish_catalog_job(runtime, client, state, ledger):
     active = state['active_job']
     first = get(client, JOBS + active['job_id'])
     result = wait_job(client, first, JOBS, 65)
-    field_audit = active.get('magnolia_field_limit')
+    field_audit = active.get('magnolia_field_limit') or active.get('globus_field_limit')
     page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
@@ -287,7 +298,8 @@ def finish_catalog_job(runtime, client, state, ledger):
     if active.get('retry_prices'):
         state['last_batch']['price_retry'] = {key: result.get(key, 0) for key in ('checked', 'confirmed', 'remaining')}
     if field_audit:
-        state['last_batch'].update(field_audit=result.get('field_audit',{}),field_coverage=result.get('field_coverage',{}))
+        state['last_batch'].update(field_audit=result.get('field_audit',{}),
+                                   field_coverage=result.get('field_coverage',result.get('catalog_field_coverage',{})))
     state['recent_batches'] = [*state.get('recent_batches', [])[-47:], state['last_batch']]
     state.pop('active_job')
     state['status'] = 'processed'
@@ -322,7 +334,10 @@ def prepare_catalog_attempt(runtime, state):
         return
     request = {'queue_id':row['id'],'budget_seconds':60,'idle_only':True,'retry_prices':retry is not None,
                'expected_last_attempt':row['last_attempt']}
-    if field:
+    if field and row['source'] == 'globus':
+        request.update(globus_field_limit=FIELD_AUDIT_LIMIT,max_requests=GLOBUS_FIELD_REQUESTS,
+                       globus_field_generation=row['state']['globus_generation'])
+    elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
     else:
         request.update(max_pages=3,max_requests=100)
@@ -359,9 +374,12 @@ def catalog_tick(runtime, client, state, ledger):
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
                            'started_at': attempt['created_at']}
-    if limit := attempt['request'].get('magnolia_field_limit'):
-        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'])
-        state['active_job'].update(magnolia_field_limit=limit,field_work_key=key)
+    field_params = {name:attempt['request'][name] for name in ('magnolia_field_limit','globus_field_limit')
+                    if name in attempt['request']}
+    if field_params:
+        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],
+                             attempt['request'].get('globus_field_generation'))
+        state['active_job'].update(field_params,field_work_key=key)
         attempts = state.setdefault('field_attempts', {})
         attempts[key] = {'attempted_at':attempt['created_at']}
         if len(attempts) > 500:

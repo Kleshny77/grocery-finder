@@ -158,6 +158,7 @@ function globusFields(x){
   result+='<small>Поля среди прочитанных SKU: '+Object.entries(labels).map(([key,label])=>
    esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')).join(' · ')+'</small>';
  }
+ if(x.field_audit?.pending)result+='<small>Осталось проверить карточки или фото у '+esc(x.field_audit.pending)+' SKU.</small>';
  return result;
 }
 async function load(){
