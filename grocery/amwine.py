@@ -216,11 +216,12 @@ def native_offer(name, terms, observation, candidate, store, *, category=None, q
 
 
 def native_card(product, candidate, store, internal_id, url, *, category=None, query=None):
-    name = clean(product.get("name"))
+    title = product.get("name")
+    name = clean(title) if isinstance(title, str) else ""
     if not name or str(product.get("sku"))!=candidate["article"]:
         raise AmwineReadError("product_context_unverified")
     terms = product.get("offers")
-    observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],
+    observation = dict(retailer_article=candidate["article"],native_product_id=candidate["id"],name=name,
         store_id=store.id,am_internal_id=internal_id,url=url,observed_at=now(),
         published_availability=published_availability(terms),nutrition_basis="unknown",
         nutrition_status="not_read",physical_stock_verified=False)

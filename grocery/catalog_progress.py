@@ -45,6 +45,29 @@ def bristol_category_fields(row):
     return fields
 
 
+def amwine_card_fields(row):
+    from .normalize import assorted_product
+
+    cards = row.get('sku_card_observations', {})
+    prices = row.get('sku_prices', {})
+    reported_total = row.get('total') if (
+        row['scope'] == 'category_then_branch_cards' and row.get('starts_at_zero')
+        and not row.get('total_changed') and not row.get('duplicate_or_invalid_ids')) else None
+    names = set()
+    for sku, card in cards.items():
+        name = card.get('name')
+        if name is None and (price := prices.get(sku)):
+            if (price.get('source') == 'amwine' and price.get('retailer_article') == sku
+                    and (price.get('store') or {}).get('id') == card['store_id']
+                    and price.get('url') == card['url'] and price.get('observed_at') == card['observed_at']):
+                name = price.get('name')
+        if isinstance(name, str) and name.strip() and not assorted_product(name):
+            names.add(sku)
+    return catalog_field_coverage(row['ids'], reported_total=reported_total, price=prices, exact_name=names,
+        availability=(sku for sku, card in cards.items() if card.get('published_availability') in
+                      ('in_stock', 'out_of_stock', 'limited')))
+
+
 def fixprice_listing_evidence(passes):
     memberships = Counter()
     exact_variants, declared_variants = {}, {}
@@ -893,6 +916,9 @@ class CatalogProgress:
             if r['source']=='bristol' and r.get('scope')=='published_product_category':
                 r['catalog_field_coverage'] = bristol_category_fields(r)
                 r.pop('sku_card_observations',None)
+                r['physical_shelf_verified'] = False
+            if r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards'):
+                r['catalog_field_coverage'] = amwine_card_fields(r)
                 r['physical_shelf_verified'] = False
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
