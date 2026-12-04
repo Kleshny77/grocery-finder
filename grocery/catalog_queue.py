@@ -12,6 +12,8 @@ from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerp
 from .catalog_progress import CatalogProgress, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .kb_mobile import CATEGORY_SCOPE as KB_CATEGORY_SCOPE, CITY as KB_CITY, PAGE_SIZE as KB_PAGE_SIZE, usable_category_manifest
+from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNOLIA_CATEGORY_SCOPE,
+                                 category_path as magnolia_category_path)
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import distance
@@ -175,6 +177,23 @@ def fixprice_cursor_scope(state):
     return context
 
 
+def magnolia_cursor_scope(state):
+    if state['source'] != 'magnolia' or state.get('scope') != MAGNOLIA_CATEGORY_SCOPE:
+        return ()
+    category = state.get('magnolia_category') or {}
+    path = category.get('path')
+    title = category.get('title')
+    hierarchy = category.get('path_titles')
+    total = state.get('total_index_hits')
+    native_id = state.get('magnolia_native_category_id')
+    if (not path or magnolia_category_path(path) != path or not isinstance(title, str) or not title
+            or not isinstance(hierarchy, list) or not hierarchy or hierarchy[-1] != {'path':path,'title':title}
+            or total is not None and (type(total) is not int or total < 0)
+            or native_id is not None and (type(native_id) is not int or native_id <= 0)):
+        raise ValueError('magnolia_category_context_unverified')
+    return MAGNOLIA_CATEGORY_SCOPE, path
+
+
 def bristol_cursor_scope(state):
     if state['source'] == 'bristol' and state.get('scope') == BRISTOL_CATEGORY_SCOPE:
         scope = (BRISTOL_CATEGORY_SCOPE, state.get('bristol_category_id'), state.get('bristol_category_slug'))
@@ -314,6 +333,7 @@ def exact_branch_price_offers(state, result, skus):
             or result.cache_hit or result.read_method == 'access_check' or cursor_channel(state) != 'direct'):
         return []
     bristol_category = bristol_cursor_scope(state)
+    magnolia_category = magnolia_cursor_scope(state)
     store = state['store']
     if not normalized_address(store.get('address')) or state.get('winelab_locator_only'):
         return []
@@ -356,6 +376,13 @@ def exact_branch_price_offers(state, result, skus):
             if (not isinstance(read,dict) or read.get('scope') != 'published_category'
                     or type(read.get('category_id')) is not int or read['category_id'] != bristol_category[1]
                     or read.get('parent_category_id') != state.get('bristol_category_parent_id')):
+                continue
+        if magnolia_category:
+            read = offer.metrics.get('catalog_read') or {}
+            if (result.read_method != 'api' or offer.price_context_method != 'magnolia_published_category_pickup'
+                    or offer.id != store['id'] + ':' + offer.catalog_product_id
+                    or read.get('scope') != 'published_category' or read.get('category_path') != magnolia_category[1]
+                    or state['page_url'] not in offer.evidence_urls):
                 continue
         coords = [actual.latitude,actual.longitude,store.get('latitude'),store.get('longitude')]
         if (not all(type(value) in {int,float} and math.isfinite(value) for value in coords)
@@ -724,7 +751,7 @@ class CatalogQueue:
                 context+= (state['am_category'],)
         if state['source']=='fixprice':
             context+= fixprice_cursor_scope(state)
-        context+= bristol_cursor_scope(state)
+        context+= bristol_cursor_scope(state) + magnolia_cursor_scope(state)
         return hashlib.sha256(json.dumps(context,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:24]
 
     def _find(self,db,state,request):
@@ -822,6 +849,7 @@ class CatalogQueue:
         if not sales_scope_allowed(state['source'], cursor_channel(state)):
             return
         bristol_category = bristol_cursor_scope(state)
+        magnolia_category = magnolia_cursor_scope(state)
         key=self.key(state,request)
         stamp=time.time()
         observed_at=state.get('read_at',stamp)
@@ -852,6 +880,10 @@ class CatalogQueue:
                 published_category['bristol_food_menu'] = menu
             if following is None and not published_category['head_verified']:
                 error = error or 'bristol_category_head_unverified'
+        elif magnolia_category:
+            published_category = dict(state['magnolia_category'])
+            if native_id := state.get('magnolia_native_category_id'):
+                published_category['native_category_id'] = native_id
         error=error or state.get('stop_reason')
         branch_prices = None
         branch_cards = None
@@ -859,11 +891,11 @@ class CatalogQueue:
         city_depth = None
         if state['source']=='krasnoe_beloe' and not advance:
             city_depth = kb_city_category_depth(state, catalog_result, observed_at)
-        if state['source'] in {'bristol','winelab','amwine','fixprice'}:
+        if state['source'] in {'bristol','winelab','amwine','fixprice'} or magnolia_category and pages_read:
             if state['source']=='amwine':
                 state = {**state, 'scope': 'category_then_branch_cards' if state.get('am_category') else
                          'suggestions_then_branch_cards'}
-            elif state['source'] != 'fixprice' and not bristol_category:
+            elif state['source'] != 'fixprice' and not (bristol_category or magnolia_category):
                 state = {**state, 'scope': 'search_results'}
             result = observation[1] if observation else catalog_result
             if (state['source']=='amwine' and state.get('am_category') and state.get('am_listing_batch')
@@ -971,11 +1003,17 @@ class CatalogQueue:
                                 reasons.pop(sku,None)
             total=state.get('total_index_hits')
             remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
+            if magnolia_category and total is not None:
+                remaining = max(0, total - len(ids))
             if following is None and not error and isinstance(total,int):
                 remaining=0
             retry_after=stamp+CURSOR_FAILURE_COOLDOWN if error else 0
             if state['source']=='krasnoe_beloe' and error=='rate_limited':
                 retry_after=max(retry_after,state.get('kb_retry_after',0))
+            if magnolia_category and error == 'rate_limited':
+                publisher_retry = (state.get('read_failure') or {}).get('retry_after')
+                if type(publisher_retry) in (float, int) and math.isfinite(publisher_retry):
+                    retry_after = max(retry_after, publisher_retry)
             row={'id':key,'source':state['source'],'state':{**state,'read_at':observed_at},'request':request.model_dump(),
                  'read_day':day,'seen_ids':sorted(ids),'unique_products_read':len(ids),
                  'unresolved_ids':sorted(unresolved),'unresolved_days':unresolved,'unresolved_reasons':reasons,'remaining_rows':remaining,
@@ -1020,7 +1058,7 @@ class CatalogQueue:
                         pass_context=json.dumps(context+['category_then_branch_cards'])))
                 self._commit_batch(db,batch_id,stamp,depth={'branch_depths':depths,'separate_scopes':True},
                                    offers=offers,observation=observation)
-            elif catalog_store and (pages_read or (restart_index and state['source'] in {'dixy','bristol','winelab','amwine','fixprice'})):
+            elif catalog_store and (pages_read or (restart_index and (magnolia_category or state['source'] in {'dixy','bristol','winelab','amwine','fixprice'}))):
                 depth=dict(source=state['source'],store=catalog_store,channel=cursor_channel(state),
                     query=state['query'],ids=processed,offset=[0,0] if 'initial_processed_ids' in state else position,
                     next_offset=following,total=total,complete=row['status']=='complete',error=error,
@@ -1043,6 +1081,10 @@ class CatalogQueue:
                 if bristol_category:
                     depth.update(pass_context=json.dumps(bristol_category),
                                  sku_categories={sku:[str(bristol_category[1])] for sku in processed},
+                                 published_category=published_category)
+                if magnolia_category:
+                    depth.update(pass_context=magnolia_category[1],
+                                 sku_categories={sku:[magnolia_category[1]] for sku in processed},
                                  published_category=published_category)
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
@@ -1104,8 +1146,11 @@ class CatalogQueue:
         state = {**state, 'page': 1, 'next_page': 1, 'detail_offset': 0, 'next_detail_offset': 0,
                  'product_ids': [], 'processed_product_ids': [], 'seen_ids': [],
                  'read_at': time.time(), 'stop_reason': None}
-        for key in ('initial_processed_ids', 'pages_read'):
+        for key in ('initial_processed_ids', 'pages_read', 'magnolia_category_boundary'):
             state.pop(key, None)
+        if category := magnolia_cursor_scope(state):
+            first_url = MAGNOLIA_BASE + category[1]
+            state.update(page_url=first_url, next_url=first_url, total_index_hits=None, magnolia_native_category_id=None)
         self.record(request, state, advance=True, pages_read=0, restart_index=True)
         return state
 

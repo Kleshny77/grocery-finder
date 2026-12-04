@@ -23,7 +23,7 @@ from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
                             cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
-                            bristol_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
+                            bristol_cursor_scope, magnolia_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .preferences import sales_scope_allowed
 
@@ -52,7 +52,7 @@ def same_cursor(a,b):
             value += (state['am_category'],)
         if state['source']=='fixprice':
             value += fixprice_cursor_scope(state)
-        return value + bristol_cursor_scope(state)
+        return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state)
     return identity(a)==identity(b)
 
 
@@ -168,6 +168,7 @@ async def more(engine,search_id,request):
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         lenta=request.source=='lenta'
         magnolia=request.source=='magnolia'
+        magnolia_category=bool(magnolia_cursor_scope(state))
         kb=request.source=='krasnoe_beloe'
         bristol=request.source=='bristol'
         winelab=request.source=='winelab'
@@ -420,7 +421,7 @@ async def more(engine,search_id,request):
                     break
                 if not same_day:
                     pages.clear()
-                if fixprice or bristol_cursor_scope(next_state):
+                if fixprice or bristol_cursor_scope(next_state) or magnolia_cursor_scope(next_state):
                     accepted=exact_branch_price_offers(next_state,result,set(observed))
                     accepted_ids={id(offer) for offer in accepted}
                     result=result.model_copy(update={
@@ -498,7 +499,7 @@ async def more(engine,search_id,request):
         finished_label_stop = (fixprice and pages and cursor_position(state,following=True) is None
                                and reason==state.get('fp_label_error'))
         if (reason and (not pages or reason!=state.get('stop_reason')) and not finished_label_stop
-                and not ((kb or bristol or packet_reader) and reason in local_budget_stops)):
+                and not ((kb or bristol or packet_reader or magnolia_category) and reason in local_budget_stops)):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
