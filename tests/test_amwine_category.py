@@ -21,6 +21,7 @@ from tests.test_magnolia_category import category_api
 
 
 CATEGORY = '/catalog/product/konditerskie_izdeliya/shokolad/'
+SNACKS = '/catalog/product/sneki/'
 PRICES = {'001': 99, '002': 109, '003': 119, '004': 139}
 LISTING_SCOPE = 'published_product_category'
 PRICE_SCOPE = 'category_then_branch_cards'
@@ -30,13 +31,17 @@ class AmwineCategoryAPI:
     shop = {'XML_ID': '9901', 'ID': '901', 'NAME': 'Москва, Тестовая улица, 4', 'ACTIVE': 'Y',
             'LAT': 55.8, 'LON': 37.75}
 
-    def __init__(self):
+    def __init__(self, category=CATEGORY):
+        self.category = category
+        self.product_slug = 'shokolad' if category == CATEGORY else 'suhariki'
+        self.product_title = 'Шоколад' if category == CATEGORY else 'Сухарики'
         self.first_page = ['001', '002']
         self.listings = []
         self.cards = []
         self.card_prices = dict(PRICES)
         self.card_availability = {sku: 'https://schema.org/InStock' for sku in PRICES}
         self.card_failure = None
+        self.listing_failure = None
 
     def client(self, **options):
         selected = False
@@ -61,21 +66,35 @@ class AmwineCategoryAPI:
                 readback = True
                 return httpx.Response(200, text=context)
             assert readback
-            if path == CATEGORY:
+            if path in (self.category, CATEGORY):
                 page = int(request.url.params.get('page', 1))
                 assert page in (1, 2)
+                if self.category == SNACKS and path == SNACKS and self.listing_failure == 'redirect':
+                    return httpx.Response(302, headers={'Location': CATEGORY})
+                head_changed = self.listing_failure == 'head_changed' and page == 1 and 2 in self.listings
                 self.listings.append(page)
                 ids = self.first_page if page == 1 else ['003']
+                if head_changed:
+                    ids = ['001', '004']
                 articles = ''.join(
                     f'<article data-id="{5100 + int(article)}" data-article="{article}">'
-                    f'<a href="/catalog/shokolad-{article}/">Шоколад {article}</a></article>'
+                    f'<a href="/catalog/{self.product_slug}-{article}/">{self.product_title} {article}</a></article>'
                     for article in ids
                 )
                 data = json.dumps({'listing': {'productsTotalCount': 3}})
-                return httpx.Response(200, text=context + '<h1>Шоколад</h1>' + articles
+                heading = 'Снеки' if path == SNACKS and self.listing_failure != 'heading' else 'Шоколад'
+                if path == SNACKS and page > 1:
+                    suffix = page + 1 if self.listing_failure == 'heading_page' else page
+                    heading += f'. Страница {suffix}'
+                listing_context = context
+                if self.listing_failure in ('xml_id', 'internal_id'):
+                    key = 'XML_ID' if self.listing_failure == 'xml_id' else 'ID'
+                    other = json.dumps({'currentShop': {**self.shop, key: '902'}})
+                    listing_context = f'<script id="app-address-picker-data">{other}</script>'
+                return httpx.Response(200, text=listing_context + f'<h1>{heading}</h1>' + articles
                                       + f'<script id="catalog-listing-initial-data" type="application/json">{data}</script>')
-            assert path.startswith('/catalog/shokolad-')
-            article = path.removeprefix('/catalog/shokolad-').rstrip('/')
+            assert path.startswith(f'/catalog/{self.product_slug}-')
+            article = path.removeprefix(f'/catalog/{self.product_slug}-').rstrip('/')
             self.cards.append(article)
             terms = {'price': self.card_prices[article], 'priceCurrency': 'RUB'}
             if article in self.card_availability:
@@ -86,7 +105,8 @@ class AmwineCategoryAPI:
             else:
                 card_context = context
             sku = '004' if article == '003' and self.card_failure == 'sku' else article
-            card = json.dumps({'@type': 'Product', 'sku': sku, 'name': f'Шоколад {article} 100 г', 'offers': terms})
+            card = json.dumps({'@type': 'Product', 'sku': sku,
+                               'name': f'{self.product_title} {article} 100 г', 'offers': terms})
             return httpx.Response(200, text=card_context + f'<script type="application/ld+json">{card}</script>')
 
         return BudgetClient(transport=httpx.MockTransport(handle), **options)
@@ -104,15 +124,15 @@ def saved_membership(runtime):
     return set(saved_passes(runtime).get(LISTING_SCOPE, {}).get('ids', []))
 
 
-def category_request():
+def category_request(query='категория шоколада'):
     return SearchRequest(
-        query='категория шоколада', sources=['amwine'], per_source_limit=10,
+        query=query, sources=['amwine'], per_source_limit=10,
         location={'source': 'test', 'address': 'Москва, Тестовая улица, 9',
                   'latitude': 55.8, 'longitude': 37.75, 'radius_m': 200},
     )
 
 
-async def continue_category(engine, saved):
+async def continue_category(engine, saved, *, max_requests=12):
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app, engine, jobs)
@@ -120,7 +140,7 @@ async def continue_category(engine, saved):
         async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
             async def submit():
                 body = {'queue_id': saved['id'], 'expected_last_attempt': saved['last_attempt'],
-                        'max_pages': 2, 'max_requests': 12, 'budget_seconds': 25}
+                        'max_pages': 2, 'max_requests': max_requests, 'budget_seconds': 25}
                 state = (await client.post('/api/catalog-queue/continue', json=body)).raise_for_status().json()
                 while state.get('status') == 'running':
                     job_id = state['job_id']
@@ -196,6 +216,64 @@ async def test_amwine_category_resumes_membership_before_reading_address_prices(
             assert stored_prices(reopened) == sorted(
                 (key(offer), offer.observed_at, offer.price_rub) for offer in offers.values()
             )
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('listing_failure', 'error'), [
+    (None, None),
+    ('heading', 'category_context_unverified'),
+    ('heading_page', 'category_context_unverified'),
+    ('redirect', 'category_context_unverified'),
+    ('xml_id', 'store_context_unverified'),
+    ('internal_id', 'store_context_unverified'),
+    ('head_changed', 'page_changed'),
+    ('head_budget', None),
+])
+async def test_amwine_snacks_resume_requires_exact_category_and_branch(tmp_path, monkeypatch, listing_failure, error):
+    api = AmwineCategoryAPI(SNACKS)
+    monkeypatch.setattr('grocery.amwine.BudgetClient', api.client)
+    initial = Engine(tmp_path)
+    token = current_budget.set(Budget(4))
+    try:
+        await initial.search(category_request('Категория снеки'))
+        saved, = initial.catalog_queue.rows()
+        assert saved['state']['am_category'] == SNACKS and saved['state']['am_listing_next_page'] == 2
+        assert saved_membership(tmp_path) == {'001', '002'}
+        assert api.listings == [1] and api.cards == []
+    finally:
+        current_budget.reset(token)
+        await initial.transport.close()
+
+    api.listing_failure = listing_failure
+    api.listings.clear()
+    reopened = Engine(tmp_path)
+    try:
+        if listing_failure == 'head_budget':
+            await continue_category(reopened, saved, max_requests=5)
+            assert api.listings == [1, 2] and api.cards == []
+            assert saved_membership(tmp_path) == {'001', '002'}
+            saved = reopened.catalog_queue.get(saved['id'])
+            assert saved['state']['am_listing_next_page'] == 2
+            api.listings.clear()
+
+        result = await continue_category(reopened, saved)
+        depths = saved_passes(tmp_path)
+        if error is None:
+            assert api.listings == [1, 2, 1] and api.cards == ['001', '002', '003']
+            assert depths[LISTING_SCOPE]['end_reached'] is True and depths[LISTING_SCOPE]['total'] == 3
+            assert depths[LISTING_SCOPE]['sku_categories'] == {sku: [SNACKS] for sku in api.cards}
+            assert len(depths[PRICE_SCOPE]['sku_prices']) == 3
+        else:
+            assert api.cards == [] and not depths.get(PRICE_SCOPE, {}).get('ids')
+            assert '003' not in saved_membership(tmp_path)
+            if listing_failure == 'head_changed':
+                assert api.listings == [1, 2, 1] and result['status'] == 'index_restarted'
+            else:
+                cursor = reopened.catalog_queue.get(saved['id'])
+                assert saved_membership(tmp_path) == {'001', '002'}
+                assert cursor['last_error'] == error and cursor['state']['am_listing_next_page'] == 2
     finally:
         await reopened.transport.close()
 
