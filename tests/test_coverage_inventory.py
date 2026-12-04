@@ -66,6 +66,38 @@ def test_real_inventory_counts_reconcile_without_claiming_full_assortment():
     assert not any(c['full_assortment_verified'] for c in data['chains'])
 
 
+def test_official_avokado_directory_keeps_price_scope_and_mandatory_cohort(tmp_path):
+    unavailable = tmp_path / 'avokado-official-directory.json'
+    unavailable.write_text('{}')
+    observations = {'branches':{},'networks':{}}
+    before = coverage.coverage_inventory(observations=observations,runtime=tmp_path)
+    unavailable.unlink()
+    after = coverage.coverage_inventory(observations=observations,runtime=tmp_path)
+
+    checks = {row['address']:row['official_directory_check'] for row in after['stores']
+              if row['source']=='avokado' and 'official_directory_check' in row}
+    exact = checks['Москва, Борисовская улица, 18']
+    assert exact['state']=='matched' and exact['candidates'][0]['code']=='148214'
+    assert checks['Москва, Монтажная улица, 9с1']['state']=='same_building_candidate'
+    assert checks['Москва, Советская улица, 80, стр. 10']['state']=='different_building'
+    assert after['audit_progress']==before['audit_progress']
+    assert after['mandatory_progress']==before['mandatory_progress']
+    assert after['avokado_directory']['checks_by_status']=={
+        'different_building':1,'matched':1,'same_building_candidate':1}
+    html = coverage.coverage_html(observations=observations,runtime=tmp_path)
+    assert 'Справочник «Авокадо»' in html and '148214' in html
+
+
+def test_official_avokado_directory_checked_address_does_not_follow_store_id_after_move(tmp_path):
+    moved = {'source':'avokado','id':'3f5bc467-c9f5-4cc6-a8d5-4cd5ff1b9a6a',
+             'address':'Москва, Борисовская улица, 19'}
+
+    result = coverage.attach_avokado_directory([moved],tmp_path)
+
+    assert 'official_directory_check' not in moved
+    assert result['checks_by_status']=={}
+
+
 def test_price_scopes_keep_promo_pickup_and_direct_history_separate(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
 

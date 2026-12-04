@@ -400,6 +400,57 @@ def describe_network_check(info, saved, inventory):
     return check
 
 
+def attach_avokado_directory(rows, runtime):
+    from .avokado_directory import DIRECTORY_PAGE, DIRECTORY_URL, DIRECTORY_SCOPE
+
+    filename = 'avokado-official-directory.json'
+    local = runtime / filename
+    try:
+        evidence = json.loads((local if local.is_file() else Path(__file__).with_name(filename)).read_text())
+    except (OSError,ValueError):
+        return None
+    if (not isinstance(evidence,dict) or evidence.get('source')!='avokado'
+            or evidence.get('scope')!=DIRECTORY_SCOPE or evidence.get('source_url')!=DIRECTORY_URL
+            or evidence.get('source_page')!=DIRECTORY_PAGE or not isinstance(evidence.get('cross_checks'),list)):
+        return None
+    published_rows, moscow_rows = evidence.get('published_rows'), evidence.get('explicit_moscow_rows')
+    if type(published_rows) is not int or type(moscow_rows) is not int or not 0 <= moscow_rows <= published_rows:
+        return None
+    try:
+        stamp = evidence['observed_at']
+        observed_at = datetime.fromisoformat(stamp)
+        if observed_at.tzinfo is None or observed_at > datetime.now(timezone.utc):
+            return None
+    except (KeyError,TypeError,ValueError):
+        return None
+
+    audited = {}
+    for check in evidence['cross_checks']:
+        if not isinstance(check,dict) or not isinstance(record_id := check.get('record_id'),str):
+            continue
+        audited[record_id] = {} if record_id in audited else check
+    status_counts = Counter()
+    for row in rows:
+        if row['source']!='avokado' or row.get('identity_conflict'):
+            continue
+        check = audited.get(str(row['id']),{})
+        state = check.get('state')
+        candidates = check.get('candidates')
+        if (row.get('address')!=check.get('address') or state not in {
+                'matched','same_building_candidate','different_building','not_listed','ambiguous'}
+                or not isinstance(candidates,list) or (state=='matched' and len(candidates)!=1)
+                or any(not isinstance(item,dict) or not isinstance(item.get('code'),str)
+                       or not item['code'].isascii() or not item['code'].isdecimal()
+                       or not isinstance(item.get('address'),str) or not isinstance(item.get('hours'),str)
+                       for item in candidates)):
+            continue
+        row['official_directory_check'] = dict(state=state,observed_at=stamp,source_url=DIRECTORY_PAGE,candidates=candidates)
+        status_counts[state] += 1
+    return {'scope':DIRECTORY_SCOPE,'source_url':DIRECTORY_PAGE,'observed_at':stamp,
+            'published_rows':published_rows,'explicit_moscow_rows':moscow_rows,
+            'checks_by_status':dict(sorted(status_counts.items()))}
+
+
 def coverage_inventory(sources=(), observations=None, *, runtime=None):
     runtime = runtime if runtime is not None else Path(__file__).resolve().parents[1]/'.runtime'
     local = runtime/'coverage-home-3km.json'
@@ -431,6 +482,11 @@ def coverage_inventory(sources=(), observations=None, *, runtime=None):
     alias_path = Path(__file__).with_name('verified-store-identities.json')
     aliases = json.loads(alias_path.read_text()) if alias_path.exists() else []
     apply_verified_map_identities(data['stores'], aliases)
+    data.pop('avokado_directory',None)
+    for row in data['stores']:
+        row.pop('official_directory_check',None)
+    if directory := attach_avokado_directory(data['stores'],runtime):
+        data['avokado_directory'] = directory
     if not sources:
         from .providers import SOURCE_CATALOG
         sources = SOURCE_CATALOG
@@ -629,6 +685,14 @@ def coverage_html(sources=(), observations=None, *, runtime=None):
             stock_note=('<br>Проверка остатка: '+escape(inventory.get('name',''))+' — '+escape(inventory.get('published_stock') or 'неизвестен')+'; '+escape(inventory.get('observed_at') or '')) if inventory else ''
             source_url=row.get('url') or ''
             source_link=('<br><a href="'+escape(source_url,quote=True)+'" target="_blank" rel="noopener">Источник сведений</a>') if source_url.startswith(('http://','https://')) else ''
+            if directory := row.get('official_directory_check'):
+                labels = {'matched':'Адрес совпадает','same_building_candidate':'Есть уточнение помещения',
+                          'different_building':'Адрес дома или строения отличается','not_listed':'Адрес не найден',
+                          'ambiguous':'Несколько адресных кандидатов'}
+                source_link += '<small><a href="'+escape(directory['source_url'],quote=True)+'" target="_blank" rel="noopener">Справочник «Авокадо»</a> · '+escape(labels[directory['state']])
+                for candidate in directory['candidates']:
+                    source_link += '<br>'+escape(candidate['code'])+' · '+escape(candidate['address'])
+                source_link += '<br>'+escape(directory['observed_at'])+'</small>'
             hint = row.get('unverified_location_hint')
             if hint:
                 hint_url = hint.get('url') or ''
