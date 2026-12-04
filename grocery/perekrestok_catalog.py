@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import re
+import time
 
 import httpx
 
@@ -455,8 +456,11 @@ def category_photo_resume(previous, queue):
     for sku, check in checks.items():
         url, observed_at = queue["photo_candidates"][sku]
         if (not isinstance(check, dict) or check.get("url") != url or check.get("observed_at") != observed_at
-                or not isinstance(check.get("checked_at"), str)
-                or timestamp(check["checked_at"]) < timestamp(observed_at)):
+                or not isinstance(check.get("checked_at"), str)):
+            raise ValueError("category_photo_resume_unverified")
+        listed_at = check.get("evidence_listed_at", observed_at)
+        if (not isinstance(listed_at, str) or timestamp(check["checked_at"]) < timestamp(listed_at)
+                or "evidence_listed_at" in check and check.get("state") != "working"):
             raise ValueError("category_photo_resume_unverified")
         if check.get("state") == "working":
             if (not isinstance(check.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", check["sha256"])
@@ -505,15 +509,20 @@ def label_queue_result(queue, attempts, new_requests=0):
     }
     if queue["photo_candidates"] or photos:
         result.update(photo_checks=photos, photo_candidate_skus=len(queue["photo_candidates"]),
+                      reused_photo_skus=sum("evidence_listed_at" in photo for photo in photos.values()),
                       pending_photo_skus=len(queue["photo_candidates"]) - len(photos))
     return result
 
 
 async def read_category_photos(transport, queue, attempts, request_limit, seconds):
     """Check only the CDN, keeping each confirmed label and each original feed timestamp."""
+    from .perekrestok_photos import PerekrestokPhotos
+
+    checks = queue["photo_checks"]
+    if runtime := getattr(transport, "runtime", None):
+        PerekrestokPhotos(runtime).reuse_category_checks(queue, time.time())
     budget = Budget(request_limit)
     token = current_budget.set(budget)
-    checks = queue["photo_checks"]
     pending = [sku for sku in queue["photo_candidates"] if sku not in checks]
     stop = {}
     try:
