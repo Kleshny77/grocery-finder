@@ -165,13 +165,23 @@ def _reusable_observations(progress, target, pending, anchors, urls, limit):
         if (match := sources[key]) is None:
             continue
         source_anchors, source_urls = match
+        anchor = anchors[sku]
         photo, detail = entry['photo'], entry['detail']
-        if (source_anchors.get(sku) != anchors[sku] or source_urls[anchors[sku]['photo_url']] != 1
-                or not _working_photo(photo, anchors[sku]) or detail['selected_store_id'] != target_store.id):
+        if source_anchors.get(sku) != anchor or detail['selected_store_id'] != target_store.id:
             continue
         detail_time = card_observed_time(detail.get('observed_at'))
-        photo_time = card_observed_time(photo.get('checked_at'))
-        if detail_time is None or photo_time is None or not earliest <= detail_time <= photo_time <= latest:
+        if detail_time is None or not earliest <= detail_time <= latest:
+            continue
+        if photo['state'] == 'working':
+            if photo.get('gallery'):
+                if not gallery_photo(photo,anchor,target['store']) or urls[photo['url']]:
+                    continue
+            elif source_urls[anchor['photo_url']] != 1 or not _working_photo(photo,anchor):
+                continue
+            photo_time = card_observed_time(photo.get('checked_at'))
+            if photo_time is None or not detail_time <= photo_time <= latest:
+                continue
+        elif photo['state'] != 'ambiguous_shared' or not anchor['photo_url']:
             continue
         try:
             if not verified_detail_identity(detail, clock):
@@ -182,7 +192,7 @@ def _reusable_observations(progress, target, pending, anchors, urls, limit):
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        if urls[photo['url']] > 1:
+        if photo['state'] == 'working' and urls[photo['url']] > 1:
             photo = {'state': 'ambiguous_shared', 'checked_at': photo['checked_at']}
         reused[sku] = {'variant_anchor': anchors[sku], 'detail': detail, 'photo': photo,
                        'reused_from': {'source_category_id': source['published_category']['id'],

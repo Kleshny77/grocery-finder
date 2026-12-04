@@ -489,9 +489,16 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
                     item.update(name_optional='Творог',name_required=names[item['id']].removeprefix('Творог '))
 
         async def json(self, url, *, method='GET', headers=None, json=None, **kwargs):
+            if url.endswith('/catalog:product-list') and json['url']==OTHER_CATEGORY:
+                result = await super().json(url,method=method,headers=headers,
+                                            json={**json,'url':PATH,'category_id':117},**kwargs)
+                result['data'].update(url=OTHER_CATEGORY,category={'id':118,'name':OTHER_TITLE})
+                return result
             result = await super().json(url,method=method,headers=headers,json=json,**kwargs)
             if url.endswith('/catalog/pdp') and json['id'] in names:
                 result['data']['product']['name'] = names[json['id']]
+            elif url.endswith('/header'):
+                result['data']['menu']['catalog'].append({'id':118,'name':OTHER_TITLE,'url':OTHER_CATEGORY})
             return result
 
     transport = MultipackTransport(total=4, duplicate_photos=True)
@@ -525,6 +532,25 @@ async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observ
         assert saved_photo(exact)['images'] == [unique]
         assert saved_photo(exact)['verification']['sha256'] == 'b'*64
         assert single == sibling_offer and different_store == other
+
+        from grocery.list_workflow import Media
+        media = Media(engine)
+        media.save(original, {'id':sku,'name':original.name,'images':[shared],'observed_at':now()})
+        assert media.key(exact) != media.key(original)
+        assert media.cached(exact)['primary_url'] == unique
+
         restored, = apply_gallery_photos(tmp_path/'absent',[exact])
+        assert media.cached(restored)['primary_url'] == shared
         assert saved_photo(restored)['images'] == [shared]
         assert restored.price_rub == original.price_rub and restored.observed_at == original.observed_at
+
+        child = await catalogue(api,engine,category=OTHER_CATEGORY)
+        before = len(transport.calls)
+        reused = await audit(api,child,requests=1,limit=2)
+        assert reused['request_budget']['used'] == 0 and len(transport.calls) == before
+        assert reused['field_audit']['reused_from_other_category'] == 2
+        fields = saved_fields(engine,child)
+        assert fields[sku]['photo']['url'] == unique
+        assert fields[sibling]['photo']['state'] == 'ambiguous_shared'
+        assert reused['catalog_field_coverage']['working_photo'] == {'confirmed':1,'total':4}
+        assert reused['catalog_field_coverage']['nutrition']['confirmed'] == 2
