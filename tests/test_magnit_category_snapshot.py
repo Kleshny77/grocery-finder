@@ -31,8 +31,10 @@ BODY = {'source': 'magnit', 'store_ids': [STORE.id], 'record_snapshot': True, 'm
 
 
 class MagnitCategoryAPI:
-    def __init__(self, *, bad_tail):
+    def __init__(self, *, bad_tail=None, short_suffix=None):
         self.bad_tail = bad_tail
+        self.short_suffix = short_suffix
+        self.short_requests = []
         self.resumed = False
         self.pages = []
         self.add_child = False
@@ -64,6 +66,8 @@ class MagnitCategoryAPI:
         assert json['storeCode'] == STORE.id and json['storeType'] == '1' and json['catalogType'] == '1'
         assert json['sort'] == SORT and not json.get('term')
         page = json['pagination']
+        if self.short_suffix is not None:
+            return self.short_page(page)
         offset = page['offset']
         assert offset in (0, 40) and page['limit'] == 40
         self.pages.append(offset)
@@ -78,6 +82,23 @@ class MagnitCategoryAPI:
                             badges=[{'text': 'от 2 шт по карте'}])
         return {'category': category, 'offerCategoryIds': [115651], 'pagination': {
                     **page, 'hasMore': offset == 0, 'nextOffset': 40 if offset == 0 else None, 'totalCount': 41},
+                'items': items}
+
+    def short_page(self, page):
+        window = page['offset'], page['limit']
+        self.short_requests.append(window)
+        assert window in {(0, 40), (0, 1), (1, 4)}
+        items = [{'id': str(sku), 'name': f'Яйца {sku} 10 шт', 'price': 12000, 'quantity': 3,
+                  'storeCode': STORE.id, 'catalogType': '1'} for sku in range(1002, 1006)]
+        if window == (0, 1):
+            items = []
+        if window == (1, 4):
+            if self.short_suffix == 'reordered':
+                items.reverse()
+            elif self.short_suffix == 'foreign-branch':
+                items[-1]['storeCode'] = '999'
+        return {'category': EGGS, 'pagination': {
+                    **page, 'hasMore': False, 'nextOffset': None, 'totalCount': 0 if window == (0, 1) else 5},
                 'items': items}
 
 
@@ -102,6 +123,35 @@ async def submit_snapshot(client, body):
         return result
 
     return await asyncio.wait_for(submit(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('suffix', ['matching', 'reordered', 'foreign-branch'])
+async def test_magnit_localizes_empty_prefix_of_short_terminal_category_page(tmp_path, suffix):
+    upstream = MagnitCategoryAPI(short_suffix=suffix)
+    async with scan_client(tmp_path, upstream) as client:
+        result = await submit_snapshot(client, BODY)
+        assert result.get('stop_reason') is None, result
+        sid = result['snapshot']['id']
+        manifest = (await client.get(f'/api/catalog-snapshots/{sid}')).raise_for_status().json()
+
+    assert upstream.short_requests == [(0, 40), (0, 1), (1, 4)]
+    assert manifest['level'] == SCOPE and manifest['pages'] == 1 and manifest['reached_tail'] is True
+    assert manifest['reported_total'] == 5 and manifest['unique_skus'] == 4
+    assert manifest['category_listing']['declared_count_matched'] is False
+    assert manifest['published_catalog_complete'] is False
+    gap, = manifest['gaps']
+    prefix = gap.pop('empty_prefix_probe', None)
+    assert gap == {'offset': 0, 'expected': 5, 'received': 4, 'reason': 'source_short_page'}
+    if suffix == 'matching':
+        assert prefix == {'offset': 0, 'positions': 1, 'prefix_reported_total': 0,
+                          'suffix_offset': 1, 'suffix_rows': 4, 'source_next_offset': None}
+    else:
+        assert prefix is None
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    page = ledger.page(sid, 0)
+    assert page.get('empty_prefix_probe') == prefix
+    assert [row['sku'] for row in page['rows']] == ['1002', '1003', '1004', '1005']
 
 
 @pytest.mark.asyncio

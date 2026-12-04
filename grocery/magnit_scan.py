@@ -88,20 +88,29 @@ async def native_page(reader, store, store_type, offset, *, sort=SORT, limit=PAG
     return data
 
 
-async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category=None):
+async def probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category=None, *, terminal=False):
     """Locate a missing prefix without treating its zero total as a catalog total."""
-    missing = PAGE_SIZE - len(rows)
+    expected = min(PAGE_SIZE, total - offset) if terminal else PAGE_SIZE
+    missing = expected - len(rows)
+    if not rows or missing <= 0:
+        return None
     prefix = await native_page(reader, store, store_type, offset, sort=sort, limit=missing, category=category)
     p = prefix.get('pagination') if isinstance(prefix, dict) else None
     if (not isinstance(p, dict) or p.get('offset') != offset or p.get('limit') != missing
             or prefix.get('items') != [] or type(p.get('totalCount')) is not int
-            or p['totalCount'] != 0 or p.get('hasMore') is not False):
+            or p['totalCount'] != 0 or p.get('hasMore') is not False
+            or terminal and ('nextOffset' not in p or p['nextOffset'] is not None)):
         return None
 
     suffix = await native_page(reader, store, store_type, offset + missing, sort=sort, limit=len(rows), category=category)
     p = suffix.get('pagination') if isinstance(suffix, dict) else None
     if (not isinstance(p, dict) or p.get('limit') != len(rows)
-            or p.get('totalCount') != total or p.get('nextOffset') != offset + PAGE_SIZE):
+            or p.get('totalCount') != total):
+        return None
+    if terminal:
+        if p.get('hasMore') is not False or 'nextOffset' not in p or p['nextOffset'] is not None:
+            return None
+    elif p.get('nextOffset') != offset + PAGE_SIZE:
         return None
     try:
         anchored_rows, _, _ = validated_page(suffix, store.id, offset + missing, set())
@@ -371,11 +380,14 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             stamp = now()
             probe = None
             transition = None
-            if (not probed and following == offset + PAGE_SIZE and 0 < len(rows) < PAGE_SIZE
+            short_category_tail = (category is not None and following is None
+                                   and 0 < len(rows) < min(PAGE_SIZE,total-offset))
+            if (not probed and (following == offset + PAGE_SIZE and 0 < len(rows) < PAGE_SIZE or short_category_tail)
                     and (not budget or budget.remaining() >= 2) and deadline - time.monotonic() >= 2):
                 probed = True
                 try:
-                    probe = await asyncio.wait_for(probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category),
+                    probe = await asyncio.wait_for(probe_empty_prefix(reader, store, store_type, offset, rows, total, sort, category,
+                                                                      terminal=short_category_tail),
                                                    deadline-time.monotonic())
                     if probe:
                         probe['source_next_offset'] = data['pagination'].get('nextOffset')
