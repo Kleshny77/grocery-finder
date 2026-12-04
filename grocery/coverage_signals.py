@@ -43,7 +43,8 @@ def update_incident(db, key, kind, context, observed_at, reason, details=None):
     db.execute('INSERT OR REPLACE INTO coverage_signal_incidents VALUES(?,?,?)', (key,kind,json.dumps(incident)))
 
 
-def observe(db, *, source, store_id, channel, scope, series, observed_at, count=None, unknown=None, sample_count=None, error=None, previous_count=None):
+def observe(db, *, source, store_id, channel, scope, series, observed_at, count=None, unknown=None,
+            sample_count=None, error=None, previous_count=None, category_id=None):
     """Call within the transaction that stored a terminal result or structural failure."""
     observed = stamp(observed_at)
     if not observed or not sales_scope_allowed(source, channel):
@@ -55,6 +56,8 @@ def observe(db, *, source, store_id, channel, scope, series, observed_at, count=
     if history and observed_at <= history['last_observed_at']:
         return
     context = {'source':source,'store_id':store_id,'channel':channel,'scope':scope}
+    if category_id is not None:
+        context['category_id'] = category_id
     if error == 'sku_count_dropped':
         update_incident(db, key, 'depth_drop', context, observed_at, error,
                         {'previous_unique_skus':previous_count,'unique_skus':count})

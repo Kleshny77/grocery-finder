@@ -121,3 +121,62 @@ async def test_quarantined_snapshot_is_visible_through_read_only_signals_endpoin
             assert (await client.get('/api/coverage-signals')).json()['signals'][0]['id'] == signal['id']
     finally:
         await jobs.close()
+
+
+@pytest.mark.asyncio
+async def test_magnit_incomplete_category_tail_does_not_replace_baseline_or_report_sku_loss(tmp_path, monkeypatch):
+    import json
+    from contextlib import closing
+
+    snapshots, generations = prepare(tmp_path)
+    store = STORE.model_dump()
+    category = {'id': 64047, 'title': 'Яйца'}
+    scope = 'published_product_category'
+    head = [row(str(sku)) for sku in range(1001, 1041)]
+
+    def finish(tail_count, minute):
+        observed_at = stamp(minute)
+        monkeypatch.setattr('grocery.catalog_generations.now', lambda: observed_at)
+        ident = snapshots.start('magnit', store, 'magnit_in_store', {}, 40,
+                                scope=scope, category={**category, 'path': [category]})
+        common = dict(store=store, channel='magnit_in_store', total=80, observed_at=observed_at,
+                      category_echo=category)
+        replay = {'category_id': category['id'], 'total': 80, 'ordered_sku_ids': [item['sku'] for item in head],
+                  'observed_at': observed_at} if tail_count == 40 else None
+        assert snapshots.record(ident, **common, offset=0, next_offset=40, rows=head)
+        assert snapshots.record(ident, **common, offset=40, next_offset=None, category_head_replay=replay,
+                                rows=[row(str(sku)) for sku in range(1041, 1041 + tail_count)])
+        generations.finish_snapshot(ident)
+        return ident
+
+    app = FastAPI()
+    jobs = install(app, SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path)))
+    try:
+        async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app)) as client:
+            async def signals(**params):
+                response = await client.get('/api/coverage-signals', params=params)
+                return response.raise_for_status().json()['signals']
+
+            finish(40, 0)
+            assert await signals() == []
+
+            incomplete = finish(1, 1)
+            snapshot = (await client.get(f'/api/catalog-snapshots/{incomplete}')).raise_for_status().json()
+            assert snapshot['reached_tail'] and snapshot['unique_skus'] == 41
+            assert snapshot['category_listing']['reported_total'] == 80
+            assert snapshot['category_listing']['declared_count_matched'] is False
+            incident, = await signals()
+            assert incident['kind'] == 'reading_failed' and incident['reason'] == 'category_listing_incomplete'
+            assert incident['scope'] == scope and incident['category_id'] == category['id']
+            assert incident['opened_at'] == stamp(1)
+            with closing(snapshots.connect()) as db:
+                history, = db.execute('SELECT data FROM coverage_signal_series').fetchone()
+            assert json.loads(history)['count'] == 80
+            assert json.loads(history)['price_sample'] == {'count': 80, 'unknown': 0}
+
+            finish(40, 2)
+            assert await signals() == []
+            closed, = await signals(include_resolved=True)
+            assert closed['id'] == incident['id'] and closed['resolved_at'] == stamp(2)
+    finally:
+        await jobs.close()
