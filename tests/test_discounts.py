@@ -155,3 +155,53 @@ def test_magnit_verified_bundle_preserves_single_total_and_terms(paid,free,ordin
     assert check_magnit(saved,saved,{**listing,'price':advertised+2},'1',paid+free)['reason'] == 'catalog_conflict'
     assert parse_branch({**direct, 'promotion':{**direct['promotion'],'endDate':'2000-01-01T00:00:00Z'}},
                         '12345',store,'1')['offer'] is None
+
+
+@pytest.fixture
+def magnit_quantity_detail():
+    return {'price':3999, 'weighted':{'isWeighted':False}, 'badges':[{'text':'от 2 шт по карте'}],
+            'promotion':{'isPromotion':True, 'endDate':'2026-12-08T03:00:00+03:00'}}
+
+
+def test_magnit_confirmed_detail_quantity_price_preserves_dated_terms(magnit_quantity_detail):
+    from datetime import datetime, timezone
+    from grocery.magnit_promotions import confirmed_detail_quantity_price
+
+    clock = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    quote = confirmed_detail_quantity_price(magnit_quantity_detail, clock=clock)
+    assert quote == {'condition':'от 2 шт по карте','minimum_quantity':2,'requires_loyalty':True,
+                     'advertised_price_rub':39.99,'minimum_total_rub':79.98,'valid_until':'2026-12-08T03:00:00+03:00'}
+
+    bundle = {**magnit_quantity_detail, 'price':501,
+              'promotion':{**magnit_quantity_detail['promotion'], 'oldPrice':1001}, 'badges':[
+                  {'text':'1 + 1 по карте', 'description':'Если купите два товара сразу и покажете карту Магнит Плюс. '
+                   'Цена станет доакционной. Только в магазинах Магнит. Не действует на доставку или самовывоз.'},
+                  {'text':'Создали для вас'}]}
+    quote = confirmed_detail_quantity_price(bundle, clock=clock)
+    assert quote == {'condition':'1 + 1 по карте','minimum_quantity':2,'requires_loyalty':True,
+                     'advertised_price_rub':5.01,'minimum_total_rub':10.01,'valid_until':'2026-12-08T03:00:00+03:00'}
+
+    bundle['badges'][0].pop('description')
+    assert confirmed_detail_quantity_price(bundle, clock=clock) is None
+
+
+@pytest.mark.parametrize('changes', [
+    {'price':3999.5},
+    {'price':'39.99 ₽'},
+    {'weighted':{'isWeighted':True}},
+    {'weighted':{}},
+    {'badges':{'text':'от 2 шт по карте'}},
+    {'badges':[{'text':'от 2 шт по карте'}, {'text':'1 + 1 по карте'}]},
+    {'badges':[{'text':'от 2 шт по карте'}, {'description':'Цена при покупке 3 шт.'}]},
+    {'badges':[{'text':'от 2 шт по карте'}, {'text':['неверное поле']}]},
+    {'promotion':{'isPromotion':True}},
+    {'promotion':{'isPromotion':True, 'endDate':'2026-12-08T00:00:00'}},
+    {'promotion':{'isPromotion':True, 'endDate':'2026-12-04T00:00:00Z'}},
+    {'promotion':{'isPromotion':True, 'startDate':'2026-12-05T00:00:00Z', 'endDate':'2026-12-08T00:00:00Z'}},
+])
+def test_magnit_confirmed_detail_quantity_price_rejects_unproven_terms(magnit_quantity_detail, changes):
+    from datetime import datetime, timezone
+    from grocery.magnit_promotions import confirmed_detail_quantity_price
+
+    clock = datetime(2026, 12, 4, tzinfo=timezone.utc)
+    assert confirmed_detail_quantity_price(magnit_quantity_detail | changes, clock=clock) is None

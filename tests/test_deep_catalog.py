@@ -104,6 +104,15 @@ def test_sku_funnel_distinguishes_unseen_normalization_query_and_price_age(tmp_p
     assert snapshots.trace(ident,'999','батат',clock=fresh)['state']=='not_observed_in_snapshot'
 
 
+def test_retry_reads_failed_product_before_an_older_incomplete_label(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit', STORE.model_dump(), 'magnit_in_store', SORT, 3)
+    record(snapshots, ident, 0, 2, [ROW, dict(ROW, sku='2', name='Картофель')])
+    snapshots.record_detail(ident, '1', {'state':'verified', 'verified_name':ROW['name']}, STAMP)
+    snapshots.record_detail(ident, '2', {'state':'card_read_failed'}, '2026-12-03T00:01:00+00:00')
+    assert list(snapshots.detail_candidates(ident, retry=True)) == ['2', '1']
+
+
 def test_retry_retains_observed_nutrition_and_records_conflicting_readings(tmp_path):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)

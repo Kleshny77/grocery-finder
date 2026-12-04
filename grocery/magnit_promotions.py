@@ -70,3 +70,48 @@ def magnit_bundle(data, *, verified=None, clock=None):
             and 'только в магазинах магнит' in text and 'доставку или самовывоз' in text):
         return old/100, result
     return None
+
+
+def confirmed_detail_quantity_price(data, *, clock=None) -> dict | None:
+    """Read a dated package quote after the caller has verified the exact card."""
+    from .providers import magnit_multibuy_badge
+
+    if not isinstance(data, dict):
+        return None
+    promotion, weighted, badges = (data.get(key) for key in ('promotion', 'weighted', 'badges'))
+    price = data.get('price')
+    if (not isinstance(promotion, dict) or promotion.get('isPromotion') is not True
+            or not isinstance(weighted, dict) or weighted.get('isWeighted') is not False
+            or type(price) is not int or price <= 0 or not isinstance(badges, list)
+            or any(not isinstance(badge, dict) or any(
+                badge.get(field) is not None and not isinstance(badge[field], str)
+                for field in ('text', 'description', 'markdownDescription')) for badge in badges)):
+        return None
+
+    current = datetime.now(timezone.utc) if clock is None else clock
+    if not isinstance(current, datetime) or current.utcoffset() is None:
+        return None
+    start, end = promotion.get('startDate'), promotion.get('endDate')
+    try:
+        if datetime.fromisoformat(end) <= current or (start is not None and datetime.fromisoformat(start) > current):
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    conditional = [badge for badge in badges if magnit_multibuy_badge({'badges': [badge]})]
+    if len(conditional) != 1:
+        return None
+    label = clean(conditional[0].get('text'))
+    try:
+        if _MINIMUM_TAG.fullmatch(label):
+            quote = published_minimum_price(data)
+            return {**quote, 'valid_until': end} if quote is not None else None
+        if _TAG.fullmatch(label) and type(promotion.get('oldPrice')) is int:
+            if match := magnit_bundle(data, clock=current):
+                _, terms = match
+                return {'condition': terms.condition, 'minimum_quantity': terms.minimum_quantity,
+                        'requires_loyalty': terms.requires_loyalty, 'advertised_price_rub': terms.price_rub,
+                        'minimum_total_rub': terms.bundle_total_rub, 'valid_until': terms.valid_until}
+    except OverflowError:
+        return None
+    return None

@@ -186,6 +186,84 @@ async def test_magnit_photo_coverage_requires_opt_in_and_verified_exact_variant(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('condition, unit_minor, total_price', [
+    ('1 + 1 по карте', 501, 10.01),
+    ('от 2 шт по карте', 3999, 79.98),
+])
+async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_path, condition, unit_minor, total_price):
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+    end = datetime.now(timezone.utc) + timedelta(days=1)
+
+    class Upstream(MagnitCategoryAPI):
+        matching = True
+        promotion = True
+
+        async def read(self, url, **kwargs):
+            data = await super().read(url, **kwargs)
+            path = urlsplit(url).path
+            if path == '/webgate/v2/goods/search':
+                data['items'] = data['items'][:1]
+                data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
+                data['items'][0].update(price=unit_minor, weighted={'isWeighted': False},
+                                        promotion={'isPromotion': True}, badges=[{'text': condition}])
+            if path == detail_path and self.promotion:
+                data.update(price=unit_minor, quantity=3, weighted={'isWeighted': False},
+                            promotion={'isPromotion': True, 'oldPrice': 1001, 'endDate': end.isoformat()},
+                            badges=[{'text': condition, 'description':
+                                     'Купите два товара сразу. Если покажете карту Магнит Плюс, получите скидку. '
+                                     'Иначе цена станет доакционной. Только в магазинах Магнит. '
+                                     'Не распространяется на доставку или самовывоз.'}])
+            if path == detail_path and not self.matching:
+                data['name'] = f'Яйца {FIRST_SKU} 20 шт'
+            return data
+
+    upstream = Upstream()
+    async with scan_client(tmp_path, upstream) as client:
+        initial = (await submit_snapshot(client, BODY))['snapshot']
+        sid = initial['id']
+        ledger = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+        listing = ledger.pages(sid)
+        ledger.record_detail(sid, FIRST_SKU, {
+            'state': 'verified', 'verified_name': f'Яйца {FIRST_SKU} 10 шт',
+        }, (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
+        assert initial['conditional_price_coverage'] == {'confirmed': 0, 'total': 1, 'stale': 0, 'expired': 0}
+        request = {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1}
+        audited = await submit_snapshot(client, request)
+        assert audited['details_attempted'] == 1
+        manifest_path = f'/api/catalog-snapshots/{sid}'
+        manifest = (await client.get(manifest_path)).raise_for_status().json()
+        trace = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
+        quote = trace['verified_quantity_price']
+        assert quote['source'] == 'magnit_exact_pdp'
+        assert quote['condition'] == condition and quote['minimum_quantity'] == 2 and quote['requires_loyalty']
+        assert quote['advertised_price_rub'] == unit_minor / 100 and quote['minimum_total_rub'] == total_price
+        assert quote['freshness']['state'] == 'fresh'
+        assert quote['freshness']['observed_at'] == trace['detail_observation']['name_observed_at']
+        assert trace['state'] == 'no_comparable_price'
+        assert manifest['conditional_price_coverage'] == {'confirmed': 1, 'total': 1, 'stale': 0, 'expired': 0}
+        assert manifest['field_coverage']['price'] == manifest['field_coverage']['complete_card'] == {'confirmed': 0, 'total': 1}
+        assert ledger.pages(sid) == listing
+        assert ledger.manifest(sid, clock=end + timedelta(seconds=1))['conditional_price_coverage'] == {
+            'confirmed': 0, 'total': 1, 'stale': 0, 'expired': 1,
+        }
+        assert (await submit_snapshot(client, request))['details_attempted'] == 0
+
+        upstream.matching = False
+        retry = {**request, 'snapshot_retry_details': True}
+        assert (await submit_snapshot(client, retry))['details_attempted'] == 1
+        changed = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
+        assert 'verified_quantity_price' not in changed
+
+        upstream.matching = True
+        upstream.promotion = False
+        assert (await submit_snapshot(client, retry))['details_attempted'] == 1
+        withdrawn = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
+        assert 'verified_quantity_price' not in withdrawn
+        assert 'conditional_price_observation' not in withdrawn['detail_observation']
+        assert ledger.pages(sid) == listing
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case',['fresh','legacy','stale','variant-conflict','conflict-during-image'])
 async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_path,monkeypatch,case):
     photo_url = 'https://images-foodtech.magnit.ru/fixture/1001.png'

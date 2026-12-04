@@ -19,7 +19,7 @@ from .catalog_progress import CatalogProgress
 from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, detail_field_matches_variant,
                            detail_needs_card_retry, listing_variant_fingerprint, ordered_listing_variants)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
-from .magnit_promotions import published_minimum_price
+from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
 from .offer_state import evidence_age, fresh_observation
 from .product_media import gallery_urls, image_url, verify_photo
 from .transport import NetworkBlocked
@@ -290,10 +290,10 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     attempted = 0
     stop = None
     verify_photos = getattr(request,'snapshot_verify_photos',False)
-    candidate_options = {'retry':request.snapshot_retry_details}
-    if verify_photos:
-        candidate_options['verify_photos'] = True
-    candidates = snapshots.detail_candidates(ident,**candidate_options)
+    quantity_skus = {row['sku'] for page in snapshots.pages(ident) for row in page['rows']
+                     if row['price_state'] == 'quantity_required'}
+    candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
+                                             verify_photos=verify_photos, quantity_skus=quantity_skus)
     saved_details = snapshots.details(ident) if verify_photos else {}
     eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
     for sku, name in islice(eligible,request.snapshot_detail_limit):
@@ -303,7 +303,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             stop = 'budget'
             break
         detail = saved_details.get(sku)
-        if detail and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
+        quantity_pending = sku in quantity_skus and not (detail or {}).get('conditional_price_checked_at')
+        if detail and not quantity_pending and not (request.snapshot_retry_details and detail_needs_card_retry(detail)):
             gallery = saved_photo_gallery(detail,name)
             if gallery:
                 photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'],deadline)
@@ -317,6 +318,9 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         try:
             data = await asyncio.wait_for(reader.t.json(endpoint,params=params),remaining)
             evidence = magnit_detail_observation(data,sku,name,store,store_type)
+            if sku in quantity_skus and evidence['state'] == 'verified':
+                available = evidence.get('stock_observation', {}).get('availability') != 'unavailable'
+                evidence['conditional_price_observation'] = confirmed_detail_quantity_price(data) if available else None
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             if status in {404,410}:
