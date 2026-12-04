@@ -578,6 +578,7 @@ class CatalogProgress:
 
     def record_globus_fields(self, target, observations):
         from .globus_fields import field_anchors
+        from .globus_gallery import conflicting_photo, gallery_photo
 
         key = target['key']
         generation = target['published_category']['generation']
@@ -598,6 +599,11 @@ class CatalogProgress:
                 if (sku not in anchors or fields.get('variant_anchor') != anchors[sku]
                         or (json.loads(saved[sku]) if sku in saved else None) != target['sku_fields'].get(sku)):
                     return False
+                photo = fields['photo']
+                if photo.get('gallery'):
+                    proof = gallery_photo(photo,anchors[sku],row['store'])
+                    if not proof or conflicting_photo(db,sku,row['store']['id'],proof):
+                        return False
             db.executemany('INSERT OR REPLACE INTO globus_field_observations VALUES(?,?,?,?)',
                            [(key,generation,sku,json.dumps(fields,ensure_ascii=False))
                             for sku,fields in observations.items()])

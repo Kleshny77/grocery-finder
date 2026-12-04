@@ -470,3 +470,61 @@ async def test_globus_detail_failure_preserves_earlier_skus_and_does_not_block_t
         assert last["status"] == "field_audit_complete"
         assert last["field_audit"]["details_verified"] == 7
         assert transport.pdp_skus[-2:] == ["10006", "10001"]
+
+
+@pytest.mark.asyncio
+async def test_gallery_photo_replaces_a_shared_preview_only_for_the_exact_observed_package(tmp_path):
+    from grocery.globus_gallery import apply_gallery_photos, publish_gallery_photo
+    from grocery.models import Offer, now
+    from grocery.product_media import attach_photo, saved_photo
+
+    sku, sibling = '10002', '10003'
+    names = {sku: 'Творог 5%, 2×180 г', sibling: TITLE}
+
+    class MultipackTransport(GlobusFieldsTransport):
+        def product_fields(self, page, data):
+            super().product_fields(page,data)
+            for item in data['products']['items']:
+                if item['id'] in names:
+                    item.update(name_optional='Творог',name_required=names[item['id']].removeprefix('Творог '))
+
+        async def json(self, url, *, method='GET', headers=None, json=None, **kwargs):
+            result = await super().json(url,method=method,headers=headers,json=json,**kwargs)
+            if url.endswith('/catalog/pdp') and json['id'] in names:
+                result['data']['product']['name'] = names[json['id']]
+            return result
+
+    transport = MultipackTransport(total=4, duplicate_photos=True)
+    async with local_api(tmp_path, transport) as (engine, api):
+        row = await catalogue(api,engine)
+        initial = await audit(api,row,requests=13,limit=4)
+        assert initial['catalog_field_coverage']['working_photo']['confirmed'] == 0
+        target = CatalogProgress(tmp_path).saved_globus_category(row['state'])
+        shared, unique = image_url(sku), image_url('99900')
+        proof = {
+            'source':'globus','store_id':STORE_ID,'verified_store':row['state']['store'],
+            'store_context_rechecked':True,'category_id':117,'generation':row['state']['globus_generation'],
+            'details':{code:{'status':'observed','returned_sku':code,'returned_name':names[code],
+                'returned_product_path':product_path(code),'observed_at':now(),
+                'media_urls':{'images':[shared,unique] if code==sku else [shared]}} for code in (sku,sibling)},
+            'asset_checks':{sku:{'state':'working','url':unique,'checked_at':now(),'mime':'image/png',
+                                'sha256':'b'*64,'pictured_units':2,'pack_size_visible_verified':True}},
+        }
+        missing_sibling = {**proof,'details':{**proof['details'], sibling:{}}}
+        with pytest.raises(ValueError,match='globus_gallery_variant_unverified'):
+            publish_gallery_photo(tmp_path,row['id'],sku,missing_sibling)
+        assert publish_gallery_photo(tmp_path,row['id'],sku,proof)
+        read, = (await progress(api))['passes']
+        assert read['catalog_field_coverage']['working_photo'] == {'confirmed':1,'total':4}
+
+        original = Offer.model_validate(target['sku_prices'][sku])
+        attach_photo(original,sku,original.name,[shared],now())
+        sibling_offer = Offer.model_validate(target['sku_prices'][sibling])
+        other = original.model_copy(update={'store':original.store.model_copy(update={'id':OTHER_STORE})})
+        exact, single, different_store = apply_gallery_photos(tmp_path,[original,sibling_offer,other])
+        assert saved_photo(exact)['images'] == [unique]
+        assert saved_photo(exact)['verification']['sha256'] == 'b'*64
+        assert single == sibling_offer and different_store == other
+        restored, = apply_gallery_photos(tmp_path/'absent',[exact])
+        assert saved_photo(restored)['images'] == [shared]
+        assert restored.price_rub == original.price_rub and restored.observed_at == original.observed_at

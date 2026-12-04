@@ -37,7 +37,8 @@ def apply_product_labels(runtime, offers):
         offers = PerekrestokPhotos(runtime).apply_offers(offers)
     if "globus" in sources:
         from .globus_label_store import GlobusLabels
-        offers = GlobusLabels(runtime).apply_offers(offers)
+        from .globus_gallery import apply_gallery_photos
+        offers = apply_gallery_photos(runtime,GlobusLabels(runtime).apply_offers(offers))
     if "dixy" in sources:
         from .dixy_field_store import DixyProductFields
         offers = DixyProductFields(runtime).apply_offers(offers)
