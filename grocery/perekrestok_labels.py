@@ -97,6 +97,23 @@ def offer_identity(offer):
     return None
 
 
+def verified_label(found, identity, branch, read_at):
+    for key, scope in ((branch, "selected_store_product_detail"), ("", "general_product_detail")):
+        saved = found.get((*identity,key))
+        if saved is None:
+            continue
+        try:
+            observed_at, raw = saved
+            if not read_at-LABEL_MAX_AGE <= timestamp(observed_at) <= read_at:
+                continue
+            nutrition = observed_nutrition(json.loads(raw))
+        except (TypeError, ValueError):
+            continue
+        return nutrition, {"scope":scope, "observed_at":observed_at, "cache_hit":True,
+                           "source_url":API + "catalog/product/plu" + identity[0]}
+    return None
+
+
 class PerekrestokLabels:
     def __init__(self, runtime):
         self.path = runtime / "perekrestok-labels.sqlite3"
@@ -124,48 +141,41 @@ class PerekrestokLabels:
                     observed_at=excluded.observed_at, nutrition=excluded.nutrition
                 WHERE excluded.observed_at > labels.observed_at""", records).rowcount
 
-    def apply_offers(self, offers):
-        identities = [offer_identity(offer) for offer in offers]
+    def lookup(self, identities, read_at):
         skus = list(dict.fromkeys(identity[0] for identity in identities if identity))
         if not skus or not self.path.is_file():
-            return offers
-        read_at = datetime.now(timezone.utc)
+            return {}
         lower_bound = (read_at - LABEL_MAX_AGE).isoformat()
+        found = {}
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-                found = {}
                 for start in range(0, len(skus), 200):
                     window = skus[start:start + 200]
                     placeholders = ",".join("?" for _ in window)
                     rows = db.execute(f"""SELECT sku,title,amount,unit,branch,observed_at,nutrition FROM labels
                         WHERE sku IN ({placeholders}) AND observed_at >= ?""", (*window, lower_bound))
                     found.update((tuple(row[:5]), tuple(row[5:])) for row in rows)
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             # A missing/damaged index must not hide a currently observed offer.
-            return offers
+            return {}
+        return found
 
+    def apply_offers(self, offers):
+        identities = [offer_identity(offer) for offer in offers]
+        read_at = datetime.now(timezone.utc)
+        found = self.lookup(identities,read_at)
+        if not found:
+            return offers
         updated = []
         for offer, identity in zip(offers, identities, strict=True):
             if identity is None:
                 updated.append(offer)
                 continue
             branch = branch_key(offer.store.id, offer.store.address) if offer.store and offer.store_context_verified else None
-            for key, scope in ((branch, "selected_store_product_detail"), ("", "general_product_detail")):
-                label = found.get((*identity, key))
-                if label is None:
-                    continue
-                try:
-                    observed_at, raw = label
-                    if timestamp(observed_at) > read_at:
-                        continue
-                    nutrition = observed_nutrition(json.loads(raw))
-                except (TypeError, ValueError):
-                    continue
-                evidence = {"scope": scope, "observed_at": observed_at, "cache_hit": True,
-                            "source_url": API + "catalog/product/plu" + identity[0]}
+            if label := verified_label(found,identity,branch,read_at):
+                nutrition, evidence = label
                 offer = offer.model_copy(update={"nutrition": nutrition,
                     "metrics": offer.metrics | {"nutrition_observation": evidence}})
-                break
             updated.append(offer)
         return updated
 

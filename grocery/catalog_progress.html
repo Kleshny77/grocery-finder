@@ -35,7 +35,8 @@ const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const time=x=>new Date(x*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
 const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки',suggestions_then_branch_cards:'Карточки филиала из подсказок',published_product_category:'Опубликованный список категории',category_then_branch_cards:'Прочитанные карточки категории'};
 Object.assign(scopes,{published_city_category:'Категория в городском каталоге',
- city_category_then_mobile_store_prices:'Цены филиала по городскому списку'});
+ city_category_then_mobile_store_prices:'Цены филиала по городскому списку',
+ selected_store_category_feed:'Адресная выдача раздела'});
 const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
 const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
 names.globus='Глобус';
@@ -141,16 +142,18 @@ function dixyCards(x){
   +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
   +' · остаток на полке неизвестен</small>';
 }
-function dixyFields(x){
+function addressedFields(x){
  const fields=x.catalog_field_coverage;
- if(x.source!=='dixy'||!fields)return '';
+ const isCategory=x.scope==='selected_store_category_feed';
+ if((x.source!=='dixy'&&!isCategory)||!fields)return '';
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
  const bases=fields.nutrition?.bases;
- return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+' точных адресных карточек · полный ассортимент филиала неизвестен</small>'
+ const scope=isCategory?' SKU раздела · полный размер раздела неизвестен':' точных адресных карточек · полный ассортимент филиала неизвестен';
+ return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+scope+'</small>'
   +'<small>Цена '+count('price')+' · точное название '+count('exact_name')+' · полное КБЖУ '+count('nutrition')
   +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
-  +'<small>Проверенное фото '+count('working_photo')+' · наличие подтверждено '+count('availability')
-  +' · все поля карточки '+count('complete_card')+'</small>';
+  +'<small>Проверенное фото '+count('working_photo')+(isCategory?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
+  +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>';
 }
 function globusObservedTime(value){
  if(value==null||value==='')return 'время не указано';
@@ -261,7 +264,7 @@ async function load(){
      +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
    +cardAvailability(x)
    +dixyCards(x)
-   +dixyFields(x)
+   +addressedFields(x)
    +globusFields(x)
    +(x.percent!=null?'<small>'+x.percent+(x.scope==='network_index_then_store_article_prices'?'% индекса по запросу':'% прохода')+'</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')

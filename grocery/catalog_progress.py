@@ -177,6 +177,11 @@ class CatalogProgress:
                     return old
             if old.get('last_attempt_at',0)>stamp:
                 return old
+            if (source=='perekrestok' and scope=='selected_store_category_feed'
+                    and old.get('last_attempt_at')==stamp
+                    and (old.get('published_category') or {}).get('report_fingerprint')
+                        != (published_category or {}).get('report_fingerprint')):
+                raise ValueError('category_progress_conflicting_observation')
             context_changed=old and normalized_address(store.get('address'))!=normalized_address(old['store'].get('address'))
             previous_category = old.get('published_category') or {}
             previous_menu = previous_category.get('menu') or {}
@@ -615,9 +620,19 @@ class CatalogProgress:
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
+        category_rows = [r for r in rows if r['source']=='perekrestok' and r.get('scope')=='selected_store_category_feed']
+        perekrestok_fields = {}
+        if category_rows:
+            from .perekrestok_progress import category_field_coverage
+            perekrestok_fields = category_field_coverage(self.path.parent,category_rows,now)
         for r in rows:
             if r['key'] in dixy_fields:
                 r['catalog_field_coverage'] = dixy_fields[r['key']]
+            if r['key'] in perekrestok_fields:
+                r['catalog_field_coverage'] = perekrestok_fields[r['key']]
+                r.pop('variant_anchors',None)
+                r['physical_shelf_verified'] = False
+                r['single_retailer_revision_verified'] = False
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
                 r.update(field_summary(r))
