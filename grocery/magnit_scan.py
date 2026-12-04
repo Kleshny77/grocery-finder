@@ -20,6 +20,7 @@ from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import published_minimum_price
 from .offer_state import evidence_age
+from .product_media import gallery_urls, image_url, verify_photo
 from .transport import NetworkBlocked
 
 PAGE_SIZE=40
@@ -215,7 +216,7 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
     labels = [label.model_dump(exclude_none=True,exclude={'evidence'}) for label in labels
               if label.basis in {'100g','100ml'} and any(getattr(label,field) is not None
                   for field in ('kcal','protein','fat','carbs','fiber'))]
-    evidence = {'state':'verified','category_ids':ids,'nutrition':None}
+    evidence = {'state':'verified','verified_name':clean(data['name']),'category_ids':ids,'nutrition':None}
     if labels and all(label == labels[0] for label in labels):
         evidence['nutrition'] = labels[0]
     elif labels:
@@ -226,7 +227,11 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
 async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):
     attempted = 0
     stop = None
-    candidates = snapshots.detail_candidates(ident,retry=request.snapshot_retry_details)
+    verify_photos = getattr(request,'snapshot_verify_photos',False)
+    candidate_options = {'retry':request.snapshot_retry_details}
+    if verify_photos:
+        candidate_options['verify_photos'] = True
+    candidates = snapshots.detail_candidates(ident,**candidate_options)
     eligible = ((sku,name) for sku, name in candidates.items() if re.fullmatch(r'[0-9]{2,14}',sku))
     for sku, name in islice(eligible,request.snapshot_detail_limit):
         budget = current_budget.get()
@@ -256,7 +261,39 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         except (httpx.TransportError, asyncio.TimeoutError) as error:
             stop = type(error).__name__
             evidence = {'state':'card_read_failed','last_failure_reason':stop}
-        snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),now())
+        stamp = now()
+        if verify_photos:
+            photo = {'state':'unverified','checked_at':stamp}
+            if evidence['state'] == 'verified':
+                urls = []
+                if isinstance(data.get('gallery'),list):
+                    urls = list(dict.fromkeys(url for candidate in gallery_urls(data)
+                                             if (url:=image_url('magnit',candidate))))[:2]
+                if not urls:
+                    photo = {'state':'not_disclosed','checked_at':stamp}
+                for url in urls:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or budget and not budget.remaining():
+                        stop = 'budget'
+                        break
+                    try:
+                        photo = await asyncio.wait_for(verify_photo(reader.t.http,'magnit',url),remaining)
+                    except httpx.HTTPStatusError as error:
+                        status = error.response.status_code
+                        photo = {'state':'not_found' if status in {404,410} else 'unverified','checked_at':now()}
+                        if status in {401,403,429} or 'Retry-After' in error.response.headers:
+                            stop = 'Retry-After' if 'Retry-After' in error.response.headers else f'HTTP {status}'
+                            break
+                    except (NetworkBlocked, BudgetExceeded, httpx.TimeoutException, asyncio.TimeoutError) as error:
+                        stop = type(error).__name__
+                        photo = {'state':'unverified','checked_at':now()}
+                        break
+                    except httpx.TransportError:
+                        photo = {'state':'unverified','checked_at':now()}
+                    if photo['state'] == 'working':
+                        break
+            evidence['photo_observation'] = photo
+        snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),stamp)
         attempted += 1
         if stop:
             break

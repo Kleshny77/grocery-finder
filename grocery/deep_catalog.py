@@ -6,13 +6,17 @@ import hashlib
 import json
 from math import isfinite
 from pathlib import Path
+import re
 import sqlite3
 import uuid
 
+from .catalog_fields import catalog_field_coverage
 from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
+from .market import canonical_text
 from .normalize import distance
 from .offer_state import evidence_age
+from .product_media import image_url
 from .ranking import normalized_address, relevance
 
 
@@ -116,7 +120,17 @@ def freshness_policy(clock, price, stock):
 
 
 def kbju_complete(nutrition):
-    return bool(nutrition) and all(field in nutrition for field in ('kcal','protein','fat','carbs'))
+    return (isinstance(nutrition,dict) and nutrition.get('basis') in {'100g','100ml'}
+            and all(type(value := nutrition.get(field)) in {int,float} and isfinite(value) and value>=0
+                    for field in ('kcal','protein','fat','carbs')))
+
+
+def snapshot_photo_working(source, photo):
+    return (isinstance(photo,dict) and photo.get('state')=='working'
+            and image_url(source,photo.get('url')) is not None
+            and photo.get('mime') in {'image/jpeg','image/png','image/webp'}
+            and isinstance(photo.get('sha256'),str) and bool(re.fullmatch(r'[a-f0-9]{64}',photo['sha256']))
+            and evidence_age(photo.get('checked_at')) is not None)
 
 
 def unresolved_detail_conflicts(detail):
@@ -249,16 +263,20 @@ class CatalogSnapshots:
                 WHERE snapshot_id=? AND (? IS NULL OR sku=?)""",(ident,sku,sku)).fetchall()
         return {key: dict(json.loads(raw), observed_at=stamp) for key, stamp, raw in details}
 
-    def detail_candidates(self, ident, *, retry=False):
+    def detail_candidates(self, ident, *, retry=False, verify_photos=False):
         checked = self.details(ident)
         observed = {row['sku']:row['name'] for page in self.pages(ident) for row in page['rows']
                     if row['price_state'] != 'excluded_adult' and row.get('name')}
         if not retry:
-            return {sku:name for sku,name in observed.items() if sku not in checked}
+            return {sku:name for sku,name in observed.items()
+                    if sku not in checked or (verify_photos and 'photo_observation' not in checked[sku]
+                        and checked[sku].get('last_attempt_state',checked[sku]['state'])!='excluded_adult')}
+        source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and detail.get('last_attempt_state',detail['state']) != 'excluded_adult'
-                      and (not detail.get('category_ids') or not kbju_complete(detail.get('nutrition'))
-                           or unresolved_detail_conflicts(detail)))
+                      and (not detail.get('verified_name') or not detail.get('category_ids')
+                           or not kbju_complete(detail.get('nutrition')) or unresolved_detail_conflicts(detail)
+                           or verify_photos and not snapshot_photo_working(source,detail.get('photo_observation'))))
         return {sku:observed[sku] for sku in sorted(unresolved,key=lambda sku:checked[sku]['observed_at'])}
 
     def record_detail(self, ident, sku, evidence, stamp):
@@ -304,6 +322,10 @@ class CatalogSnapshots:
                         for field in ('nutrition','nutrition_blocks'):
                             if field in conflicts and 'matched_again_at' not in conflicts[field]:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
+            if evidence['state']=='verified' and isinstance(evidence.get('verified_name'),str):
+                payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+            if 'photo_observation' in evidence:
+                payload['photo_observation'] = evidence['photo_observation']
             if conflicts:
                 payload['last_conflicts'] = conflicts
             db.execute('INSERT OR REPLACE INTO deep_snapshot_details VALUES (?,?,?,?)',
@@ -372,9 +394,26 @@ class CatalogSnapshots:
             newest.update((row['sku'], (page, row)) for row in page['rows'])
         counts = Counter(row['price_state'] for _, row in newest.values())
         fresh = {'price': Counter(), 'stock': Counter()}
-        verified_prices = 0
-        for page, row in newest.values():
-            verified_prices += price_matches_snapshot(row, context)
+        priced, stock, exact_names, photos = set(), set(), set(), set()
+        nutrition_bases = {}
+        for sku, (page, row) in newest.items():
+            if price_matches_snapshot(row, context):
+                priced.add(sku)
+            if row.get('availability') in {'available','unavailable'}:
+                stock.add(sku)
+            detail = details.get(sku) or {}
+            name = detail.get('verified_name')
+            if (isinstance(name,str) and name and row.get('name') and detail.get('state')=='verified'
+                    and detail.get('last_attempt_state') not in {'excluded_adult','variant_unverified'}
+                    and canonical_text(name)==canonical_text(row['name'])):
+                exact_names.add(sku)
+                if snapshot_photo_working(context['source'],detail.get('photo_observation')):
+                    photos.add(sku)
+            if sku not in nutrition_conflicts:
+                for label in (detail.get('nutrition'),(row.get('offer') or {}).get('nutrition')):
+                    if kbju_complete(label):
+                        nutrition_bases[sku] = label['basis']
+                        break
             fields = row_freshness(page, row, context, clock, price_max_age_seconds, stock_max_age_seconds)
             for field in fresh:
                 fresh[field][fields[field]['state']] += 1
@@ -393,7 +432,9 @@ class CatalogSnapshots:
             'categories':[{'category':c,'expected':(expected_categories or {}).get(c),'observed_unique_skus':len(by_category[c])}
                           for c in category_ids],
             'overlapping_category_memberships':sum(map(len,by_category.values()))-len(categorized),
-            'price_states':dict(counts), 'verified_priced_skus':verified_prices,
+            'price_states':dict(counts), 'verified_priced_skus':len(priced),
+            'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
+                nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
             'nutrition_observed_skus':len({r['sku'] for r in all_rows if r.get('known_nutrition')}),
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}

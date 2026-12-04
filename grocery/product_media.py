@@ -1,7 +1,15 @@
 """Product image metadata tied to the retailer's exact item."""
+import asyncio
+import hashlib
+import io
+import warnings
 from urllib.parse import urlsplit
 
+import httpx
+from PIL import Image, UnidentifiedImageError
+
 from .market import canonical_text
+from .models import now
 from .normalize import amount_from_name
 
 
@@ -13,6 +21,72 @@ PHOTO_HOSTS = {
     'dixy': {'dixy.ru'},
     'magnolia': {'shop.mgnl.ru'},
 }
+MAX_PHOTO_BYTES = 4 * 1024 * 1024
+MAX_PHOTO_PIXELS = 8_000_000
+PHOTO_TIMEOUT_SECONDS = 15
+PHOTO_FORMATS = {'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WEBP'}
+
+
+def _decoded_photo(data, mime):
+    try:
+        formats = (PHOTO_FORMATS[mime],)
+        # Pillow accepts a PNG with a truncated IEND CRC after decoding its pixels.
+        if mime == 'image/png' and not data.endswith(b'\0\0\0\0IEND\xaeB`\x82'):
+            return False
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data),formats=formats) as photo:
+                if (photo.format != PHOTO_FORMATS[mime] or photo.width*photo.height > MAX_PHOTO_PIXELS
+                        or getattr(photo, 'is_animated', False) or getattr(photo, 'n_frames', 1) != 1):
+                    return False
+                photo.verify()
+            with Image.open(io.BytesIO(data),formats=formats) as photo:
+                photo.load()
+        return True
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError,
+            Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return False
+
+
+async def verify_photo(http, source, url):
+    """One public-image read, bounded in bytes and time; callers own the request budget.
+
+    Static images must fully decode within the pixel cap and match their declared MIME.
+    Access refusals propagate so a batch cannot continue probing the same source.
+    """
+    def result(state, **fields):
+        return {'state': state, 'checked_at': now(), **fields}
+    if not (allowed := image_url(source, url)):
+        return result('invalid_image')
+    try:
+        async with asyncio.timeout(PHOTO_TIMEOUT_SECONDS):
+            async with http.stream('GET', allowed, follow_redirects=False, timeout=httpx.Timeout(10, connect=5),
+                                   headers={'Accept': 'image/jpeg,image/png,image/webp', 'Accept-Encoding': 'identity'}) as response:
+                if response.status_code in (401, 403, 429) or 'retry-after' in response.headers:
+                    raise httpx.HTTPStatusError('Image source refused verification', request=response.request, response=response)
+                if response.status_code in (404, 410):
+                    return result('not_found')
+                if response.status_code != 200 or response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                    return result('unverified')
+                mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+                length = response.headers.get('content-length', '')
+                if mime not in PHOTO_FORMATS or length.isdecimal() and int(length) > MAX_PHOTO_BYTES:
+                    return result('invalid_image')
+                body = bytearray()
+                if response.is_stream_consumed:
+                    body.extend(response.content[:MAX_PHOTO_BYTES+1])
+                else:
+                    async for chunk in response.aiter_raw(chunk_size=65536):
+                        if len(body)+len(chunk) > MAX_PHOTO_BYTES:
+                            return result('invalid_image')
+                        body.extend(chunk)
+                if len(body) > MAX_PHOTO_BYTES or not await asyncio.to_thread(_decoded_photo, body, mime):
+                    return result('invalid_image')
+                return result('working', url=allowed, mime=mime, sha256=hashlib.sha256(body).hexdigest())
+    except httpx.TimeoutException:
+        raise
+    except httpx.RequestError:
+        return result('unverified')
 
 
 def image_url(source, url):
