@@ -6,7 +6,7 @@ from pydantic import BaseModel,Field
 from .models import SearchRequest,SourceResult,Store
 from .background_x5 import BackgroundX5
 from .background_ozon import BackgroundOzon
-from .dixy import Dixy
+from .dixy import Dixy, read_failure_details
 from .dixy_native import DixyNative
 from .lenta import Lenta
 from .magnolia import Magnolia
@@ -22,10 +22,13 @@ from .normalize import distance
 from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
                             completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
-                            cursor_position, dixy_retry_result, price_retry_backoff, processed_ids, am_listing_progress,
+                            cursor_position, dixy_price_article, dixy_publisher_retry_after, dixy_retry_result,
+                            price_retry_backoff, processed_ids, am_listing_progress,
+                            saved_dixy_retry_selection,
                             bristol_cursor_scope, magnolia_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .globus_queue import cursor_scope as globus_cursor_scope
+from .market import canonical_text
 from .preferences import sales_scope_allowed
 
 SUPPORTED_SOURCES = ('pyaterochka', 'ozon_fresh', 'dixy', 'perekrestok', 'lenta', 'magnolia', 'krasnoe_beloe', 'bristol', 'winelab', 'amwine', 'fixprice', 'globus')
@@ -109,8 +112,19 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
         other = row.get('price_retry' if repair_evidence else 'price_evidence_repair') or {}
         shared_backoff = price_retry_backoff(other) if other.get('stop_reason') in DIXY_PRICE_ACCESS_STOPS else 0
         own_backoff = last_retry.get('retry_after',0) if repair_evidence else price_retry_backoff(last_retry)
-        if (retry_after:=max(own_backoff,shared_backoff))>time.time():
+        if (retry_after:=max(own_backoff,shared_backoff,queue.source_retry_after('dixy')))>time.time():
             return {'status':'backoff','retry_after':retry_after}
+        saved = []
+        if not repair_evidence:
+            anchors, due, next_saved = saved_dixy_retry_selection(row,candidates,time.time())
+            legacy = candidates - anchors.keys()
+            if due and (not legacy or last_retry.get('retry_kind') != 'saved_articles'):
+                saved = [anchors[sku] for sku in due[:INDEX_PAGE_SIZE]]
+                candidates = {anchor['id'] for anchor in saved}
+            elif legacy:
+                candidates = legacy
+            else:
+                return {'status':'backoff','retry_after':next_saved}
         if progress is not None and previous is None:
             progress[origin_key]=origin
             if save:=save_progress.get():
@@ -124,12 +138,17 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
                 if cursor_channel(state)=='dixy_web_store' else Dixy(engine.transport))
         reader.continuation_state={**state,'next_offset':offset,'limit':INDEX_PAGE_SIZE}
         reader.price_retry_ids=candidates
+        if saved:
+            reader.price_retry_anchors=saved
         result = None
         started = time.time()
         try:
             result=await asyncio.wait_for(reader.search(request),max(5,budget_seconds-5))
         except asyncio.TimeoutError:
             evidence={'stop_reason':'time_limit'}
+        except httpx.HTTPStatusError as failure:
+            details = read_failure_details(failure,'store_context')
+            evidence = {'stop_reason':details['code'],'read_failure':details}
         else:
             evidence=result.browser_evidence.get('price_retry')
             if evidence is None:
@@ -137,9 +156,23 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
                 if details := result.browser_evidence.get('read_failure'):
                     evidence['read_failure'] = details
         checkpoint = {'attempted_ids':[],'unresolved_ids':[],'next_offset':offset,**evidence}
+        if not repair_evidence:
+            checkpoint['retry_kind'] = 'saved_articles' if saved else 'network_index'
+            if saved:
+                checkpoint['next_offset'] = last_retry.get('new_index_position')
         observed = None
         if result is not None and checkpoint['attempted_ids']:
             claimed = (candidates & set(checkpoint['attempted_ids'])) - set(checkpoint['unresolved_ids'])
+            # A network recheck may find the same article on a changed
+            # package. That quote cannot fill the previous variant's price.
+            previous_anchors = row.get('dixy_retry_anchors',{})
+            different = {sku for offer in (*result.offers,*result.catalog_price_evidence)
+                         if (sku := dixy_price_article(state,offer)) in claimed and sku in previous_anchors
+                         and canonical_text(offer.name) != canonical_text(previous_anchors[sku]['name'])}
+            if different:
+                claimed -= different
+                checkpoint['unresolved_ids'] = sorted(set(checkpoint['unresolved_ids']) | different)
+                checkpoint.setdefault('unresolved_reasons',{}).update(dict.fromkeys(different,'variant_mismatch'))
             result = dixy_retry_result(state, result, claimed, started)
             observed = (request, result)
         if repair_evidence:
@@ -232,7 +265,7 @@ async def more(engine,search_id,request):
         lenta=request.source=='lenta'
         magnolia=request.source=='magnolia'
         magnolia_category=bool(magnolia_cursor_scope(state))
-        if magnolia:
+        if magnolia or dixy_addressed:
             pause=engine.catalog_queue.source_retry_after(request.source)
             if pause>time.time():
                 return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
@@ -328,6 +361,12 @@ async def more(engine,search_id,request):
                         raise
                     reason='request_budget'
                     break
+                if dixy_addressed:
+                    details = result.browser_evidence.get('read_failure') or next(
+                        (part.get('read_failure') for part in result.browser_evidence.get('pagination',())
+                         if part.get('read_failure')), None)
+                    if publisher_retry := dixy_publisher_retry_after({'read_failure':details}):
+                        engine.catalog_queue.pause_source('dixy',publisher_retry)
                 restart_branch = (request.source == 'perekrestok'
                         and result.browser_evidence.get('pagination_restart_sap_id') == state.get('sap_id')
                         and result.browser_evidence.get('pagination_restart_sap_id')

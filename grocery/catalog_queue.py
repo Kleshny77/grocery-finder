@@ -681,6 +681,11 @@ def price_retry_backoff(retry):
     return retry.get('retry_after',0) if reason is None or reason in DIXY_PRICE_ACCESS_STOPS else 0
 
 
+def dixy_publisher_retry_after(retry):
+    observed = (retry.get('read_failure') or {}).get('retry_after')
+    return observed if type(observed) in (int,float) and math.isfinite(observed) and observed > 0 else 0
+
+
 def price_only_depth(row, result, confirmed):
     state = row['state']
     channel = cursor_channel(state)
@@ -691,6 +696,37 @@ def price_only_depth(row, result, confirmed):
         return None
     return dict(price_evidence_only=True,source='dixy',store=state['store'],channel=channel,query=state['query'],
                 pass_observed_at=state.get('read_at',row['last_attempt']),sku_prices=prices)
+
+
+def dixy_retry_anchors(evidence, unresolved, previous, checked_at, *, update_existing=True):
+    from .dixy import dixy_article_anchor
+
+    saved = {sku:anchor for sku,anchor in previous.items() if sku in unresolved}
+    stamp = card_observed_time(evidence.get('index_observed_at'))
+    if stamp is None or not 0 <= checked_at - stamp <= 300:
+        return saved
+    for sku, raw in (evidence.get('dixy_article_anchors') or {}).items():
+        if (sku in unresolved and (update_existing or sku not in saved)
+                and (anchor := dixy_article_anchor(raw)) and anchor['id'] == sku
+                and stamp >= (card_observed_time((saved.get(sku) or {}).get('index_observed_at')) or 0)):
+            saved[sku] = {**anchor, 'index_observed_at': evidence['index_observed_at']}
+    return saved
+
+
+def saved_dixy_retry_selection(row, candidates, clock):
+    from .dixy import dixy_article_anchor
+
+    anchors = {}
+    recheck = set(row.get('dixy_retry_recheck',()))
+    for sku, raw in row.get('dixy_retry_anchors',{}).items():
+        if (sku in candidates and sku not in recheck
+                and (anchor := dixy_article_anchor(raw)) and anchor['id'] == sku
+                and card_observed_time(raw.get('index_observed_at')) is not None):
+            anchors[sku] = anchor
+    checked = row.get('dixy_saved_retry_times',{})
+    next_attempt = {sku:checked.get(sku,0) + DIXY_EMPTY_SWEEP_FIRST_DELAY for sku in anchors}
+    due = sorted((sku for sku,stamp in next_attempt.items() if stamp <= clock),key=lambda sku:(next_attempt[sku],sku))
+    return anchors, due, min(next_attempt.values(),default=0)
 
 
 def catalog_cooldown(row, state):
@@ -719,7 +755,13 @@ def scheduled_at(row, state, *, retry_prices=False):
             return None
         retry = row.get('price_retry') or {}
         checked = retry.get('checked_at', 0)
-        return max(pause, price_retry_backoff(retry), checked+CURSOR_FAILURE_COOLDOWN if checked else 0)
+        next_exact = 0
+        if row.get('dixy_retry_anchors'):
+            candidates = set(row['unresolved_ids'])
+            anchors, _, next_attempt = saved_dixy_retry_selection(row,candidates,time.time())
+            if candidates <= anchors.keys():
+                next_exact = next_attempt
+        return max(pause, price_retry_backoff(retry), checked+CURSOR_FAILURE_COOLDOWN if checked else 0, next_exact)
     if row['status'] != 'complete':
         return max(pause, row.get('retry_after', 0))
     return None
@@ -1196,6 +1238,7 @@ class CatalogQueue:
             same_address=normalized_address(old_store.get('address'))==normalized_address(store.get('address'))
             unresolved=unresolved_days(old) if same_address else {}
             reasons=unresolved_reasons(old, unresolved)
+            saved_dixy = old if same_address else {}
             # Keep the existing continuation when the first page is repeated with the same menu.
             if old and not advance:
                 new_menu_pass = bool(menu and position==0 and pages_read
@@ -1264,6 +1307,21 @@ class CatalogQueue:
                  'status':'paused' if error else 'pending' if following is not None else 'complete',
                  'last_error':error,'retry_after':retry_after,'last_attempt':stamp,
                  'full_assortment_verified':False}
+            if state['source']=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS:
+                # Retain exact catalogue identifiers independently of the
+                # changing order and the lifetime of the global index pass.
+                proof = state if pages_read else {}
+                anchors = dixy_retry_anchors(proof,unresolved,saved_dixy.get('dixy_retry_anchors',{}),observed_at)
+                if anchors:
+                    row['dixy_retry_anchors'] = anchors
+                    row['dixy_saved_retry_times'] = {sku:when for sku,when in
+                        saved_dixy.get('dixy_saved_retry_times',{}).items() if sku in anchors}
+                    recheck = set(saved_dixy.get('dixy_retry_recheck',())) & anchors.keys()
+                    if pages_read:
+                        recheck -= set(processed)
+                    if recheck:
+                        row['dixy_retry_recheck'] = sorted(recheck)
+                row['state'].pop('dixy_article_anchors',None)
             if old_key and old_key!=key:
                 db.execute('DELETE FROM cursors WHERE id=?',(old_key,))
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
@@ -1350,6 +1408,10 @@ class CatalogQueue:
                     if result is not None and not result.cache_hit and result.source=='dixy':
                         verified = set(processed) - set(state['unresolved_product_ids'])
                         depth['sku_prices'] = dixy_price_evidence(state,result,verified)
+                        failures = state.get('unresolved_reasons') or {}
+                        depth['sku_price_gaps'] = {
+                            sku:failures.get(sku) or 'price_evidence_missing'
+                            for sku in set(processed) - depth['sku_prices'].keys()}
                 self._commit_batch(db, batch_id, stamp, depth=depth, offers=offers, observation=observation)
             # Keep all unfinished work, including completed indexes whose exact prices need another check.
             db.execute("""
@@ -1491,7 +1553,22 @@ class CatalogQueue:
                 summary['reasons'] = dict(counts)
             if retry.get('read_failure'):
                 summary['read_failure'] = retry['read_failure']
-            if finished_sweep:
+            kind = retry.get('retry_kind')
+            if kind:
+                summary['retry_kind'] = kind
+            if kind == 'saved_articles':
+                attempted_at = {sku:when for sku,when in row.get('dixy_saved_retry_times',{}).items() if sku in days}
+                attempted_at.update(dict.fromkeys(failed,stamp))
+                failed_article = (retry.get('read_failure') or {}).get('article_id')
+                if (failed_article in days and failed_article in row.get('dixy_retry_anchors',{})
+                        and reason in {'temporary','schema_changed','catalog_read_failed'}):
+                    attempted_at[failed_article] = stamp
+                row['dixy_saved_retry_times'] = attempted_at
+                # Exact reads have no global position or sweep of their own.
+                confirmed_in_sweep = earlier_confirmations
+                if reason:
+                    summary['retry_after'] = price_retry_backoff({**summary,'retry_after':stamp+900})
+            elif finished_sweep:
                 dry_sweeps = 0 if confirmed_in_sweep or not days else min(4, dry_sweeps + 1)
                 if days:
                     delay = (min(DIXY_EMPTY_SWEEP_MAX_DELAY,DIXY_EMPTY_SWEEP_FIRST_DELAY * 2**(dry_sweeps-1))
@@ -1501,6 +1578,23 @@ class CatalogQueue:
             elif reason:
                 summary['retry_after']=price_retry_backoff({**summary,'retry_after':stamp+900})
             summary.update(dry_sweeps=dry_sweeps,confirmed_in_sweep=confirmed_in_sweep)
+            if publisher_retry := dixy_publisher_retry_after(retry):
+                summary['retry_after'] = max(summary['retry_after'],publisher_retry)
+                self._pause_source(db,'dixy',summary['retry_after'])
+            anchors = dixy_retry_anchors(retry,days,row.get('dixy_retry_anchors',{}),stamp,update_existing=False)
+            if anchors:
+                row['dixy_retry_anchors'] = anchors
+                row['dixy_saved_retry_times'] = {sku:when for sku,when in
+                    row.get('dixy_saved_retry_times',{}).items() if sku in anchors}
+            else:
+                row.pop('dixy_retry_anchors',None)
+                row.pop('dixy_saved_retry_times',None)
+            recheck = set(row.pop('dixy_retry_recheck',())) if not finished_sweep or kind == 'saved_articles' else set()
+            recheck.update(sku for sku in failed if reasons.get(sku) == 'variant_mismatch')
+            if recheck := recheck & anchors.keys():
+                row['dixy_retry_recheck'] = sorted(recheck)
+            else:
+                row.pop('dixy_retry_recheck',None)
             row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons,price_retry=summary)
             # Keep the original cursor, pass day and page counters untouched.
             db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),key))
@@ -1538,6 +1632,9 @@ class CatalogQueue:
             # the same window and will skip the prices already saved.
             failed_read = reason not in (None,'request_budget','time_limit')
             retry_after = stamp+CURSOR_FAILURE_COOLDOWN if remaining and (following is None or failed_read) else 0
+            if publisher_retry := dixy_publisher_retry_after(retry):
+                retry_after = max(retry_after,publisher_retry)
+                self._pause_source(db,'dixy',retry_after)
             summary = dict(status='price_repair_paused' if reason else 'price_repair_finished',
                            checked=len(attempted),confirmed=repaired,remaining=remaining,new_index_position=following,
                            checked_at=stamp,stop_reason=reason,retry_after=retry_after)

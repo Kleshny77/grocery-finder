@@ -479,7 +479,7 @@ def install(app,engine,jobs):
 
     @router.get('/catalog-progress')
     async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
-                               globus_store_id: str | None = None):
+                               globus_store_id: str | None = None, dixy_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -543,6 +543,9 @@ def install(app,engine,jobs):
             result['bristol_menu']=progress.bristol_menu_progress(bristol_store_id) if sales_scope_allowed('bristol','direct') else None
         if globus_store_id is not None:
             result['globus_menu']=engine.catalog_queue.globus_menu_progress(globus_store_id) if sales_scope_allowed('globus','direct') else None
+        if dixy_store_id is not None:
+            result['dixy_price_retries'] = [row for row in progress.dixy_price_retries(dixy_store_id)
+                                            if sales_scope_allowed('dixy',row['channel'])]
         return result
 
     @router.get('/catalog-queue')
