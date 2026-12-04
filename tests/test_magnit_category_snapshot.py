@@ -103,8 +103,8 @@ class MagnitCategoryAPI:
 
 
 @asynccontextmanager
-async def scan_client(runtime, upstream):
-    transport = SimpleNamespace(runtime=runtime, json=upstream.read)
+async def scan_client(runtime, upstream, *, http=None):
+    transport = SimpleNamespace(runtime=runtime, json=upstream.read, http=http)
     engine = SimpleNamespace(transport=transport, search_lock=asyncio.Lock())
     app = FastAPI()
     jobs = install(app, engine)
@@ -123,6 +123,58 @@ async def submit_snapshot(client, body):
         return result
 
     return await asyncio.wait_for(submit(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('verify_photos', [True, False], ids=['verify-photo', 'default-without-photo-read'])
+async def test_magnit_photo_coverage_requires_opt_in_and_verified_exact_variant(tmp_path, monkeypatch, verify_photos):
+    url = 'https://images-foodtech.magnit.ru/fixture/1001.webp'
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+
+    class WithDetailPhoto(MagnitCategoryAPI):
+        async def read(self, request_url, **kwargs):
+            data = await super().read(request_url, **kwargs)
+            if urlsplit(request_url).path == detail_path:
+                data['gallery'] = [{'type': 'IMAGE', 'url': 'https://example.test/other.webp'},
+                                   {'type': 'IMAGE', 'url': url}]
+            return data
+
+    http = SimpleNamespace()
+    photo_checks = []
+
+    async def verify(client, source, requested_url):
+        assert client is http and source == 'magnit' and requested_url == url
+        proof = {'state': 'working', 'url': url, 'mime': 'image/webp', 'sha256': 'a' * 64, 'checked_at': now()}
+        photo_checks.append(proof)
+        return proof
+
+    monkeypatch.setattr('grocery.magnit_scan.verify_photo', verify)
+    upstream = WithDetailPhoto()
+    async with scan_client(tmp_path, upstream, http=http) as client:
+        if verify_photos:
+            invalid = await client.post('/api/promotion-scan-jobs/start', json={**BODY, 'snapshot_verify_photos': True})
+            assert invalid.status_code == 422 and not upstream.pages
+        initial = await submit_snapshot(client, BODY)
+        sid = initial['snapshot']['id']
+        request = {**BODY, 'snapshot_id': sid, 'snapshot_detail_limit': 1}
+        if verify_photos:
+            request['snapshot_verify_photos'] = True
+        enriched = await submit_snapshot(client, request)
+        assert enriched.get('stop_reason') is None and enriched.get('details_attempted') == 1, enriched
+        trace = (await client.get(f'/api/catalog-snapshots/{sid}', params={'sku': FIRST_SKU})).raise_for_status().json()
+        manifest = (await client.get(f'/api/catalog-snapshots/{sid}')).raise_for_status().json()
+
+    detail = trace['detail_observation']
+    assert detail['verified_name'] == f'Яйца {FIRST_SKU} 10 шт'
+    if verify_photos:
+        proof, = photo_checks
+        assert detail['photo_observation'] == proof
+    else:
+        assert photo_checks == [] and detail.get('photo_observation') is None
+    fields = manifest['field_coverage']
+    assert fields['exact_name'] == {'confirmed': 1, 'total': 40}
+    assert fields['working_photo'] == {'confirmed': int(verify_photos), 'total': 40}
+    assert fields['nutrition']['confirmed'] == fields['complete_card']['confirmed'] == 0
 
 
 @pytest.mark.asyncio

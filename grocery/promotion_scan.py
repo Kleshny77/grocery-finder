@@ -39,6 +39,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
     snapshot_retry_details: bool = False
+    snapshot_verify_photos: bool = False
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
@@ -58,6 +59,8 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Для чтения карточек укажи сохранённый снимок без смещения страницы')
         if self.snapshot_retry_details and not self.snapshot_detail_limit:
             raise ValueError('Для повтора карточек укажи их лимит')
+        if self.snapshot_verify_photos and not self.snapshot_detail_limit:
+            raise ValueError('Для проверки фотографий укажи лимит карточек')
         if self.page_offset and len(self.store_ids) != 1:
             raise ValueError('Продолжение страниц требует одного точного магазина')
         if self.skip_store_ids and (self.source != 'magnit' or self.store_ids):
