@@ -1,6 +1,7 @@
 import pytest
 
 from grocery.catalog_fields import catalog_field_coverage
+from grocery.catalog_progress import CatalogProgress
 
 
 def test_catalog_field_coverage_intersects_evidence_and_keeps_nutrition_bases_distinct():
@@ -39,3 +40,20 @@ def test_catalog_field_coverage_accepts_explicit_zero_but_not_false_for_no_obser
     assert empty['working_photo'] == empty['complete_card'] == {'confirmed': 0, 'total': 0}
     invalid = catalog_field_coverage([], reported_total=False)
     assert invalid['assortment'] == {'confirmed': 0, 'total': None, 'total_basis': 'unknown'}
+
+
+def test_catalog_progress_does_not_round_an_unfinished_read_to_100_percent(tmp_path):
+    progress = CatalogProgress(tmp_path)
+    store = {'id': '185', 'name': 'Магнолия', 'address': 'Тестовая улица, 9'}
+    scope = 'published_product_category'
+    progress.record('magnolia', store, 'direct', 'категория Молоко', list(map(str, range(1, 2000))),
+                    next_offset=1999, total=2000, scope=scope)
+    row, = progress.rows()
+    assert row['unique_products_read'] == 1999 and row['remaining_rows'] == 1
+    assert row['percent'] == 99.9 and not row['complete']
+
+    progress.record('magnolia', store, 'direct', 'категория Молоко', ['2000'],
+                    offset=1999, total=2000, complete=True, scope=scope)
+    row, = progress.rows()
+    assert row['complete'] and row['percent'] == 100
+    assert not row['full_assortment_verified']

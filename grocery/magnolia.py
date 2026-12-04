@@ -3,11 +3,15 @@ import asyncio
 import json
 from math import isfinite
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qs,urlencode,urljoin,urlsplit
 import httpx
 from .budget import BudgetClient,BudgetExceeded
+from .magnolia_categories import (CATEGORY_SCOPE, category_menu_url, category_target, published_categories,
+                                 category_page_matches, validate_category_window)
 from .models import Nutrition,Offer,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
 from .product_media import attach_photo
@@ -18,6 +22,49 @@ SELECTOR='/bitrix/js/ctweb.yandexdelivery.custom/'
 CATALOG=BASE+'/catalog/'
 PAGER_KEY='PAGEN_2'
 ACCESS_STOPS={401:'needs_login',403:'http_forbidden',429:'rate_limited'}
+
+
+def check_response(response):
+    if 'Retry-After' in response.headers:
+        raise httpx.HTTPStatusError('Magnolia requested a pause', request=response.request, response=response)
+    response.raise_for_status()
+
+
+def access_reason(error, default):
+    return 'rate_limited' if 'Retry-After' in error.response.headers else ACCESS_STOPS.get(error.response.status_code, default)
+
+
+def category_http_failure(error, default):
+    reason = access_reason(error, default)
+    code = error.response.status_code
+    evidence = {'read_failure': {'code': reason, 'http_status': code}}
+    if retry := error.response.headers.get('Retry-After'):
+        try:
+            now_seconds = time.time()
+            stamp = now_seconds + int(retry) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+            if isfinite(stamp) and stamp > now_seconds:
+                evidence['read_failure']['retry_after'] = stamp
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+    return reason, evidence
+
+
+def category_selector(query):
+    words = clean(query).split(maxsplit=1)
+    return (words[1] if len(words) == 2 else '') if words and words[0].casefold() == 'категория' else None
+
+
+async def read_published_category(client, selector):
+    home = await client.get(BASE + '/', follow_redirects=False)
+    check_response(home)
+    if str(home.url) != BASE + '/':
+        raise ValueError('Wrong Magnolia menu entry point')
+    url = category_menu_url(home.text)
+    menu = await client.get(url, follow_redirects=False)
+    check_response(menu)
+    if str(menu.url) != url:
+        raise ValueError('Wrong Magnolia category menu')
+    return category_target(selector, published_categories(menu.text, source_url=url))
 
 
 def native_shops(text,req):
@@ -56,7 +103,7 @@ async def select_pickup(client, store):
         client.cookies.set(key, store.id, domain='shop.mgnl.ru', path='/')
     response = await client.post(SELECTOR+'regionality.php', params={'action':store.id,'expires':30},
                                  follow_redirects=False)
-    response.raise_for_status()
+    check_response(response)
     region = re.search(r"\$\.cookie\('current_region',\s*(\d+),", response.text)
     if not region:
         raise ValueError('Store-to-region selection failed')
@@ -282,28 +329,67 @@ class CatalogPage:
     observed_at: str
     region_confirmed: bool
     stop: str | None = None
+    category_variants: list[list[str | None]] = field(default_factory=list)
+    declared_total: int | None = None
+    native_category_id: int | None = None
 
-    def cursor(self, store, query, region):
-        return {'source':'magnolia','store':store.model_dump(),'sales_channel':'direct','scope':'search_results',
-                'query':query,'selector_region_id':region, 'page':self.number,
-                'next_page':self.number+1 if self.following else None,
-                'page_url':self.url,'next_url':self.following,'product_ids':self.ids,
-                'unresolved_product_ids':sorted(set(self.ids) - {o.catalog_product_id for o in self.prices}),
-                'region_confirmed_on_pages':self.region_confirmed}
+    def category_count_matches(self, previous_count):
+        if self.declared_total is None:
+            return True
+        observed = previous_count + len(self.ids)
+        return observed < self.declared_total if self.following else observed == self.declared_total
+
+    def cursor(self, store, query, region, *, category=None):
+        result = {'source':'magnolia','store':store.model_dump(),'sales_channel':'direct','scope':'search_results',
+                  'query':query,'selector_region_id':region, 'page':self.number,
+                  'next_page':self.number+1 if self.following else None,
+                  'page_url':self.url,'next_url':self.following,'product_ids':self.ids,
+                  'unresolved_product_ids':sorted(set(self.ids) - {o.catalog_product_id for o in self.prices}),
+                  'region_confirmed_on_pages':self.region_confirmed}
+        if category is not None:
+            result.update(scope=CATEGORY_SCOPE, magnolia_category=category,
+                          magnolia_category_boundary=self.category_variants,
+                          magnolia_native_category_id=self.native_category_id,
+                          total_index_hits=self.declared_total)
+        return result
 
 
-async def read_catalog_page(client, store, query, region, page, url):
-    if not search_page_matches(url, query, page):
-        raise ValueError('Wrong search cursor')
+async def read_catalog_page(client, store, query, region, page, url, *, category=None):
+    matches = category_page_matches if category else search_page_matches
+    expected = category['path'] if category else query
+    if not matches(url, expected, page):
+        raise ValueError('Wrong Magnolia cursor')
     response = await client.get(url, follow_redirects=False)
-    response.raise_for_status()
-    if not search_page_matches(str(response.url), query, page):
-        raise ValueError('Returned search or page did not match')
+    check_response(response)
+    if not matches(str(response.url), expected, page):
+        raise ValueError('Returned Magnolia page did not match')
     state = validate_context(response.text, store, region)
     parser = Cards()
     parser.feed(response.text)
     ids = [row['data-m-product'] for row in parser.cards]
     stamp = now()
+    if category:
+        try:
+            window = validate_category_window(response.text, url=str(response.url), path=expected,
+                                              title=category['title'], page=page)
+        except ValueError as error:
+            reason = str(error).removeprefix('category_')
+            if reason not in {'pagination_unverified', 'pagination_context_changed'}:
+                reason = 'context_unverified'
+            return CatalogPage(page, str(response.url), None, [], [], stamp, False, reason)
+        if any(not re.fullmatch(r'[0-9]+', ident) for ident in ids) or not ids and (page > 1 or window['next_url']):
+            return CatalogPage(page, str(response.url), None, [], [], stamp, False, 'pagination_unverified')
+        variants = [[row['data-m-product'], clean(row.get('name')), product_path(row.get('url')),
+                     row.get('data-measure')] for row in parser.cards]
+        prices = [offer for row in parser.cards if (offer := parse_card(row, store, stamp))]
+        for offer in prices:
+            offer.price_context_method = 'magnolia_published_category_pickup'
+            offer.evidence_urls.insert(0, str(response.url))
+            offer.metrics['catalog_read'] = {'scope':'published_category', 'category_path':expected,
+                                             'match_query':clean(query).casefold().replace('ё','е')}
+        return CatalogPage(page, str(response.url), window['next_url'], ids, prices, stamp,
+                           str(state.get('regionId')) == region, category_variants=variants,
+                           declared_total=window.get('declared_total'), native_category_id=window.get('native_category_id'))
     prices = [offer for row in parser.cards if (offer := parse_card(row, store, stamp))]
     links = {urljoin(BASE,link) if link else '' for link in parser.next_links}
     terminal = published_last_page(response.text)
@@ -326,7 +412,7 @@ def search_start_url(query):
 async def read_directory(client, req):
     response = await client.post(SELECTOR+'delivery.php', headers={'X-Requested-With':'XMLHttpRequest'},
                                  follow_redirects=False)
-    response.raise_for_status()
+    check_response(response)
     return native_shops(response.text,req)
 
 
@@ -339,11 +425,12 @@ class Magnolia:
         self.continuation_state=None
         self.verify_boundary=True
         self.pickup=None
+        self.category=None
 
     def client(self):return BudgetClient(base_url=BASE,timeout=15,follow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
 
-    def failure(self, reason):
-        return SourceResult(source=self.id,status='partial',error_code=reason,truncated=True)
+    def failure(self, reason, *, evidence=None):
+        return SourceResult(source=self.id,status='partial',error_code=reason,truncated=True,browser_evidence=evidence or {})
 
     def changed(self, store):
         return SourceResult(source=self.id,status='partial',error_code='page_changed',stores=[store],
@@ -356,7 +443,13 @@ class Magnolia:
         state = self.continuation_state
         expected = Store.model_validate(state['store'])
         following = state['next_page']
+        category = state.get('magnolia_category')
         try:
+            if category is not None:
+                if self.category is None:
+                    self.category = await read_published_category(client, category['path'])
+                if self.category != category:
+                    return self.failure('category_context_changed')
             if self.pickup is None:
                 matches = [s for s in await read_directory(client, req) if same_branch(s, expected)]
                 if len(matches) != 1:
@@ -369,24 +462,39 @@ class Magnolia:
             if following > 1 and region != state['selector_region_id']:
                 return self.changed(store)
             if following > 1 and self.verify_boundary:
-                boundary = await read_catalog_page(client, store, req.query, region, state['page'], state['page_url'])
+                boundary = await read_catalog_page(client, store, req.query, region, state['page'], state['page_url'],
+                                                   category=category)
                 if boundary.stop:
                     return self.failure(boundary.stop)
-                if boundary.ids != state['product_ids'] or boundary.following is None:
+                if (boundary.ids != state['product_ids'] or boundary.following != state['next_url']
+                        or category and (boundary.category_variants != state.get('magnolia_category_boundary')
+                                         or boundary.declared_total != state.get('total_index_hits')
+                                         or boundary.native_category_id != state.get('magnolia_native_category_id'))):
                     return self.changed(store)
-            url = search_start_url(req.query) if following == 1 else state['next_url']
-            page = await read_catalog_page(client, store, req.query, region, following, url)
+            start = BASE + category['path'] if category else search_start_url(req.query)
+            url = start if following == 1 else state['next_url']
+            page = await read_catalog_page(client, store, req.query, region, following, url, category=category)
         except BudgetExceeded:
             return self.failure('request_budget')
         except httpx.HTTPStatusError as error:
-            return self.failure(ACCESS_STOPS.get(error.response.status_code, 'page_unavailable'))
+            if category:
+                reason, evidence = category_http_failure(error, 'page_unavailable')
+                return self.failure(reason, evidence=evidence)
+            return self.failure(access_reason(error, 'page_unavailable'))
         except (httpx.HTTPError,ValueError,KeyError,TypeError):
             return self.failure('context_unverified')
         if page.stop:
             return self.failure(page.stop)
-        if len(set(page.ids)) != len(page.ids) or set(page.ids) & set(state.get('seen_ids', ())):
+        seen = set(state.get('seen_ids', ()))
+        if len(set(page.ids)) != len(page.ids) or set(page.ids) & seen:
             return self.failure('overlapping_pages')
-        cursor = page.cursor(store,req.query,region)
+        if category:
+            if following > 1 and (page.declared_total != state.get('total_index_hits')
+                                  or page.native_category_id != state.get('magnolia_native_category_id')):
+                return self.changed(store)
+            if not page.category_count_matches(len(seen)):
+                return self.failure('category_count_mismatch')
+        cursor = page.cursor(store,req.query,region,category=category)
         cursor['region_confirmed_on_pages'] &= following == 1 or state['region_confirmed_on_pages']
         offers = [o for o in page.prices if relevance(o,req)]
         branch = {'store_id':store.id,'address':store.address,'distance_m':store.distance_m,
@@ -398,18 +506,21 @@ class Magnolia:
                             browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup',
                                               'branches':[branch],'pagination':[cursor]})
 
-    async def read_branch(self, req, store):
+    async def read_branch(self, req, store, *, category=None):
         branch = {'store_id':store.id,'address':store.address,'distance_m':store.distance_m,'state':'unavailable'}
         prices, offers, seen, pages, checkpoint = [], [], set(), [], None
         attempts, duplicates, reason = 0, 0, None
-        url = search_start_url(req.query)
+        url = BASE + category['path'] if category else search_start_url(req.query)
         async with self.client() as client:
             try:
                 region = await select_pickup(client, store)
                 branch['selector_region_id'] = region
-                for number in range(1,5):
-                    page = await read_catalog_page(client, store, req.query, region, number, url)
+                for number in range(1, 2 if category else 5):
+                    page = await read_catalog_page(client, store, req.query, region, number, url, category=category)
                     attempts += 1
+                    if category and (page.stop or not page.category_count_matches(len(seen))):
+                        reason = page.stop or 'category_count_mismatch'
+                        break
                     duplicates = len(page.ids) - len(set(page.ids) - seen)
                     if duplicates:
                         reason = 'repeated_page' if set(page.ids) <= seen else 'overlapping_pages'
@@ -421,7 +532,7 @@ class Magnolia:
                     if page.stop:
                         reason = page.stop
                         break
-                    checkpoint = page.cursor(store,req.query,region)
+                    checkpoint = page.cursor(store,req.query,region,category=category)
                     checkpoint.update(initial_processed_ids=sorted(seen), pages_read=len(pages),
                         unresolved_product_ids=sorted(seen - {o.catalog_product_id for o in prices}),
                         region_confirmed_on_pages=all(p.region_confirmed for p in pages))
@@ -431,7 +542,7 @@ class Magnolia:
             except BudgetExceeded:
                 reason = 'request_budget'
             except httpx.HTTPStatusError as error:
-                reason = ACCESS_STOPS.get(error.response.status_code, 'page_unavailable')
+                reason = access_reason(error, 'page_unavailable')
             except (httpx.HTTPError,ValueError,KeyError,TypeError):
                 reason = 'context_unverified'
         truncated = bool(reason or (checkpoint and checkpoint['next_page']) or len(offers)>req.per_source_limit)
@@ -447,30 +558,54 @@ class Magnolia:
         return branch, offers[:req.per_source_limit], prices, checkpoint
 
     async def search(self,req):
+        selector = category_selector(req.query)
+        category = None
         try:
             async with self.client() as client:
                 stores=await read_directory(client, req)
+                if stores and selector is not None:
+                    category = await read_published_category(client, selector)
         except BudgetExceeded:
             return self.failure('request_budget')
         except httpx.HTTPStatusError as error:
-            return self.failure(ACCESS_STOPS.get(error.response.status_code, 'directory_unavailable'))
-        except (httpx.HTTPError,ValueError,TypeError):
+            if selector is not None:
+                reason, evidence = category_http_failure(error, 'catalog_unavailable')
+                return self.failure(reason, evidence=evidence)
+            return self.failure(access_reason(error, 'directory_unavailable'))
+        except (httpx.HTTPError,ValueError,TypeError) as error:
+            if selector is not None:
+                reason = str(error)
+                return self.failure(reason if re.fullmatch(r'category_[a-z_]+', reason) else 'category_context_unverified')
             return self.failure('directory_unavailable')
         if not stores:
             return SourceResult(source=self.id,status='unsupported_region',
                 message='Официальный список самовывоза Магнолии не содержит точек в заданном радиусе.')
-        semaphore=asyncio.Semaphore(2)
-        async def read(store):
-            async with semaphore:
-                return await self.read_branch(req,store)
-        results=await asyncio.gather(*(read(s) for s in stores))
+        if category is not None:
+            results = []
+            for store in stores:
+                result = await self.read_branch(req, store, category=category)
+                results.append(result)
+                if result[0]['stop_reason'] in {'needs_login', 'http_forbidden', 'rate_limited', 'request_budget'}:
+                    break
+        else:
+            semaphore=asyncio.Semaphore(2)
+            async def read(store):
+                async with semaphore:
+                    return await self.read_branch(req,store)
+            results=await asyncio.gather(*(read(s) for s in stores))
         branches=[row[0] for row in results]
         checked=sum(branch['state']!='unavailable' for branch in branches)
+        scope = {'catalog_channel':'direct','scope':'selected_store_pickup', 'branches':branches,
+                 'pagination':[cursor for _,_,_,cursor in results if cursor is not None]}
+        if category is not None:
+            scope.update(scope=CATEGORY_SCOPE, published_category=category)
         return SourceResult(source=self.id,status='partial' if checked else 'error',stores=stores,
             offers=[offer for _,offers,_,_ in results for offer in offers],
             catalog_price_evidence=[offer for _,_,prices,_ in results for offer in prices],
             truncated=any(branch['truncated'] for branch in branches),
-            browser_evidence={'catalog_channel':'direct','scope':'selected_store_pickup','branches':branches,
-                              'pagination':[cursor for _,_,_,cursor in results if cursor is not None]},
+            error_code=next((branch['stop_reason'] for branch in branches if branch['stop_reason']), None) if not checked else None,
+            browser_evidence=scope,
             message=f'Магнолия: каталог самовывоза прочитан для {checked} из {len(stores)} филиалов в радиусе. '
-                'Магазин подтверждается на каждой странице. Код региона из селектора отмечен отдельно. До четырёх страниц на филиал; КБЖУ и физические остатки неизвестны.')
+                'Магазин подтверждается на каждой странице. Код региона из селектора отмечен отдельно. '
+                + ('Проверена первая страница опубликованной категории. Сохранены цены и состояние чтения.' if category else
+                   'До четырёх страниц на филиал; КБЖУ и физические остатки неизвестны.'))

@@ -514,7 +514,12 @@ class CatalogProgress:
             known=(r.get('accounting_version')==2 and r.get('total') is not None and r['starts_at_zero']
                 and not r.get('total_changed') and not r.get('duplicate_or_invalid_ids') and not r['window_limited']
                 and r['unique_products_read']<=r['total'])
-            r['percent']=100 if r['complete'] else round(100*r['unique_products_read']/r['total'],1) if known and 0<=r['unique_products_read']<r['total'] else None
+            if r['complete']:
+                r['percent'] = 100
+            elif known and 0 <= r['unique_products_read'] < r['total']:
+                r['percent'] = min(99.9, round(100 * r['unique_products_read'] / r['total'], 1))
+            else:
+                r['percent'] = None
             r['remaining_rows']=max(0,r['total']-r['unique_products_read']) if known else None
             can_continue = r.get('next_offset') is not None and r['remaining_rows'] is not None
             r['estimated_remaining_work_seconds']=round(r['remaining_rows']*r['seconds_per_row']) if can_continue and r.get('seconds_per_row') else None
