@@ -12,12 +12,15 @@ LABEL_SCOPES = {
     "perekrestok": {"general_product_detail", "selected_store_product_detail", "perekrestok_product_label"},
     "globus": {"globus_product_label", "globus_package_photo_label"},
     "dixy": {"general_product_detail", "dixy_product_label"},
+    "magnit": {"magnit_package_photo_label"},
     "magnolia": {"selected_store_product_detail", "magnolia_product_label"},
     "lenta": {"lenta_product_label", "lenta_published_product_nutrition", "lenta_public_catalog_product_label"},
 }
 
 
 def supports_product_fields(source, sales_channel):
+    if source == 'magnit':
+        return sales_channel == 'magnit_in_store'
     if source == 'lenta':
         from .lenta import PICKUP_CHANNEL
         return sales_channel == PICKUP_CHANNEL
@@ -41,6 +44,8 @@ def apply_product_labels(runtime, offers):
     if "dixy" in sources:
         from .dixy_field_store import DixyProductFields
         offers = DixyProductFields(runtime).apply_offers(offers)
+    if "magnit" in sources:
+        offers = apply_magnit_package_fields(runtime, offers)
     if "magnolia" in sources:
         from .magnolia_field_store import MagnoliaProductFields
         offers = MagnoliaProductFields(runtime).apply_offers(offers)
@@ -54,6 +59,12 @@ def apply_globus_image_fields(runtime, offers):
     from .globus_package_labels import apply_package_labels
 
     return apply_gallery_photos(runtime, apply_package_labels(runtime, offers))
+
+
+def apply_magnit_package_fields(runtime, offers):
+    from .magnit_package_labels import apply_package_labels
+
+    return apply_package_labels(runtime, offers)
 
 
 def apply_lenta_fields(runtime, offers):

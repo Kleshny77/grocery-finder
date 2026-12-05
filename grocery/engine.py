@@ -681,6 +681,9 @@ class Engine:
         if any(offer.source == "globus" and offer.sales_channel == "direct" for offer in offers):
             from .catalog_labels import apply_globus_image_fields
             offers = apply_globus_image_fields(self.transport.runtime, offers)
+        if any(offer.source == "magnit" and offer.sales_channel == "magnit_in_store" for offer in offers):
+            from .catalog_labels import apply_magnit_package_fields
+            offers = apply_magnit_package_fields(self.transport.runtime, offers)
         if any(offer.source == "lenta" for offer in offers):
             from .catalog_labels import apply_lenta_fields
             offers = apply_lenta_fields(self.transport.runtime,offers)
