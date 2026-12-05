@@ -8,7 +8,7 @@ from grocery.engine import Engine
 from grocery.magnolia import SELECTOR, Magnolia
 from grocery.magnolia_categories import BASE, category_targets
 from tests.test_magnolia_category import (CATEGORY, CATEGORY_TITLE, EMPTY_SECTION, MENU as MENU_PATH, OTHER_CATEGORY,
-                                          ROOT_CATEGORY, category_api, category_context_response,
+                                          PARENT_CATEGORY, ROOT_CATEGORY, category_api, category_context_response,
                                           category_page, category_request, continue_category, next_page, stored_prices)
 
 
@@ -41,11 +41,14 @@ def test_magnolia_category_plan_rejects_ambiguous_names_even_after_exact_selecti
         category_targets([MILK, 'Молоко'], menu)
 
 
-async def submit_magnolia_plan(api, selectors):
+async def submit_magnolia_plan(api, selectors=None, *, all_published=False):
     location = category_request(CATEGORY).location.model_dump(mode='json')
+    plan = {'store_id': '9', 'location': location, 'all_published': all_published}
+    if selectors is not None:
+        plan['selectors'] = selectors
     async with asyncio.timeout(10):
         reply = (await api.post('/api/catalog-queue/continue', json={
-            'magnolia_categories': {'store_id': '9', 'location': location, 'selectors': selectors},
+            'magnolia_categories': plan,
         })).raise_for_status().json()
         while reply.get('status') == 'running':
             polled = await api.get(f"/api/catalog-queue/jobs/{reply['job_id']}")
@@ -84,6 +87,61 @@ async def test_magnolia_queues_zero_only_for_the_verified_pickup_branch(tmp_path
         else:
             assert result['status'] == 'context_unverified' and row['status'] == 'paused'
             assert passes == []
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_magnolia_can_queue_navigation_without_claiming_unread_branch_assortment(tmp_path, monkeypatch):
+    calls = []
+
+    def upstream(request):
+        calls.append(request.url.path)
+        if response := category_context_response(request):
+            return response
+        assert request.url.path == CATEGORY and not request.url.query
+        return httpx.Response(200, text=category_page((), price=0, native_id=394, navigation=EMPTY_SECTION))
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            invalid = {'store_id': '9', 'location': category_request(CATEGORY).location.model_dump()}
+            for selection in ({}, {'selectors': [CATEGORY], 'all_published': True}):
+                reply = await api.post('/api/catalog-queue/continue', json={'magnolia_categories': invalid | selection})
+                assert reply.status_code == 422
+            assert calls == []
+
+            planned = await submit_magnolia_plan(api, all_published=True)
+            assert planned['status'] == 'categories_queued' and planned['published_navigation_count'] == 4
+            assert planned['full_assortment_verified'] is False
+            assert calls == [SELECTOR + 'delivery.php', '/', MENU_PATH]
+            ids = {item['path']:item['queue_id'] for item in planned['categories']}
+            assert set(ids) == {ROOT_CATEGORY, PARENT_CATEGORY, CATEGORY, OTHER_CATEGORY}
+            before = (await api.get('/api/catalog-progress', params={'magnolia_store_id':'9'})).raise_for_status().json()
+            assert before['passes'] == []
+            assert before['magnolia_menu']['scope'] == 'published_network_navigation'
+            assert before['magnolia_menu']['registered_categories'] == 4
+            assert before['magnolia_menu']['completed_fresh_categories'] == 0
+
+            result = await continue_category(api, engine.catalog_queue.get(ids[CATEGORY]))
+            assert result['continuation']['pages_read'] == 1
+            repeated = await submit_magnolia_plan(api, all_published=True)
+            assert {item['path']:item['queue_id'] for item in repeated['categories']} == ids
+            assert not any(item['created'] for item in repeated['categories'])
+        assert len(engine.catalog_queue.rows()) == 4
+        reopened = Engine(tmp_path)
+        try:
+            async with category_api(reopened) as api:
+                after = (await api.get('/api/catalog-progress', params={'magnolia_store_id':'9'})).raise_for_status().json()
+                assert after['magnolia_menu']['published_navigation_count'] == 4
+                assert after['magnolia_menu']['registered_categories'] == 4
+                assert after['magnolia_menu']['completed_fresh_categories'] == 1
+                assert after['magnolia_menu']['navigation_sha256'] == before['magnolia_menu']['navigation_sha256']
+                assert after['magnolia_menu']['full_assortment_verified'] is False
+        finally:
+            await reopened.transport.close()
     finally:
         await engine.transport.close()
 

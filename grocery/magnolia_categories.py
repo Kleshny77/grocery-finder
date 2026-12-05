@@ -169,8 +169,10 @@ def category_target(value, menu) -> PublishedCategory:
     return _category_target(value, _menu_checked(menu))
 
 
-def category_targets(selectors: list[str], menu) -> tuple[PublishedCategory, ...]:
+def category_targets(selectors: list[str] | None, menu) -> tuple[PublishedCategory, ...]:
     menu = _menu_checked(menu)
+    if selectors is None:
+        return tuple(_category_target(path, menu) for path in menu)
     selected = {}
     for selector in selectors:
         category = _category_target(selector, menu)
