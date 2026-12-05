@@ -5,37 +5,35 @@ from urllib.parse import urlsplit,parse_qs,urlencode
 
 import httpx
 from .models import Offer, SourceResult, SearchRequest, now
-from .normalize import clean,number,finalize_offer,amount_from_name,distance
+from .normalize import clean,number,finalize_offer,distance
 from .ranking import normalized_address
-from .market import canonical_text
+from .market import variant_name_tokens
 from .shopping import allowed,reference_key
 from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
 from .background_x5 import BackgroundX5
 from .x5 import ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,package_title
 from .background_ozon import BackgroundOzon,selected_address,fresh_page
-from .ozon_fresh import parse_product
+from .ozon_fresh import BASE as OZON_BASE,parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
-from .offer_state import observation
+from .product_media import attach_photo, saved_photo, x5_image_urls
+from .catalog_labels import attach_x5_label_origin
+from .offer_state import catalog_availability_observation, catalog_order_unavailable, observation
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
 from .transport import NetworkBlocked
 
 
-REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia'})
+REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia','globus'})
 
 
 def same_variant(old,new):
     package = (old.amount, old.amount_unit, old.price_basis)
-    if package != (new.amount, new.amount_unit, new.price_basis):
+    if package != (new.amount, new.amount_unit, new.price_basis) or old.package_revision != new.package_revision:
+        return False
+    if old.gtin_verified and new.gtin_verified and old.gtin != new.gtin:
         return False
 
-    def tokens(offer):
-        name = canonical_text(offer.name)
-        suffix = re.search(r'(?<![a-zа-я0-9])\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л|шт)\.?$', name)
-        if suffix and package[0] is not None and amount_from_name(suffix[0]) == package[:2]:
-            name = name[:suffix.start()]
-        return re.findall(r'[a-zа-я]+|\d+(?:\.\d+)?|%', name)
-
-    left, right = tokens(old), tokens(new)
+    left = variant_name_tokens(old.name, package[:2])
+    right = variant_name_tokens(new.name, package[:2])
     if left == right:
         return True
     # Magnit's listing and detail can move the brand within the same SKU title.
@@ -82,9 +80,12 @@ async def read_x5(reader,old,request,stores_by_id=None):
         stores_by_id[old.store.id] = next((s for s in stores if s.id==old.store.id),None)
     selected=stores_by_id[old.store.id]
     if selected is None:return None
-    data=await reader.get(f'{reader.catalog_base}/catalog/v2/stores/{old.store.id}/products/{old.id}',mode='store',include_restrict='true')
+    endpoint = f'{reader.catalog_base}/catalog/v2/stores/{old.store.id}/products/{old.id}'
+    data=await reader.get(endpoint,mode='store',include_restrict='true')
+    if not isinstance(data,dict) or conflicting_store(data,old.store.id):return None
     data=data.get('data',data)
-    if str(data.get('plu') or data.get('id'))!=old.id or conflicting_store(data,old.store.id):return None
+    if (not isinstance(data,dict) or str(data.get('plu') or data.get('id'))!=old.id
+            or conflicting_store(data,old.store.id)):return None
     if data.get('uom')!='шт':return None
     name=clean(data.get('name') or data.get('title'))
     if not name:return None
@@ -93,25 +94,39 @@ async def read_x5(reader,old,request,stores_by_id=None):
     stock=number(data.get('stock'));available=data.get('is_available')
     price=ordinary_price(data.get('prices'))
     explicitly_unavailable = available is False or stock == 0
+    stock_known = explicitly_unavailable or available is True or (stock is not None and stock > 0)
     if not price and not explicitly_unavailable:
         return None
     ingredients=clean(data.get('composition') or data.get('ingredients')) or None
     attributes={clean(obj.get('name')).casefold():clean(obj.get('value'))
                 for obj in data.get('attributes') or [] if isinstance(obj,dict) and obj.get('name') and obj.get('value')}
-    return finalize_offer(old.model_copy(update={'name':name,
+    stamp = now()
+    offer = finalize_offer(old.model_copy(update={'name':name,
         'url':pyaterochka_product_url(old.id) if old.source == 'pyaterochka' else old.url,
         'live_catalog_url':live_pyaterochka_url(old.id, selected.id) if old.source == 'pyaterochka' else old.live_catalog_url,
         'amount':None,'amount_unit':'unknown','price_rub':price or old.price_rub,
         'price_is_reference_only':not bool(price),
         'regular_price_rub':single_item_sale(data.get('prices'))[1] if single_item_sale(data.get('prices')) else None,
         'requires_loyalty':False,'applied_min_quantity':None,'quantity_promotion':quantity_promotion(data.get('prices')),
+        'price_valid_until':None,'single_price_rub':None,'single_requires_loyalty':None,
         'store':selected,'store_context_verified':True,'stock':stock,
-        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if available is True else 'unknown',
-        'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':now() if ingredients else None,
+        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if stock_known else 'unknown',
+        'stock_observed_at':stamp if stock_known else None, 'stock_evidence':'x5_store_detail' if stock_known else None,
+        'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'brand':attributes.get('бренд') or old.brand,
-        'observed_at':now(),'cache_hit':False,'metrics':{'x5_variant':{
+        'observed_at':stamp if price else old.observed_at,'cache_hit':False,'metrics':{'x5_variant':{
             'brand':attributes.get('бренд'),'kind':attributes.get('тип продукта'),
             'taste':attributes.get('вкус/добавка') or attributes.get('вкус')}}}))
+    if same_variant(old,offer):
+        offer.catalog_product_id = old.id
+        if context_equal(old, offer):
+            attach_x5_label_origin(offer, data.get('_published_label_basis'), endpoint, stamp)
+        attach_photo(offer,old.id,name,x5_image_urls(data),stamp)
+        if 'product_photo' not in offer.metrics and (photo := saved_photo(old)):
+            attach_photo(offer,photo['sku'],photo['name'],photo['images'],photo['observed_at'])
+            if 'verification' in photo and (binding := offer.metrics.get('product_photo')):
+                binding['verification'] = photo['verification']
+    return offer
 
 
 def magnit_store_type(old):
@@ -136,7 +151,7 @@ def magnit_store_type(old):
 
 
 async def read_magnit(t,old):
-    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis!='package' or not old.id.isdigit():return None
+    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis not in {'package','kg','liter'} or not old.id.isdigit():return None
     if not (st:=magnit_store_type(old)):return None
     endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
     params = {'storetype':st,'catalogtype':'1'}
@@ -145,16 +160,27 @@ async def read_magnit(t,old):
     if data.get('pageUrl'):
         q=parse_qs(urlsplit(data['pageUrl']).query)
         if any(q.get(k) not in (None,[v]) for k,v in {'shopCode':old.store.id,'shopType':st,'catalogType':'1'}.items()):return None
-    if data.get('weighted',{}).get('isWeighted'):return None
-    from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge
+    from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge,magnit_stock,magnit_weighted_price,magnit_price_expiry
     from .magnit_promotions import magnit_bundle
     condition = magnit_multibuy_badge(data)
     bundle = magnit_bundle(data) if condition else None
     if condition and not bundle:return None
     if (old.store.id,old.id) in Magnit.price_disputes():return None
-    price=number(data.get('price'))
-    if not price or price<=0:return None
-    stock=number(data.get('quantity'))
+    is_weighted = bool((data.get('weighted') or {}).get('isWeighted'))
+    stock, availability = magnit_stock(data)
+    if is_weighted:
+        quote = magnit_weighted_price(data)
+        if not quote or quote[0] != old.price_basis:
+            return None
+        price = quote[1]
+    else:
+        if old.price_basis != 'package':
+            return None
+        raw_price = number(data.get('price'))
+        price = raw_price / 100 if raw_price and raw_price > 0 else None
+    if not price and availability != 'unavailable':
+        return None
+    regular = magnit_regular_price(data) if price and not is_weighted else None
     ingredients=next((clean(entry.get('value')) for entry in data.get('details',[])
                       if entry.get('type')=='stringType' and clean(entry.get('name')).casefold()=='состав'),None)
     taste=next((clean(attr.get('value')) for entry in data.get('details',[]) if entry.get('type')=='tableType'
@@ -164,11 +190,16 @@ async def read_magnit(t,old):
     offer=finalize_offer(old.model_copy(update={'name':clean(data.get('name') or old.name),'amount':None,'amount_unit':'unknown',
         'brand':magnit_brand(data) or old.brand,
         'url':magnit_product_url(old.id,old.store.id,st,data),
-        'price_rub':bundle[0] if bundle else price/100,'regular_price_rub':magnit_regular_price(data),
+        'price_rub':bundle[0] if bundle else price or old.price_rub,'regular_price_rub':regular,
+        'price_is_reference_only':price is None,
+        'price_valid_until':magnit_price_expiry(data) if price and not is_weighted and not bundle else None,
         'quantity_promotion':bundle[1] if bundle else None,'applied_min_quantity':None,
+        'single_price_rub':None,'single_requires_loyalty':None,
         'requires_loyalty':not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges',[])),
-        'nutrition':extract_nutrition(data),'stock':stock,'availability':'unavailable' if data.get('isMissing') is True or stock==0 else 'confirmed' if stock and stock>0 else 'unknown',
-        'observed_at':stamp,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
+        'nutrition':extract_nutrition(data),'stock':stock,'availability':availability,
+        'stock_observed_at':stamp if availability!='unknown' else None,
+        'stock_evidence':'magnit_branch_detail' if availability!='unknown' else None,
+        'observed_at':stamp if price else old.observed_at,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'metrics':{'magnit_variant':{'categories':categories,'taste':taste}},
         'evidence_urls':list(dict.fromkeys([endpoint+'?'+urlencode(params), *old.evidence_urls]))}))
     from .product_media import attach_photo,gallery_urls,saved_photo
@@ -183,16 +214,36 @@ class OzonSelected(BackgroundOzon):
         found=[]
         for old in items:
             if not old.id.isascii() or not old.id.isdigit():found.append(None);continue
-            data=await self.page('/product/'+old.id+'/?miniapp=supermarket')
-            if not fresh_page(data,sku=old.id) or not selected_address(data,old.catalog_verified_address or ''):found.append(None);continue
+            path='/product/'+old.id+'/?miniapp=supermarket'
+            data=await self.page(path)
+            address=selected_address(data,old.catalog_verified_address or '')
+            if not fresh_page(data,sku=old.id) or not address:found.append(None);continue
             detail=parse_product(data,old.id)
             if not detail:found.append(None);continue
-            found.append(finalize_offer(old.model_copy(update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+            stamp=now()
+            # The exact Fresh card proves this home's catalog, not a warehouse,
+            # stock observation or checkout terms inherited from the saved offer.
+            current = finalize_offer(old.model_copy(deep=True,update={'name':detail['name'],'amount':None,'amount_unit':'unknown',
+                'edible_amount_g':None,'edible_amount_evidence':None,'price_basis':'package',
+                'catalog_product_id':old.id,'catalog_context_verified':True,'catalog_verified_address':address,
+                'store':None,'store_context_verified':False,'price_context_method':None,
+                'url':OZON_BASE+path,'evidence_urls':list(dict.fromkeys([OZON_BASE+path,*old.evidence_urls])),
                 'price_rub':detail['price'],'regular_price_rub':detail['regular_price'],'requires_loyalty':detail['requires_loyalty'],
-                'bank_price_rub':detail.get('bank_price_rub'),'nutrition':detail['nutrition'],'ingredients':detail.get('ingredients'),
-                'ingredients_observed_at':now() if detail.get('ingredients') else None,
-                'observed_at':now(),'cache_hit':False,'metrics':{},'quantity_promotion':None,'applied_min_quantity':None,
-                'availability':'unavailable' if detail.get('available') is False else 'unknown','stock':None})))
+                'bank_price_rub':detail.get('bank_price_rub'),
+                'bank_price_condition':'Оплата картой Ozon Банка' if detail.get('bank_price_rub') else None,
+                'price_is_reference_only':False,'price_audience':'public','price_condition':None,'price_valid_until':None,
+                'nutrition':detail['nutrition'],'ingredients':detail.get('ingredients'),
+                'ingredients_observed_at':stamp if detail.get('ingredients') else None,
+                'observed_at':stamp,'cache_hit':False,'metrics':{},'quantity_promotion':None,'applied_min_quantity':None,
+                'single_price_rub':None,'single_requires_loyalty':None,
+                'availability':'unavailable' if detail.get('available') is False else 'unknown',
+                'stock':None,'stock_observed_at':None,'stock_evidence':None,'fulfillment':'delivery_candidate',
+                'delivery_address_verified':False,'delivery_verified_address':None,'delivery_fee_rub':None,
+                'minimum_order_rub':None,'delivery_quote':None,
+                'warnings':['Каталог Fresh для выбранного дома. Точный остаток и условия оформления не проверялись.']}))
+            if detail['name']:
+                attach_photo(current,old.id,detail['name'],detail['images'],stamp)
+            found.append(current)
         return found
 
 
@@ -230,13 +281,14 @@ from .lenta_native import LentaNative,parse_native_product
 
 class DixySelected(DixyNative):
     async def read_catalog(self,items):
-        from .dixy import Dixy,SUGGESTIONS
+        from .dixy import Dixy,SUGGESTIONS,split_store_contexts
         from .dixy_native import product_rows
         from urllib.parse import urlencode
         result=[];selected=None
         req=SearchRequest(query='товар')
         directory=await self.read({'action':'stores'})
-        stores={s.id:s for raw in directory.get('items',[]) if (s:=Dixy._store(raw,req))}
+        unique,_=split_store_contexts([s for raw in directory.get('items',[]) if (s:=Dixy._store(raw,req))])
+        stores={s.id:s for s in unique}
         for old in items:
             store=stores.get(old.store.id) if old.store else None
             if not store or not old.url or old.sales_channel!='dixy_web_store':result.append(None);continue
@@ -247,7 +299,9 @@ class DixySelected(DixyNative):
             raw=product_rows(await self.read({'action':'search','query':query}),query)
             raw=[dict(r,_observed_at=now(),_evidence=SUGGESTIONS+'?'+urlencode({'block':'quickSearch','searchQuery':query})) for r in raw if str(r.get('id'))==old.id]
             offers,_,_=Dixy.parse_offers(store,req.model_copy(update={'query':old.name}),raw,note='Точечная проверка артикула выбранного магазина')
-            for o in offers:o.sales_channel='dixy_web_store';o.availability='unknown'
+            for o in offers:
+                o.sales_channel='dixy_web_store'
+                o.price_context_method='native_store_directory_and_product_address'
             result.append(offers[0] if len(offers)==1 else None)
         return result
 
@@ -320,7 +374,17 @@ async def read_dixy(transport, old, request):
     return offer
 
 
-async def read_magnolia(transport, pairs, results):
+def _magnolia_access_refused(error):
+    return (isinstance(error,httpx.HTTPStatusError)
+            and (error.response.status_code in {401,403,429} or 'Retry-After' in error.response.headers))
+
+
+async def _magnolia_access_response(response):
+    if response.status_code in {401,403,429} or 'Retry-After' in response.headers:
+        raise httpx.HTTPStatusError('Magnolia refused catalog access',request=response.request,response=response)
+
+
+async def read_magnolia(transport, pairs, results, *, access_stopped=False):
     by_store = {}
     for i, old in pairs:
         path = product_path(old.url)
@@ -333,12 +397,24 @@ async def read_magnolia(transport, pairs, results):
             continue
         by_store.setdefault(old.store.id, []).append((i, old, path))
 
+    def stop_pending():
+        for group in by_store.values():
+            for i, _, _ in group:
+                results.setdefault(i,(None,'network_blocked'))
+
+    if access_stopped:
+        stop_pending()
+        return
     reader = Magnolia(transport)
     for group in by_store.values():
         async with reader.client() as client:
+            client.event_hooks.setdefault('response',[]).append(_magnolia_access_response)
             try:
-                await select_pickup(client, group[0][1].store)
-            except (httpx.HTTPError, ValueError):
+                region = await select_pickup(client, group[0][1].store)
+            except (httpx.HTTPError, ValueError) as error:
+                if _magnolia_access_refused(error):
+                    stop_pending()
+                    return
                 for i, _, _ in group:
                     results[i] = (None, 'unconfirmed')
                 continue
@@ -355,7 +431,7 @@ async def read_magnolia(transport, pairs, results):
                             listing.raise_for_status()
                             if listing.url.host != 'shop.mgnl.ru' or listing.url.path != '/catalog/':
                                 raise ValueError('Wrong catalog page')
-                            candidate = selected_product_path(listing.text,old.store,old.catalog_product_id)
+                            candidate = selected_product_path(listing.text,old.store,old.catalog_product_id,region=region)
                             if candidate and candidate!=path:
                                 current_path = candidate
                                 break
@@ -366,15 +442,18 @@ async def read_magnolia(transport, pairs, results):
                     response.raise_for_status()
                     if not product_path(str(response.url)):
                         raise ValueError('Wrong product page')
-                    offer = parse_selected_product(response.text, old, now())
-                    if offer:
-                        offer.url = str(response.url.copy_with(query=None,fragment=None))
+                    canonical_url = str(response.url.copy_with(query=None,fragment=None))
+                    offer = parse_selected_product(response.text,old.model_copy(update={'url':canonical_url}),now(),region=region)
                     results[i] = (offer,status)
-                except (httpx.HTTPError, ValueError):
+                except (httpx.HTTPError, ValueError) as error:
+                    if _magnolia_access_refused(error):
+                        stop_pending()
+                        return
                     results[i] = (None,status)
 
 
-async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
+                         magnolia_access_stopped=False, globus_access_stopped=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -417,7 +496,13 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
                         for i, _ in pairs:
                             results.setdefault(i, (None, failure.status))
                 elif source=='magnolia':
-                    await read_magnolia(engine.transport, pairs, results)
+                    await read_magnolia(engine.transport,pairs,results,access_stopped=magnolia_access_stopped)
+                elif source=='globus':
+                    if globus_access_stopped:
+                        results.update((i, (None, 'network_blocked')) for i, _ in pairs)
+                    else:
+                        from .globus_selected import read_saved
+                        await read_saved(engine.transport, request, pairs, results)
                 elif source=='perekrestok':
                     from .perekrestok import Perekrestok
                     reader = Perekrestok(engine.transport)
@@ -506,14 +591,26 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
         if new:
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
-            else:status='unavailable' if new.availability=='unavailable' else 'refreshed'
+            else:
+                status = 'unavailable' if (new.availability == 'unavailable'
+                    or catalog_order_unavailable(catalog_availability_observation(new.model_dump()))) else 'refreshed'
         output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
             'current':new.model_dump() if new else None,
             'price_change_rub':round(new.price_rub-old.price_rub,2)
                 if new and not new.price_is_reference_only and not old.price_is_reference_only else None,
-            'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
+            'terms_changed':bool(new and any(getattr(old,key)!=getattr(new,key)
+                for key in ('requires_loyalty','quantity_promotion','weight_promotion'))),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
             'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+    from .catalog_labels import apply_product_labels, supports_product_fields
+    positions=[i for i,row in enumerate(output) if row['current']
+               and supports_product_fields(row['current']['source'], row['current']['sales_channel'])]
+    runtime = getattr(engine.transport,'runtime',None)
+    if positions and runtime is not None:
+        enriched=apply_product_labels(runtime,
+            [Offer.model_validate(output[i]['current']) for i in positions])
+        for i,current in zip(positions,enriched,strict=True):
+            output[i]['current']=current.model_dump()
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
@@ -522,12 +619,17 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
     start=asyncio.get_running_loop().time();output=[]
+    stopped = set()
     for offset in range(0,len(items),20):
         remaining=budget_seconds-(asyncio.get_running_loop().time()-start)
         chunk=items[offset:offset+20]
         if remaining<=0:
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
-        else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining))['items']
+        else:
+            options = {f'{source}_access_stopped': True for source in stopped}
+            rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,**options))['items']
+        stopped.update(r['old']['source'] for r in rows
+                       if r['old']['source'] in {'globus', 'magnolia'} and r['status'] == 'network_blocked')
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)

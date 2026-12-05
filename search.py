@@ -12,6 +12,7 @@ p = argparse.ArgumentParser()
 p.add_argument("query")
 p.add_argument("--mode", choices=["price", "nutrition", "balanced"], default="balanced")
 p.add_argument("--pyaterochka-store", help="SAP code from a previous search, or nearby")
+p.add_argument("--dixy-store-id", help="Official Dixy branch ID within the radius; include dixy in --sources")
 p.add_argument("--sources", help="Comma-separated source IDs")
 p.add_argument("--limit", type=int, default=10)
 p.add_argument("--radius", type=int, default=None, help="Override selected zone radius")
@@ -23,10 +24,16 @@ p.add_argument("--full", action="store_true", help="Include all result groups in
 p.add_argument('--budget-seconds', type=int, default=180)
 p.add_argument('--max-requests', type=int, default=300)
 args = p.parse_args()
+sources = args.sources.split(",") if args.sources else None
+if args.dixy_store_id is not None and (args.pyaterochka_store or 'dixy' not in (sources or [])):
+    p.error('--dixy-store-id requires dixy in --sources and cannot be combined with --pyaterochka-store')
 ensure_server()
-r = httpx.post(BASE + "/api/search-jobs/start", json={"query": args.query, "mode": args.mode, "limit": args.limit, "location": location_for(args.zone, args.radius).model_dump(),
-               "pyaterochka_store": args.pyaterochka_store, "sources": args.sources.split(",") if args.sources else None, "refresh": not args.cached,
-               "verified_only": not args.exploratory,'budget_seconds':args.budget_seconds,'max_requests':args.max_requests}, timeout=25)
+payload = {"query": args.query, "mode": args.mode, "limit": args.limit, "location": location_for(args.zone, args.radius).model_dump(),
+           "pyaterochka_store": args.pyaterochka_store, "sources": sources, "refresh": not args.cached,
+           "verified_only": not args.exploratory, 'budget_seconds': args.budget_seconds, 'max_requests': args.max_requests}
+if args.dixy_store_id is not None:
+    payload['dixy_store_id'] = args.dixy_store_id
+r = httpx.post(BASE + "/api/search-jobs/start", json=payload, timeout=25)
 r.raise_for_status()
 d = r.json()
 while d.get('status') == 'running':

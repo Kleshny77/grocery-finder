@@ -30,16 +30,27 @@ from .field_feedback import FieldFeedback,FieldReport,shelf_assessment
 from .purchase_mode import PurchaseMode,purchase_channel
 from .route_validation import REASONS,item_issue,route_current,verify_magnit
 from .shopping import SelectionConflict
-from .discounts import checkout_prices
+from .discounts import checkout_prices, legacy_globus_weight_price
+from .normalize import assorted_product
+
+
+def resolve_saved_offers(engine, values):
+    from .catalog_labels import apply_product_labels, supports_product_fields
+    offers = [Offer.model_validate(value) for value in values]
+    if any(supports_product_fields(offer.source, offer.sales_channel) for offer in offers):
+        return apply_product_labels(engine.transport.runtime, offers)
+    return offers
 
 
 def comparison(original,latest):
     a,b=Offer.model_validate(original),Offer.model_validate(latest)
     same=context_equal(a,b)
+    units_match = a.price_basis == b.price_basis and not any(legacy_globus_weight_price(row) for row in (original,latest))
     return {'relation':'same_store' if same else 'other_store',
-            'price_change_rub':round(b.price_rub-a.price_rub,2) if same else None,
-            'original':original,'alternative_price_rub':None if same else b.price_rub,
-            'note':'Цена того же филиала' if same else 'Другой филиал: это альтернатива, а не изменение исходной акции'}
+            'price_change_rub':round(b.price_rub-a.price_rub,2) if same and units_match else None,
+            'original':original,'alternative_price_rub':b.price_rub if units_match and not same else None,
+            'note':'Для сравнения нужна подтверждённая цена в одной единице' if not units_match else (
+                'Цена того же филиала' if same else 'Другой филиал: это альтернатива, а не изменение исходной акции')}
 
 
 def visit_review(route, field, observations, receipt_docs, visits):
@@ -88,6 +99,7 @@ def visit_review(route, field, observations, receipt_docs, visits):
 
 
 def list_view(engine,list_id):
+    from .globus_gallery import PROJECTION_KEY
     from .store_hours import route_access
     data=engine.shopping.list_view(list_id)
     wishes=getattr(engine,'wishlist',None)
@@ -104,7 +116,17 @@ def list_view(engine,list_id):
     media=Media(engine)
     feedback=FieldFeedback(engine.transport.runtime)
     states=feedback.states()
-    models=[Offer.model_validate(x['offer']) for x in data['items']]
+    models=resolve_saved_offers(engine,[x['offer'] for x in data['items']])
+    for x,o in zip(data['items'],models):
+        origin=o.metrics.get('nutrition_observation')
+        saved_metrics = x['offer'].get('metrics') or {}
+        unresolved = o.source == 'globus' and o.sales_channel == 'direct' and assorted_product(o.name)
+        lenta_changed = o.source=='lenta' and o.sales_channel=='lenta_online_pickup' and any(
+            saved_metrics.get(key)!=o.metrics.get(key) for key in ('nutrition_evidence','nutrition_observation'))
+        gallery_changed = ((PROJECTION_KEY in saved_metrics or PROJECTION_KEY in o.metrics)
+                           and saved_metrics.get('product_photo') != o.metrics.get('product_photo'))
+        if unresolved or lenta_changed or gallery_changed or (origin and origin != saved_metrics.get('nutrition_observation')):
+            x['offer'] = {**x['offer'], 'nutrition': o.nutrition.model_dump(), 'metrics': o.metrics,'warnings':o.warnings}
     candidates=[o for o,x in zip(models,data['items']) if x['recommendation_eligible']]
     candidates += [Offer.model_validate(r['current']) for r in reviewed if r.get('current') and r.get('recommendation_eligible') and allowed(Offer.model_validate(r['current']))]
     for o in models:o.metrics['market']={'status':'no_exact_current_match','other_chain_min_rub':None}
@@ -115,7 +137,9 @@ def list_view(engine,list_id):
         x['purchase_channel']=purchase_channel(x['offer'])
         x['route_access']=route_access(o.source,x['offer'].get('store') or {})
         selected=active.get(key_of(x['offer']))
-        if selected and not matches_selected_deal(selected,x['offer']):
+        if selected and legacy_globus_weight_price(selected):
+            x['route_issue']=x.get('route_issue') or 'needs_refresh'
+        elif selected and not matches_selected_deal(selected,x['offer']):
             x['route_issue']=x.get('route_issue') or 'selected_terms_changed'
         x['catalog_progress']=[r for r in depths if o.store and r['source']==o.source and str(r['store']['id'])==o.store.id and r['channel']==o.sales_channel]
         x['receipt_checks']=[r for r in receipts if r.get('offer') and r['offer']['source']==o.source and r['offer']['id']==o.id and o.store and r['offer']['store']['id']==o.store.id and r['offer']['sales_channel']==o.sales_channel]
@@ -160,7 +184,13 @@ def list_view(engine,list_id):
 
 
 def verified_nutrition(o,content):
+    from .catalog_labels import verified_label_origin
     from .models import Nutrition
+    evidence = o.metrics.get('nutrition_evidence')
+    if isinstance(evidence,dict) and evidence.get('state')=='conflicting':
+        return o.model_copy(update={'nutrition':Nutrition()})
+    if verified_label_origin(o):
+        return o
     data=(content or {}).get('nutrition')
     if not data:
         return o
@@ -171,6 +201,7 @@ def verified_nutrition(o,content):
 
 
 def nutrition_summary(o,*,unit_rub=None):
+    from .catalog_labels import verified_label_origin
     n=o.nutrition
     same_basis=(n.basis,o.amount_unit) in {('100g','g'),('100ml','ml')}
     amount=o.edible_amount_g if n.mass_scope=='edible' else o.amount
@@ -181,11 +212,14 @@ def nutrition_summary(o,*,unit_rub=None):
         protein=n.protein*10 if (o.price_basis,n.basis) in {('kg','100g'),('liter','100ml')} and n.protein else None
     volume=1000 if o.price_basis=='liter' else o.amount if o.amount_unit=='ml' and o.price_basis in {'package','piece'} else None
     per_protein=round(price/protein,4) if protein and protein>0 else None
-    return {'label':n.model_dump(),'package_kcal':round(n.kcal*factor,2) if factor and n.kcal is not None else None,
+    result={'label':n.model_dump(),'package_kcal':round(n.kcal*factor,2) if factor and n.kcal is not None else None,
             'price_per_10g_protein_rub':round(price*10/protein,2) if per_protein is not None else None,
             'price_per_g_protein_rub':per_protein,'price_per_ml_rub':round(price/volume,4) if volume else None,
             'comparable_basis':factor is not None,'fiber_status':'unknown' if n.fiber is None else 'observed',
             'note':'На упаковку считаем только при совпадении единиц этикетки и фасовки. Неизвестное значение не равно нулю.'}
+    if origin := verified_label_origin(o):
+        result['observation']={key:origin[key] for key in ('scope','observed_at','source_url','cache_hit') if key in origin}
+    return result
 
 
 class Media:
@@ -194,8 +228,23 @@ class Media:
         self.root=engine.transport.runtime/'product-media'
         self.root.mkdir(exist_ok=True)
 
+    @staticmethod
+    def verified_cache_photo(o):
+        from .globus_gallery import PROJECTION_KEY
+        from .lenta import PICKUP_CHANNEL
+        from .product_media import saved_photo
+
+        if PROJECTION_KEY in o.metrics or (o.source=='lenta' and o.sales_channel==PICKUP_CHANNEL):
+            return (saved_photo(o) or {}).get('verification')
+        return None
+
     def key(self,o):
-        return hashlib.sha256(json.dumps([o.source,o.id,o.name,o.amount,o.amount_unit],ensure_ascii=False).encode()).hexdigest()
+        from .ranking import normalized_address
+
+        identity = [o.source,o.id,o.name,o.amount,o.amount_unit]
+        if o.store and (proof := self.verified_cache_photo(o)):
+            identity.extend([o.store.id,normalized_address(o.store.address),proof['url'],proof['sha256']])
+        return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
     def cached(self,o):
         from .product_media import package_matches,photo_binding,saved_photo
@@ -228,8 +277,12 @@ class Media:
         return title
 
     async def download(self,o,url):
+        from .globus_gallery import PROJECTION_KEY
         from .product_media import image_url
         if not image_url(o.source,url):
+            return None
+        proof = self.verified_cache_photo(o)
+        if (PROJECTION_KEY in o.metrics and not proof) or (proof and proof['url']!=url):
             return None
         signatures={'image/jpeg':('.jpg',(b'\xff\xd8\xff',)),
                     'image/png':('.png',(b'\x89PNG\r\n\x1a\n',)),
@@ -247,6 +300,8 @@ class Media:
                         return None
             ext,magic=signatures[mime]
             if not content.startswith(magic) or (mime=='image/webp' and content[8:12]!=b'WEBP'):
+                return None
+            if proof and hashlib.sha256(content).hexdigest()!=proof['sha256']:
                 return None
             filename=self.key(o)+ext
             self.write_file(filename,content)
@@ -471,7 +526,7 @@ async def route_lists(data,*,max_distance_m=3000,discounts_only=True,purchase_mo
         snap = walking_snap_distances(raw,len(nodes))
         if any(snap[i] is not None and snap[i] > MAX_APPROACH_METRES for i in {0,end_index}):
             return {**base,'status':'routing_unavailable','message':'Пешеходный путь не подтвердил точку начала или финиша.'}
-        from .shopping import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
+        from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
 
         def market_saving(item):
             market=item.get('market') or {}; peer=market.get('cheapest_alternative') or {}
@@ -652,7 +707,7 @@ def install(app,engine):
     def entry(list_id,item_id):
         found=next((x for x in engine.shopping.read('lists',list_id)['items'] if x['id']==item_id),None)
         if not found:raise HTTPException(404,'Товар не найден')
-        return Offer.model_validate(found['offer'])
+        return resolve_saved_offers(engine,[found['offer']])[0]
     @router.get('/lists/{list_id}',response_class=HTMLResponse)
     async def page(list_id:str):
         get(list_id)

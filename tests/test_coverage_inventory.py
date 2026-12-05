@@ -66,6 +66,99 @@ def test_real_inventory_counts_reconcile_without_claiming_full_assortment():
     assert not any(c['full_assortment_verified'] for c in data['chains'])
 
 
+def test_official_avokado_directory_keeps_price_scope_and_mandatory_cohort(tmp_path):
+    unavailable = tmp_path / 'avokado-official-directory.json'
+    unavailable.write_text('{}')
+    observations = {'branches':{},'networks':{}}
+    before = coverage.coverage_inventory(observations=observations,runtime=tmp_path)
+    unavailable.unlink()
+    after = coverage.coverage_inventory(observations=observations,runtime=tmp_path)
+
+    checks = {row['address']:row['official_directory_check'] for row in after['stores']
+              if row['source']=='avokado' and 'official_directory_check' in row}
+    exact = checks['Москва, Борисовская улица, 18']
+    assert exact['state']=='matched' and exact['candidates'][0]['code']=='148214'
+    assert checks['Москва, Монтажная улица, 9с1']['state']=='same_building_candidate'
+    assert checks['Москва, Советская улица, 80, стр. 10']['state']=='different_building'
+    assert after['audit_progress']==before['audit_progress']
+    assert after['mandatory_progress']==before['mandatory_progress']
+    assert after['avokado_directory']['checks_by_status']=={
+        'different_building':1,'matched':1,'same_building_candidate':1}
+    html = coverage.coverage_html(observations=observations,runtime=tmp_path)
+    assert 'Справочник «Авокадо»' in html and '148214' in html
+
+
+def test_official_avokado_directory_checked_address_does_not_follow_store_id_after_move(tmp_path):
+    moved = {'source':'avokado','id':'3f5bc467-c9f5-4cc6-a8d5-4cd5ff1b9a6a',
+             'address':'Москва, Борисовская улица, 19'}
+
+    result = coverage.attach_avokado_directory([moved],tmp_path)
+
+    assert 'official_directory_check' not in moved
+    assert result['checks_by_status']=={}
+
+
+def test_price_scopes_keep_promo_pickup_and_direct_history_separate(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    clock = datetime.now(timezone.utc)
+    historical = (clock - timedelta(days=2)).isoformat()
+    recent = (clock - timedelta(minutes=45)).isoformat()
+    expired = (clock - timedelta(minutes=15)).isoformat()
+    future = (clock + timedelta(minutes=20)).isoformat()
+    base = dict(address='Тестовая улица, 4', distance_m=0, latitude=55.8, longitude=37.76,
+                evidence='official_locator', observed_at=None)
+    rows = [dict(base,source='pyaterochka',id='A'),dict(base,source='chizhik',id='B'),
+            dict(base,source='lenta',id='C'),dict(base,source='vkusvill',id='D'),
+            dict(base,source='yarche',id='E'),
+            dict(base,source='magnit',id='F',last_price_example={**example(recent),'sales_channel':'magnit_in_store'})]
+    data = dict(stores=rows, address='Домашняя зона', latitude=55.8, longitude=37.76,
+                radius_m=1000, note='', generated_at=recent)
+    (tmp_path/'coverage-home-3km.json').write_text(json.dumps(data))
+    monkeypatch.setattr(coverage, 'Path', lambda _:tmp_path/'coverage.py')
+
+    direct = {**example(historical),'sales_channel':'direct'}
+    promo = {**example(recent),'sales_channel':'edadeal','price_valid_until':expired}
+    pickup = {**example(recent),'sales_channel':'lenta_online_pickup'}
+    program = {**example(recent),'sales_channel':'vkusvill_base_basket'}
+    native_promo = {**example(recent),'sales_channel':'direct','price_context_method':'retailer_branch_promotion_feed'}
+    journal = {'branches': {row['id']: {
+        'source':row['source'], 'store_id':row['id'], 'store':row, 'last_price_example':sample}
+        for row, sample in zip(rows, (promo, promo, pickup, program, native_promo))}}
+    journal['branches']['A']['last_prices_by_channel'] = {
+        'direct':direct, 'edadeal':promo,
+        'yandex_eda':{**example(recent),'sales_channel':'yandex_eda'},
+    }
+    journal['branches']['B']['last_promotion_read'] = {
+        'state':'no_matches', 'observed_at':recent, 'price_scope':'promotions', 'sales_channel':'edadeal',
+    }
+    sources=[dict(id='pyaterochka',name='Пятёрочка',observed_at=future,checked_query='молоко',
+                  checked_address='Другая зона',checked_radius_m=2000,
+                  branch_checks=[dict(store_id='A'),dict(store_id='outside')])]
+    result=coverage.coverage_inventory(sources, observations=journal)
+
+    found = {row['id']:row for row in result['stores']}
+    assert found['A']['last_price_example']['sales_channel']=='edadeal'
+    assert found['A']['price_evidence_by_scope']['branch_catalog']['observed_at']==historical
+    assert found['A']['price_evidence_by_scope']['promotions']['validity']=='expired'
+    assert found['A']['price_evidence_by_scope']['promotions']['within_24h']
+    assert found['A']['assortment_scope']=='not_proven_complete'
+    assert found['B']['assortment_scope']=='promotions'
+    assert found['F']['price_evidence_by_scope']=={}
+    chain = next(chain for chain in result['chains'] if chain['source']=='pyaterochka')
+    assert chain['current_branch_checks']==[dict(store_id='A')]
+    assert chain['last_check']['matches_inventory_zone'] is False
+    counts=result['mandatory_progress']
+    assert counts['with_dated_prices_by_scope']=={
+        'promotions':3,'branch_catalog':1,'online_pickup':1,'limited_program':1,'store_scanner':0,'unknown':0}
+    assert counts['with_promotion_read']==1
+    assert counts['with_promotions_only']==2
+    assert counts['with_branch_catalog_price_within_24h']==0
+    assert counts['without_branch_catalog_prices']==5
+    assert result['coverage_percent'] is None and not result['catalog_complete']
+    assert 'Последний поиск сети в другой зоне' in coverage.coverage_html(sources,observations=journal)
+
+
 def test_locator_alias_requires_same_official_id_address_and_coordinates():
     base = dict(source='avoska', id='map:36', address='Щелковское шоссе, д.57, корп.1',
                 latitude=55.810547, longitude=37.791028, evidence='official_locator', url='locator')
@@ -247,3 +340,39 @@ def test_closed_goal_exclusion_preserves_inventory_conflicts_and_newer_prices(tm
     assert progress['closed_branches_excluded'] == progress['deferred_branches'] == 1
     assert result['next_steps'][0]['without_price_example_points'] == 1
     assert {r['id'] for r in result['stores'] if r.get('goal_excluded_closed')} == {'closed','deferred'}
+
+
+def test_excluded_channel_and_deferred_network_are_separate_from_mandatory_coverage(tmp_path, monkeypatch):
+    direct='2026-11-16T01:00:00Z'
+    delivery='2026-11-17T01:00:00Z'
+    allowed={**example(direct), 'sales_channel':'direct', 'price_rub':100}
+    old={**example(delivery), 'sales_channel':'yandex_eda', 'price_rub':55}
+    base=dict(address='Тестовая улица, 4',latitude=55.8,longitude=37.76,distance_m=0,
+              evidence='historical_sample',observed_at=delivery,last_price_example=old)
+    rows=[dict(base,source='pyaterochka',id='A'),dict(base,source='pyaterochka',id='B'),
+          dict(base,source='pyaterochka',id='C',last_prices_by_channel={'direct':allowed,'yandex_eda':old}),
+          dict(base,source='dobryninsky',id='D',last_price_example=allowed,observed_at=direct),
+          dict(base,source='yarche_online',id='E',last_price_example=None),
+          dict(base,source='okey',id='F',last_price_example=None)]
+    data=dict(stores=rows,latitude=55.8,longitude=37.76,radius_m=1000, note='',generated_at=delivery)
+    path=tmp_path/'coverage-home-3km.json'
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(coverage,'Path',lambda _:tmp_path/'coverage.py')
+    journal={'branches':{'a':{'source':'pyaterochka','store_id':'A','store':base,
+        'last_price_example':old,'last_prices_by_channel':{'direct':allowed, 'yandex_eda':old},
+        'last_catalog_read':{'sales_channel':'yandex_eda','state':'offers','observed_at':delivery}}}}
+    result=coverage.coverage_inventory(observations=journal)
+    a,b,c,d,e,f=[next(row for row in result['stores'] if row['id']==key) for key in 'ABCDEF']
+    for row in (a,c):
+        assert row['has_dated_price_example'] and row['last_price_example']['price_rub']==100
+        assert row['excluded_sales_channels']==['yandex_eda']
+    assert 'last_catalog_read' not in a
+    assert 'last_price_example' not in b and not b['has_dated_price_example'] and b['price_gap']
+    assert 'yandex_eda' not in c['last_prices_by_channel']
+    assert d['has_dated_price_example'] and d['policy']['connection_deferred'] and d['policy']['search_allowed']
+    assert e['policy']['coverage_scope']=='closed' and f['policy']['coverage_scope']=='redirected'
+    assert result['audit_progress']['unique_known_branches']==6
+    assert result['mandatory_progress']['known_branches']==3
+    assert result['mandatory_progress']['with_dated_price_examples']==2
+    assert result['scope_exclusions']['branches_with_excluded_channel_evidence']==3
+    assert json.loads(path.read_text())==data and journal['branches']['a']['last_price_example']==old

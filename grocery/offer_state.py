@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from math import isfinite
 from .discounts import checkout_prices
+from .globus_availability import EVIDENCE, ORDER_UNAVAILABLE, SCOPE, matching_storefront_status
 
 
 def evidence_age(stamp, *, as_of=None):
@@ -17,32 +18,96 @@ def fresh_observation(stamp, *, max_age=300, as_of=None, cached=False):
     return age is not None and 0 <= age <= max_age and not cached
 
 
+READ_FAILURES = {
+    'sku_not_in_results':'Артикул не найден в прочитанной выдаче филиала',
+    'product_page_missing':'Карточка товара вернула 404',
+    'network_blocked':'Магазин отклонил запрос каталога',
+}
+FAILED_CHECKS = READ_FAILURES.keys() | {
+    'unconfirmed','error','unread','budget_exhausted','not_checked_budget','context_changed',
+    'identity_changed','not_supported','needs_login','disabled','invalid_saved_offer',
+}
+
+
+def catalog_availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
+    store = (offer.get('store') or {}).get('id')
+    if (offer.get('source') != 'globus' or offer.get('sales_channel') != 'direct'
+            or not offer.get('store_context_verified') or not store):
+        return None
+    sku = offer.get('catalog_product_id') or offer.get('id')
+    value = (offer.get('metrics') or {}).get('catalog_availability')
+    state = matching_storefront_status(value, sku=sku, store_id=store)
+    if not state:
+        return None
+    stamp = value['observed_at']
+    fresh = check_status not in FAILED_CHECKS and fresh_observation(
+        stamp, as_of=as_of, max_age=max_age, cached=offer.get('cache_hit', False))
+    labels = {'available': 'Доступен в онлайн-витрине филиала',
+              'temporarily_unavailable': 'Временно недоступен в онлайн-витрине филиала',
+              'unavailable': 'Недоступен в онлайн-витрине филиала'}
+    return {'state': state, 'scope': SCOPE, 'evidence': EVIDENCE, 'state_id': value['state_id'],
+            'sku': sku, 'store_id': store, 'observed_at': stamp, 'fresh': fresh,
+            'label': labels[state] if fresh else 'Прошлая проверка онлайн-витрины: ' + labels[state].lower(),
+            'physical_stock_verified': False}
+
+
+def catalog_order_unavailable(status):
+    return bool(status and status['fresh'] and status['state'] in ORDER_UNAVAILABLE)
+
+
+def availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
+    state = offer.get('availability', 'unknown')
+    quantity = offer.get('stock')
+    if offer.get('source') == 'globus' and quantity is None and not offer.get('stock_evidence'):
+        # Older Globus snapshots promoted a storefront flag into the general stock state.
+        state = 'unknown'
+    valid_quantity = type(quantity) in {int, float} and isfinite(quantity) and quantity >= 0
+    scoped = bool(
+        (offer.get('store_context_verified') and (offer.get('store') or {}).get('id'))
+        or (offer.get('delivery_address_verified') and offer.get('delivery_verified_address'))
+        or (offer.get('catalog_context_verified') and offer.get('catalog_verified_address'))
+    )
+    if state == 'unavailable' or (valid_quantity and quantity == 0):
+        reported = 'unavailable'
+    elif state == 'confirmed' or (valid_quantity and quantity > 0):
+        reported = 'available'
+    else:
+        reported = 'unknown'
+    if not scoped or reported == 'unknown':
+        return {'state':'unknown', 'observed_at':None, 'evidence':None}
+    stamp = offer.get('stock_observed_at') or offer.get('observed_at')
+    current = check_status not in FAILED_CHECKS and fresh_observation(
+        stamp, as_of=as_of, max_age=max_age, cached=offer.get('cache_hit', False))
+    return {'state':reported if current else 'unknown', 'observed_at':stamp,
+            'evidence':offer.get('stock_evidence') or 'scoped_catalog_response',
+            'reported_state':reported}
+
+
 def observation(offer, check_status='not_checked', attempted_at=None, max_age=300, *, as_of=None):
     o=offer or {}
     age=evidence_age(o.get('observed_at'), as_of=as_of)
     fresh=age is not None and 0<=age<=max_age and not o.get('cache_hit',False)
     price=o.get('price_rub')
-    payable=type(price) in {int,float} and isfinite(price) and price>0 and not o.get('price_is_reference_only')
-    read_failures={
-        'sku_not_in_results':'Артикул не найден в прочитанной выдаче филиала',
-        'product_page_missing':'Карточка товара вернула 404',
-        'network_blocked':'Магазин отклонил запрос каталога',
-    }
-    failed=(check_status in read_failures or check_status in {
-        'unconfirmed','error','unread','budget_exhausted','not_checked_budget','context_changed',
-        'identity_changed','not_supported','needs_login','disabled','invalid_saved_offer',
-    })
-    explicit_absence=bool(o and (o.get('availability')=='unavailable' or o.get('stock')==0))
+    valid_price=type(price) in {int,float} and isfinite(price) and price>0
+    quote=checkout_prices(o, 1, at=as_of) if valid_price else None
+    payable=bool(quote and quote['best_unit_rub'] is not None)
+    failed=check_status in FAILED_CHECKS
+    stock=availability_observation(o, check_status, as_of=as_of, max_age=max_age)
+    explicit_absence=stock['state']=='unavailable'
     if failed:state='unread'
     elif check_status in {'not_checked','not_requested'} and not o:state='not_checked'
-    elif not fresh:state='stale' if o else 'not_checked'
     elif explicit_absence:state='unavailable'
-    elif not payable or not checkout_prices(o, 1, at=as_of)['best_discount_percent']:state='no_discount'
+    elif not fresh:state='stale' if o else 'not_checked'
+    elif not payable:state='price_unconfirmed'
+    elif not quote['best_discount_percent']:state='no_discount'
     else:state='fresh'
     labels={'fresh':'Свежая цена каталога со скидкой','no_discount':'Свежая цена каталога; скидка не указана','stale':'Старое наблюдение',
-            'unread':'Не удалось прочитать; наличие неизвестно','unavailable':'Каталог явно сообщает об отсутствии','not_checked':'Ещё не проверялось'}
-    return {'state':state,'label':read_failures.get(check_status, labels[state]),
+            'price_unconfirmed':'Действующая цена не подтверждена','unread':'Не удалось прочитать; наличие неизвестно','unavailable':'Каталог явно сообщает об отсутствии','not_checked':'Ещё не проверялось'}
+    result = {'state':state,'label':READ_FAILURES.get(check_status, labels[state]),
             'price_fresh':fresh and payable and not failed and not explicit_absence,
-            'price_observed_at':o.get('observed_at'),'attempted_at':attempted_at,
+            'availability_observation':stock,'price_observed_at':o.get('observed_at'),'attempted_at':attempted_at,
             'age_seconds':int(age) if age is not None and age>=0 else None,
             'discount_confirmed':state=='fresh','physical_stock_guaranteed':False}
+    if catalog := catalog_availability_observation(o, check_status, as_of=as_of, max_age=max_age):
+        result['catalog_availability'] = catalog
+    return result

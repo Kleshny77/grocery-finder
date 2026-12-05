@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from urllib.parse import urlencode
 
 import httpx
 
+from .background_worker import access_code
+from .catalog_labels import attach_x5_label_origin
+from .market import variant_name_tokens
 from .normalize import radius_bounds
 from .models import Nutrition, Offer, QuantityPromotion, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
@@ -110,6 +116,22 @@ def quantity_promotion(value):
     return QuantityPromotion(price_rub=price, minimum_quantity=int(match[1]), condition=condition)
 
 
+def stock_signal(data):
+    """Keep availability and quantity from one explicit store response."""
+    raw = data.get("stock")
+    if isinstance(raw, str) and not re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?", raw.strip()):
+        raw = None
+    quantity = number(raw) if type(raw) in {int, float, str} else None
+    if quantity is not None and (quantity < 0 or not isfinite(quantity)):
+        quantity = None
+    available = data.get("is_available")
+    if available is False or quantity == 0:
+        return quantity, "unavailable"
+    if available is True or quantity is not None:
+        return quantity, "confirmed"
+    return None, "unknown"
+
+
 def package_title(name, detail):
     detail_name = clean(detail.get('name') or detail.get('title'))
     package = clean(detail.get('package_quantity'))
@@ -123,13 +145,43 @@ def package_title(name, detail):
     return f'{name} {package}' if declared[0] is not None else name
 
 
+def x5_detail_identity(anchor):
+    if not isinstance(anchor,dict):
+        return None
+    sku, name = anchor.get('sku'), anchor.get('name')
+    amount, unit = anchor.get('amount'), anchor.get('amount_unit')
+    if (not isinstance(sku,str) or not re.fullmatch(r'[1-9][0-9]{0,15}',sku)
+            or not isinstance(name,str) or not 1 <= len(name) <= 500
+            or type(amount) not in (int,float) or not 0 < amount <= 1_000_000
+            or unit not in {'g','ml','piece'} or amount_from_name(name) != (amount,unit)):
+        return None
+    return sku,clean(name).casefold(),amount,unit
+
+
+def x5_detail_anchor(value, store_id, stamp, listing_url):
+    raw_id = value.get('plu') or value.get('id')
+    if type(raw_id) not in (str,int) or value.get('uom') not in (None,'шт'):
+        return None
+    name = clean(value.get('name') or value.get('title'))
+    title = package_title(name,value)
+    if not title:
+        return None
+    amount, unit = amount_from_name(title)
+    anchor = {'sku':str(raw_id),'name':title,'amount':amount,'amount_unit':unit,
+              'store_id':store_id,'listed_at':stamp,'listing_url':listing_url}
+    return anchor if x5_detail_identity(anchor) else None
+
+
 def native_nutrition(data):
     basis = data.get('_published_label_basis') or {}
-    if basis.get('basis') != '100g' or not basis.get('evidence_url'):
+    if not isinstance(basis, dict) or basis.get('basis') != '100g' or not basis.get('evidence_url'):
         from .providers import extract_nutrition
         return extract_nutrition(data)
     values = {}
-    for row in data.get('nutrients') or []:
+    rows = data.get('nutrients')
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
         label, value = clean(row.get('text')).lower(), number(row.get('value'))
         field = {'белки':'protein','жиры':'fat','углеводы':'carbs','ккал':'kcal',
                  'клетчатка':'fiber','пищевые волокна':'fiber'}.get(label)
@@ -159,6 +211,29 @@ def matches_store(payload, store_id):
     return any(str(payload.get(key, "")) == store_id for key in identity_keys) or any(
         matches_store(payload.get(key), store_id) for key in ("store", "context", "meta")
     )
+
+
+def x5_access_failure(error, stage):
+    reason = "needs_login" if isinstance(error, NeedsLogin) else "access_check"
+    failure = {"stage": stage, "code": reason}
+    if isinstance(error, (NeedsLogin, NetworkBlocked)):
+        return failure
+    if not isinstance(error, httpx.HTTPStatusError):
+        return None
+    response = error.response
+    retry = response.headers.get("Retry-After")
+    if response.status_code not in (401, 403, 429) and retry is None:
+        return None
+    failure.update(code=access_code(response.status_code, "rate_limited"), http_status=response.status_code)
+    if retry and len(retry) <= 64:
+        try:
+            stamp = time.time()
+            deadline = stamp + int(retry) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+            if deadline > stamp:
+                failure["retry_after"] = deadline
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+    return failure
 
 
 class X5Read:
@@ -247,13 +322,39 @@ class ScopedX5Catalog(X5Read):
             if unmapped:
                 message += " Идентификаторы карты не сопоставлены с каталогом; остатки по ним не запрашиваются."
             return SourceResult(source=self.id, status="partial", stores=stores[:10], message=message, truncated=bool(unmapped))
-        semaphore = asyncio.Semaphore(2)
+        semaphore = asyncio.Semaphore(1 if self.id == "pyaterochka" else 2)
+        detail_failure = None
+        detail_anchors, detail_observations, stock_observations = {}, {}, {}
+        price_evidence = []
         offers = []
         failures = []
         access_errors = []
         truncated = bool(unmapped)
 
+        def observed_detail(store_id, sku, state, stamp, *, name=None):
+            anchor = detail_anchors.get(store_id,{}).get(sku)
+            if anchor is None:
+                return
+            event = {'state':state,'observed_at':stamp,'identity':list(x5_detail_identity(anchor)),
+                     'source_url':f'{self.catalog_base}/catalog/v2/stores/{store_id}/products/{sku}'}
+            if name is not None:
+                event['verified_name'] = name
+            detail_observations.setdefault(store_id,{})[sku] = event
+            return event
+
+        def observed_stock(anchor, payload, quantity, availability, scope, source_url, stamp):
+            if availability == 'unknown':
+                return
+            sku = anchor['sku']
+            proof = {'identity':list(x5_detail_identity(anchor)), 'observed_at':stamp, 'source_url':source_url}
+            if quantity is not None:
+                proof['catalog_quantity'] = quantity
+            if type(available := payload.get('is_available')) is bool:
+                proof['reported_available'] = available
+            stock_observations.setdefault(anchor['store_id'],{}).setdefault(sku,{})[scope] = proof
+
         async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
+            nonlocal detail_failure
             prices = value.get("prices") or {}
             # These scoped X5 endpoints use labelled ruble prices. Unknown price
             # shapes, personal discounts and an unspecified promotion are not
@@ -267,63 +368,117 @@ class ScopedX5Catalog(X5Read):
             consistent = search_verified and not conflicting_store(value, store.id)
             explicit_store = search_identity or matches_store(value, store.id)
             verified = consistent and (self.id != "pyaterochka" or explicit_store)
-            stock = number(value.get("stock")) if not isinstance(value.get("stock"), (dict, list)) else None
-            available = value.get("is_available")
-            availability = "unavailable" if (stock is not None and stock <= 0) or available is False else "confirmed" if available is True else "unknown"
+            stock, availability = stock_signal(value)
+            stock_observed = verified and availability != "unknown"
             result = Offer(id=product_id, source=self.id, name=clean(value.get("name") or value.get("title")), price_rub=price,
+                           catalog_product_id=product_id if self.id == 'pyaterochka' else None,
                            url=pyaterochka_product_url(product_id) if self.id == 'pyaterochka' else None,
                            live_catalog_url=live_pyaterochka_url(product_id, store.id) if self.id == 'pyaterochka' else None,
                            regular_price_rub=single_item_sale(prices)[1] if single_item_sale(prices) else None,
                            store=store, store_context_verified=verified, fulfillment="pickup", stock=stock, availability=availability,
-                           evidence_urls=[search_url + "?" + urlencode({"q": request.query, "mode": "store"}), detail_url],
+                           stock_observed_at=search_time if stock_observed else None,
+                           stock_evidence="x5_store_search" if stock_observed else None,
+                           evidence_urls=[search_url + "?" + urlencode({"q": request.query, "mode": "store"})],
                            observed_at=search_time)
             result = finalize_offer(result)
             attach_photo(result,product_id,result.name,x5_image_urls(value),search_time)
+            anchor = detail_anchors.get(store.id,{}).get(product_id)
+            if (self.id == 'pyaterochka' and verified and value.get('uom') == 'шт' and anchor
+                    and (result.amount,result.amount_unit) == (anchor['amount'],anchor['amount_unit'])):
+                result.price_context_method = 'x5_selected_store_search'
             if not relevance(result, request):
+                if self.id == 'pyaterochka' and result.price_context_method == 'x5_selected_store_search':
+                    # Preserve a payable address price without expanding the query's visible results or PDP reads.
+                    price_evidence.append(result.model_copy(deep=True,update={
+                        'stock':None,'availability':'unknown','stock_observed_at':None,'stock_evidence':None}))
                 return None
             if not read_label:
                 result.warnings.append("Подробная карточка этой позиции не прочитана: за поиск проверяется до 12 карточек. КБЖУ и условия дополнительных ценовых акций неизвестны.")
                 return result
             try:
                 async with semaphore:
-                    detail = await self.get(detail_url, mode="store", include_restrict="true")
+                    if detail_failure is not None:
+                        result.warnings.append("Подробные карточки «Пятёрочки» временно недоступны. Показаны данные адресной выдачи.")
+                        return result
+                    try:
+                        detail = await self.get(detail_url, mode="store", include_restrict="true")
+                    except (httpx.HTTPStatusError, NetworkBlocked, NeedsLogin) as error:
+                        if self.id == "pyaterochka":
+                            detail_failure = x5_access_failure(error, "detail")
+                            observed_detail(store.id,product_id,'read_failed',now())
+                        raise
+                detail_observed_at = now()
+                envelope_conflicts = conflicting_store(detail, store.id)
                 if isinstance(detail, dict) and isinstance(detail.get("data"), dict):
                     detail = detail["data"]
                 detail_id = detail.get("plu") or detail.get("id") if isinstance(detail, dict) else None
-                if str(detail_id) != product_id or conflicting_store(detail, store.id):
+                if str(detail_id) != product_id or envelope_conflicts or conflicting_store(detail, store.id):
+                    observed_detail(store.id,product_id,'context_unverified',detail_observed_at)
                     result.store_context_verified = False
+                    result.price_context_method = None
                     result.warnings.append("Подробная карточка вернула другой товар или магазин.")
                 else:
-                    if consistent and matches_store(detail, store.id):
-                        result.store_context_verified = True
                     title = package_title(result.name, detail)
                     if title is None:
+                        observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                         return None
+                    detail_name = clean(detail.get("name") or detail.get("title"))
+                    package = amount_from_name(title)
+                    if detail_name and (
+                        variant_name_tokens(detail_name, package) != variant_name_tokens(result.name, package)
+                    ):
+                        observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
+                        result.live_catalog_url = None
+                        result.warnings.append("Подробная карточка вернула другой вариант. Показаны данные адресной выдачи.")
+                        return result
+                    if consistent and matches_store(detail, store.id):
+                        result.store_context_verified = True
+                    result.evidence_urls.append(detail_url)
                     result.name = title
+                    detail_event = None
+                    if self.id == 'pyaterochka':
+                        actual_title = package_title(detail_name,detail) if detail_name else None
+                        if (result.store_context_verified and detail.get('uom') == 'шт' and actual_title
+                                and amount_from_name(actual_title) == amount_from_name(title)):
+                            detail_event = observed_detail(store.id,product_id,'verified',detail_observed_at,name=actual_title)
+                        else:
+                            observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                     latest_price = ordinary_price(detail.get("prices"))
+                    if self.id == 'pyaterochka' and detail_event is None:
+                        result.price_context_method = None
                     if latest_price is not None and latest_price > 0:
                         result.price_rub = latest_price
+                        result.observed_at = detail_observed_at
                         sale = single_item_sale(detail.get('prices'))
                         result.regular_price_rub = sale[1] if sale else None
+                        if self.id == 'pyaterochka' and detail_event is not None:
+                            result.price_context_method = 'x5_selected_store_product_detail'
                     elif isinstance(detail.get('prices'), list):
                         # An explicit, unrecognised condition must not inherit a cheap list price.
                         return None
                     result.quantity_promotion = quantity_promotion(detail.get('prices'))
-                    latest_stock = number(detail.get("stock")) if not isinstance(detail.get("stock"), (dict, list)) else None
-                    latest_available = detail.get("is_available")
-                    if latest_stock is not None:
+                    latest_stock, latest_availability = stock_signal(detail)
+                    if (latest_availability != "unknown" and result.store_context_verified
+                            and (self.id != 'pyaterochka' or detail_event is not None)):
                         result.stock = latest_stock
-                    if latest_available is False or (latest_stock is not None and latest_stock <= 0):
-                        result.availability = "unavailable"
-                    elif latest_available is True:
-                        result.availability = "confirmed"
+                        result.availability = latest_availability
+                        result.stock_observed_at = detail_observed_at
+                        result.stock_evidence = "x5_store_detail"
+                        if detail_event is not None:
+                            observed_stock(anchor, detail, latest_stock, latest_availability,
+                                           'detail', detail_url, detail_observed_at)
                     result.nutrition = native_nutrition(detail)
                     if isinstance(detail.get('composition'), str):
                         result.ingredients = clean(detail['composition']) or None
-                        result.ingredients_observed_at = now() if result.ingredients else None
-                    result.observed_at = now()
+                        result.ingredients_observed_at = detail_observed_at if result.ingredients else None
                     result = finalize_offer(result)
-                    attach_photo(result,detail_id,title,x5_image_urls(detail),result.observed_at)
+                    if detail_name:
+                        attach_x5_label_origin(result, detail.get('_published_label_basis'), detail_url, detail_observed_at)
+                    if detail_event is not None and (origin := result.metrics.get('nutrition_observation')):
+                        detail_event['basis_source_url'] = origin['basis_source_url']
+                        detail_event['nutrition'] = result.nutrition.model_dump(
+                            include={'basis','kcal','protein','fat','carbs','fiber'},exclude_none=True)
+                    attach_photo(result,detail_id,title,x5_image_urls(detail),detail_observed_at)
             except Exception:
                 result.warnings.append("Подробная карточка не получена; использованы цена и наличие текущего поиска. КБЖУ неизвестны.")
             if not result.store_context_verified:
@@ -332,15 +487,81 @@ class ScopedX5Catalog(X5Read):
 
         pending = []
         pagination=[]
+        from .budget import BudgetExceeded, current_budget
+        boundary = (getattr(self, 'continuation_state', None) if self.id == 'pyaterochka'
+                    and request.catalog_offset and getattr(self, 'verify_boundary', False) else None)
+
+        def boundary_stop(code, *, stage='boundary', access_failure=None, restart=False):
+            return SourceResult(source=self.id, status='partial', stores=nearby, truncated=True,
+                error_code=code, browser_evidence={'read_failure':access_failure or {'stage':stage, 'code':code},
+                    'failure_scope':'source' if access_failure else 'branch',
+                    **({'pagination_restart_store_id':nearby[0].id} if restart else {})},
+                message='Продолжение X5 остановлено до принятия нового окна; прежние цены сохранены.')
+
+        if self.id == 'pyaterochka' and request.catalog_offset and getattr(self, 'verify_boundary', False):
+            from .ranking import normalized_address
+            if not isinstance(boundary, dict) or len(nearby) != 1:
+                return boundary_stop('pagination_unverified')
+            prior_ids = boundary.get('product_ids')
+            prior_offset, prior_limit = boundary.get('offset'), boundary.get('limit')
+            if (boundary.get('source') != self.id or boundary.get('query') != request.query
+                    or type(prior_offset) is not int or prior_offset < 0
+                    or type(prior_limit) is not int or prior_limit != request.per_source_limit
+                    or not isinstance(prior_ids, list) or len(prior_ids) != prior_limit
+                    or not all(isinstance(sku,str) and re.fullmatch(r'[0-9]+',sku) for sku in prior_ids)
+                    or len(set(prior_ids)) != len(prior_ids)
+                    or prior_offset + len(prior_ids) != request.catalog_offset
+                    or boundary.get('next_offset') != request.catalog_offset):
+                return boundary_stop('pagination_unverified')
+            previous_store = boundary.get('store') or {}
+            store = nearby[0]
+            if (previous_store.get('id') != store.id
+                    or normalized_address(previous_store.get('address')) != normalized_address(store.address)
+                    or any(number(previous_store.get(key)) is None for key in ('latitude','longitude'))
+                    or distance(store.latitude,store.longitude,
+                                number(previous_store['latitude']),number(previous_store['longitude'])) > 30):
+                return boundary_stop('context_unverified')
+            if (budget := current_budget.get()) and budget.remaining() < 2:
+                return boundary_stop('request_budget')
         for store in nearby:
             search_url = f"{self.catalog_base}/catalog/v3/stores/{store.id}/search"
+            if boundary is not None:
+                try:
+                    anchor = await self.get(search_url, q=request.query, mode='store',
+                        limit=prior_limit, offset=prior_offset, include_restrict='true')
+                except BudgetExceeded:
+                    return boundary_stop('request_budget')
+                except httpx.HTTPStatusError as error:
+                    failure = x5_access_failure(error, 'boundary')
+                    return boundary_stop(failure['code'] if failure else 'catalog_read_failed', access_failure=failure)
+                except (NetworkBlocked, NeedsLogin, httpx.RequestError, TimeoutError):
+                    return boundary_stop('catalog_read_failed')
+                if (not isinstance(anchor,list) and not (isinstance(anchor,dict)
+                        and any(isinstance(anchor.get(key),(list,dict)) for key in ('products','items','results','data')))):
+                    return boundary_stop('pagination_unverified')
+                anchor_rows = rows(anchor, ('products','items','results','data'))
+                if conflicting_store(anchor,store.id) or any(conflicting_store(row,store.id) for row in anchor_rows):
+                    return boundary_stop('context_unverified')
+                if [str(row.get('plu') or row.get('id')) for row in anchor_rows] != prior_ids:
+                    return boundary_stop('page_changed',restart=True)
             try:
                 data = await self.get(search_url, q=request.query, mode="store", limit=request.per_source_limit, offset=request.catalog_offset, include_restrict="true")
+            except BudgetExceeded:
+                if boundary is not None:
+                    return boundary_stop('request_budget',stage='index')
+                failures.append(store.id)
+                continue
             except (NetworkBlocked, NeedsLogin) as error:
+                if boundary is not None:
+                    return boundary_stop('catalog_read_failed',stage='index')
                 failures.append(store.id)
                 access_errors.append(error)
                 continue
             except httpx.HTTPStatusError as error:
+                if boundary is not None:
+                    failure = x5_access_failure(error, 'index')
+                    return boundary_stop(failure['code'] if failure else 'catalog_read_failed',
+                                         stage='index', access_failure=failure)
                 if error.response.status_code in (401, 403):
                     access_errors.append(error)
                 failures.append(store.id)
@@ -355,11 +576,24 @@ class ScopedX5Catalog(X5Read):
             found = rows(data, ("products", "items", "results", "data"))
             truncated |= len(found) >= request.per_source_limit
             verified = not conflicting_store(data, store.id)
+            if self.id == 'pyaterochka' and any(conflicting_store(row,store.id) for row in found):
+                verified = False
+            if boundary is not None and not verified:
+                return boundary_stop('context_unverified',stage='index')
             if verified:
+                if self.id == 'pyaterochka':
+                    anchors = detail_anchors.setdefault(store.id,{})
+                    for value in found[:request.per_source_limit]:
+                        anchor = x5_detail_anchor(value,store.id,search_time,search_url)
+                        if anchor:
+                            anchors[anchor['sku']] = anchor
+                            quantity, availability = stock_signal(value)
+                            observed_stock(anchor, value, quantity, availability, 'search', search_url, search_time)
                 pagination.append({'source':self.id,'store':store.model_dump(),'offset':request.catalog_offset,
                     'limit':request.per_source_limit,'next_offset':request.catalog_offset+request.per_source_limit if len(found)>=request.per_source_limit else None,
                     'product_ids':[str(row.get('plu') or row.get('id')) for row in found],
-                    'processed_product_ids':[str(row.get('plu') or row.get('id')) for row in found[:request.per_source_limit]], 'query':request.query})
+                    'processed_product_ids':[str(row.get('plu') or row.get('id')) for row in found[:request.per_source_limit]],
+                    **({'previous_window_verified':True} if boundary is not None else {}), 'query':request.query})
             # The exact-store card has already confirmed this SAP, address and location.
             # A product does not have to repeat the SAP when fetched from its store route.
             # The official card/map supplied a SAP code, address and coordinates;
@@ -376,15 +610,31 @@ class ScopedX5Catalog(X5Read):
             return SourceResult(source=self.id, status="error", read_method="access_check", stores=nearby,
                 message="X5 вернул карточку точки, но не удалось прочитать её поисковую выдачу.")
         offers = [offer for offer in await asyncio.gather(*pending) if offer]
+        if self.id == 'pyaterochka':
+            for window in pagination:
+                store_id = window['store']['id']
+                window['x5_detail_anchors'] = detail_anchors.get(store_id,{})
+                window['x5_detail_observations'] = detail_observations.get(store_id,{})
+                window['x5_stock_observations'] = stock_observations.get(store_id,{})
         messages = []
+        evidence = {"pagination": pagination}
+        if detail_failure is not None:
+            code = detail_failure["code"]
+            for window in pagination:
+                window.update(stop_reason=code, read_failure=detail_failure)
+            evidence.update(read_failure=detail_failure, failure_scope="source")
+            messages.append("Чтение подробных карточек остановлено после отказа доступа. Полученные адресные цены сохранены.")
         if failures:
             messages.append(f"Не ответили {len(failures)} из {len(nearby)} найденных магазинов.")
         if unmapped:
             messages.append("Часть идентификаторов карты не удалось подтвердить для каталога.")
         if not offers:
             messages.append("Сопоставимых предложений с понятной обычной ценой не получено; неизвестные форматы не интерпретируются как цена.")
-        return SourceResult(source=self.id, status="partial" if failures or unmapped or not offers else "ok", offers=offers,
-                            stores=nearby, truncated=truncated, browser_evidence={'pagination':pagination}, message=" ".join(messages))
+        return SourceResult(source=self.id,
+                            status="partial" if failures or unmapped or not offers or detail_failure else "ok",
+                            error_code=detail_failure["code"] if detail_failure else None, offers=offers, stores=nearby,
+                            catalog_price_evidence=price_evidence,
+                            truncated=truncated or bool(detail_failure), browser_evidence=evidence, message=" ".join(messages))
 
 
 class PyaterochkaScoped(ScopedX5Catalog):

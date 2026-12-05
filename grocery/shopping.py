@@ -4,7 +4,7 @@ import math
 import sqlite3
 import uuid
 from contextlib import closing
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from itertools import combinations, permutations
 from typing import Literal
 
@@ -12,12 +12,14 @@ import httpx
 from pydantic import BaseModel, Field, ConfigDict
 from .models import Offer, SearchRequest, now
 from .market import identity, canonical_brand, canonical_text, fresh, price_row
+from .product_identity import listing_sku
 from .ranking import rank, access_group, relevance
-from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
-from .discounts import apply_quantity_promotion, checkout_prices
+from .preferences import sales_scope_allowed
+from .discounts import checkout_prices
+from .normalize import finalize_offer
 from .walking import FOOT_ROUTER
 from .zones import location_for
-from .offer_state import observation
+from .offer_state import catalog_order_unavailable, observation
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
@@ -74,7 +76,7 @@ def reference_key(o):
 
 
 def allowed(o):
-    return o.source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS
+    return sales_scope_allowed(o.source, o.sales_channel)
 
 
 def resolve(snapshot, reference):
@@ -246,7 +248,9 @@ class ShoppingState:
             item['field_feedback']=feedback.for_offer(o,states)
             item['shelf_assessment']=shelf_assessment(o)
             item['route_issue']=route_item_issue(o,item['field_feedback'],affected,as_of)
-            item['recommendation_eligible']=item['price_fresh'] and not (item['field_feedback'] or {}).get('blocks_recommendation')
+            item['recommendation_eligible']=(item['price_fresh']
+                and not catalog_order_unavailable(item['observation'].get('catalog_availability'))
+                and not (item['field_feedback'] or {}).get('blocks_recommendation'))
         blocked={x['id'] for x in data['items'] if x['route_issue']}
         route_ids={x['id'] for p in (data.get('route') or {}).get('plans',[]) for s in p.get('stops',[]) for x in s.get('items',[])}
         data['route_blocked_by_feedback']=bool(blocked & route_ids)
@@ -276,50 +280,123 @@ class ShoppingState:
         return found[0]
 
 
-def package_cost(o,need,request):
-    if not allowed(o) or o.price_is_reference_only or o.price_basis not in {'package','piece'}:return None
-    if need.unit=='package':size=1
-    elif o.amount_unit==need.unit and o.amount:size=o.amount
-    elif need.unit=='piece' and o.price_basis=='piece':size=1
-    else:return None
-    count=int((Decimal(str(need.amount))/Decimal(str(size))).to_integral_value(rounding=ROUND_CEILING))
-    if not 1<=count<=100:return None
-    req=request.model_copy(update={'quantity':count})
-    chosen=apply_quantity_promotion(o.model_copy(deep=True),req)
-    if chosen.requires_loyalty and not req.allow_loyalty:return None
-    quote=checkout_prices(chosen.model_dump(),count,allow_loyalty=req.allow_loyalty)
-    if quote['total_rub'] is None:return None
-    return {'offer':price_row(chosen),'packages':count,'price_per_package_rub':chosen.price_rub,
-        'total_rub':quote['total_rub'],'purchased_amount':round(size*count,6),
-        'extra_amount':round(size*count-need.amount,6),'requested_amount':need.amount,'unit':need.unit,
-        'promotion_condition':o.quantity_promotion.condition if chosen.applied_min_quantity and o.quantity_promotion else None,
-        'stock_guaranteed':False}
+def equal_volume_unit(total, amount, unit):
+    divisor = {'g':('kg', 1000), 'ml':('liter', 1000), 'piece':('piece', 1)}.get(unit)
+    if not divisor or not amount:
+        return None, None
+    kind, scale = divisor
+    price = (Decimal(str(total)) * scale / Decimal(str(amount))).quantize(
+        Decimal('0.01'), rounding=ROUND_HALF_UP)
+    return float(price), kind
 
 
-def options(engine,snapshot,need,*,walking=False):
-    original=resolve(snapshot,need.reference)
-    family=identity(original,ignore_size=True)
-    exact=identity(original)
-    output=[]
-    tastes=engine.shopping.read('tastes')
-    for o in raw_eligible(snapshot,walking=walking):
-        taste=engine.shopping.preference(o,snapshot.request.purpose,tastes)
-        if taste and taste['verdict']=='avoid':continue
-        same=(identity(o,ignore_size=True)==family if need.unit!='package' and family else bool(exact and identity(o)==exact))
-        if reference_key(o)==reference_key(original):same=True
-        if not same:continue
-        if need.fixed_store and (not o.store or not original.store or (o.source,o.store.id)!=(original.source,original.store.id)):continue
-        row=package_cost(o,need,snapshot.request)
-        if row:output.append(row)
-    output.sort(key=lambda r:(r['total_rub'],r['extra_amount']))
-    return output
+def package_cost(o, need, request):
+    if not allowed(o) or o.price_is_reference_only:
+        return None
+    finalize_offer(o)
+    weight_unit = {'kg':'g', 'liter':'ml'}.get(o.price_basis)
+    if weight_unit:
+        # A published price threshold does not establish an orderable weight.
+        if o.weight_promotion:
+            return None
+        quote = checkout_prices(o.model_dump(), 1, allow_loyalty=request.allow_loyalty)
+        if need.unit != weight_unit or quote['unit_rub'] is None:
+            return None
+        requested = Decimal(str(need.amount))
+        purchased = requested
+        if o.source == "globus":
+            weight = o.metrics.get("weight_price")
+            if not isinstance(weight, dict):
+                return None
+            minimum, step = weight.get("minimum_order_g"), weight.get("order_step_g")
+            if not (type(minimum) is int and minimum > 0 and type(step) is int and step > 0):
+                return None
+            extra = max(requested - minimum, Decimal(0))
+            increments = (extra / step).to_integral_value(rounding=ROUND_CEILING)
+            purchased = minimum + increments * step
+        total = Decimal(str(quote['unit_rub'])) * purchased / 1000
+        return {'offer':price_row(o),'packages':None,'price_per_package_rub':None,
+                'total_rub':float(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                'comparable_unit_price_rub':quote['unit_rub'],'comparison_unit':o.price_basis,
+                'purchased_amount':float(purchased),'extra_amount':float(purchased - requested),'requested_amount':need.amount,
+                'unit':need.unit,'promotion_condition':o.price_condition,
+                'requires_loyalty':quote['requires_loyalty'],'stock_guaranteed':False}
+    pack_unit = 'piece' if o.price_basis == 'piece' else o.amount_unit
+    pack_amount = 1 if o.price_basis == 'piece' else o.amount
+    if need.unit == 'package':
+        size = 1
+    elif need.unit == pack_unit and pack_amount:
+        size = pack_amount
+    else:
+        return None
+    count = int((Decimal(str(need.amount)) / Decimal(str(size))).to_integral_value(rounding=ROUND_CEILING))
+    if not 1 <= count <= 100:
+        return None
+    offer = o.model_dump()
+    quote = checkout_prices(offer, count, allow_loyalty=request.allow_loyalty)
+    condition = quote['conditional']
+    if condition and count < condition['minimum'] <= 100:
+        bundle = checkout_prices(offer, condition['minimum'], allow_loyalty=request.allow_loyalty)
+        if bundle['applies'] and bundle['total_rub'] is not None and (
+                quote['total_rub'] is None or bundle['total_rub'] < quote['total_rub']):
+            count, quote = condition['minimum'], bundle
+    if quote['total_rub'] is None:
+        return None
+    if quote['applies'] and condition:
+        terms = condition['condition'] or f'Условие количества · {condition["minimum"]} шт.'
+    else:
+        terms = o.price_condition
+    unit_price, unit = equal_volume_unit(quote['total_rub'], pack_amount * count if pack_amount else None, pack_unit)
+    return {'offer':price_row(o),'packages':count,'price_per_package_rub':quote['unit_rub'],
+            'total_rub':quote['total_rub'],'purchased_amount':round(size*count,6),
+            'extra_amount':round(size*count-need.amount,6),'requested_amount':need.amount,'unit':need.unit,
+            'comparable_unit_price_rub':unit_price,'comparison_unit':unit,
+            'requires_loyalty':quote['requires_loyalty'],
+            'single_package_price_rub':quote['single_unit_rub'],
+            'promotion_condition':terms,
+            'stock_guaranteed':False}
 
 
-def quantity_comparison(engine,search_id,need):
-    snapshot=engine._get_snapshot(search_id)
-    found=options(engine,snapshot,need)
-    return {'options':found[:100],'option_count':len(found),'status':'ok' if found else 'no_comparable_pack',
-        'note':'Только найденные варианты той же разновидности. Целые упаковки; стоимость доставки и гарантированный остаток не рассчитаны.'}
+def quantity_match(original, other, unit):
+    if (original.amount, original.amount_unit) == (other.amount, other.amount_unit):
+        if original.package_revision and other.package_revision and original.package_revision != other.package_revision:
+            return None
+        if original.gtin_verified and other.gtin_verified and original.gtin != other.gtin:
+            return None
+    if listing_sku(original) == listing_sku(other):
+        return 'same_retailer_sku'
+    exact = identity(original)
+    if exact and exact == identity(other):
+        return exact[0]
+    family = identity(original, ignore_size=True) if unit != 'package' else None
+    return 'same_named_variant' if family and family == identity(other, ignore_size=True) else None
+
+
+def options(engine, snapshot, need, *, walking=False):
+    original = finalize_offer(resolve(snapshot, need.reference))
+    output = []
+    tastes = engine.shopping.read('tastes')
+    for candidate in raw_eligible(snapshot, walking=walking):
+        taste = engine.shopping.preference(candidate, snapshot.request.purpose, tastes)
+        if taste and taste['verdict'] == 'avoid':
+            continue
+        if need.fixed_store and (not candidate.store or not original.store
+                or (candidate.source, candidate.store.id) != (original.source, original.store.id)):
+            continue
+        candidate = finalize_offer(candidate)
+        if not (basis := quantity_match(original, candidate, need.unit)):
+            continue
+        if row := package_cost(candidate, need, snapshot.request):
+            output.append(row | {'match_basis':basis})
+    return sorted(output, key=lambda row: (row['total_rub'], row['extra_amount']))
+
+
+def quantity_comparison(engine, search_id, need):
+    snapshot = engine._get_snapshot(search_id)
+    found = options(engine, snapshot, need)
+    return {'options':found[:100], 'option_count':len(found), 'requested_amount':need.amount,
+            'unit':need.unit, 'status':'ok' if found else 'no_comparable_pack',
+            'note':'Сравниваем найденные фасовки того же товара по полной сумме покупки. Доставка и остаток не гарантированы.'}
 
 
 async def optimize(engine,search_id,req,client=None):

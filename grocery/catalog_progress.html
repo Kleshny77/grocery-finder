@@ -6,18 +6,23 @@
 a{color:#8cbff0}td,th{padding:10px;text-align:left;border-bottom:1px solid #405b49}small{display:block;color:#b0c2b6}
 table{width:100%;border-collapse:collapse}.scroll{overflow:auto}
 button{font:inherit;margin-top:8px;padding:4px 8px}
+.previous-pass{margin-top:8px}.previous-pass summary{cursor:pointer}
 </style>
 <a href="/wishlist/map">Карта магазинов</a>
 <h1>Что просмотрено в каталогах</h1>
 <p id="status" role="status">Загружаю состояние.</p>
 <p id="background-status"></p>
 <p id="last-checks"></p>
+<p id="fixprice-parent" hidden></p>
+<p id="magnolia-menu" hidden></p>
+<section id="globus-menu" hidden></section>
+<section id="dixy-progress" hidden></section>
 <h2>Очередь по сетям</h2>
 <p>Один артикул может встречаться в нескольких запросах и филиалах.</p>
 <div class="scroll"><table>
 <thead><tr><th>Сеть</th><th>Чтений страниц сегодня</th><th>Запросов со страницами впереди</th><th>Неподтверждённые цены</th></tr></thead>
 <tbody id="sources"></tbody></table></div>
-<h2>Прочитанные страницы</h2>
+<h2 id="rows-title">Прочитанные страницы</h2>
 <div class="scroll"><table>
 <thead><tr><th>Филиал и канал</th><th>Прочитано</th><th>Время</th><th>Что осталось</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
@@ -31,33 +36,57 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 const $=id=>document.getElementById(id);
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const time=x=>new Date(x*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
-const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки'};
+const scopes={published_catalog:'Каталог сети',published_promotions:'Опубликованные акции',publisher_window:'Ограниченная лента акций',search_results:'Поисковая выдача',network_index_then_store_article_prices:'Индекс сети и адресные карточки',delivery_search:'Выдача для адреса доставки',suggestions_then_branch_cards:'Карточки филиала из подсказок',published_product_category:'Опубликованный список категории',category_then_branch_cards:'Прочитанные карточки категории'};
+Object.assign(scopes,{published_city_category:'Категория в городском каталоге',
+ city_category_then_mobile_store_prices:'Цены филиала по городскому списку',
+ selected_store_category_feed:'Адресная выдача раздела'});
 const stops={overlapping_pages:'На страницах повторяются товары',page_changed:'Порядок товаров изменился',catalog_total_changed:'Изменился размер выдачи',context_unverified:'Филиал или адрес не подтверждён',pagination_ignored:'Источник не подтвердил страницу',pagination_gap:'Есть пропуск между страницами',time_limit:'Истекло время проверки',index_unverified:'Индекс сети не прочитан',store_context_unverified:'Адрес филиала не подтвердился',context_or_index_unverified:'Источник не подтвердил индекс или филиал',access_check:'Источник отклонил запрос',request_budget:'Достигнут предел запросов',catalog_read_failed:'Источник не вернул страницу каталога'};
-const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh'};
+const names={dixy:'Дикси',magnit:'Магнит',pyaterochka:'Пятёрочка',perekrestok:'Перекрёсток',ozon_fresh:'Ozon Fresh',fixprice:'Fix Price'};
+names.globus='Глобус';
 Object.assign(stops,{http_forbidden:'Отказ в доступе (HTTP 403)',rate_limited:'Лимит запросов (HTTP 429)',
  catalog_layout_unverified:'Каталог не загрузился в ожидаемом формате',timeout:'Источник не ответил вовремя',
- schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы'});
+ category_context_unverified:'Раздел каталога не подтвердился',
+ category_count_changed:'Изменился размер категории',category_head_changed:'Изменился порядок товаров в начале категории',
+ overlapping_category_pages:'На страницах категории повторяются товары',short_category_page:'Источник вернул короткую страницу категории',
+ schema_changed:'Ответ не соответствует каталогу',index_restarted:'Продолжение начато с первой страницы',
+ timeout:'Источник не ответил вовремя',connection:'Соединение с источником прервалось',
+ temporary:'Источник не вернул страницу или карточку',article_read_failed:'Карточка не прочитана'});
 const backgroundStates={running:'Читает следующие страницы',processed:'Завершил последнюю задачу',
  busy:'Ждёт окончания другого поиска',backoff:'Ждёт окончания паузы',empty:'Очередь пуста',
  fresh_access_probe:'Проверяет доступ к Ozon Fresh',fresh_access_checked:'Проверил доступ к Ozon Fresh',
  branch_refresh_running:'Обновляет цену в филиале с устаревшими данными',
  branch_refresh_checked:'Перепроверил филиал с устаревшими данными',
+ categories_queued:'Добавил разделы «Глобуса» в очередь',discovery_current:'Меню «Глобуса» уже проверено',
+ no_nearby_stores:'В заданных зонах нет филиалов «Глобуса»',zones_not_configured:'Для «Глобуса» нужны настроенные зоны',
+ globus_discovery_unsupported:'Фоновая регистрация «Глобуса» ещё недоступна на сервере',
  magnit_catalog_running:'Читает каталог «Магнита»',magnit_catalog_checked:'Сохранил проход «Магнита»',
+ magnit_tree_running:'Читает разделы филиала «Магнита»',magnit_tree_checked:'Сохранил проверку разделов «Магнита»',
+ magnit_tree_unsupported:'Фоновое чтение разделов «Магнита» ещё недоступно на сервере',
+ magnit_tree_no_branch:'Ждёт доступного филиала «Магнита»',
+ magnit_fields_running:'Проверяет карточки «Магнита»',magnit_fields_checked:'Сохранил проверку карточек «Магнита»',
  retry_next_tick:'Повторит после ошибки',daily_check_running:'Ждёт ежедневной проверки',
  daily_catchup_running:'Догоняет пропущенную ежедневную проверку',daily_catchup_finished:'Выполнил пропущенную ежедневную проверку'};
 const startupErrors={catalog_startup_timeout:'Локальный сервер не успел запуститься',startup_lock_timeout:'Другой процесс ещё запускает локальный сервер',
  catalog_process_exited:'Локальный сервер завершился при запуске',unexpected_local_service:'Порт занят другим локальным сервисом'};
-const priceFailures={article_not_in_store_response:'Нет точной карточки в ответе',variant_mismatch:'Артикул есть, название или фасовка расходятся',
- ambiguous_card:'Несколько совпавших карточек',store_context_unverified:'Филиал не подтвердился',
+const priceFailures={article_not_in_store_response:'Исторический ответ: точная карточка не подтверждена',
+ empty_article_response:'Пустой ответ на артикул; адресные данные не получены',
+ other_articles_for_selected_store:'Филиал подтверждён другими товарами; нужная карточка не получена',
+ suggestions_store_context_unverified:'Подсказки получены; адрес филиала не подтверждён',
+ price_evidence_missing:'Нет сохранённой проверяемой цены',variant_mismatch:'Артикул есть, название или фасовка расходятся',
+ article_identity_conflict:'Артикул в карточке расходится со ссылкой',ambiguous_card:'Несколько совпавших карточек',
+ store_context_unverified:'Филиал не подтвердился',reason_not_recorded:'Историческая причина не сохранена',
  price_hidden:'Цена скрыта',numeric_price_missing:'Нет числовой цены',weighted_price_unverified:'Единица цены не подтверждена',
  card_unverified:'Карточка не подтвердилась'};
 const store=x=>esc(x.store?.name||x.source)+'<small>'+esc(x.store?.address||x.selected_address)+'</small><small>'+esc(x.channel)+'</small>';
 const unresolved=x=>x.unresolved_products+'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>';
+const priceReasonLabels=counts=>Object.entries(counts||{}).map(([reason,n])=>
+ esc(priceFailures[reason]||'Карточка не подтвердилась')+' · '+esc(n));
 function retryControl(x){
  if(!x.can_retry_prices)return '';
  const retry=x.price_retry, paused=retry?.retry_after>Date.now()/1000;
- const reasons=Object.entries(retry?.reasons||{}).map(([reason,n])=>esc(priceFailures[reason]||'Карточка не подтвердилась')+' · '+esc(n));
+ const reasons=priceReasonLabels(retry?.reasons);
  const result=retry?'<small>Последняя попытка · '+time(retry.checked_at)+' · прочитано '+retry.checked+', подтверждено '+retry.confirmed+
+  (retry.retry_kind==='saved_articles'?' · по сохранённым артикулам':'')+
   (retry.stop_reason?' · '+esc(stops[retry.stop_reason]||'Проверка приостановлена'):'')+'</small>'+
   (reasons.length?'<small>'+reasons.join(' · ')+'</small>':''):'';
  if(paused)return result+'<small>Повтор доступен после '+time(retry.retry_after)+'</small>';
@@ -98,11 +127,216 @@ function position(next){
  if(Array.isArray(next))return 'Страница '+(next[0]+1)+(next[1]?', с карточки '+(next[1]+1):'');
  return 'С позиции '+(next+1);
 }
+function cardAvailability(x){
+ const stock=x.card_observations;
+ if(!stock?.checked_for_availability)return '';
+ const label=['fixprice','winelab'].includes(x.source)?'Наличие в каталоге самовывоза':'Наличие по данным продавца';
+ return '<small>'+label+' · карточек '+stock.checked_for_availability+' из '+x.unique_products_read
+  +' · '+stock.seller_in_stock+' в наличии · '+stock.seller_out_of_stock+' нет'
+  +(stock.seller_limited?' · '+stock.seller_limited+' ограниченно':'')
+  +(stock.seller_unknown?' · '+stock.seller_unknown+' без статуса':'')
+  +(stock.with_catalog_quantity!=null?' · количество указано для '+stock.with_catalog_quantity:'')
+  +(stock.seller_preorder?' · предзаказ: '+stock.seller_preorder:'')
+  +' · физический остаток неизвестен</small>';
+}
+function dixyCards(x){
+ const cards=x.dixy_card_observations;
+ if(!cards)return '';
+ return '<small>Точные названия в карточках филиала · '+cards.exact_cards+' из '+x.unique_products_read
+  +' · полное КБЖУ в ответе '+cards.with_complete_nutrition+' · кандидаты фото '+cards.with_photo_candidate+'</small>'
+  +'<small>Возможность покупки на сайте · '+cards.website_buyable+' разрешена · '
+  +cards.website_not_buyable+' недоступна · '+cards.website_buyability_unknown+' без подтверждения'
+  +(cards.with_order_step?' · шаг количества указан для '+cards.with_order_step:'')
+  +' · остаток на полке неизвестен</small>';
+}
+function amwineSlots(x){
+ const slots=x.amwine_listing_slots||x.amwine_card_slots;
+ if(!slots)return '';
+ const label=x.amwine_listing_slots?'Строки витрины':'Проверенные позиции карточек';
+ return '<small>'+label+' · '+esc(slots.rows_read)+' из '+esc(slots.reported_rows)
+  +(slots.rows_without_article?' · без артикула '+esc(slots.rows_without_article):'')+'</small>';
+}
+function addressedFields(x,fields=x.catalog_field_coverage){
+ const isBristol=x.source==='bristol'&&x.scope==='published_product_category';
+ const isLenta=x.source==='lenta'&&x.scope==='published_product_category';
+ const isAmwine=x.source==='amwine';
+ const isCategory=x.scope==='selected_store_category_feed'||isBristol||isLenta||
+  (isAmwine&&x.scope==='category_then_branch_cards');
+ if((x.source!=='dixy'&&!isCategory&&!isAmwine)||!fields)return '';
+ const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
+ const bases=fields.nutrition?.bases;
+ const scope=!isCategory?' точных адресных карточек · полный ассортимент филиала неизвестен'
+  :isAmwine&&(x.amwine_unidentified_manifest_rows||x.amwine_card_slots?.rows_without_article)
+    ?' точных артикулов в проверенных карточках'
+  :fields.assortment?.total==null?' SKU раздела · полный размер раздела неизвестен'
+  :' из '+esc(fields.assortment.total)+' заявленных SKU раздела';
+ return '<small>Поля '+esc(fields.assortment?.confirmed??'?')+scope+'</small>'
+  +'<small>Цена '+count('price')+' · точное название '+count('exact_name')+' · полное КБЖУ '+count('nutrition')
+  +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
+  +'<small>Проверенное фото '+count('working_photo')+(isCategory||isAmwine?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
+  +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>'
+  +(isBristol?'<small>Опубликованное название '+count('published_name')+' · индикатор наличия '+count('published_stock_indicator')
+   +' · ссылки на фото '+count('published_photo_links')+'</small>':'')
+  +(isLenta&&x.lenta_public_catalog_nutrition?.confirmed
+   ?'<small>КБЖУ дополнительно из публичных карточек «Ленты» · '
+    +esc(x.lenta_public_catalog_nutrition.confirmed)+'/'+esc(x.lenta_public_catalog_nutrition.total)+'</small>':'');
+}
+function previousDixyPass(x){
+ const previous=x.previous_pass;
+ if(x.source!=='dixy'||x.scope!=='network_index_then_store_article_prices'||previous?.historical!==true)return '';
+ const index=esc(previous.index_candidates_read)+' '+(previous.search_index_total==null
+  ?'кандидатов индекса · размер индекса неизвестен':'из '+esc(previous.search_index_total)+' кандидатов индекса');
+ return '<details class="previous-pass"><summary>Предыдущий проход</summary>'
+  +'<small>Наблюдение '+esc(time(previous.observed_at))+' · '+index+'</small>'
+  +'<small>Заменён '+esc(time(previous.replaced_at))+'</small>'
+  +addressedFields(x,previous.catalog_field_coverage??null)+'</details>';
+}
+function fieldFreshness(x){
+ const age=x.freshness;
+ const observed=esc(x.unique_products_read);
+ const freshness=age?.price&&age?.stock
+  ?'<small>Свежие цены за '+esc(age.price_max_age_seconds/3600)+' ч · '+esc(age.price.fresh)+'/'+observed
+   +' · онлайн-статусы за '+esc(age.stock_max_age_seconds/60)+' мин · '+esc(age.stock.fresh)+'/'+observed+'</small>'
+  :'';
+ const refresh=x.refresh_pending;
+ if(!refresh)return freshness;
+ const status=refresh.ended_without_publication
+  ?'Обновление завершилось без подтверждения полноты'
+  :'Идёт обновление раздела';
+ return freshness+'<small>'+status+' · проверено '+esc(refresh.observed_skus)
+  +' SKU · показан последний опубликованный снимок</small>';
+}
+function globusObservedTime(value){
+ if(value==null||value==='')return 'время не указано';
+ const date=new Date(typeof value==='number'?value*1000:value);
+ return Number.isNaN(date.getTime())?'время не указано':date.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК';
+}
+function globusHierarchy(comparisons){
+ const rows=comparisons.flatMap(parent=>
+  [['Дочерние разделы','direct_sections'],['Конечные разделы','terminal_sections']]
+   .map(([label,key])=>{
+    const exact=parent[key],scope=exact??parent.published_sku_reconciliation?.[key];
+    if(!scope)return '';
+    const basis=exact?'Точные варианты':'Артикулы · вариант не подтверждён: '
+      +esc(scope.parent_unresolved_variant_count)+' в разделе, '+esc(scope.children_unresolved_variant_count)+' в подразделах';
+    return '<tr><td>'+esc(parent.parent_title)+'<small>'+label+' · '+esc(scope.category_ids.length)+'</small><small>'+basis+'</small></td>'
+    +'<td>'+esc(exact?parent.parent_unique_exact_variants:parent.parent_unique_published_skus)+'</td>'
+    +'<td>'+esc(exact?scope.unique_exact_variants:scope.unique_skus)+'</td>'
+    +'<td>'+esc(scope.parent_only_count)+'</td><td>'+esc(scope.children_only_count)+'</td>'
+    +'<td>'+esc(time(scope.last_pass_completed_at))+'</td></tr>';
+   })).join('');
+ if(!rows)return '';
+ return '<h3>Сверка товаров в разделах</h3>'
+  +'<p>Сравниваются завершённые проходы одного филиала. Единая версия витрины неизвестна.</p>'
+  +'<div class="scroll"><table><thead><tr><th>Раздел</th><th>В разделе</th><th>В подразделах</th>'
+  +'<th>Только в разделе</th><th>Только в подразделах</th><th>Последнее наблюдение</th>'
+  +'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
+function globusMenu(menu){
+ if(!menu)return '';
+ const store=menu.store||{},counts=menu.entry_statuses||{};
+ const scopeCounts=menu.read_scope_statuses||{};
+ const statusLine=(label,status,sections)=>'<small>'+esc(label)+' · завершено '+esc(sections?.completed??status.complete??0)
+  +(sections?' из '+esc(sections.total):'')
+  +' · ожидают '+esc(status.pending??0)+' · на паузе '+esc(status.paused??0)
+  +' · ещё не в очереди '+esc(status.not_queued??0)+'</small>';
+ return '<h2>Меню «Глобуса»</h2><p><b>'+esc(store.name||'Глобус')+' №'+esc(store.id)+'</b>'
+  +(store.address?' · '+esc(store.address):'')+'<small>Меню получено: '+esc(globusObservedTime(menu.observed_at))+'</small></p>'
+  +'<p>Знаменатель меню — '+esc(menu.navigation_entries)+' опубликованных URL.'
+  +statusLine('Обычные разделы',scopeCounts.category_path||{},menu.ordinary_sections)
+  +(scopeCounts.promotion_group?statusLine('Разделы акций',scopeCounts.promotion_group):'')
+  +'<small>Границы фильтров ещё не подтверждены для '+esc(counts.grouped_facet_unverified??0)+' узлов меню.</small></p>'
+  +'<p>Уникальных SKU в прочитанных разделах: '+esc(menu.unique_catalog_skus_observed)
+  +'<small>Повторных включений SKU в разделы: '+esc(menu.overlapping_memberships)
+  +'. Счётчики категорий не складываются в ассортимент магазина.</small>'
+  +'<small>Полнота ассортимента и наличие на физической полке не подтверждены.</small></p>'+globusHierarchy(menu.category_hierarchy||[]);
+}
+function globusFields(x){
+ if(x.source!=='globus')return '';
+ const current=x.freshness?.catalog_availability;
+ const counts=current??x.catalog_availability_counts,fields=x.catalog_field_coverage;
+ let result='';
+ if(counts)result+='<small>'+(current?'Текущая онлайн-витрина: ':'Онлайн-витрина при чтении: ')
+  +'доступно '+esc(counts.available??0)
+  +' · временно недоступно '+esc(counts.temporarily_unavailable??0)+' · недоступно '+esc(counts.unavailable??0)
+  +' · статус неизвестен '+esc(counts.unknown??0)+'. Наличие на полке не проверено.</small>';
+ if(fields){
+  const labels={price:'Цена',availability:'Онлайн-статус',nutrition:'КБЖУ',exact_name:'Точное название',working_photo:'Проверенное фото',complete_card:'Все поля карточки'};
+  const bases=fields.nutrition?.bases;
+  result+='<small>Поля среди прочитанных SKU · '+Object.entries(labels).map(([key,label])=>
+   esc(label)+' '+esc(fields[key]?.confirmed??'—')+'/'+esc(fields[key]?.total??'—')+
+   (key==='nutrition'&&bases?' (на 100 г · '+esc(bases['100g'])+', на 100 мл · '+esc(bases['100ml'])+')':'')).join(' · ')+'</small>';
+ }
+ if(x.field_audit?.pending)result+='<small>Осталось проверить карточки или фото у '+esc(x.field_audit.pending)+' SKU.</small>';
+ if(x.field_audit?.reused_from_other_category)result+='<small>Данные из других разделов того же филиала · '
+  +esc(x.field_audit.reused_from_other_category)+' SKU.</small>';
+ return result;
+}
+function dixyProgress(coverage, access){
+ const observed=coverage.filter(branch=>branch.published_categories.length).map(branch=>{
+  const rows=branch.published_categories.map(category=>{
+   const counts=category.catalog_field_coverage;
+   const cell=field=>esc(counts[field]?.confirmed??'—');
+   return '<tr><td>'+esc(category.category_name??'Раздел №'+category.category_id)+'</td><td>'
+    +cell('assortment')+'</td><td>'+esc(category.latest_price_observation?.confirmed_last_24h??'—')
+    +'</td><td>'+cell('working_photo')+'</td><td>'+cell('nutrition')+'</td></tr>';
+  }).join('');
+  const prices=branch.latest_price_observation;
+  const priceSummary=prices
+   ? '<small>Сопоставимая цена в последней проверке за сутки · '+esc(prices.confirmed_last_24h)+' из '+esc(prices.total)
+     +(prices.states.price_hidden?' · Цена скрыта у '+esc(prices.states.price_hidden):'')
+     +(prices.states.weighted_price_unverified?' · Единица цены не подтверждена у '+esc(prices.states.weighted_price_unverified):'')
+     +'</small>'
+   : '';
+  return '<p>'+esc(branch.address)+priceSummary+'</p><div class="scroll"><table><thead><tr>'
+   +'<th>Раздел</th><th>Точных товаров</th><th>Сопоставимая цена за 24 ч</th><th>С фото</th><th>С КБЖУ</th>'
+   +'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+ }).join('');
+ const attempts=access.map(signal=>{
+  const details=signal.details;
+  return '<li><a href="'+esc(details.category_url)+'">Страница раздела</a> · '+esc(details.store_address)
+   +' · '+esc(time(Date.parse(signal.last_observed_at)/1000))
+   +'<small>Страница открылась (HTTP '+esc(details.category_page_http_status)
+   +'). Чтение списка остановилось (HTTP '+esc(details.list_http_status)+'). Размер раздела неизвестен.</small></li>';
+ }).join('');
+ if(!observed&&!attempts)return '';
+ return (observed?'<h2>Разделы по карточкам «Дикси»</h2><p>Размер разделов неизвестен.</p>'+observed:'')
+  +(attempts?'<h2>Проверки списков товаров «Дикси»</h2><ul>'+attempts+'</ul>':'');
+}
 async function load(){
  try{
-  const response=await fetch('/api/catalog-progress',{cache:'no-store'});
+  const parameters=new URLSearchParams(location.search),fixpriceStore=parameters.get('fixprice_store_id');
+  const selected=new URLSearchParams();
+  if(fixpriceStore)selected.set('fixprice_store_id',fixpriceStore);
+  const globusStore=parameters.get('globus_store_id');
+  if(globusStore)selected.set('globus_store_id',globusStore);
+  const magnoliaStore=parameters.get('magnolia_store_id');
+  if(magnoliaStore)selected.set('magnolia_store_id',magnoliaStore);
+  const dixyStore=parameters.get('dixy_store_id');
+  if(dixyStore)selected.set('dixy_store_id',dixyStore);
+  const query=selected.toString()?'?'+selected:'';
+  const response=await fetch('/api/catalog-progress'+query,{cache:'no-store'});
   if(!response.ok)throw Error(response.status);
   const data=await response.json();
+  const menu=data.fixprice_menu, parent=menu?.parent, parentStatus=$('fixprice-parent');
+  parentStatus.hidden=!menu;
+  if(menu){
+   parentStatus.textContent='Fix Price №'+fixpriceStore+' · разделов прочитано '+menu.completed_leaf_count+' из '+menu.declared_leaf_count+
+    (parent?' · Общая витрина: '+parent.unique_products_read+' из '+(parent.total??'неизвестно')+
+      (parent.compared_to_all_leaves?' · Только в общей витрине: '+parent.root_only_keys+' · Только в разделах: '+parent.leaf_only_keys:'')
+      :' · Общая витрина ещё не прочитана');
+  }
+  const globusStatus=$('globus-menu');
+  globusStatus.hidden=!data.globus_menu;
+  globusStatus.innerHTML=globusMenu(data.globus_menu);
+  const magnoliaStatus=$('magnolia-menu'), magnolia=data.magnolia_menu;
+  magnoliaStatus.hidden=!magnolia;
+  if(magnolia)magnoliaStatus.textContent='Магнолия №'+magnoliaStore+' · разделов в меню сети '+magnolia.published_navigation_count
+   +' · в очереди филиала '+magnolia.registered_categories+' · дочитано за последние сутки '+magnolia.completed_fresh_categories;
+  const dixyStatus=$('dixy-progress');
+  const dixyContent=dixyProgress(data.dixy_branch_coverage||[],data.dixy_category_access||[]);
+  dixyStatus.hidden=!dixyContent;
+  dixyStatus.innerHTML=dixyContent;
   const counts=data.queue_counters;
   $('status').textContent=counts?'Готовы к чтению · '+counts.ready+' запросов. Готовы к перепроверке цен · '+counts.ready_price_retries+
    (counts.next_attempt_after?' · Ближайшее окончание паузы '+time(counts.next_attempt_after):'')+'. '+data.note:data.note;
@@ -115,36 +349,73 @@ async function load(){
       ', страниц '+last.pages_read+', цен '+last.price_rows):'';
    const paused=Object.entries(background.source_paused_until||{}).filter(([,until])=>until>Date.now()/1000)
     .map(([source,until])=>(names[source]||source)+' до '+time(until));
-   $('background-status').textContent='Фоновая очередь · '+(backgroundStates[background.status]||background.status)+detail+
+   const stateLabel=active?.kind==='globus_discovery'?'Проверяет меню филиала':backgroundStates[background.status]||stops[background.status]||background.status;
+   $('background-status').textContent='Фоновая очередь · '+stateLabel+detail+
     ' · последний запуск '+time(background.last_tick_at)+(paused.length?' · пауза: '+paused.join(', '):'')+
     (startupErrors[background.startup_error_code]?' · '+startupErrors[background.startup_error_code]:'')+
     (data.maintenance_overdue?' · фоновая очередь давно не отчитывалась':'')+
     (last?.reason&&stops[last.reason]?' · '+stops[last.reason]:'');
-   const fresh=background.fresh_access_probe,branch=background.last_branch_refresh,
-    scan=background.last_magnit_scan?.branches?.[0];
+   const fresh=background.fresh_access_probe,branch=background.last_branch_refresh,globus=background.globus_discovery,
+    scan=background.last_magnit_scan?.branches?.[0], tree=background.last_magnit_tree, fields=background.last_magnit_fields;
    $('last-checks').textContent=[
     fresh?.finished_at?'Ozon Fresh · '+time(fresh.finished_at)+' · '+(stops[fresh.reason]||fresh.address_prices+' адресных цен'):'',
     branch?'Филиал · '+(names[branch.source]||branch.source)+' №'+branch.store_id+' · '+
      (stops[branch.reason]||branch.price_rows+' адресных цен'):'',
-    scan?.scan?'Магнит · '+scan.address+' · прочитано '+scan.scan.unique_rows_read+' за последнюю попытку':''
+    globus?.finished_at?'Глобус'+(globus.store_id?' №'+globus.store_id:'')+' · '+time(globus.finished_at)+' · '+(
+     globus.status==='categories_queued'?globus.categories_queued+' разделов в плане чтения':
+     backgroundStates[globus.status]||stops[globus.status]||'проверка меню не завершилась'):'',
+    scan?.scan?'Магнит · '+scan.address+' · прочитано '+scan.scan.unique_rows_read+' за последнюю попытку':'',
+    tree?'Магнит №'+tree.store_id+' · разделов дочитано за проход '+tree.completed_categories+
+     (tree.retry_after>Date.now()/1000?' · пауза до '+time(tree.retry_after):''):'',
+    fields?'Магнит №'+fields.store_id+' · карточек в последней проверке '+fields.attempted_cards+
+     (fields.retry_after>Date.now()/1000?' · пауза до '+time(fields.retry_after):''):''
    ].filter(Boolean).join(' • ');
   }
   $('sources').innerHTML=data.sources.map(x=>'<tr><td>'+esc(names[x.source]||x.source)+'</td><td>'+x.pages_read+'</td><td>'
    +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
-  $('rows').innerHTML=data.passes.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
-   +'<small>'+esc(scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
-   +(x.percent!=null?'<small>'+x.percent+'% прохода</small>':'')+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
+  const categoryPasses=globusStore?data.globus_menu?.category_passes||[]:
+   magnoliaStore?data.passes.filter(row=>row.source==='magnolia'&&row.store.id===magnoliaStore):data.passes;
+  $('rows-title').textContent=globusStore?'Разделы выбранного филиала «Глобуса»':
+   magnoliaStore?'Разделы выбранного филиала «Магнолии»':'Прочитанные страницы';
+  $('rows').innerHTML=categoryPasses.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
+   +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
+     x.scope==='published_city_category'&&x.published_category?.title?scopes[x.scope]+' · '+x.published_category.title:
+     x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'
+   +(x.source==='globus'&&x.published_category?.read_scope==='promotion_group'?'<small>Группа акций</small>':'')
+   +(x.categories?.length?'<small>Категорий среди прочитанных SKU · '+x.categories.length+'</small>':'')
+   +(x.source==='dixy'&&x.sku_category_observations?'<small>Категория в карточке филиала · '
+     +x.sku_category_observations.skus_with_category+' из '+x.unique_products_read+' прочитанных артикулов индекса</small>':'')
+   +(x.sku_price_observations?'<small>Сохранены адресные цены для '
+     +x.sku_price_observations.with_saved_price_evidence+' из '+x.unique_products_read+' прочитанных артикулов</small>':'')
+   +(x.sku_price_observations?.outside_food_scope?'<small>Вне продовольственной части · '+x.sku_price_observations.outside_food_scope+'</small>':'')
+   +(x.sku_nutrition_observations?.with_label_values?'<small>КБЖУ из карточек продавца · '
+     +x.sku_nutrition_observations.with_complete_macros+' полных из '+x.sku_nutrition_observations.priced_skus
+     +' позиций с ценой · карточек с данными '+x.sku_nutrition_observations.with_label_values+'</small>':'')
+   +cardAvailability(x)
+   +dixyCards(x)
+   +amwineSlots(x)
+   +addressedFields(x)
+   +fieldFreshness(x)
+   +globusFields(x)
+   +(x.percent!=null?'<small>'+x.percent+(x.scope==='network_index_then_store_article_prices'?'% индекса по запросу':'% прохода')+'</small>':'')
+   +previousDixyPass(x)+'</td><td>'+time(x.last_observed_at||x.last_attempt_at)
    +'</td><td>'+esc(x.remaining_description)+'<small>'+(x.remaining_rows==null?'Объём остатка неизвестен':x.remaining_rows+' строк осталось')
    +'</small>'+(x.page_gaps?.length?'<small>Пропуски начиная с позиции '+x.page_gaps.map(page=>page.offset+1).join(', ')+'</small>':'')
    +(x.estimated_remaining_work_seconds!=null?'<small>Оценка чтения: '+x.estimated_remaining_work_seconds+' с</small>':'')+'</td></tr>').join('');
-  $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.query)+'</td><td>'
-   +position(x.next_position)+'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
-   +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error):x.status==='pending'?'Ожидает продолжения':'Остались неподтверждённые карточки')
-   +'<small>Последняя попытка · '+time(x.last_attempt)+'</small>'
+  $('pending').innerHTML=data.pending_reads.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.category_candidate?.title||x.query)+'</td><td>'
+   +(x.amwine_next_listing_page!=null?'Страница '+esc(x.amwine_next_listing_page):position(x.next_position))
+   +'<small>'+(x.remaining_rows==null?'':x.remaining_rows+' строк осталось')+'</small></td><td>'
+   +(x.status==='paused'?'Пауза · '+esc(stops[x.last_error]||x.last_error)
+     :x.status==='pending'?(x.category_candidate?'Ожидает первой страницы':'Ожидает продолжения'):'Остались неподтверждённые карточки')
+   +(x.status==='pending'&&x.last_stop_reason==='request_budget'?'<small>Часть прохода сохранена при достижении лимита задания.</small>':'')
+   +'<small>'+(x.category_candidate&&!x.last_error?'Меню получено · '+time(Date.parse(x.menu_observed_at)/1000)
+     :'Последняя попытка · '+time(x.last_attempt))+'</small>'
    +'<small>'+(x.last_price_at?'Последняя подтверждённая цена · '+time(Date.parse(x.last_price_at)/1000):'Цена филиала пока не подтверждена')+'</small>'
    +(x.next_attempt_after>Date.now()/1000?'<small>Повтор после '+time(x.next_attempt_after)+'</small>':'')
-   +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>':'')
+   +(x.unresolved_products?'<small>Без подтверждённой цены · '+x.unresolved_products+'</small>'
+     +priceReasonLabels(x.unresolved_price_reasons).map(label=>'<small>'+label+'</small>').join(''):'')
+   +(x.amwine_unresolved_articles?'<small>Без артикула · '+esc(x.amwine_unresolved_articles)+'</small>':'')
    +(x.unresolved_products_from_prior_days?'<small>С прошлых дней · '+x.unresolved_products_from_prior_days+'</small>':'')
    +retryControl(x)+'</td></tr>').join('');
   $('pending').querySelectorAll('[data-retry]').forEach(button=>button.onclick=()=>retryPrices(button));

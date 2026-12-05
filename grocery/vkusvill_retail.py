@@ -1,20 +1,20 @@
-"""A deliberately narrow retail channel backed by the retailer's price policy.
+"""Public branch stock observations and retail prices under the published uniform-price policy.
 
-This is NOT the general online price copied to nearby shops. Only exact product
-links currently present in VV's uniform-price policy qualify. The product page
-must still show Moscow, the Mini locator must round-trip its filter, and each
-shop must appear in that product's fresh stock response. Everything else stays
-unscoped. No personal, green-label or online promotion is inferred.
+The stock map verifies exact SKUs and store points. Retail prices require current
+policy membership, Moscow product context, and confirmation of the Mini filter.
 """
 import json
 import re
+from collections import defaultdict
+from dataclasses import dataclass
 from html import unescape
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from .models import now
+from .budget import BudgetExceeded
+from .models import Store, now
 from .normalize import clean, distance, finalize_offer, number
 from .ranking import normalized_address
 
@@ -25,6 +25,8 @@ MINI_FILTER = 'arrFilter_shops_70_11611453'
 # NEVER established by this list: every qualifying ID is checked in fresh HTML.
 POLICY_CANDIDATES = {'173', '731', '22658', '14526', '19081'}
 METHOD = 'retailer_uniform_price_policy_and_product_store_stock'
+STOCK_MAP = BASE + '/ajax/product_load_map_rests.php'
+STOCK_METHOD = 'retailer_exact_sku_stock_map'
 LOCATION_PROOFS = json.loads(Path(__file__).with_name('vkusvill-locations.json').read_text())
 
 
@@ -80,23 +82,143 @@ def mini_ids(html):
     return {str(r['ID']) for r in rows.values()}
 
 
+def product_jsonld(html, product_id):
+    for raw in re.findall(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get('@type') == 'Product' and str(data.get('sku')) == product_id:
+            return data
+    raise ValueError('Exact product identity missing')
+
+
 def native_product(html, product_id):
     region = re.search(r'var\s+regionCoords\s*=\s*\[\s*([\d.]+)\s*,\s*([\d.]+)\s*\]', html)
     if not region or distance(float(region[1]), float(region[2]), 55.753215, 37.622504) > 100:
         raise ValueError('Moscow product region not confirmed')
-    for raw in re.findall(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html, re.S | re.I):
-        data = json.loads(raw)
-        if not isinstance(data, dict) or data.get('@type') != 'Product' or str(data.get('sku')) != product_id:
+    data = product_jsonld(html, product_id)
+    offer = data.get('offers') or {}
+    price = number(offer.get('price'))
+    if offer.get('priceCurrency') != 'RUB' or not price or price <= 0:
+        raise ValueError('No numeric Moscow price')
+    # A discounted online figure is not covered by the ordinary-price rule.
+    if re.search(r'Price--old|Price--cross|Product__priceOld', html):
+        raise ValueError('Online promotion must not become a retail price')
+    return data, price
+
+
+def local_points(request, stores):
+    return {s.id: s for s in stores if s.id and s.address and s.latitude is not None and s.longitude is not None
+            and distance(request.location.latitude, request.location.longitude, s.latitude, s.longitude) <= request.location.radius_m}
+
+
+def public_product_url(url):
+    if not isinstance(url, str) or not url:
+        return False
+    parsed = urlparse(url)
+    return parsed.scheme == 'https' and parsed.netloc == 'vkusvill.ru' and parsed.path.startswith('/goods/')
+
+
+def matches_store_point(point, store, proof):
+    geometry = point.get('geometry')
+    coords = geometry.get('coordinates') if isinstance(geometry, dict) else None
+    if not isinstance(coords, list) or len(coords) != 2 or not all(type(c) in {int,float} for c in coords):
+        return False
+    if not (-90 <= coords[0] <= 90 and -180 <= coords[1] <= 180):
+        return False
+    expected = (proof['native_latitude'], proof['native_longitude']) if proof else (store.latitude, store.longitude)
+    return distance(*expected, *coords) <= (5 if proof else 30)
+
+
+def stock_quantity(point):
+    properties = point.get('properties')
+    label = clean(properties.get('shopRest')) if isinstance(properties, dict) else ''
+    match = re.fullmatch(r'(\d+(?:[.,]\d+)?)\s*(шт|кг)\.?', label.casefold())
+    if not match:
+        return None, None
+    quantity = number(match[1])
+    unit = 'piece' if match[2] == 'шт' else 'kg'
+    if quantity is None or (unit == 'piece' and not quantity.is_integer()):
+        return None, None
+    return quantity, unit
+
+
+@dataclass(frozen=True)
+class StockPoint:
+    store: Store
+    quantity: float | None
+    unit: str | None
+    observed_at: str
+    location_links: tuple[str, ...]
+
+    def evidence(self, product_id, page_url):
+        state = ('unknown' if self.quantity is None else 'available' if self.quantity > 0 else 'unavailable')
+        return {'catalog_product_id':product_id, 'store':self.store.model_dump(), 'state':state,
+                'quantity':self.quantity, 'quantity_unit':self.unit, 'observed_at':self.observed_at,
+                'method':STOCK_METHOD,
+                'evidence_urls':[page_url, STOCK_MAP, BASE + '/shops/', *self.location_links]}
+
+
+async def stock_map(http, request, product_id, page_url, local):
+    # The retailer's map uses the original marker even when a verified storefront is nearer.
+    proofs = {sid: proof for sid, store in local.items() if (proof := location_proof(store))}
+    lat, lon = request.location.latitude, request.location.longitude
+    radius = max([request.location.radius_m] + [
+        distance(lat, lon, p['native_latitude'], p['native_longitude'])+2 for p in proofs.values()
+    ])
+    response = await http.get(STOCK_MAP, params={'id':product_id, 'quantity':1, 'mode':'map_load_region',
+        'latitude':lat, 'longitude':lon, 'distance':radius, 'addr':''},
+        headers={'X-Requested-With':'XMLHttpRequest', 'Referer':page_url}, follow_redirects=False)
+    response.raise_for_status()
+    data = response.json()
+    points = data.get('shop_points_features') if isinstance(data, dict) else None
+    if isinstance(data, dict) and 'shop_points_features' in data and points is None:
+        return None  # The public map can omit the entire list for a specific SKU.
+    if not isinstance(points, list):
+        raise ValueError('Stock map response not recognized')
+    by_store = defaultdict(set)
+    for point in points:
+        if isinstance(point, dict) and (store := local.get(str(point.get('id')))):
+            reading = stock_quantity(point) if matches_store_point(point, store, proofs.get(store.id)) else None
+            by_store[store.id].add(reading)
+    stamp = now()
+    observations = []
+    for sid, readings in by_store.items():
+        if len(readings) != 1 or None in readings:
             continue
-        offer = data.get('offers') or {}
-        price = number(offer.get('price'))
-        if offer.get('priceCurrency') != 'RUB' or not price or price <= 0:
-            raise ValueError('No numeric Moscow price')
-        # A discounted online figure is not covered by the ordinary-price rule.
-        if re.search(r'Price--old|Price--cross|Product__priceOld', html):
-            raise ValueError('Online promotion must not become a retail price')
-        return data, price
-    raise ValueError('Exact product identity missing')
+        quantity, unit = next(iter(readings))
+        observations.append(StockPoint(local[sid], quantity, unit, stamp,
+                                       tuple(proofs.get(sid, {}).get('source_urls', ()))))
+    return observations
+
+
+async def exact_stock_evidence(http, request, product_id, card_url, stores):
+    local = local_points(request, stores)
+    summary = {'scope':'exact_sku_public_stock_map', 'catalog_product_id':product_id,
+               'store_count':len(local), 'confirmed_store_count':0, 'unknown_store_count':len(local),
+               'price_verified':False, 'full_assortment_verified':False, 'physical_stock_verified':False, 'items':[]}
+    if not local or not public_product_url(card_url):
+        return {**summary, 'status':'context_unverified'}
+    stage = 'product_card'
+    try:
+        page = await http.get(card_url, follow_redirects=False)
+        page.raise_for_status()
+        if not public_product_url(str(page.url)):
+            raise ValueError('External product card')
+        product_jsonld(page.text, product_id)
+        stage = 'stock_map'
+        observations = await stock_map(http, request, product_id, str(page.url), local)
+    except BudgetExceeded:
+        return {**summary, 'status':'request_budget', 'failed_stage':stage}
+    except httpx.HTTPStatusError as error:
+        status = {401:'needs_login', 403:'http_forbidden', 429:'rate_limited'}.get(error.response.status_code, 'read_failed')
+        return {**summary, 'status':status, 'failed_stage':stage, 'http_status':error.response.status_code}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return {**summary, 'status':'read_failed', 'failed_stage':stage}
+    if observations is None:
+        return {**summary, 'status':'no_store_readback', 'checked_at':now()}
+    known = sum(point.quantity is not None for point in observations)
+    return {**summary, 'status':'read', 'checked_at':now(), 'confirmed_store_count':known,
+            'unknown_store_count':len(local)-known,
+            'items':[point.evidence(product_id, str(page.url)) for point in observations]}
 
 
 async def retail_offers(http, request, candidates, stores):
@@ -112,56 +234,35 @@ async def retail_offers(http, request, candidates, stores):
     response = await http.get(BASE + '/shops/', params={MINI_FILTER: 'Y', 'set_filter': 'Y'})
     response.raise_for_status()
     excluded = mini_ids(response.text)
-    local = {s.id: s for s in stores if s.id not in excluded and 'москва' in clean(s.address).casefold()
-             and s.latitude is not None and s.longitude is not None and
-             distance(request.location.latitude,request.location.longitude,s.latitude,s.longitude) <= request.location.radius_m}
-    # Stock lookup uses the retailer's marker. Fetch only the small extra margin
-    # required for reviewed storefronts; the requested radius above stays fixed.
-    proofs = {sid:proof for sid,s in local.items() if (proof := location_proof(s))}
-    stock_radius = max([request.location.radius_m] + [distance(request.location.latitude,
-        request.location.longitude,p['native_latitude'],p['native_longitude'])+2 for p in proofs.values()])
+    local = {sid:store for sid, store in local_points(request, stores).items()
+             if sid not in excluded and 'москва' in clean(store.address).casefold()}
     scoped, checked, failures = [], [], []
     for candidate in candidates[:5]:
         try:
             page = await http.get(policy[candidate.id])
             page.raise_for_status()
             data, price = native_product(page.text, candidate.id)
-            response = await http.get(BASE + '/ajax/product_load_map_rests.php',
-                params={'id': candidate.id, 'quantity': 1, 'mode': 'map_load_region',
-                        'latitude': request.location.latitude, 'longitude': request.location.longitude,
-                        'distance': stock_radius, 'addr': ''},
-                headers={'X-Requested-With': 'XMLHttpRequest', 'Referer': str(page.url)})
-            response.raise_for_status()
-            points = response.json()['shop_points_features']
-            stamp = now()
-            for point in points:
-                store = local.get(str(point.get('id')))
-                coords = point.get('geometry', {}).get('coordinates')
-                if not store or not isinstance(coords, list) or len(coords) != 2:
-                    continue
-                proof = proofs.get(store.id)
-                expected = (proof['native_latitude'],proof['native_longitude']) if proof else (store.latitude,store.longitude)
-                if distance(*expected, *coords) > (5 if proof else 30):
-                    continue
-                label = clean(point.get('properties', {}).get('shopRest'))
-                stock = number(label) if re.fullmatch(r'\d+(?:[.,]\d+)?\s*(?:шт|кг)', label) else None
+            points = await stock_map(http, request, candidate.id, str(page.url), local)
+            for point in points or []:
                 offer = candidate.model_copy(deep=True)
                 offer.price_rub, offer.regular_price_rub = price, None
                 offer.url = data['url']
                 offer.sales_channel = 'vkusvill_base_basket'
-                offer.store, offer.fulfillment = store, 'pickup'
+                offer.store, offer.fulfillment = point.store, 'pickup'
                 offer.store_context_verified = True
                 offer.price_context_method = METHOD
-                offer.stock = stock
-                offer.availability = 'confirmed' if stock and stock > 0 else 'unavailable' if stock == 0 else 'unknown'
-                offer.observed_at = stamp
+                offer.stock = point.quantity if point.unit == 'piece' and offer.price_basis in {'package', 'piece'} else None
+                if point.quantity is not None:
+                    offer.availability = 'confirmed' if point.quantity > 0 else 'unavailable'
+                    offer.stock_observed_at, offer.stock_evidence = point.observed_at, STOCK_METHOD
+                offer.observed_at = point.observed_at
                 offer.requires_loyalty = False
                 offer.warnings = ['Цена «Базовой корзины» по опубликованному правилу ВкусВилла для Москвы; '
                     'остаток конкретного филиала прочитан отдельно. Это ограниченный перечень, не весь каталог. '
                     'Персональные скидки и зелёные ценники не применены; остаток может измениться.']
-                offer.evidence_urls = [POLICY, str(page.url), str(response.url), BASE + '/shops/']
-                if proof:
-                    offer.evidence_urls.extend(proof['source_urls'])
+                observation = point.evidence(candidate.id, str(page.url))
+                offer.evidence_urls = [POLICY, *observation['evidence_urls']]
+                if point.location_links and (proof := location_proof(point.store)):
                     offer.warnings.append(proof['note'])
                 scoped.append(finalize_offer(offer))
             checked.append(candidate.id)

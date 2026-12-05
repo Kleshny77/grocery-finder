@@ -62,6 +62,7 @@ def parse_product(raw, store, district, catalog, stamp):
         regular_price_rub=regular if regular and regular > 0 else None, amount=amount, amount_unit=unit,
         store=store, store_context_verified=True, fulfillment='pickup', availability='unknown', stock=None,
         url=SITE + '/action/' + quote(raw['slug'], safe=''), observed_at=stamp,
+        price_context_method='official_district_membership_promotions', price_valid_until=catalog['end_date'],
         evidence_urls=[SITE, SITE + '/action'],
         warnings=['Официальные акции Фасоли для ценового региона, к которому сайт относит этот магазин. Полный ассортимент и фактический остаток неизвестны.',
                   f"Период акции: {catalog['start_date']} — {catalog['end_date']}. КБЖУ не прочитаны."]))
@@ -94,6 +95,8 @@ class Fasol:
 
     async def catalog(self, district):
         offers, metadata, total = {}, None, 1
+        pages_read = duplicates = 0
+        short_page = False
         for offset in range(0, 540, 90):
             if offset >= total:
                 break
@@ -104,14 +107,27 @@ class Fasol:
             page = (data.get('data') or {}).get('fasolCategory') or {}
             if not active_period(page):
                 raise ValueError('Fasol promotion dates are absent or expired')
-            if metadata and any(page.get(k) != metadata.get(k) for k in ['id', 'start_date', 'end_date']):
+            if metadata and any(page.get(k) != metadata.get(k) for k in ('id', 'start_date', 'end_date', 'total')):
                 raise ValueError('Fasol campaign changed during pagination')
             metadata = page
-            total = int(page.get('total') or 0)
-            for raw in page.get('products', []):
-                offers[str(raw.get('id'))] = raw
+            total, rows = page.get('total'), page.get('products')
+            if (not page.get('id') or type(total) is not int or total < 0 or not isinstance(rows, list)
+                    or len(rows) > min(90, max(0, total-offset))):
+                raise ValueError('Invalid Fasol promotion page')
+            pages_read += 1
+            short_page |= len(rows) < min(90, max(0, total-offset))
+            for raw in rows:
+                if not isinstance(raw, dict) or not raw.get('id'):
+                    raise ValueError('Fasol promotion row has no identity')
+                sku = str(raw['id'])
+                if sku in offers:
+                    duplicates += 1
+                    if offers[sku] != raw:
+                        raise ValueError('Fasol promotion SKU changed during pagination')
+                offers.setdefault(sku, raw)
         return {**(metadata or {}), 'products':list(offers.values()), 'requested_district':district,
-                'truncated':len(offers) < total}
+                'pages_read':pages_read, 'unique_rows':len(offers), 'duplicate_rows':duplicates,
+                'truncated':len(offers) != total or bool(duplicates) or short_page}
 
     async def search(self, req):
         selected = local_stores(await self.directory(), req)
@@ -126,11 +142,17 @@ class Fasol:
                        if (offer := parse_product(raw, store, district, catalog, stamp)) and relevance(offer, req)]
             offers.extend(matches[:req.per_source_limit])
             branches.append(dict(store_id=store.id, address=store.address, distance_m=store.distance_m,
-                                 district_id=district, state='offers' if matches else 'no_matches',
+                                 district_id=district, state='offers' if matches else 'unavailable' if catalog['truncated'] else 'no_matches',
+                                 catalog_incomplete=catalog['truncated'],
                                  sales_channel='fasol_promotions', observed_at=stamp, offers=len(matches)))
+        empty_window = all(c['truncated'] and not c['products'] for c in catalogs.values())
+        incomplete = any(c['truncated'] for c in catalogs.values())
+        note = ' Источник перечислил меньше строк, чем заявил. Наличие конкретного товара по этому ответу не установлено.' if incomplete else ''
         return SourceResult(source=self.id, status='partial', offers=offers, stores=[s for s, _ in selected],
+            read_method='access_check' if empty_window else 'api',
+            error_code='published_window_incomplete' if empty_window else None,
             truncated=True, observed_at=stamp,
             browser_evidence={'scope':'published_district_promotions', 'branches':branches,
                 'campaigns':[{k:v for k,v in c.items() if k not in {'products','images'}} for c in catalogs.values()]},
             message=f'Официальные акции Фасоли для {len(selected)} магазина в радиусе. Привязка магазина к ценовому региону прочитана с сайта. '
-                    'Это ограниченные акции; полного ассортимента и остатков нет. Цены остальных точек карты не подтверждены.')
+                    'Это ограниченные акции; полный ассортимент и остатки неизвестны.'+note)

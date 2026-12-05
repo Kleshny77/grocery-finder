@@ -8,10 +8,11 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from .budget import current_budget
+from .catalog_category_audit import CatalogCategoryAuditRequest, SnapshotId, reconcile_category
 from .edadeal import EdadealStoreReader, BRANCHES, RETAILER
 from .jobs import AttemptKey, SearchJobs
 from .models import SearchRequest, SourceResult, Store, now
@@ -20,6 +21,17 @@ from .normalize import distance
 NAMES = {'dixy': 'Дикси', 'perekrestok': 'Перекрёсток', 'pyaterochka': 'Пятёрочка',
          'chizhik': 'Чижик', 'yarche': 'Ярче!', 'avoska': 'Авоська',
          'avokado': 'Авокадо', 'dobryninsky': 'Добрынинский', 'bristol': 'Бристоль'}
+
+
+class SnapshotFieldReuseRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    donor_snapshot_id: SnapshotId
+
+
+class SnapshotGalleryPhoto(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    sku: str = Field(pattern=r'^[0-9]{2,14}$')
+    position: int = Field(ge=1, strict=True)
 
 
 class PromotionScanRequest(SearchRequest):
@@ -32,12 +44,72 @@ class PromotionScanRequest(SearchRequest):
     segment_uuid: str | None = Field(default=None, pattern=r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
     store_offset: int = Field(default=0, ge=0)
     page_offset: int = Field(default=0, ge=0)
+    record_snapshot: bool = False
+    snapshot_sort: Literal['price', 'popularity'] = 'price'
+    snapshot_category_id: int | None = Field(default=None, gt=0, strict=True)
+    snapshot_category_batch: list[Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=list, max_length=8)
+    snapshot_next_categories: int = Field(default=0, ge=0, le=8, strict=True)
+    snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+    snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
+    snapshot_automatic_details: bool = False
+    snapshot_retry_details: bool = False
+    snapshot_verify_photos: bool = False
+    snapshot_quantity_prices_only: bool = False
+    snapshot_gallery_photo: SnapshotGalleryPhoto | None = None
+    snapshot_gallery_batch: list[SnapshotGalleryPhoto] = Field(default_factory=list, max_length=8)
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
 
+    @model_serializer(mode='wrap')
+    def serialize_batch(self, handler):
+        data = handler(self)
+        if not self.snapshot_category_batch:
+            data.pop('snapshot_category_batch', None)
+        if not self.snapshot_next_categories:
+            data.pop('snapshot_next_categories', None)
+        if not self.snapshot_automatic_details:
+            data.pop('snapshot_automatic_details', None)
+        if not self.snapshot_quantity_prices_only:
+            data.pop('snapshot_quantity_prices_only', None)
+        if not self.snapshot_gallery_batch:
+            data.pop('snapshot_gallery_batch', None)
+        return data
+
     @model_validator(mode='after')
     def single_page_context(self):
+        if self.record_snapshot and (self.source != 'magnit' or len(self.store_ids) != 1 or self.store_offset):
+            raise ValueError('Снимок поддерживается для одного точного магазина Магнита')
+        if self.snapshot_category_id is not None and not self.record_snapshot:
+            raise ValueError('Категория доступна только при записи снимка Магнита')
+        if (self.snapshot_category_batch or self.snapshot_next_categories) and (
+                not self.record_snapshot or self.snapshot_category_id is not None or self.snapshot_id
+                or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo or self.snapshot_gallery_batch
+                or (self.snapshot_category_batch and self.snapshot_next_categories)
+                or len(self.snapshot_category_batch) != len(set(self.snapshot_category_batch))):
+            raise ValueError('Для партии Магнита укажи либо уникальные ID категорий, либо число следующих разделов без снимка или смещения')
+        if self.snapshot_sort != 'price' and not self.record_snapshot:
+            raise ValueError('Сортировка популярности доступна только для снимка')
+        if ((self.snapshot_id and not self.record_snapshot)
+            or (self.record_snapshot and self.page_offset and not self.snapshot_id)):
+            raise ValueError('Для продолжения укажи сохранённый снимок')
+        if self.snapshot_detail_limit and (not self.snapshot_id or self.page_offset):
+            raise ValueError('Для чтения карточек укажи сохранённый снимок без смещения страницы')
+        if self.snapshot_automatic_details and (self.snapshot_category_id is None or not self.snapshot_detail_limit
+                or not self.snapshot_verify_photos or self.snapshot_retry_details or self.snapshot_quantity_prices_only):
+            raise ValueError('Фоновая проверка карточек требует сохранённый раздел и проверку фотографий')
+        if self.snapshot_retry_details and not self.snapshot_detail_limit:
+            raise ValueError('Для повтора карточек укажи их лимит')
+        if self.snapshot_verify_photos and not self.snapshot_detail_limit:
+            raise ValueError('Для проверки фотографий укажи лимит карточек')
+        if self.snapshot_quantity_prices_only and not self.snapshot_detail_limit:
+            raise ValueError('Для проверки цен от количества укажи лимит карточек сохранённого снимка')
+        if self.snapshot_gallery_photo and (not self.snapshot_id or self.page_offset or self.snapshot_detail_limit):
+            raise ValueError('Для проверки ракурса укажи сохранённый снимок без смещения и пакетного чтения')
+        if self.snapshot_gallery_batch and (
+                not self.snapshot_id or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo
+                or len({(entry.sku,entry.position) for entry in self.snapshot_gallery_batch}) != len(self.snapshot_gallery_batch)):
+            raise ValueError('Для партии фото укажи один сохранённый снимок и разные пары артикула и ракурса')
         if self.page_offset and len(self.store_ids) != 1:
             raise ValueError('Продолжение страниц требует одного точного магазина')
         if self.skip_store_ids and (self.source != 'magnit' or self.store_ids):
@@ -196,5 +268,68 @@ def install(app, engine):
             except (OSError, ValueError):
                 pass
         return {'sources': found, 'full_assortment': False}
+
+    from .catalog_generations import CatalogGenerations
+    from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS
+    from fastapi import HTTPException, Path as ApiPath, Query
+
+    @app.get('/api/coverage-signals')
+    def coverage_signals(include_resolved: bool = False):
+        from .coverage_journal import load_journal
+        from .coverage_signals import report
+        runtime = engine.transport.runtime
+        return report(runtime/'catalog-progress.sqlite3', load_journal(runtime/'coverage-observations.json'),
+                      include_resolved=include_resolved)
+
+    @app.get('/api/catalog-snapshots/{snapshot_id}')
+    async def snapshot(snapshot_id: str, sku: str | None = None, query: str | None = None,
+                       price_max_age_seconds: int = Query(PRICE_MAX_AGE_SECONDS, ge=1, le=604800),
+                       stock_max_age_seconds: int = Query(STOCK_MAX_AGE_SECONDS, ge=1, le=604800)):
+        from .catalog_progress import CatalogProgress
+        if query is not None and not 2 <= len(query) <= 150:
+            raise HTTPException(422, 'Некорректный запрос для трассировки')
+        snapshots = CatalogSnapshots(CatalogProgress(engine.transport.runtime).path)
+        try:
+            snapshots.context(snapshot_id)
+        except ValueError:
+            raise HTTPException(404, 'Снимок не найден') from None
+        options = dict(price_max_age_seconds=price_max_age_seconds, stock_max_age_seconds=stock_max_age_seconds)
+        reading = snapshots.trace(snapshot_id, sku, query, **options) if sku else snapshots.manifest(snapshot_id, **options)
+        return reading | CatalogGenerations(snapshots).status(snapshot_id, sku)
+
+    @app.get('/api/catalog-tree-coverage/magnit/{store_id}')
+    def catalog_tree_coverage(store_id: str = ApiPath(pattern=r'^[0-9]{1,14}$')):
+        from .magnit_tree_evidence import tree_progress
+
+        path = engine.transport.runtime / 'catalog-progress.sqlite3'
+        if path.is_file():
+            result = tree_progress(CatalogSnapshots(path, read_only=True), store_id)
+            if result is not None:
+                return result
+        raise HTTPException(404, 'Сохранённое меню филиала не найдено')
+
+    @app.post('/api/catalog-snapshots/{snapshot_id}/field-reuse')
+    def field_reuse(snapshot_id: SnapshotId, request: SnapshotFieldReuseRequest):
+        from .magnit_listing_fields import link_listing_fields
+
+        path = engine.transport.runtime / 'catalog-progress.sqlite3'
+        if not path.is_file():
+            raise HTTPException(404, 'Снимок не найден')
+        try:
+            return link_listing_fields(CatalogSnapshots(path), snapshot_id, request.donor_snapshot_id)
+        except ValueError as error:
+            raise HTTPException(404 if str(error) == 'snapshot_unknown' else 422, str(error)) from None
+
+    @app.post('/api/catalog-category-audits')
+    def category_audit(request: CatalogCategoryAuditRequest):
+        snapshots = CatalogSnapshots(engine.transport.runtime/'catalog-progress.sqlite3', read_only=True)
+        try:
+            if request.link_verified_fields:
+                from .catalog_category_fields import link_category_fields
+                return link_category_fields(snapshots, request)
+            return reconcile_category(snapshots, request)
+        except ValueError as error:
+            status = 404 if str(error)=='snapshot_unknown' else 422
+            raise HTTPException(status, str(error)) from None
 
     return jobs

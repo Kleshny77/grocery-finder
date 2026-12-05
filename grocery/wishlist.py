@@ -18,7 +18,8 @@ from .jobs import AttemptKey, SearchJobs
 from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant
-from .offer_state import observation
+from .offer_state import catalog_order_unavailable, observation
+from .discounts import legacy_globus_weight_price
 from .progress import current_progress, save_progress
 
 
@@ -37,18 +38,22 @@ def deal_terms(o):
     quantity_terms = (promotion['price_rub'], promotion['minimum_quantity'],
                       bool(promotion.get('requires_loyalty')), promotion.get('bundle_total_rub'),
                       promotion.get('valid_until')) if promotion else None
+    by_weight = o.get('weight_promotion')
+    weight_terms = (by_weight['price_rub_per_kg'],by_weight['minimum_weight_g']) if by_weight else None
     return (o.get('price_rub'), o.get('regular_price_rub'), bool(o.get('requires_loyalty')),
-            o.get('applied_min_quantity'), quantity_terms)
+            o.get('applied_min_quantity'), quantity_terms, weight_terms)
 
 
 def matches_selected_deal(selected, offer):
-    return deal_terms(selected) == deal_terms(offer)
+    return (not legacy_globus_weight_price(selected) and not legacy_globus_weight_price(offer)
+            and selected.get('price_basis','package') == offer.get('price_basis','package')
+            and deal_terms(selected) == deal_terms(offer))
 
 
 def selected_promotion(offer):
-    return bool(not offer.get('price_is_reference_only') and (
+    return bool(not offer.get('price_is_reference_only') and not legacy_globus_weight_price(offer) and (
         (offer.get('regular_price_rub') or 0) > offer['price_rub']
-        or offer.get('quantity_promotion') or offer.get('applied_min_quantity')
+        or offer.get('quantity_promotion') or offer.get('weight_promotion') or offer.get('applied_min_quantity')
         or offer.get('requires_loyalty')))
 
 
@@ -149,6 +154,22 @@ class Wishlist:
                                   (json.dumps(list(keys)),))
                 reports = []
             rows = [json.loads(raw) for raw, in data]
+        from .catalog_labels import supports_product_fields
+        label_targets = []
+        for row in rows:
+            slot = "current" if row["current"] else "original"
+            offer = row[slot]
+            if supports_product_fields(offer.get("source"),offer.get("sales_channel","direct")):
+                try:
+                    label_targets.append((offer, Offer.model_validate(offer)))
+                except ValidationError:
+                    continue
+        if label_targets:
+            from .catalog_labels import apply_product_labels
+            resolved = apply_product_labels(self.path.parent, [offer for _, offer in label_targets])
+            for (raw, original), offer in zip(label_targets, resolved, strict=True):
+                if offer is not original:
+                    raw.update(nutrition=offer.nutrition.model_dump(), metrics=offer.metrics)
         for row in rows:
             o=row['current'] or row['original']
             store_id=(o.get('store') or {}).get('id')
@@ -158,12 +179,21 @@ class Wishlist:
             elif store_id and o['source']=='magnit':
                 row['product_url']=live_magnit_url(o['id'],store_id,SearchRequest(query='товар'))
             current = row['current']
-            row['change_rub']=round(current['price_rub']-row['original']['price_rub'],2) if current and not current.get('price_is_reference_only') else None
+            original = row['original']
+            comparable = (current and not current.get('price_is_reference_only')
+                          and not legacy_globus_weight_price(original) and not legacy_globus_weight_price(current)
+                          and current.get('price_basis','package') == original.get('price_basis','package'))
+            row['change_rub']=round(current['price_rub']-original['price_rub'],2) if comparable else None
+            if legacy_globus_weight_price(o):
+                row['weighted_rate_unverified']=True
+            if legacy_globus_weight_price(original):
+                row['original_weighted_rate_unverified']=True
             row['observation']=observation(row['current'] or row['original'],row['check_status'],row['checked_at'])
             row['field_feedback']=feedback.for_offer(o,states)
             row['shelf_assessment']=shelf_assessment(o)
             selected = row.get('selected_offer') or row['original']
             row['recommendation_eligible']=(row['observation']['price_fresh'] and not o.get('price_is_reference_only')
+                and not catalog_order_unavailable(row['observation'].get('catalog_availability'))
                 and not (row['field_feedback'] or {}).get('blocks_recommendation')
                 and (row['disposition'] != 'wishlist' or not selected_promotion(selected) or matches_selected_deal(selected, o)))
         return {'items':rows,'reports':reports,'counts':{s:sum(r['disposition']==s for r in rows) for s in ['wishlist','archive','pending']},'generated_at':now()}
@@ -270,7 +300,8 @@ class Wishlist:
                     status,current='invalid_saved_offer',None
             observed = observation(current, status)
             archived = False
-            unavailable = status == 'unavailable' and observed['state'] == 'unavailable'
+            unavailable = status == 'unavailable' and (observed['state'] == 'unavailable'
+                or catalog_order_unavailable(observed.get('catalog_availability')))
             changed = (status == 'refreshed' and observed['price_fresh']
                        and not current.get('price_is_reference_only') and (current.get('price_rub') or 0) > 0
                        and not matches_selected_deal(selected, current))
@@ -281,7 +312,7 @@ class Wishlist:
                 row.update(disposition='archive',archive_reason='bad_offer',version=row['version']+1,
                            selection_revision=time.time()*1000,versioned_choice=True)
                 db.execute('INSERT INTO selection_history(key,before,after_version,changed_at) VALUES(?,?,?,?)',(key,raw,row['version'],stamp))
-                fields=('price','discount','card','applied_quantity','quantity_terms')
+                fields=('price','discount','card','applied_quantity','quantity_terms','weight_terms')
                 changes=[name for name,old,new in zip(fields,deal_terms(selected),deal_terms(current)) if old!=new]
                 event={'event_id':event_id,'kind':'selection_removed','previous':selected,'original':row['original'],
                        'current':current,'checked_at':stamp,'reason':'unavailable' if unavailable else 'terms_changed',
@@ -363,6 +394,7 @@ class Wishlist:
                 save()
         for r in selected:groups.setdefault(r['original']['source'],[]).append(r)
         for source,rows in groups.items():
+            access_stopped = False
             for offset in range(0,len(rows),20):
                 chunk=rows[offset:offset+20]
                 remaining=deadline-time.monotonic()
@@ -371,6 +403,11 @@ class Wishlist:
                         for row in chunk:
                             self.update_check(row['key'],None,'not_checked_budget',now(),row['version'])
                             remember(row['key'],'not_checked_budget')
+                    continue
+                if access_stopped:
+                    for row in chunk:
+                        self.update_check(row['key'], None, 'network_blocked', now(), row['version'])
+                        remember(row['key'], 'network_blocked')
                     continue
                 request=SearchRequest(query='Желаемое',sources=[source],allow_loyalty=True)
                 if source in REFRESH_SOURCES:
@@ -390,6 +427,8 @@ class Wishlist:
                         items=result['items']
                     except (httpx.HTTPError,TimeoutError,ValueError,RuntimeError,OSError):
                         items=[]
+                    if source == 'globus' and any(item['status'] == 'network_blocked' for item in items):
+                        access_stopped = True
                     for index,(row,_) in enumerate(valid):
                         item=items[index] if index<len(items) else {'status':'error','checked_at':now()}
                         current=item.get('current');status=item['status']
@@ -462,7 +501,8 @@ def install(app,engine):
         from .catalog_progress import CatalogProgress
         from .field_feedback import FieldFeedback
         runtime=engine.transport.runtime
-        result=store_map(state.view(), coverage_inventory(engine.sources()),
+        result=store_map(state.view(), coverage_inventory(engine.sources(), observations=engine.coverage_journal.data,
+                                                          runtime=runtime),
             depths=CatalogProgress(runtime).rows(),field_states=FieldFeedback(runtime).states())
         return JSONResponse(result, headers={'Cache-Control':'no-store'})
 

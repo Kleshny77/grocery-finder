@@ -64,21 +64,30 @@ class KuperAccess:
         if not isinstance(data,(dict,list)):
             return SourceResult(source=self.id, status="error", read_method="access_check",
                 message="Купер вернул ответ без списка магазинов.")
-        rows = data.get("stores", []) if isinstance(data, dict) else data
+        rows = data.get("stores") if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return SourceResult(source=self.id, status="error", read_method="access_check",
+                error_code="invalid_locator", message="Купер вернул ответ без проверяемого списка магазинов.")
         stores = []
+        seen = set()
         for row in rows:
             location = row.get("location") or {}
             lat, lon = number(location.get("lat")), number(location.get("lon"))
             if row.get("vertical") != "grocery" or not row.get("id") or lat is None or lon is None:
                 continue
             metres = distance(req.location.latitude, req.location.longitude, lat, lon)
-            if metres <= req.location.radius_m:
+            if metres <= req.location.radius_m and str(row["id"]) not in seen:
+                seen.add(str(row["id"]))
                 stores.append(Store(id=str(row["id"]), name=clean(row.get("name")),
                     address=clean(location.get("full_address")), latitude=lat, longitude=lon, distance_m=metres))
         stores.sort(key=lambda s: s.distance_m)
         return SourceResult(source=self.id, status="partial", read_method="access_check", truncated=True,
-            stores=stores,
-            message=f"Купер вернул список магазинов; торговых точек в радиусе: {len(stores)}. Каталог товаров ещё не подключён: его API требует отдельный клиентский токен. Цены и выбранный дом не подтверждены; повторная CAPTCHA не запрашивается.")
+            error_code="catalog_context_unverified", stores=stores,
+            browser_evidence={"locator":{"scope":"delivery_locator", "returned_rows":len(rows), "grocery_nearby":len(stores)},
+                "catalog_state":"unverified", "branches":[{"store_id":s.id, "address":s.address,
+                    "state":"not_checked", "reason":"catalog_context_unverified"} for s in stores]},
+            message=f"Купер вернул справочник с {len(stores)} продуктовыми точками в радиусе. "
+                    "Подключены только данные справочника. Каталог товаров, цены и выбранный дом не подтверждены.")
 
 
 Kuper = KuperAccess

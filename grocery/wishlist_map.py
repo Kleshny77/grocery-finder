@@ -3,7 +3,9 @@ import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from .coverage import branch_groups
+from .coverage_scope import PRICE_LABELS
 from .models import now
+from .offer_state import evidence_age, fresh_observation
 from .zones import ZONES
 
 
@@ -20,12 +22,34 @@ def banner(source, branch_name, chain_name):
     return chain_name
 
 
+def latest_scoped_prices(rows, clock):
+    latest, ages = {}, {}
+    for row in rows:
+        scoped = row.get('price_evidence_by_scope')
+        if not isinstance(scoped, dict):
+            continue
+        for scope, sample in scoped.items():
+            if scope not in PRICE_LABELS or not isinstance(sample, dict):
+                continue
+            stamp = sample.get('observed_at')
+            age = evidence_age(stamp, as_of=clock)
+            if age is None or age < 0 or age >= ages.get(scope, math.inf):
+                continue
+            ages[scope] = age
+            latest[scope] = {'observed_at':stamp, 'sales_channel':sample.get('sales_channel'),
+                             'validity':sample.get('validity', 'unknown'), 'within_24h':age <= 86400}
+    return latest
+
+
 def store_map(view, inventory, *, depths=(), field_states=None):
     names = {c['source']: c['name'] for c in inventory['chains']}
+    policies = {c['source']: c.get('policy') or {} for c in inventory['chains']}
     records = {(r['source'], str(r['id'])): r for r in inventory['stores']}
     deferred = inventory.get('mandatory_progress', {}).get('deferred_sources', {})
+    inactive = inventory.get('scope_exclusions', {}).get('inactive_sources', {})
 
-    groups = branch_groups(records.values())
+    groups = branch_groups([r if not r.get('canonical_store_id') or r.get('verified_identity') else
+                            {**r, 'canonical_store_id':None} for r in records.values()])
     canonical = {(r['source'], str(r['id'])): key for key, rows in groups.items() for r in rows}
     depth_by_branch = defaultdict(list)
     for row in depths:
@@ -49,8 +73,10 @@ def store_map(view, inventory, *, depths=(), field_states=None):
     for key, rows in groups.items():
         root = records.get(key, rows[0])
         closed = any(r.get('goal_excluded_closed') for r in rows)
+        policy_scope = (inactive.get(key[0]) or policies.get(key[0], {}).get('coverage_scope')
+                        or (root.get('policy') or {}).get('coverage_scope'))
         priced = [r for r in rows if r.get('has_dated_price_example')]
-        latest_price = max(priced, key=lambda r:r['observed_at'], default={})
+        latest_price = max(priced, key=lambda r:datetime.fromisoformat(r['observed_at']), default={})
         attempts = [r['last_attempt'] for r in rows if (r.get('last_attempt') or {}).get('observed_at')]
         latest_attempt = max(attempts, key=lambda a:a['observed_at'], default={})
         scopes = sorted({r['catalog_scope'] for r in priced if r.get('catalog_scope')})
@@ -64,13 +90,14 @@ def store_map(view, inventory, *, depths=(), field_states=None):
             chain_name=names.get(key[0], key[0]),
             address=address, unverified_location_hint=hint,
             latitude=root.get('latitude'), longitude=root.get('longitude'), distance_m=root.get('distance_m'),
-            in_registry=True, required=key[0] not in deferred and not closed,
+            in_registry=True, required=key[0] not in deferred and not closed and policy_scope not in {'closed','redirected'},
             closed=closed, deferred=key[0] in deferred, has_price_example=bool(priced),
-            closure=exclusions.get(key), identity_status=root.get('identity_status'),
+            closure=exclusions.get(key), identity_status=root.get('identity_status'), policy_scope=policy_scope,
             directory_url=root.get('url'),
             aliases=[{'id':str(r['id']), 'address':r.get('address'), 'proof':r.get('verified_identity')}
                      for r in rows if str(r['id']) != key[1]],
-            price_example_at=max((r['observed_at'] for r in priced), default=None),
+            price_example_at=latest_price.get('observed_at'),
+            price_evidence_by_scope=latest_scoped_prices(rows, clock),
             last_attempt=latest_attempt, catalog_scopes=scopes,
             price_example=latest_price.get('last_price_example'),
             reviewed=0, wishlist=0, archive=0, pending=0, products=[], reports=set())
@@ -92,7 +119,7 @@ def store_map(view, inventory, *, depths=(), field_states=None):
                 address=store.get('address') or 'Адрес требует уточнения',
                 latitude=store.get('latitude'), longitude=store.get('longitude'), distance_m=store.get('distance_m'),
                 in_registry=False, required=False, closed=False, deferred=key[0] in deferred,
-                has_price_example=False, price_example_at=None,
+                has_price_example=False, price_example_at=None, price_evidence_by_scope={},
                 last_attempt={}, catalog_scopes=[], price_example=None,
                 reviewed=0, wishlist=0, archive=0, pending=0, products=[], reports=set())
         entry = stores[key]
@@ -113,7 +140,7 @@ def store_map(view, inventory, *, depths=(), field_states=None):
         catalog_passes = [r for r in entry['catalog_progress'] if r['scope']=='published_catalog' and r['complete'] and r['fresh']]
         stamp = entry['price_example_at']
         field = field_by_branch.get(key)
-        entry.update(price_within_24h=bool(stamp and 0 <= (clock-datetime.fromisoformat(stamp)).total_seconds() <= 86400),
+        entry.update(price_within_24h=fresh_observation(stamp, max_age=86400, as_of=clock),
                      completed_catalog_pass=bool(catalog_passes),
                      field_confirmation={'observed_at':field[0].isoformat(), 'kind':field[1]} if field else None)
         entry['reports'] = sorted(entry['reports'])
@@ -141,6 +168,7 @@ def store_map(view, inventory, *, depths=(), field_states=None):
     required = [r for r in all_stores if r['required']]
     return dict(generated_at=now(), inventory_at=inventory.get('generated_at'), home=ZONES['home'], stores=points,
         unmapped_stores=unmapped, chains=by_chain,
+        price_scope_labels=PRICE_LABELS, full_assortment_verified=False,
         counts={**view['counts'], 'reviewed_products':sum(r['reviewed'] for r in points),
             'reviewed_stores':sum(r['reviewed'] > 0 for r in points),
             'wishlist_stores':sum(r['wishlist'] > 0 for r in points),

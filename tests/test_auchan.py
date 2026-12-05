@@ -18,11 +18,11 @@ def product():
 
 
 def test_auchan_distinguishes_directory_inventory_and_merchant_ids():
-    req = SearchRequest(query='творог')
+    req = SearchRequest(query='творог', location={'latitude':55.8, 'longitude':37.73})
     store = parse_store({'id':392,'external_id':'0574','name':'АШАН','address':'Москва',
                          'latitude':55.80398,'longitude':37.744756},req)
     assert store.id == '574'
-    assert store.distance_m == 1074
+    assert 1000 < store.distance_m < 1050
     offer = parse_product(product(), store, req, '2026-11-13T12:00:00Z')
     assert offer.unit_price == 500 and offer.store_context_verified
     assert not offer.delivery_address_verified

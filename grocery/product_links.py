@@ -3,6 +3,22 @@ import re
 from urllib.parse import urlencode, urlsplit
 
 
+def globus_product_path(value):
+    """Canonical product path from the seller's feed or public page."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 500 or any(char.isspace() for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.query or parts.fragment or parts.netloc and (parts.scheme, parts.netloc) != ("https", "www.globus.ru"):
+        return None
+    if (parts.scheme and not parts.netloc or value.startswith("//")
+            or not re.fullmatch(r"/products/[A-Za-z0-9][A-Za-z0-9._-]+/?", parts.path)):
+        return None
+    return parts.path.rstrip("/") + "/"
+
+
 def pyaterochka_product_url(product_id):
     """The native product route redirects the PLU to its current canonical slug.
 

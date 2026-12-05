@@ -82,6 +82,22 @@ async def test_magnit_requests_actual_store_and_uses_newer_detail_price_and_stoc
 
 
 @pytest.mark.asyncio
+async def test_magnit_search_keeps_price_but_withholds_nutrition_for_varying_manufacturers():
+    transport = MagnitTransport()
+    transport.detail_overrides.update(details=[
+        {'type':'stringType', 'name':'Дополнительная информация',
+         'value':'Характеристики могут отличаться — его поставляют разные производители.'},
+        {'type':'nutritionFactsType', 'name':'Пищевая ценность на 100 г',
+         'parameters':[{'name':'Белки', 'value':'12 г'}]},
+    ])
+    result = await Magnit(transport).search(SearchRequest(query='творог'))
+    offer, = result.offers
+    assert offer.price_rub == 120 and offer.stock == 3
+    assert offer.metrics['manufacturer_varies'] is True
+    assert offer.nutrition.protein is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot, override", [
     ("search", {"storeCode": "wrong"}),
     ("detail", {"storeCode": "wrong"}),

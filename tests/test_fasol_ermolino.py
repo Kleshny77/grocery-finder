@@ -6,7 +6,7 @@ import pytest
 
 from grocery.fasol import Fasol, active_period, parse_product
 from grocery.ermolino import parse_reference, product_links
-from grocery.models import Store, now
+from grocery.models import SearchRequest, Store, now
 from grocery.engine import source_entry
 
 
@@ -34,11 +34,49 @@ def test_fasol_expired_and_other_district_prices_cannot_be_used():
     offer = parse_product(product, store, 6, campaign, now())
     assert offer.price_rub == 125 and offer.unit_price == 446.43
     assert offer.sales_channel == 'fasol_promotions' and offer.source != 'metro'
+    assert offer.price_context_method == 'official_district_membership_promotions'
+    assert offer.price_valid_until == campaign['end_date']
     assert offer.stock is None and offer.availability == 'unknown'
     assert parse_product(product, store, 7, campaign, now()) is None
     assert parse_product(product, store, 6, dict(campaign,end_date='2021-01-01T00:00:00Z'), now()) is None
     assert not active_period({}, datetime.now(timezone.utc))
     assert parse_product(dict(product,packing={'size':1,'type':'кг'}),store,6,campaign,now()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('last_id,expected_total', [(90,91), (89,90)])
+async def test_fasol_district_campaign_deduplicates_before_counting(last_id, expected_total):
+    async def get_json(url, **kwargs):
+        variables = kwargs['json']['variables']
+        assert variables['districtId'] == 6 and variables['size'] == 90
+        ids = range(90) if variables['from'] == 0 else [last_id]
+        page = dict(id='campaign', start_date='2020-01-01T00:00:00Z', end_date='2099-01-01T00:00:00Z',
+                    total=91, products=[dict(id=str(sku)) for sku in ids])
+        return {'data': {'fasolCategory': page}}
+
+    catalog = await Fasol(SimpleNamespace(json=get_json)).catalog(6)
+    assert catalog['pages_read'] == 2 and catalog['unique_rows'] == expected_total
+    assert catalog['duplicate_rows'] == 91 - expected_total
+    assert catalog['truncated'] == (expected_total < 91)
+
+
+@pytest.mark.asyncio
+async def test_fasol_incomplete_promotion_page_does_not_confirm_no_matches(monkeypatch):
+    row = dict(id=483, districtId=6, name='Тестовая, 9', coordinates={'latitude':55.8,'longitude':37.7})
+    async def directory(self):
+        return [row]
+
+    async def get_json(url, **kwargs):
+        return {'data': {'fasolCategory': dict(id=12,total=44,products=[],
+            start_date='2020-01-01T00:00:00Z',end_date='2099-01-01T00:00:00Z')}}
+
+    monkeypatch.setattr(Fasol, 'directory', directory)
+    req = SearchRequest(query='шоколад',location={'latitude':55.8,'longitude':37.7,'radius_m':100})
+    result = await Fasol(SimpleNamespace(json=get_json)).search(req)
+    assert result.error_code == 'published_window_incomplete' and result.read_method == 'access_check'
+    assert not result.offers and result.browser_evidence['branches'][0]['state'] == 'unavailable'
+    campaign, = result.browser_evidence['campaigns']
+    assert campaign['total'] == 44 and campaign['unique_rows'] == 0
 
 
 def test_ermolino_reference_keeps_missing_price_and_fiber_unknown():

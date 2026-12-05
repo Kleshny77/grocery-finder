@@ -9,11 +9,13 @@ from fastapi import HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .jobs import SearchJobs
-from .models import Offer, SearchRequest, now
+from .models import Nutrition, Offer, SearchRequest, now
 from .normalize import clean, finalize_offer, number
 from .product_links import magnit_product_url
 from .progress import current_progress
-from .providers import Magnit, extract_nutrition, store_model, magnit_regular_price, magnit_multibuy_badge
+from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_price_expiry, magnit_regular_price,
+                        magnit_stock, magnit_various_manufacturers, magnit_weighted_price, set_magnit_nutrition, store_model)
+from .discounts import price_is_current
 from .magnit_promotions import magnit_bundle
 from .zones import location_for
 from .product_media import attach_photo,gallery_urls,image_url,x5_image_urls
@@ -35,9 +37,12 @@ def product_content(data, product_id):
                 {'name': clean(p.get('name')), 'value': clean(p.get('value'))}
                 for p in item.get('parameters', []) if p.get('name') and p.get('value') is not None]})
     ratings = data.get('ratings') or {}
+    manufacturer_varies = magnit_various_manufacturers(data)
+    nutrition = Nutrition() if manufacturer_varies else extract_nutrition(data)
     return {'id': product_id, 'name': clean(data['name']), 'images': images[:20],
             'sections': sections, 'rating': number(ratings.get('rating')),
-            'ratings_count': number(ratings.get('scoresCount')), 'nutrition':extract_nutrition(data).model_dump(), 'observed_at': now()}
+            'ratings_count': number(ratings.get('scoresCount')), 'nutrition':nutrition.model_dump(),
+            **({'manufacturer_varies':True} if manufacturer_varies else {}), 'observed_at': now()}
 
 
 def x5_product_content(data, product_id):
@@ -86,9 +91,10 @@ async def read_x5_product(transport, product_id, store):
     return result
 
 
-def parse_branch(data, product_id, store, store_type, *, verified_bundle=None):
-    row = {'store': store.model_dump(), 'observed_at': now(), 'status': 'context_mismatch', 'offer': None}
-    if str(data.get('id')) != product_id or str(data.get('storeCode')) != store.id:
+def parse_branch(data, product_id, store, store_type, *, verified_bundle=None, observed_at=None):
+    row = {'store': store.model_dump(), 'observed_at': observed_at or now(), 'status': 'context_mismatch', 'offer': None}
+    if (str(data.get('id')) != product_id or str(data.get('storeCode')) != store.id
+            or str(data.get('catalogType', '1')) != '1'):
         return row
     if data.get('pageUrl'):
         q = parse_qs(urlsplit(data['pageUrl']).query)
@@ -97,8 +103,14 @@ def parse_branch(data, product_id, store, store_type, *, verified_bundle=None):
     name = clean(data.get('name'))
     if name:
         row['product_name'] = name
-    stock = number(data.get('quantity'))
-    if data.get('isMissing') is True or stock == 0:
+    manufacturer_varies = magnit_various_manufacturers(data)
+    if manufacturer_varies:
+        row['manufacturer_varies'] = True
+    stock, availability = magnit_stock(data)
+    row['availability'] = 'available' if availability == 'confirmed' else availability
+    if availability != 'unknown':
+        row.update(stock=stock, stock_observed_at=row['observed_at'], stock_evidence='magnit_branch_response')
+    if availability == 'unavailable':
         row['status'] = 'unavailable'
         return row
     condition = magnit_multibuy_badge(data)
@@ -106,22 +118,35 @@ def parse_branch(data, product_id, store, store_type, *, verified_bundle=None):
     if condition and not bundle:
         row.update(status='quantity_required', condition=condition)
         return row
-    if (data.get('weighted') or {}).get('isWeighted'):
+    weighted = bool((data.get('weighted') or {}).get('isWeighted'))
+    weighted_quote = magnit_weighted_price(data) if weighted else None
+    if weighted and not weighted_quote:
         row['status'] = 'unsupported_price_basis'
         return row
-    price = number(data.get('price'))
-    if not name or not price or price <= 0:
+    raw_price = number(data.get('price'))
+    if not name or (not weighted_quote and (not raw_price or raw_price <= 0)):
         row['status'] = 'price_missing'
         return row
-    offer = finalize_offer(Offer(id=product_id, source='magnit', sales_channel='magnit_in_store',
-        name=name, price_rub=bundle[0] if bundle else price / 100, regular_price_rub=magnit_regular_price(data),
+    price_basis, price = weighted_quote or ('package', raw_price / 100)
+    regular = magnit_regular_price(data) if not weighted else None
+    expires = magnit_price_expiry(data) if not weighted and not bundle else None
+    if not price_is_current(expires):
+        row['status'] = 'expired_price'
+        return row
+    offer = Offer(id=product_id, source='magnit', sales_channel='magnit_in_store',
+        name=name, price_basis=price_basis, price_rub=bundle[0] if bundle else price,
+        regular_price_rub=regular,
+        price_valid_until=expires,
         quantity_promotion=bundle[1] if bundle else None,
         store=store, store_context_verified=True, fulfillment='pickup', stock=stock,
-        availability='confirmed' if stock is not None and stock > 0 else 'unknown',
+        stock_observed_at=row.get('stock_observed_at'), stock_evidence=row.get('stock_evidence'),
+        availability=availability,
         requires_loyalty=not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges', [])),
-        nutrition=extract_nutrition(data), observed_at=row['observed_at'],
+        observed_at=row['observed_at'],
         url=magnit_product_url(product_id, store.id, store_type, data),
-        evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}?storetype={store_type}&catalogtype=1']))
+        evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}?storetype={store_type}&catalogtype=1'])
+    set_magnit_nutrition(offer, data, manufacturer_varies=manufacturer_varies)
+    finalize_offer(offer)
     attach_photo(offer,product_id,name,gallery_urls(data),row['observed_at'])
     row.update(status='priced', offer=offer.model_dump())
     return row
@@ -150,6 +175,7 @@ async def read_nearby(transport, request):
 
     def result():
         ordered = sorted(rows.values(), key=lambda r: (r['status'] != 'priced',
+            (r.get('offer') or {}).get('price_basis', ''),
             (r.get('offer') or {}).get('price_rub', float('inf')), r['store']['distance_m']))
         counts = Counter(r['status'] for r in ordered)
         names = [r['product_name'] for r in ordered if r.get('product_name')]

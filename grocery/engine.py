@@ -70,6 +70,14 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     counts = {field: check.get(field) if check else None for field in COUNT_FIELDS}
     status = check.get("status") if check else "not_checked"
     method = check.get("read_method") if check else None
+    index_only = False
+    unpriced_dixy_cards = False
+    if info['id']=='dixy' and check and not check.get('offer_count') and status in SUCCESS_STATUSES:
+        from .dixy import index_without_addressed_cards
+
+        index_only = index_without_addressed_cards(check.get('browser_evidence',{}))
+        unpriced_dixy_cards = not index_only and any(
+            row.get('state')=='prices_unverified' for row in check.get('branch_checks',()))
     if info.get("excluded_by_user"):
         status = "disabled"
         state, label = "excluded_by_user", "Исключён из поиска пользователем"
@@ -86,6 +94,10 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     elif not capable:
         state = "access_only" if check and status in SUCCESS_STATUSES else "not_connected"
         label = "Сайт ответил; каталог не подключён" if state == "access_only" else "Каталог не подключён"
+    elif index_only:
+        state, label = 'prices_unverified', 'Индекс сети прочитан. Адресные карточки не подтверждены'
+    elif unpriced_dixy_cards:
+        state, label = 'prices_unverified', 'Адресные карточки прочитаны. Сопоставимые цены не подтверждены'
     elif method == "access_check" and info.get("agent_browser_primary"):
         state, label = "background_not_configured", "Фоновое подключение не настроено"
     elif method == "access_check":
@@ -113,14 +125,14 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     else:
         state, label = "unverified", "Данные требуют проверки"
     stale = bool(check and check.get("data_age_seconds") is not None and check["data_age_seconds"] > 600)
-    if stale and capable and method != "access_check" and status in SUCCESS_STATUSES:
+    if stale and capable and method != "access_check" and status in SUCCESS_STATUSES and not index_only:
         state, label = "stale", "Проверка устарела — нужен новый поиск"
     if not capable or method == "access_check" or status not in SUCCESS_STATUSES:
         counts = {field: None for field in COUNT_FIELDS}
     result = {**info, "source": info["id"], "status": status,
               "catalog_implemented": info.get("catalog_implemented") is True,
               "independent_catalog_source": capable, "readiness": state, "readiness_label": label,
-              "catalog_received": bool(capable and method != "access_check" and status in SUCCESS_STATUSES),
+              "catalog_received": bool(capable and method != "access_check" and status in SUCCESS_STATUSES and not index_only),
               "home_offers_verified": bool(not stale and ((counts["confirmed_nearby_offer_count"] or 0) + (counts["confirmed_delivery_offer_count"] or 0))),
               "data_stale": stale,
               "offer_count": check.get("offer_count") if check else None, **counts,
@@ -137,6 +149,73 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     if requested is not None:
         result["requested"] = requested
     return result
+
+
+def nearby_audit_branches(sources, journal, location):
+    from .coverage import branch_groups, coverage_inventory
+    from .normalize import distance
+
+    source_ids = {row['id'] for row in sources}
+    inventory = coverage_inventory(sources, observations=journal)
+    for (source, code), group in branch_groups(inventory['stores']).items():
+        if source not in source_ids or any(row.get('goal_excluded_closed') for row in group):
+            continue
+        row = next(item for item in group if str(item['id']) == code)
+        if row.get('latitude') is None or row.get('longitude') is None:
+            continue
+        if distance(location.latitude, location.longitude, row['latitude'], row['longitude']) > location.radius_m:
+            continue
+        yield dict(row, store_id=code, aliases=[str(item['id']) for item in group if str(item['id']) != code],
+                   origin='osm' if code.startswith('osm:') else 'audit')
+
+
+def same_audit_branch(store, branch):
+    from .normalize import distance
+    from .ranking import normalized_address
+
+    address = normalized_address(store.get('address'))
+    if not address or address != normalized_address(branch.get('address')):
+        return False
+    coordinates = [point.get(key) for point in (store, branch) for key in ('latitude', 'longitude')]
+    return None not in coordinates and distance(*coordinates) <= 25
+
+
+def comparison_gaps(sources, branches=()):
+    named_inventory = {}
+    for branch in branches:
+        named_inventory.setdefault(branch['source'], []).append(branch)
+    gaps = []
+    for source in sources:
+        if not source['requested'] or source.get('excluded_by_user'):
+            continue
+        checked = source.get('branch_checks', [])
+        missing = [row for row in checked if row['state'] != 'prices_observed']
+        checked_ids = {str(row['store']['id']) for row in checked}
+        for branch in named_inventory.get(source['id'], ()):
+            if checked_ids.intersection([branch['store_id'], *branch.get('aliases', [])]):
+                continue
+            if any(same_audit_branch(row['store'], branch) for row in checked):
+                continue
+            missing.append({'store':{'id':branch['store_id'], 'address':branch['address'], 'name':branch.get('name') or source.get('name')},
+                            'state':'not_checked_registry', 'observed_at':None,
+                            'directory_origin':branch['origin'], 'full_assortment_verified':False})
+        reasons = []
+        if source.get('data_stale'):
+            reasons.append('stale')
+        if not source['catalog_received']:
+            reasons.append(source.get('error_code') or source['readiness'])
+        elif source.get('catalog_scope') in {'published_promotions', 'published_district_promotions'}:
+            reasons.append(source['catalog_scope'])
+        elif source.get('truncated') or source.get('status') == 'partial':
+            reasons.append('partial_query')
+        elif not source.get('matched_offer_count'):
+            reasons.append('no_comparable_offers')
+        if missing or reasons:
+            gaps.append({'source':source['id'], 'name':source.get('name') or source['id'],
+                         'observed_at':source.get('observed_at'), 'message':source.get('message'),
+                         'reasons':reasons, 'branches':missing})
+    return {'scope':'query_results', 'expected_branch_count':None, 'category_coverage':'unknown',
+            'sources':gaps, 'branch_count':sum(len(source['branches']) for source in gaps)}
 
 
 @dataclass
@@ -232,13 +311,18 @@ class Engine:
         return result
 
     def sources(self):
-        from .preferences import source_policy
-        return [{**source_entry(info, self.last_status.get(info["id"]), provider_present=info["id"] in self.providers),
-                 'policy':source_policy(info['id']),
-                 'historical_check': self.coverage_journal.data['networks'].get(info['id'])
-                     if not info.get('excluded_by_user') else None,
-                 'history_is_current_verification': False}
-                for info in self.catalog]
+        from .preferences import sales_scope_allowed, source_policy
+        history = self.coverage_journal.data['networks']
+        result = []
+        for info in self.catalog:
+            source = info['id']
+            check = history.get(source)
+            if check and (info.get('excluded_by_user') or not sales_scope_allowed(source, check.get('sales_channel'))):
+                check = None
+            result.append({**source_entry(info, self.last_status.get(source), provider_present=source in self.providers),
+                           'policy':source_policy(source, info), 'historical_check':check,
+                           'history_is_current_verification':False})
+        return result
 
     def _check_summary(self, result, request):
         info = next((item for item in self.catalog if item["id"] == result.source), {})
@@ -249,20 +333,43 @@ class Engine:
         summary.update({field: None for field in COUNT_FIELDS})
         summary['assortment_complete'] = False
         summary['catalog_scope'] = 'partial_query' if result.truncated or result.status == 'partial' else 'query_results'
+        capable = (catalog_capable(info, result.source in self.providers, result.read_method)
+                   and result.status in SUCCESS_STATUSES and result.read_method != 'access_check')
+        declared_scope = result.browser_evidence.get('scope')
+        if capable and declared_scope in {'published_promotions', 'published_district_promotions'}:
+            summary['catalog_scope'] = declared_scope
+        scoped = [offer.model_copy(deep=True) for offer in allowed_offers if offer.source == result.source] if capable else []
+        ranked = rank(scoped, request) if capable else None
+        priced = set(ranked['accepted_branch_ids']) if ranked else set()
+        states = {str(b['store_id']):b for b in result.browser_evidence.get('branches', [])
+                  if isinstance(b, dict) and b.get('store_id')}
+        stores = {s.id:s.model_dump() for s in result.stores}
+        for offer in scoped:
+            if offer.store:
+                stores.setdefault(offer.store.id, offer.store.model_dump())
+        for code, item in states.items():
+            stores.setdefault(code, {'id':code, 'address':item.get('address'), 'name':info.get('name')})
+        stamps = {}
+        for offer in scoped:
+            if offer.store and offer.store.id in priced:
+                stamps[offer.store.id] = max(stamps.get(offer.store.id, ''), offer.observed_at)
         summary['branch_checks'] = []
-        if catalog_capable(info, result.source in self.providers, result.read_method) and result.status in SUCCESS_STATUSES and result.read_method != "access_check":
-            scoped = [offer.model_copy(deep=True) for offer in allowed_offers if offer.source == result.source]
-            ranked = rank(scoped, request)
-            counts = ranked["group_counts"]
-            priced = set(ranked['accepted_branch_ids'])
-            states = {str(b.get('store_id')): b.get('state') for b in result.browser_evidence.get('branches', [])
-                      if isinstance(b, dict)}
-            stores = {s.id: s for s in result.stores}
-            stores.update({o.store.id: o.store for o in scoped if o.store})
-            summary['branch_checks'] = [{'store': s.model_dump(),
-                'state': 'prices_observed' if code in priced else states.get(code, 'not_confirmed'),
-                'query': request.query, 'observed_at': result.observed_at,
-                'full_assortment_verified': False} for code,s in stores.items()]
+        for code, store in stores.items():
+            if store.get('distance_m') is not None and store['distance_m'] > request.location.radius_m:
+                continue
+            if request.pyaterochka_store not in (None, 'nearby', code):
+                continue
+            item = states.get(code, {})
+            state = 'prices_observed' if code in priced else item.get('state')
+            if state == 'offers':
+                state = 'filtered'
+            if not state:
+                state = 'not_confirmed' if capable else 'catalog_failed'
+            summary['branch_checks'].append({'store':store, 'state':state, 'query':request.query,
+                'observed_at':stamps.get(code) or item.get('observed_at') or result.observed_at,
+                'full_assortment_verified':False})
+        if ranked:
+            counts = ranked['group_counts']
             summary.update({"matched_offer_count": ranked["matched_offers"],
                             "nearby_catalog_offer_count": counts["nearby_catalog"],
                             "address_catalog_offer_count": counts["address_catalog"],
@@ -271,6 +378,25 @@ class Engine:
                             "candidate_offer_count": sum(counts[key] for key in ("nearby_unconfirmed", "delivery_unconfirmed", "catalog_only")),
                             "catalog_only_offer_count": counts["catalog_only"]})
         return summary
+
+    def _apply_product_labels(self, result):
+        from .catalog_labels import apply_product_labels, supports_product_fields
+        if result.status not in SUCCESS_STATUSES or result.read_method == 'access_check':
+            return result
+        positions = [index for index, offer in enumerate(result.offers)
+                     if offer.source == result.source and supports_product_fields(offer.source, offer.sales_channel)]
+        if positions:
+            try:
+                # Read once for the batch; a damaged local label must not discard live prices.
+                offers = [result.offers[index].model_copy(deep=True) for index in positions]
+                enriched = apply_product_labels(self.transport.runtime, offers)
+                if len(enriched) != len(positions):
+                    raise ValueError('label_batch_size_changed')
+            except (OSError, ValueError, sqlite3.Error):
+                return result
+            for index, offer in zip(positions, enriched, strict=True):
+                result.offers[index] = offer
+        return result
 
     async def run_source(self, source, req):
         from .budget import current_budget,BudgetExceeded
@@ -281,17 +407,23 @@ class Engine:
         if info.get("excluded_by_user"):
             return SourceResult(source=source, status="disabled", message=info["reason"])
         started = time.monotonic()
-        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit, req.pyaterochka_store, tuple(req.exclude))
+        loyalty = req.allow_loyalty if source == "globus" else None
+        exact_dixy = source == "dixy" and req.dixy_store_id is not None
+        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
+               req.pyaterochka_store, tuple(req.exclude), loyalty)
+        if exact_dixy:
+            key += (req.dixy_store_id,)
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
             if not req.refresh and hit and time.monotonic() - hit[0] < 600:
-                result = self.annotate_freshness(hit[1].model_copy(deep=True), cached=True)
+                result = self._apply_product_labels(hit[1].model_copy(deep=True))
+                self.annotate_freshness(result, cached=True)
                 self.last_status[source] = self._check_summary(result, req)
                 return result
             try:
                 info = next((item for item in self.catalog if item["id"] == source), {})
-                if source == "pyaterochka" and req.pyaterochka_store:
+                if exact_dixy or (source == "pyaterochka" and req.pyaterochka_store):
                     result = await self._fetch_source(source, req)
                 elif source in self.pomerado.configured:
                     async with self.browser_search_lock:
@@ -325,6 +457,7 @@ class Engine:
             self.annotate_freshness(result, cached=False)
             if result.status in SUCCESS_STATUSES:
                 self.results[key] = (time.monotonic(), result.model_copy(deep=True))
+            self._apply_product_labels(result)
             self.last_status[source] = self._check_summary(result, req)
             try:
                 self.coverage_journal.record(req,result)
@@ -334,12 +467,15 @@ class Engine:
             return result
 
     async def _fetch_source(self, source, req):
-        if source not in BROWSER_SEARCH_SOURCES or getattr(self.providers[source], "background_http", False):
-            return await asyncio.wait_for(self.providers[source].search(req), timeout=100)
+        provider = self.providers[source]
+        if source == "dixy" and req.dixy_store_id is not None and isinstance(provider, MultiCatalog):
+            provider = provider.direct
+        if source not in BROWSER_SEARCH_SOURCES or getattr(provider, "background_http", False):
+            return await asyncio.wait_for(provider.search(req), timeout=100)
         # Waiting for another browser does not consume this store's read timeout.
         async with self.browser_search_lock:
             try:
-                return await asyncio.wait_for(self.providers[source].search(req), timeout=100)
+                return await asyncio.wait_for(provider.search(req), timeout=100)
             finally:
                 await self.transport.release_source_browser(source)
 
@@ -393,7 +529,7 @@ class Engine:
                 continue
             for state in result.browser_evidence.get('pagination',[]):
                 if state.get('source') and state.get('query'):
-                    self.catalog_queue.record(request,state)
+                    self.catalog_queue.record(request,state,catalog_result=result)
         return search_id
 
     def _get_snapshot(self, search_id):
@@ -417,14 +553,15 @@ class Engine:
         """
         snapshot = self._get_snapshot(search_id)
         from .field_feedback import FieldFeedback
-        FieldFeedback(self.transport.runtime).decorate([o for r in snapshot.results for o in r.offers])
+        offers = [offer for result in snapshot.results if result.source not in EXCLUDED_SOURCES
+                  for offer in (result.offers + result.catalog_price_evidence
+                                if result.source in {'globus','pyaterochka'} else result.offers)
+                  if offer.sales_channel not in EXCLUDED_SALES_CHANNELS]
+        FieldFeedback(self.transport.runtime).decorate(offers)
         return {"search_id": search_id, "request": snapshot.request.model_dump(),
                 "snapshot_created_at": snapshot.created_at,
                 "scope": "raw_observed_catalog_prices_not_recommendations",
-                "offers": [offer.model_dump() for result in snapshot.results
-                           if result.source not in EXCLUDED_SOURCES
-                           for offer in result.offers
-                           if offer.sales_channel not in EXCLUDED_SALES_CHANNELS]}
+                "offers": [offer.model_dump() for offer in offers]}
 
     def get_search_result(self, search_id: str):
         snapshot = self._get_snapshot(search_id)
@@ -534,6 +671,22 @@ class Engine:
                   if catalog_capable(registry.get(result.source, {}), result.source in self.providers, result.read_method)
                   and result.status in SUCCESS_STATUSES and result.read_method != "access_check"
                   for offer in result.offers if offer.source == result.source and offer.sales_channel not in EXCLUDED_SALES_CHANNELS]
+        if any(offer.source == "dixy" for offer in offers):
+            # Continuations and saved searches can predate the local field audit.
+            from .dixy_field_store import DixyProductFields
+            offers = DixyProductFields(self.transport.runtime).apply_offers(offers)
+        if any(offer.source == "perekrestok" and offer.sales_channel == "direct" for offer in offers):
+            from .perekrestok_photos import PerekrestokPhotos
+            offers = PerekrestokPhotos(self.transport.runtime).apply_offers(offers)
+        if any(offer.source == "globus" and offer.sales_channel == "direct" for offer in offers):
+            from .catalog_labels import apply_globus_image_fields
+            offers = apply_globus_image_fields(self.transport.runtime, offers)
+        if any(offer.source == "magnit" and offer.sales_channel == "magnit_in_store" for offer in offers):
+            from .catalog_labels import apply_magnit_package_fields
+            offers = apply_magnit_package_fields(self.transport.runtime, offers)
+        if any(offer.source == "lenta" for offer in offers):
+            from .catalog_labels import apply_lenta_fields
+            offers = apply_lenta_fields(self.transport.runtime,offers)
         from .field_feedback import FieldFeedback
         FieldFeedback(self.transport.runtime).decorate(offers)
         ranked = rank(offers, req)
@@ -553,7 +706,7 @@ class Engine:
             if avoided:
                 filtered=rank(remaining,req)
                 for key in ('winners','groups','preferred_group','recommendation_status','deals','deal_categories',
-                            'discount_offers','discount_offers_by_source','conditional_discount_offers',
+                            'discount_offers','discount_offers_by_source','conditional_discount_offers','substitutions',
                             'distinct_discount_count','conditional_discount_count','group_distinct_counts'):
                     if key in filtered:ranked[key]=filtered[key]
             ranked['recommendable_after_preferences']=len(remaining)
@@ -620,6 +773,17 @@ class Engine:
         background_web_tasks = []  # Current user scope forbids manual browser supplements.
 
 
+        branches = []
+        if req.pyaterochka_store in (None, 'nearby'):
+            selected_sources = [row for row in sources if row['requested'] and not row.get('excluded_by_user')
+                                and row['readiness'] not in {'closed', 'redirected'}]
+            try:
+                if selected_sources:
+                    branches = list(nearby_audit_branches(selected_sources, self.coverage_journal.data, req.location))
+            except (OSError, ValueError, KeyError, TypeError):
+                # A damaged optional directory must not lose valid search results.
+                pass
+
         def serialize(value):
             if hasattr(value, "model_dump"):
                 return value.model_dump()
@@ -644,5 +808,5 @@ class Engine:
                           "distance_note": "Расстояние по прямой, не пеший маршрут.",
                           "delivery_note": "Сравниваются цены выбранного каталога. Оформление, тариф и сроки доставки не проверяются." if req.catalog_only else "Неизвестные стоимость и минимум доставки не считаются нулём. Общая сумма заказа выводится только при известных условиях.",
                           "nutrition_note": "Меньше калорий, больше белка и клетчатки. Неизвестные значения не заменяются нулями; оценка — нижняя граница при неполной маркировке.",
-                          **ranked, "sources": sources, "coverage_summary": summary, "browser_tasks": browser_tasks, "background_web_tasks": background_web_tasks,
+                          **ranked, "sources": sources, "coverage_summary": summary, "comparison_gaps": comparison_gaps(sources, branches), "browser_tasks": browser_tasks, "background_web_tasks": background_web_tasks,
                           "not_connected": [info for info in sources if not info["independent_catalog_source"] and not closed(info) and not redirected(info) and not info.get("excluded_by_user")]})

@@ -283,6 +283,8 @@ class MultiCatalog:
             if "yandex_eda" in channels:
                 message += " Доставка Яндекс Еды показана отдельно."
         native = direct_result if isinstance(direct_result, SourceResult) else None
+        catalog_price_evidence = native.catalog_price_evidence if native else []
+        detail_failure = native.browser_evidence.get("read_failure") if self.id == "pyaterochka" and native else None
         evidence = {
             "direct_status": direct_status, "channel_limited": channel_limited,
             "failure_scope": native.browser_evidence.get("failure_scope") if native else None,
@@ -298,19 +300,28 @@ class MultiCatalog:
             ],
             "channel_failures": sum(not isinstance(r, SourceResult) or r.status not in ("ok", "partial") for r in results),
         }
+        if detail_failure and detail_failure.get("stage") == "detail":
+            evidence["read_failure"] = detail_failure
+            message += " Чтение подробных карточек прервано. В выдаче сохранены полученные цены."
         if not offers:
             message = "Товары не получены; по этому ответу нельзя судить об ассортименте магазина."
+            read_method = "access_check"
             if native and direct_status not in ("ok", "partial"):
                 message = native.message + " " + message
-            return SourceResult(source=self.id, status="partial", read_method="access_check",
+            elif (self.id == "pyaterochka" and native and native.read_method in ("api", "native_browser")
+                  and evidence["pagination"]):
+                read_method = native.read_method
+                message = "Адресная выдача прочитана. Сопоставимых цен в полученных строках нет."
+            return SourceResult(source=self.id, status="partial", read_method=read_method,
+                truncated=read_method != "access_check" and native.truncated,
                 stores=list(stores.values()), message=message, browser_evidence=evidence,
-                error_code=native.error_code if native else None)
-        return SourceResult(source=self.id, status="partial",
+                catalog_price_evidence=catalog_price_evidence, error_code=native.error_code if native else None)
+        return SourceResult(source=self.id, status="partial", catalog_price_evidence=catalog_price_evidence,
             read_method='native_browser' if any(r.read_method == 'native_browser' for r in valid) else 'api',
             offers=list(offers.values()),
             stores=list(stores.values()), truncated=any(r.truncated for r in valid),
             observed_at=min((o.observed_at for o in offers.values()), default=now()),
-            message=message,
+            message=message, error_code=native.error_code if "read_failure" in evidence else None,
             browser_evidence=evidence)
 
 

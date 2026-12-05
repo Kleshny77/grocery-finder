@@ -20,6 +20,7 @@ from grocery.jobs import SearchJobs
 from grocery.models import Offer, SearchRequest, SourceResult, Store
 from grocery.offer_state import fresh_observation, observation
 from grocery.price_history import PriceHistory
+from grocery.transport import NetworkBlocked
 from grocery.wishlist import Wishlist
 from grocery.worker_limit import catalog_slot
 
@@ -86,6 +87,12 @@ def cursor(source, key):
 
 
 def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_path):
+    request = SearchRequest(query='творог')
+    store = Store(id='one', name='Дикси', address='Тестовая, 1', latitude=55.81, longitude=37.76)
+    queued = CatalogQueue(tmp_path).record(request, {
+        'source':'dixy','query':request.query,'store':store.model_dump(),'sales_channel':'dixy_http_store',
+        'fulfillment':'pickup','offset':0,'next_offset':1,'product_ids':['100'],'total_index_hits':2,
+    })
     attempts = []
     def handle(request):
         if request.method == 'POST':
@@ -93,8 +100,6 @@ def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_pat
             if len(attempts) == 1:
                 raise httpx.ReadTimeout('simulated lost response', request=request)
             return httpx.Response(200, json={'job_id':'saved','status':'running'})
-        if request.url.path.endswith('/catalog-queue'):
-            return httpx.Response(200, json={'cursors':[cursor('dixy','one')], 'pending':1})
         assert request.url.path.endswith('/jobs/saved')
         return httpx.Response(200, json={'status':'rate_limited','failure_scope':'branch'})
 
@@ -105,7 +110,7 @@ def test_lost_start_reuses_key_and_branch_failure_does_not_pause_network(tmp_pat
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     saved = read_status(tmp_path)
     assert saved['source_paused_until'] == {}
-    assert saved['cursor_paused_until']['one'] > time.time()
+    assert saved['cursor_paused_until'][queued['id']] > time.time()
     assert saved['branch_paused_until']['dixy:one'] > time.time()
     assert saved['recent_batches'][-1]['reason'] == 'rate_limited'
 
@@ -167,6 +172,95 @@ async def test_worker_separates_retailer_refusal_and_empty_response(tmp_path,sta
         with pytest.raises(CatalogAccessBlocked) as error:
             await worker.read({'action':'catalog'})
         assert error.value.code == kind
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('case','code','stage','status','cooldown'), [
+    ('legacy_ready', None, None, None, False),
+    ('ready_with_events', None, None, None, False),
+    ('deadline', 'timeout', 'new_page', None, True),
+    ('explicit_failure', 'http_forbidden', 'layout', 403, True),
+    ('invalid_json', 'schema_changed', 'browser_start', None, True),
+    ('invalid_frame', 'schema_changed', 'browser_start', None, True),
+    ('eof', 'catalog_read_failed', 'browser_start', None, True),
+    ('catalog_timeout', 'timeout', None, None, False),
+    ('startup_cancelled', None, None, None, False),
+])
+async def test_worker_tracks_startup_stages_without_extending_deadline(tmp_path, monkeypatch, case, code,
+                                                                      stage, status, cooldown):
+    worker = BackgroundCatalogWorker(SimpleNamespace(runtime=tmp_path))
+    worker.worker_name = worker.id = 'bristol'
+    worker.name = 'Бристоль'
+    executable = tmp_path / 'fixture-executable'
+    executable.touch()
+    (tmp_path / 'background-bristol.json').write_text(json.dumps({
+        'enabled': True, 'python': str(executable), 'browser': str(executable),
+        'failure_cooldown_seconds': 37,
+    }))
+    started = {'event': 'startup_stage', 'stage': 'browser_start'}
+    new_page = {'event': 'startup_stage', 'stage': 'new_page'}
+    ready = {'ready': True}
+    frames = iter({
+        'legacy_ready': [ready],
+        'ready_with_events': [started, {'event': 'startup_stage', 'stage': 'ignored-stage'}, ready],
+        'deadline': [started, new_page],
+        'explicit_failure': [started, {'ready': False, 'failure_stage': 'layout',
+                                       'http_status': 403, 'error': 'private-fixture-sentinel'}],
+        'invalid_json': [started, json.JSONDecodeError('private-fixture-sentinel', '', 0)],
+        'invalid_frame': [started, {'http_status': 403}],
+        'eof': [started, NetworkBlocked('private-fixture-sentinel')],
+        'catalog_timeout': [started, ready],
+        'startup_cancelled': [started, asyncio.CancelledError()],
+    }[case])
+    clock = [100.0]
+    timeouts = []
+    operated = []
+
+    async def create_process(*args, **kwargs):
+        assert args[1].endswith('/background-bristol-worker.py')
+        assert args[2:] == (str(executable), str(tmp_path.resolve()))
+        return SimpleNamespace(returncode=0)
+
+    async def receive(timeout):
+        timeouts.append(timeout)
+        frame = next(frames)
+        if case == 'deadline':
+            clock[0] += 0.6
+        if isinstance(frame, BaseException):
+            raise frame
+        return frame
+
+    async def operation():
+        operated.append(True)
+        if case == 'catalog_timeout':
+            raise asyncio.TimeoutError
+        return 'catalog'
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', create_process)
+    monkeypatch.setattr('grocery.background_worker.time', SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time,
+    ))
+    monkeypatch.setattr(worker, 'receive', receive)
+    before = time.time()
+    if case == 'startup_cancelled':
+        with pytest.raises(asyncio.CancelledError):
+            await worker._run_worker(operation, ready_timeout=1)
+    else:
+        result = await worker._run_worker(operation, ready_timeout=1)
+        if code is None:
+            assert result == 'catalog'
+        else:
+            assert result.error_code == code
+            assert result.browser_evidence.get('failure_stage') == stage
+            assert result.browser_evidence.get('http_status') == status
+            assert 'private-fixture-sentinel' not in result.model_dump_json()
+    assert operated == ([True] if case in {'legacy_ready', 'ready_with_events', 'catalog_timeout'} else [])
+    if case == 'deadline':
+        assert timeouts == pytest.approx([1.0, 0.4])
+    marker = tmp_path / 'background-bristol-cooldown.json'
+    assert marker.exists() is cooldown
+    if cooldown:
+        assert before + 37 <= json.loads(marker.read_text())['until'] <= time.time() + 37
 
 
 @pytest.mark.asyncio

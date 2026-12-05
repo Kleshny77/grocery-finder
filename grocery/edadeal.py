@@ -5,7 +5,7 @@ import math
 import re
 from pathlib import Path
 from time import monotonic
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
@@ -311,6 +311,18 @@ def promotion_period(row, moment):
     return 'current'
 
 
+def promotion_valid_until(row):
+    end = row.get('dateEnd')
+    if not end or not valid_number(end):
+        return None
+    try:
+        # dateEnd is an inclusive epoch-millisecond endpoint. The common
+        # expiry contract uses an exclusive datetime; retain its last instant.
+        return (datetime.fromtimestamp(end / 1000, timezone.utc) + timedelta(microseconds=1)).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def parse_offer(row, store, stamp, *, retailer=RETAILER, source="pyaterochka"):
     if (not isinstance(row, dict) or not isinstance(row.get("partner"), dict) or not clean(row.get("title"))
             or row.get("itemType") != "offer" or row.get("onlineRetailer") is not False
@@ -368,6 +380,7 @@ def parse_offer(row, store, stamp, *, retailer=RETAILER, source="pyaterochka"):
     return finalize_offer(Offer(id=uid, catalog_product_id=product_key, source=source, sales_channel="edadeal", store=store,
         name=title, amount=amount, amount_unit=unit, url=url, nutrition=nutrition, evidence_urls=links, fulfillment="pickup",
         store_context_verified=True, availability="unknown", observed_at=stamp, price_rub=new / 100,
+        price_valid_until=promotion_valid_until(row),
         requires_loyalty=loyalty, price_is_reference_only=price_note is not None,
         regular_price_rub=old / 100 if isinstance(old, (int, float)) and old > new and price_note is None else None,
         metrics={"publisher_promotion": {"advertised_price_rub": published_new / 100,

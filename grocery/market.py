@@ -5,7 +5,9 @@ No fuzzy/LLM joins: flavour, negations, form, fat and counts remain in identity.
 import re
 from collections import defaultdict
 from .discounts import product_key
+from .normalize import amount_from_name
 from .offer_state import fresh_observation
+from .purchase_mode import purchase_channel
 
 ALIASES = {'эвервесс': 'evervess', 'эвервес': 'evervess', 'риттер спорт': 'ritter sport',
            'coca-cola': 'coca cola', 'теос':'teos', 'эпика':'epica', 'нескафе':'nescafe',
@@ -27,6 +29,14 @@ def canonical_text(value):
     return text
 
 
+def variant_name_tokens(name, package):
+    name = canonical_text(name)
+    suffix = re.search(r'(?<![a-zа-я0-9])\d+(?:\.\d+)?\s*(?:кг|г|мл|л|шт)\.?$', name)
+    if suffix and package[0] is not None and amount_from_name(suffix[0]) == package:
+        name = name[:suffix.start()]
+    return re.findall(r'[a-zа-я]+|\d+(?:\.\d+)?|%', name)
+
+
 BRAND_PATTERNS = [(brand,re.compile(r'(?<!\w)'+re.escape(brand)+r'(?!\w)'))
                   for brand in map(canonical_text,BRANDS)]
 
@@ -41,6 +51,8 @@ def identity(offer, *, ignore_size=False):
     if not offer.amount or offer.amount_unit not in {'g', 'ml', 'piece'}:
         return None
     size = (offer.amount_unit, offer.price_basis) if ignore_size else (offer.amount, offer.amount_unit, offer.price_basis)
+    if not ignore_size and offer.package_revision:
+        size += ('revision', offer.package_revision)
     if offer.gtin and offer.gtin_verified and not ignore_size:
         return ('gtin', offer.gtin, *size)
     text = canonical_text(offer.name)
@@ -48,7 +60,7 @@ def identity(offer, *, ignore_size=False):
     if not brand:
         return None
     # Only the explicit size is redundant. All other numbers and negations stay.
-    text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:кг|г|гр|мл|л)(?=\W|$)', ' ', text)
+    text = re.sub(r'\b\d+(?:\.\d+)?\s*(?:kg|g|ml|l|кг|г|гр|мл|л|шт|pcs)(?=\W|$)', ' ', text)
     tokens = re.findall(r'[a-zа-я0-9]+(?:\.[0-9]+)?|%', text)
     if len(tokens) < 3:
         return None
@@ -62,9 +74,20 @@ def fresh(offer, seconds=600):
 def price_row(o):
     return {key: getattr(o, key) for key in ('id', 'source', 'name', 'sales_channel', 'price_rub',
         'amount', 'amount_unit', 'price_basis', 'unit_price', 'unit_price_unit', 'observed_at', 'cache_hit',
-        'requires_loyalty', 'applied_min_quantity', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'url')} | {
+        'requires_loyalty', 'applied_min_quantity', 'price_condition', 'fulfillment', 'store_context_verified', 'availability', 'stock', 'stock_observed_at', 'stock_evidence', 'price_valid_until', 'url')} | {
         'store': o.store.model_dump() if o.store else None,
         'catalog_verified_address': o.catalog_verified_address}
+
+
+def _market_scope(offer):
+    scope = offer.metrics.get('access_group')
+    if offer.sales_channel == 'palych_pickup_preorder':
+        return scope, 'pickup_preorder'
+    mode = purchase_channel(offer.model_dump(include={
+        'source', 'sales_channel', 'fulfillment', 'store_context_verified', 'store'}))
+    # Keep ordinary pickup separate from shelf prices. Unclassified legacy
+    # observations retain their existing access scope, including address scopes.
+    return scope, 'online_pickup' if mode == 'online_pickup' else None
 
 
 def attach_market(offers):
@@ -73,11 +96,11 @@ def attach_market(offers):
         key = identity(offer)
         if key and fresh(offer):
             # Do not mix a shelf comparison with delivered/catalog prices.
-            scope = offer.metrics.get('access_group')
+            scope = _market_scope(offer)
             groups[(key, scope)].append(offer)
     for offer in offers:
         key = identity(offer)
-        peers = groups.get((key, offer.metrics.get('access_group')), []) if fresh(offer) else []
+        peers = groups.get((key, _market_scope(offer)), []) if fresh(offer) else []
         alternatives = [p for p in peers if p.source != offer.source]
         lowest = min(alternatives, key=lambda p: p.price_rub, default=None)
         offer.metrics['market'] = {
@@ -93,7 +116,7 @@ def attach_market(offers):
             'cheapest_alternative': price_row(lowest) if lowest else None,
             'note': 'Среди найденных точных совпадений; не среднерыночная цена.'}
     comparisons = []
-    for (key, scope), items in groups.items():
+    for (key, (scope, _)), items in groups.items():
         if len({o.source for o in items}) < 2:
             continue
         unique = {}

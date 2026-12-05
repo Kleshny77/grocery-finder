@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 from .budget import BudgetClient
+from .magnit_photo_cache import MagnitPhotoCache
 
 
 class NeedsLogin(RuntimeError):
@@ -39,6 +40,7 @@ class Transport:
                                       headers={"User-Agent": "Mozilla/5.0 PersonalGroceryFinder/0.1", "Accept-Language": "ru-RU,ru;q=0.9",
                                                "Cache-Control": "no-cache", "Pragma": "no-cache"})
         self.cache: dict[str, tuple[float, object]] = {}
+        self.magnit_photo_cache = MagnitPhotoCache()
         self.contexts = {}
         self.pages = {}
         self.locks = {}

@@ -4,16 +4,17 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from grocery.lenta import Lenta, directory_groups, match_hub, parse_product
-from grocery.models import SearchRequest, SourceResult, now
+from grocery.lenta import Lenta, directory_groups, match_hub, parse_product, parse_product_detail
+from grocery.models import SearchRequest, SourceResult, Store, now
 from grocery.selected_refresh import LentaSelected, refresh
 from grocery.transport import NetworkBlocked
 
 
-REQ = SearchRequest(query='творог', mode='price')
 DIRECTORY = dict(id='0516', address='9-я Парковая, 68к5', cityName='Москва', lat=55.808247,
                  long=37.799324, type='supermarket')
 HUB = dict(id=1515, aliasId=516, address='Москва, 9-я Парковая, 68к5', shopType='SM', distance=0)
+REQ = SearchRequest(query='творог', mode='price',
+                    location={'latitude':DIRECTORY['lat'], 'longitude':DIRECTORY['long'], 'radius_m':1000})
 
 
 def test_maps_all_distinct_local_points_and_rejects_another_nearest_hub():
@@ -24,6 +25,7 @@ def test_maps_all_distinct_local_points_and_rejects_another_nearest_hub():
     assert match_hub(groups[0], [dict(HUB, aliasId=1378)], REQ) is None
     assert match_hub(groups[0], [dict(HUB, distance=1500)], REQ) is None
     assert match_hub(groups[0], [dict(HUB, distance=None)], REQ) is None
+    assert match_hub(groups[0], [dict(HUB, address='Москва, 9-я Парковая, 68к6')], REQ) is None
 
 
 def test_price_context_units_and_loyalty_stay_explicit():
@@ -37,6 +39,100 @@ def test_price_context_units_and_loyalty_stay_explicit():
     assert offer.nutrition.basis == 'unknown'
     assert parse_product(dict(raw, storeId=326), store, now(), REQ.query) is None
     assert parse_product(dict(raw, features={'isWeight':True}), store, now(), REQ.query) is None
+    assert parse_product(dict(raw, saleLimit={'minSaleQuantity':2}), store, now(), REQ.query) is None
+    assert parse_product(dict(raw, prices={'price':10000, 'isQuantPrice':True}), store, now(), REQ.query) is None
+
+
+@pytest.fixture
+def weighted_lenta_item():
+    # Sanitized list and exact-card observations for SKU 516648 in branch 326.
+    store = Store(id='326', name='Лента', address='Москва, Измайловский проезд, 3, стр. 2')
+    return store, {
+        'id': 516648, 'storeId': 326, 'name': 'Сыр КИПРИНО Томленое молоко 50%, без змж, весовой',
+        'weight': {'gross': 300, 'net': 300, 'package': ''}, 'count': 34,
+        'prices': {'cost': 112499, 'price': 33750, 'costRegular': 147369, 'priceRegular': 44211,
+                   'isLoyaltyCardPrice': True, 'isPromoactionPrice': True},
+    }
+
+
+@pytest.mark.parametrize('exact', [False, True], ids=['listing', 'exact_card'])
+def test_lenta_accepts_correlated_weighted_price_with_separate_estimate(weighted_lenta_item, exact):
+    store, raw = weighted_lenta_item
+    observed_at = now()
+    if exact:
+        raw['features'] = {'isWeight': True}
+        raw['saleLimit'] = {'foldQuantity': 1, 'maxSaleQuantity': 34, 'minSaleQuantity': 1}
+        offer = parse_product_detail(raw, store, observed_at, 'молоко')
+        assert offer.price_context_method == 'lenta_exact_item_store_readback'
+    else:
+        raw['isWeight'] = True
+        offer = parse_product(raw, store, observed_at, 'молоко', offset=40, limit=40)
+
+    assert offer.store.id == '326' and offer.store_context_verified
+    assert offer.id == offer.catalog_product_id == '516648'
+    assert offer.name == raw['name'] and offer.observed_at == observed_at
+    assert offer.sales_channel == 'lenta_online_pickup' and offer.requires_loyalty
+    assert offer.price_basis == 'kg' and offer.amount is None
+    assert offer.price_rub == offer.unit_price == 1124.99 and offer.unit_price_unit == 'kg'
+    assert offer.regular_price_rub == 1473.69
+    weight = offer.metrics['weight_price']
+    assert (weight['display_price_rub'], weight['display_mass_g']) == (1124.99, 1000)
+    assert (weight['estimated_piece_rub'], weight['estimated_piece_g']) == (337.50, 300)
+    assert offer.stock is None and offer.availability == 'unknown'
+
+
+def test_lenta_weighted_rounding_allows_half_kopeck_without_an_unpublished_regular_price(weighted_lenta_item):
+    store, raw = weighted_lenta_item
+    raw.update(isWeight=True, weight={'net': 250}, prices={'cost': 112498, 'price': 28125})
+    offer = parse_product(raw, store, now(), 'молоко')
+    assert offer.price_basis == 'kg' and offer.price_rub == 1124.98
+    assert offer.regular_price_rub is None
+    assert offer.metrics['weight_price']['estimated_piece_rub'] == 281.25
+
+
+@pytest.mark.parametrize('changes', [
+    pytest.param({'storeId': 999}, id='foreign_store'),
+    pytest.param({'prices': {'price': 33751}}, id='wrong_portion'),
+    pytest.param({'prices': {'priceRegular': 44212}}, id='wrong_regular_portion'),
+    pytest.param({'prices': {'priceRegular': None}}, id='missing_regular_pair'),
+    pytest.param({'weight': {'gross': 300}}, id='only_gross_weight'),
+    pytest.param({'weight': {'net': 1000}, 'prices': {'price': 112499, 'priceRegular': 147369}},
+                 id='indistinguishable_kg_and_portion'),
+    pytest.param({'weight': {'net': 999}, 'prices': {'cost': 100, 'price': 100,
+                                                   'costRegular': None, 'priceRegular': None}},
+                 id='indistinguishable_amounts_after_rounding'),
+    pytest.param({'prices': {'cost': 112499.1}}, id='noninteger_cost'),
+    pytest.param({'features': {'isWeight': False}}, id='conflicting_weight_flag'),
+    pytest.param({'saleLimit': {'minSaleQuantity': 2}}, id='quantity_terms'),
+])
+def test_lenta_rejects_weighted_price_without_exact_branch_and_basis(weighted_lenta_item, changes):
+    store, raw = weighted_lenta_item
+    raw['isWeight'] = True
+    prices = raw['prices'] | changes.get('prices', {})
+    raw.update(changes, prices=prices)
+    assert parse_product(raw, store, now(), 'молоко') is None
+    assert parse_product_detail(raw, store, now(), 'молоко') is None
+
+
+@pytest.mark.parametrize('field', ['large', 'pathLarge', 'pathOriginal'])
+def test_lenta_keeps_the_native_photo_on_exact_pickup_cards(field):
+    store = match_hub([DIRECTORY], [HUB], REQ)
+    url = 'https://cdn.api.lenta.com/resample/webp/900x900/photo/123/package.png'
+    row = dict(id=123, storeId=1515, name='Творог 200 г', prices={'price': 11499},
+               images=[{'id': 123, field: url}])
+    offer = parse_product_detail(row, store, now(), REQ.query)
+    assert offer.metrics['product_photo']['images'] == [url]
+    assert offer.nutrition.basis == 'unknown'
+    assert offer.availability == 'unknown'
+    assert parse_product_detail({**row, 'storeId': 326}, store, now(), REQ.query) is None
+
+
+def test_pickup_hub_accepts_official_address_with_reordered_road_type():
+    directory = dict(DIRECTORY, address='пр-д Измайловский 3 стр.2')
+    hub = dict(HUB, address='Москва, Измайловский пр-д, 3, стр. 2')
+    assert match_hub([directory], [hub], REQ).id == '1515'
+    assert match_hub([directory], [dict(hub, address='Москва, Измайловский проезд, 3, стр. 1')], REQ) is None
+    assert match_hub([directory], [dict(hub, address='Москва, Измайловская улица, 3, стр. 2')], REQ) is None
 
 
 def test_empty_query_is_not_confused_with_unavailable_catalog():
@@ -49,7 +145,7 @@ def test_empty_query_is_not_confused_with_unavailable_catalog():
 
         async def json(self, url, params):
             if 'query' not in params and self.catalog_has_products:
-                return {'items': [{'id': 'unrelated'}], 'total': 1}
+                return {'items': [{'id': 'unrelated', 'storeId':1515}], 'total': 1}
             return {'items': [], 'total': 0}
 
     empty = asyncio.run(Lenta(Transport(False)).search(REQ))
@@ -57,6 +153,24 @@ def test_empty_query_is_not_confused_with_unavailable_catalog():
     assert empty.browser_evidence['branches'][0]['state'] == 'empty_catalog'
     assert no_match.browser_evidence['branches'][0]['state'] == 'no_matches'
     assert not empty.offers and not no_match.offers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('hub_type,store_format', [('SM','supermarket'), ('HM',None)])
+async def test_search_window_counts_unique_local_skus_and_hides_mixed_total(hub_type, store_format):
+    class Transport:
+        async def cached_json(self, url, **kwargs):
+            return {'hubs': [dict(HUB, shopType=hub_type)]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+        async def json(self, url, params):
+            row = dict(id=123, storeId=1515, categoryId=10, name='Творог 200 г', prices={'price':10000})
+            return {'items': [row, row, dict(row, id=124, storeId=999, categoryId=20)], 'total': 3}
+
+    result = await Lenta(Transport()).search(REQ)
+    branch, = result.browser_evidence['branches']
+    assert branch['store_format'] == store_format
+    assert branch['search_window'] == {'source_reported_count': None, 'unique_candidate_skus': 1,
+                                       'category_candidate_counts': {'10': 1}}
 
 
 def test_native_fallback_replaces_empty_message_and_preserves_partial_scope(monkeypatch, tmp_path):
@@ -81,6 +195,29 @@ def test_native_fallback_replaces_empty_message_and_preserves_partial_scope(monk
     assert branch['state'] == 'no_matches' and branch['integration_state'] == 'empty_catalog'
     assert branch['message'] == 'Нативный каталог: прочитана первая страница.'
     assert result.truncated
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_does_not_trigger_pickup_fallback(monkeypatch, tmp_path):
+    class Transport:
+        runtime = tmp_path
+
+        async def cached_json(self, url, **kwargs):
+            return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+        async def json(self, url, params):
+            request = httpx.Request('GET', url)
+            raise httpx.HTTPStatusError('Rate limited', request=request,
+                                        response=httpx.Response(429, request=request))
+
+    def unexpected_fallback(*args):
+        pytest.fail('A rate-limited branch must not start a fallback session')
+
+    monkeypatch.setattr('grocery.lenta_native.LentaNative', unexpected_fallback)
+    result = await Lenta(Transport()).search(REQ)
+    branch, = result.browser_evidence['branches']
+    assert branch['stop_reason'] == 'rate_limited' and branch['state'] == 'unavailable'
+    assert not result.browser_evidence['pagination']
 
 
 @pytest.mark.asyncio
@@ -166,3 +303,187 @@ async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(br
         assert current.price_context_method == 'lenta_exact_item_store_readback'
     else:
         assert current is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected_status', [
+    (None, None), ('after_snapshot_expired',None), ('short','pagination_unverified'), ('foreign','context_unverified'),
+    ('overlap','index_restarted'), ('reordered','index_restarted'), ('new_total','index_restarted'),
+])
+async def test_addressed_pickup_continuation_through_http(tmp_path, monkeypatch, fault, expected_status):
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+    from grocery.shopping_api import install
+
+    engine = Engine(tmp_path)
+    offsets = []
+
+    def item(sku):
+        return {'id':sku, 'storeId':1515, 'categoryId':10, 'name':f'Творог {sku} 200 г',
+                'prices':{'price':10000}, 'saleLimit':{'minSaleQuantity':2 if sku == 12 else 1}}
+
+    async def cached_json(url, **kwargs):
+        return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+    async def read_json(url, params):
+        assert params['stores'] == '1515' and params['channel'] == 'locc' and params['limit'] == 10
+        offset = params['offset']
+        offsets.append(offset)
+        if not offset:
+            ids = list(range(1,11))
+            if fault == 'reordered' and len(offsets) == 2:
+                ids.reverse()
+            return {'items':[item(sku) for sku in ids], 'total':12}
+        if fault == 'short':
+            return {'items':[item(11)], 'total':12}
+        if fault == 'foreign':
+            return {'items':[item(11), dict(item(12), storeId=99)], 'total':12}
+        if fault == 'overlap':
+            return {'items':[item(10), item(11)], 'total':12}
+        if fault == 'new_total':
+            return {'items':[item(11), item(12), item(13)], 'total':13}
+        return {'items':[item(11), item(12)], 'total':12}
+
+    monkeypatch.setattr(engine.transport, 'cached_json', cached_json)
+    monkeypatch.setattr(engine.transport, 'json', read_json)
+    app = FastAPI()
+    app.post('/api/search')(engine.search)
+    jobs = SearchJobs(engine.search)
+    install(app, engine, jobs)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = (await client.post('/api/search', json=REQ.model_dump() | {
+                'sources':['lenta'], 'per_source_limit':10,
+            })).json()
+            search_id = result['search_id']
+            if fault == 'after_snapshot_expired':
+                engine.search_snapshots.clear()
+                queued = (await client.get('/api/catalog-queue')).json()['cursors']
+                continuation = (await client.post('/api/catalog-queue/continue',
+                    json={'queue_id':queued[0]['id']})).json()
+                while continuation.get('status') == 'running':
+                    continuation = (await client.get(f"/api/catalog-queue/jobs/{continuation['job_id']}")).json()
+                search_id = continuation['search_id']
+            else:
+                continuation = (await client.post(f'/api/search/{search_id}/continue',
+                    json={'source':'lenta', 'store_id':'1515'})).json()
+            progress = (await client.get('/api/catalog-progress')).json()
+        queue, = engine.catalog_queue.rows()
+        catalog_pass, = progress['passes']
+        assert not queue['full_assortment_verified'] and not catalog_pass['full_assortment_verified']
+        assert catalog_pass['scope'] == 'search_results'
+        if expected_status:
+            assert continuation['status'] == expected_status
+            assert not catalog_pass['complete']
+            assert catalog_pass['unique_products_read'] == 10
+            if expected_status == 'index_restarted':
+                assert queue['state']['next_offset'] == 0 and not queue['seen_ids']
+            else:
+                assert queue['state']['next_offset'] == 10 and queue['last_error'] == expected_status
+        else:
+            assert continuation['continuation']['pages_read'] == 1
+            assert queue['status'] == 'complete' and queue['unique_products_read'] == 12
+            assert queue['unresolved_ids'] == ['12']
+            assert queue['unresolved_reasons'] == {'12':'price_terms_unverified'}
+            assert catalog_pass['complete']
+            assert catalog_pass['categories'] == [
+                {'category_id':'10','observed_unique_skus':12,'expected_skus':None},
+            ]
+            offers = engine._get_snapshot(search_id).results[0].offers
+            page_two = next(offer for offer in offers if offer.id == '11')
+            assert 'offset=10' in page_two.evidence_urls[0]
+            assert page_two.sales_channel == 'lenta_online_pickup' and page_two.stock is None
+            assert all(offer.id != '12' for offer in offers)
+        assert offsets == ([0,0] if fault == 'reordered' else [0,0,10])
+    finally:
+        await app.state.cursor_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected_status', [
+    (None, None), ('late_variant_change', 'index_restarted'),
+    ('wrong_category', 'lenta_category_membership_unverified'), ('capped', 'lenta_category_window_unverified'),
+])
+async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(tmp_path, monkeypatch, fault, expected_status):
+    from grocery.engine import Engine
+    from tests.test_magnolia_category import category_api
+
+    calls = []
+    engine = Engine(tmp_path)
+    menu = [{'id':3,'name':'Молочные продукты','parentId':0,'level':1},
+            {'id':128,'name':'Молоко','parentId':3,'level':2},
+            {'id':25733,'name':'Молоко пастеризованное','parentId':128,'level':3},
+            {'id':99,'name':'Другой раздел','parentId':0,'level':1}]
+
+    async def cached_json(url, **kwargs):
+        return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+    async def read_json(url, params):
+        assert params['stores'] == '1515' and params['channel'] == 'locc'
+        if url.endswith('/categories'):
+            assert 'query' not in params
+            return {'categories':menu}
+        assert url.endswith('/items')
+        assert 'query' not in params and params['categoryId'] == 128 and params['limit'] == 40
+        offset = params['offset']
+        calls.append(offset)
+        total = 1000 if fault == 'capped' else 41
+        rows = [{'id':sku,'storeId':1515,'categoryId':3,'isWeight':False,
+                 'name':f'Молоко {sku} 200 г','prices':{'price':10000}}
+                for sku in range(offset+1,min(offset+40,total)+1)]
+        if fault == 'wrong_category' and offset:
+            rows[0]['categoryId'] = 99
+        if calls == [0,0,40,0]:
+            rows[0]['prices']['price'] = 12000
+            if fault == 'late_variant_change':
+                rows[0]['name'] = 'Молоко 1 400 г'
+        return {'items':rows,'total':total}
+
+    monkeypatch.setattr(engine.transport,'cached_json',cached_json)
+    monkeypatch.setattr(engine.transport,'json',read_json)
+    try:
+        async with category_api(engine) as api:
+            async def submit(body):
+                result = (await api.post('/api/catalog-queue/continue',json=body)).raise_for_status().json()
+                while result.get('status') == 'running':
+                    result = (await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+                return result
+
+            location = REQ.location.model_dump() | {'address':DIRECTORY['address']}
+            menu_result = await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3})
+            assert menu_result['status'] == 'lenta_menu_observed'
+            assert menu_result['menu_sections'] == 4 and not calls and not engine.catalog_queue.rows()
+            section = {'store_id':'1515','location':location,'category_id':128}
+            starting = await submit({'lenta_category':section,'max_requests':5})
+            if fault == 'capped':
+                assert starting['status'] == expected_status and starting['reported_count'] == 1000
+                assert not engine.catalog_queue.rows()
+                return
+            assert starting['status'] == 'lenta_category_page_read' and starting['unique_products_read'] == 40
+            assert starting['next_position'] == 40
+            engine.search_snapshots.clear()
+            next_batch = await submit({'queue_id':starting['queue_id'],'max_requests':6})
+            catalog, = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+        assert catalog['scope'] == 'published_product_category'
+        assert catalog['channel'] == 'lenta_online_pickup'
+        assert catalog['published_category']['category_id'] == 128
+        assert catalog['published_category']['parent_ids'] == [3]
+        assert not catalog['full_assortment_verified'] and not catalog['physical_shelf_verified']
+        saved = engine.catalog_queue.get(starting['queue_id'])
+        if expected_status:
+            assert next_batch['status'] == expected_status
+            assert not catalog['complete'] and catalog['catalog_field_coverage']['price']['confirmed'] == 40
+            assert saved['state']['next_offset'] == (0 if fault == 'late_variant_change' else 40)
+        else:
+            assert calls == [0,0,40,0]
+            assert saved['status'] == 'complete' and catalog['complete']
+            assert catalog['published_category']['head_verified']
+            fields = catalog['catalog_field_coverage']
+            assert fields['assortment']['confirmed'] == fields['assortment']['total'] == 41
+            assert fields['price']['confirmed'] == fields['exact_name']['confirmed'] == 41
+            assert fields['availability']['confirmed'] == fields['working_photo']['confirmed'] == fields['nutrition']['confirmed'] == 0
+    finally:
+        await engine.transport.close()

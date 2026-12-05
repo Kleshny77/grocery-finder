@@ -1,6 +1,9 @@
 fastapi==0.162.5
+# FastAPI 0.162.5 passes positional arguments to the logs API changed in 1.46.
+opentelemetry-api==1.45.3
 uvicorn==0.54.0
 httpx==0.28.1
 mcp==1.30.0
 playwright==1.65.1
 curl_cffi==0.14.0
+Pillow==13.0.0

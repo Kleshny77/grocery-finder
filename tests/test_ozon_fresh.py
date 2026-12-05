@@ -3,7 +3,8 @@ import json
 import pytest
 
 from grocery.models import SearchRequest
-from grocery.ozon_fresh import OzonFresh, READ_STATE, fresh_search_path, label_nutrition, money, parse_product, parse_tiles, widget_nutrition
+from grocery.ozon_fresh import (OzonFresh, READ_STATE, fresh_search_path, label_nutrition, money, parse_product,
+                                parse_product_fields, parse_tiles, widget_nutrition)
 from grocery.ranking import access_group
 
 
@@ -25,6 +26,23 @@ def test_bank_price_requires_loyalty_only_when_ordinary_price_missing():
     card_only = parse_product(product_page(price=None), "123456789")
     assert card_only["price"] == 109 and card_only["requires_loyalty"] is True
     assert parse_product(product_page(), "999999999") is None
+
+
+@pytest.mark.parametrize("gallery_sku", ["123456789", "123456788", None])
+def test_native_gallery_supplies_only_images_of_the_exact_product(gallery_sku):
+    detail = product_page()
+    cover = "https://ir.ozone.ru/s3/cover.webp"
+    back = "https://ir.ozone.ru/s3/back.webp"
+    detail["widgetStates"]["webGallery-1"] = json.dumps({
+        "sku": gallery_sku, "coverImage": cover, "images": [
+            {"src": cover, "alt": "Творог 5% 200 г"},
+            {"src": "https://other.invalid/image.webp"}, {"src": back},
+        ],
+    })
+    detail["widgetStates"]["webListPhotos-1"] = json.dumps({"images": [{"src": "https://ir.ozone.ru/s3/review.webp"}]})
+    item = parse_product(detail, "123456789")
+    assert item["price"] == 129.99
+    assert item.get("images") == ([cover, back] if gallery_sku == "123456789" else [])
 
 
 def test_currency_ranges_and_per_weight_price_do_not_become_package_price():
@@ -84,6 +102,67 @@ def test_native_nutrition_widget_requires_subtitle_basis_not_package_weight():
         assert n.basis == "unknown" and n.protein is None
     n = widget_nutrition(widget_page(webNutritionInfo={"valuesSubtitle": "На 100 мл:", "values": values}))
     assert n.basis == "100ml" and n.protein == 17
+
+
+@pytest.mark.parametrize(('source', 'repeated', 'expected_basis'), [
+    ('same_widget', '5', '100g'), ('same_widget', '6', 'unknown'),
+    ('other_widget', '5', '100g'), ('other_widget', '6', 'unknown'),
+    ('characteristics', '5', '100g'), ('characteristics', '6', 'unknown'),
+    ('characteristic_cell', '5', '100g'), ('characteristic_cell', '6', 'unknown'),
+    ('other_basis', '6', '100g'), ('no_basis', '6', '100g'),
+    ('mixed_basis', '5', 'unknown'),
+    ('same_widget', '5–6', 'unknown'),
+])
+def test_exact_nutrition_requires_agreement_for_the_same_basis(source, repeated, expected_basis):
+    data = product_page()
+    widgets = data['widgetStates']
+    basis = 'На 100 г'
+    values = [{'label': label, 'value': value} for label, value in
+              [('ккал', '125'), ('белки', '17'), ('жиры', '5'), ('углеводы', '3')]]
+    duplicate = {'label':'жиры', 'value':repeated}
+    if source == 'same_widget':
+        values.append(duplicate)
+    elif source in {'characteristics', 'characteristic_cell'}:
+        cell_values = [{'text':'5'}, {'text':repeated}] if source == 'characteristic_cell' else [{'text':repeated}]
+        widgets['webShortCharacteristics-1'] = json.dumps({'characteristics':[
+            {'title':{'content':'Жиры, г/100 г'}, 'values':cell_values},
+        ]})
+    else:
+        alternate_basis = {'other_basis':'На 100 мл', 'no_basis':'Пищевая ценность',
+                           'mixed_basis':'На 100 г / 100 мл'}.get(source, basis)
+        widgets['webNutritionInfo-2'] = json.dumps({'valuesSubtitle':alternate_basis, 'values':[duplicate]})
+    widgets['webNutritionInfo-1'] = json.dumps({'valuesSubtitle':basis, 'values':values})
+
+    fields = parse_product_fields(data, '123456789')
+    assert fields['name'] == 'Творог 5% 200 г'
+    assert fields['nutrition'].basis == expected_basis
+    assert fields['nutrition'].fat == (5 if expected_basis == '100g' else None)
+    assert fields['nutrition'].protein == (17 if expected_basis == '100g' else None)
+    assert parse_product(data, '123456789')['price'] == 129.99
+
+
+def test_exact_nutrition_rejects_range_inside_free_text_characteristics():
+    data = product_page()
+    data['widgetStates']['webShortCharacteristics-1'] = json.dumps({'characteristics':[
+        {'title':{'content':'Пищевая ценность на 100 г'},
+         'values':[{'text':'Белки: 17–19 г; Жиры: 5 г; Углеводы: 3 г; 125 ккал'}]},
+    ]})
+
+    assert parse_product_fields(data, '123456789')['nutrition'].basis == 'unknown'
+    assert parse_product(data, '123456789')['nutrition'].basis == '100g'
+
+
+def test_exact_nutrition_does_not_complete_a_label_using_another_characteristic_widget():
+    data = product_page()
+    for index, (field, value) in enumerate([('Белки', '17'), ('Жиры', '5')], 1):
+        data['widgetStates'][f'webShortCharacteristics-{index}'] = json.dumps({'characteristics':[
+            {'title':{'content':f'{field}, г/100 г'}, 'values':[{'text':value}]},
+        ]})
+
+    exact = parse_product_fields(data, '123456789')['nutrition']
+    legacy = parse_product(data, '123456789')['nutrition']
+    assert exact.basis == legacy.basis == '100g' and exact.protein == legacy.protein == 17
+    assert exact.fat is None and legacy.fat == 5
 
 
 class Page:

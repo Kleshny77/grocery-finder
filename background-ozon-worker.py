@@ -42,7 +42,7 @@ async def composer(page, path):
 
 async def main():
     os.umask(0o077)
-    runtime = Path(__file__).resolve().parent / '.runtime'
+    runtime = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(__file__).resolve().parent / '.runtime'
     identity = runtime / 'background-ozon-options.json'
     if not identity.is_file():
         send({'ready': False, 'error': 'needs_setup'})

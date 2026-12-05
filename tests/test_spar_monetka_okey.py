@@ -67,6 +67,10 @@ async def test_monetka_filters_other_brands_and_keeps_empty_catalog_partial():
     class Transport:http=Client()
     r=await Monetka(Transport()).search(SearchRequest(query='творог'))
     assert r.status=='partial' and not r.offers and r.stores[0].id=='2824'
+    assert r.read_method=='access_check' and r.error_code=='empty_mm_hub_feed'
+    assert r.browser_evidence['locator']['physical_mm_count']==1
+    assert r.browser_evidence['selection_scope']=='out_of_radius_reference'
+    assert r.browser_evidence['branches'][0]['state']=='empty_feed'
     assert 'не означает' in r.message and r.status!='unsupported_region'
 
 

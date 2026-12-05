@@ -104,9 +104,9 @@ async def main():
                 result = await page.evaluate("""async ({url,headers}) => {
                   const r=await fetch(url,{method:'GET',headers,credentials:'include',cache:'no-store',signal:AbortSignal.timeout(15000)});
                   let data=null;try{data=await r.json()}catch{};
-                  return {status:r.status,data};
+                  return {status:r.status,data,retry_after:r.headers.get('Retry-After')};
                 }""", {"url": url, "headers": headers})
-                if '/products/' in url and result.get('status') == 200:
+                if '/products/' in url and result.get('status') == 200 and result.get('retry_after') is None:
                     if not label_basis_checked:
                         label_basis_checked = True
                         try:

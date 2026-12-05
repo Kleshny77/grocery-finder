@@ -20,7 +20,7 @@ from .background_catalog import validate_background_batch
 from .nearby import nearby_inventory, nearby_html
 from .coverage import coverage_inventory, coverage_html
 from .jobs import AttemptKey, SearchJobs
-from .models import PyaterochkaStore, Location, RecompareRequest, SearchLimit, SearchRequest, DealsRequest
+from .models import DixyStoreId, PyaterochkaStore, Location, RecompareRequest, SearchLimit, SearchRequest, DealsRequest
 from .deals import collect
 from .walking import walk, WalkRequest
 from .zones import ZONES, location_for
@@ -51,10 +51,12 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                            pyaterochka_store: PyaterochkaStore | None = None,
                            zone: Literal["home", "pokra"] = "home",
                            budget_seconds: int = 180, max_requests: int = 300,
-                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general") -> dict:
+                           purpose: Literal["general", "daily", "sweets", "gifts"] = "general",
+                           dixy_store_id: DixyStoreId | None = None) -> dict:
     """Искать продукты в настроенной зоне; при наличии доступны адресные каталоги доставки.
 
     pyaterochka_store="nearby" сравнивает все известные магазины сети в радиусе. Для выбора одного магазина передайте его код.
+    dixy_store_id ограничивает поиск «Дикси» одним филиалом в выбранном радиусе. Укажите dixy в sources.
     query — название продукта, например «творог», «гречка», «куриная грудка».
     price — дешевле за кг/л; nutrition — меньше ккал, больше белка и клетчатки;
     balanced — цена + КБЖУ. Пределы КБЖУ — на 100 г/мл. Неизвестное не равно нулю.
@@ -67,7 +69,8 @@ async def search_groceries(query: str, mode: Literal["price", "nutrition", "bala
                                            sources=sources, min_protein=min_protein, min_fiber=min_fiber, max_kcal=max_kcal,
                                            max_price_per_kg=max_price_per_kg, exclude=exclude or [], refresh=refresh,
                                            verified_only=verified_only, allow_loyalty=allow_loyalty, quantity=quantity, catalog_only=catalog_only, pyaterochka_store=pyaterochka_store,
-                                           budget_seconds=budget_seconds,max_requests=max_requests,purpose=purpose))
+                                           budget_seconds=budget_seconds,max_requests=max_requests,purpose=purpose,
+                                           dixy_store_id=dixy_store_id))
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True))
@@ -283,18 +286,34 @@ async def search_walk(search_id: str, req: WalkRequest):
 
 
 @app.get('/api/search/{search_id}/product')
-def product_details(search_id: str, source: str, offer_id: str):
+def product_details(search_id: str, source: str, offer_id: str,
+                    store_id: str | None = None, sales_channel: str | None = None):
     try:
         snapshot = engine._get_snapshot(search_id)
         from .preferences import EXCLUDED_SOURCES, EXCLUDED_SALES_CHANNELS
         items = [o for r in snapshot.results for o in r.offers if o.source == source and o.id == offer_id
-                 and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS]
+                 and source not in EXCLUDED_SOURCES and o.sales_channel not in EXCLUDED_SALES_CHANNELS
+                 and (store_id is None or o.store is not None and o.store.id == store_id)
+                 and (sales_channel is None or o.sales_channel == sales_channel)]
         if not items: raise ValueError('Товар не найден в разрешённых результатах этого поиска.')
+        if len(items) > 1 and (store_id is not None or sales_channel is not None):
+            raise HTTPException(409, 'Найдено несколько карточек. Уточните филиал и канал цены.')
         evidence = snapshot.reviews.get((source, offer_id))
-        return {'product': items[0].model_dump(), 'ingredients_status': 'observed' if items[0].ingredients else 'unknown',
+        from .catalog_labels import apply_product_labels, supports_product_fields
+        offer = items[0]
+        if supports_product_fields(offer.source, offer.sales_channel):
+            offer = apply_product_labels(engine.transport.runtime, [offer])[0]
+        from .offer_state import catalog_availability_observation
+        product = offer.model_dump()
+        result = {'product': product, 'ingredients_status': 'observed' if offer.ingredients else 'unknown',
                 'reviews_status': evidence['status'] if evidence else 'not_requested',
                 'reviews': evidence.get('reviews', []) if evidence else [], 'review_evidence': evidence,
                 'note': 'Состав показан только при наличии в источнике. Отзывы читаются отдельно по запросу; цена не доказывает качество.'}
+        if nutrition_evidence := offer.metrics.get('nutrition_evidence'):
+            result['nutrition_evidence'] = nutrition_evidence
+        if status := catalog_availability_observation(product):
+            result['catalog_availability'] = status
+        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
 
@@ -309,12 +328,14 @@ async def review_product(search_id: str, source: str, offer_id: str):
 
 @app.get("/api/coverage")
 def coverage():
-    return coverage_inventory(engine.sources())
+    return coverage_inventory(engine.sources(), observations=engine.coverage_journal.data, runtime=engine.transport.runtime)
 
 
 @app.get("/coverage", response_class=HTMLResponse)
 def coverage_page():
-    return HTMLResponse(coverage_html(engine.sources()), headers={"Cache-Control":"no-store"})
+    return HTMLResponse(coverage_html(engine.sources(), observations=engine.coverage_journal.data,
+                                      runtime=engine.transport.runtime),
+                        headers={"Cache-Control":"no-store"})
 
 
 @app.get("/nearby", response_class=HTMLResponse)

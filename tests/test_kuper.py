@@ -34,10 +34,15 @@ async def test_kuper_blocked_http_never_becomes_login_or_catalog(status,text):
 
 @pytest.mark.asyncio
 async def test_kuper_accessible_locator_is_not_a_connected_product_catalog():
+    request = SearchRequest(query='творог')
     class Client:
         async def get(self,url,**kwargs):
-            return httpx.Response(200,json={'stores':[{'id':123}]},request=httpx.Request('GET',url))
+            return httpx.Response(200,json={'stores':[{'id':123,'name':'Магазин','vertical':'grocery',
+                'location':{'lat':request.location.latitude,'lon':request.location.longitude}}]},
+                request=httpx.Request('GET',url))
     class Transport:http=Client();pages={}
-    r=await KuperAccess(Transport()).search(SearchRequest(query='творог'))
+    r=await KuperAccess(Transport()).search(request)
     assert r.status=='partial' and r.read_method=='access_check' and not r.offers
-    assert 'не подключён' in r.message
+    assert r.error_code=='catalog_context_unverified'
+    assert r.browser_evidence['locator']['grocery_nearby']==1
+    assert r.browser_evidence['branches'][0]['state']=='not_checked'

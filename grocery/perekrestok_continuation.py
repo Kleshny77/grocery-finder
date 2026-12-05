@@ -1,5 +1,7 @@
 """One saved retail feed page; SAP, address and within-page order remain guarded."""
-from .perekrestok import Perekrestok,selected_store,verify_selection,parse_product
+from collections import Counter
+
+from .perekrestok import Perekrestok,selected_store,verify_selection,parse_product,product_categories
 from .models import SourceResult,now
 
 
@@ -16,7 +18,8 @@ class PerekrestokContinuation(Perekrestok):
             data=await self.rpc('catalog/product/feed','POST',{'filter':{'textQuery':req.query},
                 'page':number,'perPage':24,'withBestProductReviews':False})
             pager=data.get('paginator') or {};items=data.get('items')
-            if str(data.get('sapId'))!=sap or pager.get('current')!=number or not isinstance(items,list):
+            if (str(data.get('sapId'))!=sap or not isinstance(pager,dict) or pager.get('current')!=number
+                    or not isinstance(items,list) or not all(isinstance(item,dict) for item in items)):
                 raise ValueError('Feed context mismatch')
             return pager, items, [str((p.get('masterData') or {}).get('plu')) for p in items]
         previous = state.get('page')
@@ -37,11 +40,14 @@ class PerekrestokContinuation(Perekrestok):
         # A continuation already fetched the page. Consume the full verified
         # remainder so ordering changes cannot strand another saved offset.
         selected = rows[offset:]
-        offers=[o for r in selected if (o:=parse_product(r,store,now()))]
+        rejections = Counter()
+        stamp = now()
+        offers = [offer for row in selected if (offer := parse_product(row, store, stamp, rejections=rejections))]
         cursor={**state,'store':store.model_dump(),'page':page,'product_ids':ids,'detail_offset':offset,
-                'processed_product_ids':ids[offset:],'next_detail_offset':0,
+                'processed_product_ids':ids[offset:],'sku_categories':product_categories(selected),
+                'page_price_rejection_counts':dict(rejections),'next_detail_offset':0,
                 'next_page':page+1 if pager.get('nextPageExists') else None}
         cursor.pop('initial_processed_ids',None)
         cursor.pop('pages_read',None)
-        return SourceResult(source=self.id,status='partial',offers=offers,stores=[store],read_method='native_browser',truncated=cursor['next_page'] is not None,
+        return SourceResult(source=self.id,status='partial',offers=offers,stores=[store],read_method='native_browser',truncated=cursor['next_page'] is not None or bool(rejections),
             browser_evidence={'pagination':[cursor]},message='Следующая часть прямого розничного каталога выбранного Перекрёстка; полный ассортимент не подтверждён.')
