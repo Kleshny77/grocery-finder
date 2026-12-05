@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from .coverage_journal import load_journal
-from .coverage_scope import direct_price_sample
+from .coverage_scope import direct_price_sample, price_scope
 from .offer_state import timestamp
 from .normalize import distance
 from .preferences import EXCLUDED_SOURCES,DEFERRED_CONNECTION_SOURCES,source_policy
@@ -203,11 +203,15 @@ def merge_observations(data,journal):
         if has_price_example(candidate) and (not has_price_example(row) or
                 datetime.fromisoformat(example['observed_at'].replace('Z','+00:00'))>=
                 datetime.fromisoformat(row['observed_at'].replace('Z','+00:00'))):
+            channel = example.get('sales_channel','direct')
+            is_promotion = price_scope(source,channel,example.get('price_context_method'),
+                                       example.get('scope') or example.get('catalog_scope')) == 'promotions'
             row.update(candidate,address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
                 distance_m=metres,url=example.get('url') or '',last_price_example=example,
                 catalog_scope=('«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле'
-                    if example.get('sales_channel') == 'vkusvill_base_basket' else
-                    'Опубликованные акции Едадила' if example.get('sales_channel')=='edadeal' else 'Адресный каталог · '+str(example.get('sales_channel','direct'))))
+                    if channel == 'vkusvill_base_basket' else
+                    'Опубликованные акции Едадила' if channel == 'edadeal' else
+                    'Опубликованные акции' if is_promotion else 'Адресный каталог · '+str(channel)))
     data['stores'].sort(key=lambda r:(r['source'],r['distance_m'],str(r['id'])))
 
 

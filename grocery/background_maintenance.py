@@ -172,13 +172,19 @@ def unpriced_branch(coverage, state, *, now):
         if (source, store_id) in closed or any(direct_price_sample(item,now=now) for item in group):
             continue
         row = next(item for item in group if str(item['id']) == store_id)
-        if (source not in {'dixy', 'pyaterochka'} or row.get('identity_status') != 'source_record'
+        sample = row.get('last_price_example') or {}
+        if (source not in {'dixy', 'pyaterochka', 'magnit'} or row.get('identity_status') != 'source_record'
                 or row.get('identity_conflict') or row.get('canonical_store_id')
                 or None in (row.get('latitude'), row.get('longitude'))
                 or not row.get('address')):
             continue
         if (source == 'dixy' and not store_id.isdecimal()
                 or source == 'pyaterochka' and not (len(store_id) == 4 and store_id.isalnum())):
+            continue
+        if source == 'magnit' and (
+                not (store_id.isascii() and store_id.isdecimal() and len(store_id) <= 14)
+                or (sample.get('scope') or sample.get('catalog_scope')) != 'native_catalog_pages'
+                or not isinstance(sample.get('name'),str) or len(sample['name'].strip()) < 2):
             continue
         key = f'{source}:{store_id}'
         last = attempted.get(key, 0)
@@ -187,7 +193,8 @@ def unpriced_branch(coverage, state, *, now):
                 or now-last < BRANCH_PROBE_COOLDOWN):
             continue
         candidates.append((last, key, {'source':source, 'store_id':store_id, 'store':row,
-                                      'probe_kind':'first_address_price'}))
+                                      'probe_kind':'first_address_price',
+                                      'query':sample['name'].strip() if source == 'magnit' else 'хлеб'}))
     return min(candidates, default=(None, None, None))[2]
 
 
@@ -419,7 +426,7 @@ def refresh_branch(runtime, client, state, ledger):
         source = row['source']
         sample = direct_price_sample(row,now=now)
         request = {
-            'sources': [source], 'query': sample['name'][:150] if sample else 'хлеб',
+            'sources': [source], 'query': (sample['name'] if sample else row['query'])[:150],
             'location': {'latitude': store['latitude'], 'longitude': store['longitude'],
                          'address': store['address'], 'radius_m': 100},
             'catalog_only': True, 'branch_price_only': True, 'refresh': True, 'verified_only': True, 'allow_loyalty': True,
@@ -429,6 +436,8 @@ def refresh_branch(runtime, client, state, ledger):
             request['pyaterochka_store'] = str(store['id'])
         if source == 'dixy' and str(store['id']).isascii() and str(store['id']).isdecimal():
             request['dixy_store_id'] = str(store['id'])
+        if source == 'magnit':
+            request['magnit_store_id'] = str(store['id'])
         active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
         if sample and sample.get('sales_channel'):

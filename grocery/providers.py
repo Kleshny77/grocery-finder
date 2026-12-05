@@ -330,6 +330,8 @@ class Magnit(Provider):
         store_types = {}
         for s in raw_stores:
             code = (s.get("externalId") or {}).get("storeCode")
+            if req.magnit_store_id and str(code) != req.magnit_store_id:
+                continue
             pos = s.get("coordinates") or {}
             if code:
                 model = store_model(code, self.FORMAT_NAMES.get(s.get('storeTypeV2'), self.name), s.get("address"), pos.get("latitude"), pos.get("longitude"), req)
@@ -461,6 +463,8 @@ class Magnit(Provider):
                 try:
                     data = await self.post("/webgate/v2/goods/search", {"term": req.query, "pagination": {"limit": req.per_source_limit, "offset": 0}, "sort": sort, "includeAdultGoods": False, "storeCode": store.id, "storeType": store_types[store.id], "catalogType": "1"})
                 except Exception:
+                    if req.magnit_store_id:
+                        raise
                     errors.append(store.id)
                     continue
                 successful_sorts += 1

@@ -201,6 +201,32 @@ def test_promotional_alias_does_not_make_an_addressed_branch_priced():
     assert unpriced_branch(raw,{},now=now)['store_id']=='1660'
 
 
+def test_confirmed_magnit_promotion_schedules_a_new_read_for_its_exact_branch(tmp_path):
+    now = time.time()
+    store = {'id':'469004','source':'magnit','identity_status':'source_record',
+             'address':'Москва, Тестовая улица, 1','latitude':55.8,'longitude':37.6}
+    quote = {**price_example(datetime.fromtimestamp(now-60,timezone.utc).isoformat(),'magnit_in_store'),
+             'name':'Молоко 1 л','scope':'native_catalog_pages'}
+    raw = {'stores':[{**store,'last_price_example':quote}],'mandatory_progress':{'closed_exclusions':[]}}
+    assert unpriced_branch(raw,{'source_paused_until':{'magnit': now+60}},now=now) is None
+    assert unpriced_branch({**raw,'stores':[store]}, {}, now=now) is None
+    planned = []
+
+    def handle(request):
+        if request.url.path == '/api/coverage':
+            return httpx.Response(200,json=raw)
+        assert request.url.path == '/api/search-jobs/start'
+        planned.append(json.loads(request.content))
+        return httpx.Response(200,json={'status':'busy'})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        background_maintenance.refresh_branch(tmp_path,client,{},None)
+    request, = planned
+    assert request['magnit_store_id'] == store['id']
+    assert request['query'] == quote['name']
+    assert request['sources'] == ['magnit'] and request['branch_price_only']
+
+
 def test_existing_job_is_recovered_without_another_start(tmp_path, home_area):
     class Ledger:
         def compare(self, offers, wishes, *, check_wishes):

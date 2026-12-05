@@ -58,6 +58,9 @@ class CoverageJournal:
         return sample
 
     def _record(self,request,result,data):
+        from .magnit_coverage_recovery import recover_legacy_magnit_promotions
+
+        recover_legacy_magnit_promotions(data,self.path.parent/'promotion-jobs.sqlite3')
         source=result.source
         if result.observed_at >= data['networks'].get(source, {}).get('observed_at', ''):
             data['networks'][source]={

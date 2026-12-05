@@ -283,7 +283,7 @@ class Engine:
             return SourceResult(source=source, status="disabled", message=info["reason"])
         started = time.monotonic()
         key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
-               req.pyaterochka_store, req.dixy_store_id, req.branch_price_only, tuple(req.exclude))
+               req.pyaterochka_store, req.dixy_store_id, req.magnit_store_id, req.branch_price_only, tuple(req.exclude))
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
