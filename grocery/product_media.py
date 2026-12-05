@@ -93,7 +93,9 @@ async def verify_photo(http, source, url):
             for hop in range(2 if source == 'bristol' else 1):
                 async with http.stream('GET', target, follow_redirects=False, timeout=httpx.Timeout(10, connect=5),
                                        headers={'Accept': 'image/jpeg,image/png,image/webp', 'Accept-Encoding': 'identity'}) as response:
-                    if response.status_code in (401, 403, 429) or 'retry-after' in response.headers:
+                    if (response.status_code in (401, 403, 429)
+                            or source == 'magnit' and response.status_code in (407, 451, 503)
+                            or 'retry-after' in response.headers):
                         raise httpx.HTTPStatusError('Image source refused verification', request=response.request, response=response)
                     if source == 'bristol' and hop == 0 and response.status_code == 302:
                         target = _bristol_photo_redirect(response.headers.get('location'))

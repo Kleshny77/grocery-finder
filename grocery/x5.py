@@ -324,7 +324,7 @@ class ScopedX5Catalog(X5Read):
             return SourceResult(source=self.id, status="partial", stores=stores[:10], message=message, truncated=bool(unmapped))
         semaphore = asyncio.Semaphore(1 if self.id == "pyaterochka" else 2)
         detail_failure = None
-        detail_anchors, detail_observations = {}, {}
+        detail_anchors, detail_observations, stock_observations = {}, {}, {}
         price_evidence = []
         offers = []
         failures = []
@@ -341,6 +341,17 @@ class ScopedX5Catalog(X5Read):
                 event['verified_name'] = name
             detail_observations.setdefault(store_id,{})[sku] = event
             return event
+
+        def observed_stock(anchor, payload, quantity, availability, scope, source_url, stamp):
+            if availability == 'unknown':
+                return
+            sku = anchor['sku']
+            proof = {'identity':list(x5_detail_identity(anchor)), 'observed_at':stamp, 'source_url':source_url}
+            if quantity is not None:
+                proof['catalog_quantity'] = quantity
+            if type(available := payload.get('is_available')) is bool:
+                proof['reported_available'] = available
+            stock_observations.setdefault(anchor['store_id'],{}).setdefault(sku,{})[scope] = proof
 
         async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
             nonlocal detail_failure
@@ -453,6 +464,9 @@ class ScopedX5Catalog(X5Read):
                         result.availability = latest_availability
                         result.stock_observed_at = detail_observed_at
                         result.stock_evidence = "x5_store_detail"
+                        if detail_event is not None:
+                            observed_stock(anchor, detail, latest_stock, latest_availability,
+                                           'detail', detail_url, detail_observed_at)
                     result.nutrition = native_nutrition(detail)
                     if isinstance(detail.get('composition'), str):
                         result.ingredients = clean(detail['composition']) or None
@@ -573,6 +587,8 @@ class ScopedX5Catalog(X5Read):
                         anchor = x5_detail_anchor(value,store.id,search_time,search_url)
                         if anchor:
                             anchors[anchor['sku']] = anchor
+                            quantity, availability = stock_signal(value)
+                            observed_stock(anchor, value, quantity, availability, 'search', search_url, search_time)
                 pagination.append({'source':self.id,'store':store.model_dump(),'offset':request.catalog_offset,
                     'limit':request.per_source_limit,'next_offset':request.catalog_offset+request.per_source_limit if len(found)>=request.per_source_limit else None,
                     'product_ids':[str(row.get('plu') or row.get('id')) for row in found],
@@ -599,6 +615,7 @@ class ScopedX5Catalog(X5Read):
                 store_id = window['store']['id']
                 window['x5_detail_anchors'] = detail_anchors.get(store_id,{})
                 window['x5_detail_observations'] = detail_observations.get(store_id,{})
+                window['x5_stock_observations'] = stock_observations.get(store_id,{})
         messages = []
         evidence = {"pagination": pagination}
         if detail_failure is not None:

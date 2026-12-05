@@ -652,6 +652,90 @@ async def test_magnit_shares_validated_photo_only_after_second_exact_pdp(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('case','first_limit','first_photo_status','initial_stop','resume_url'), [
+    ('before-image', 3, 200, 'budget', 'front.png'),
+    ('between-angles', 4, 404, 'budget', 'rear.png'),
+    ('access-denied', 4, 403, 'HTTP 403', None),
+    ('source-unavailable', 4, 503, 'HTTP 503', None),
+    ('retry-after', 4, 418, 'Retry-After', None),
+    ('single-angle-missing', 4, 404, None, None),
+])
+async def test_magnit_local_photo_budget_continues_without_rereading_card(
+        tmp_path, case, first_limit, first_photo_status, initial_stop, resume_url):
+    base = 'https://images-foodtech.magnit.ru/fixture/'
+    front, rear = base+'front.png', base+'rear.png'
+    gallery = [front] if case == 'single-angle-missing' else [front, rear]
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+
+    class Upstream(MagnitCategoryAPI):
+        card_reads = 0
+
+        async def read(self, url, **kwargs):
+            data = await super().read(url, **kwargs)
+            path = urlsplit(url).path
+            if path.endswith('/goods/search'):
+                data['items'] = data['items'][:1]
+                data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
+            if path == detail_path:
+                self.card_reads += 1
+                data.update(gallery=[{'type':'IMAGE','url':url} for url in gallery],
+                            details=[native_label(('Белки',8))], quantity=3)
+            return data
+
+    upstream = Upstream()
+    photo_requests = []
+
+    def serve_image(request):
+        consume()
+        url = str(request.url)
+        photo_requests.append(url)
+        status = first_photo_status if url == front else 200
+        headers = {'Content-Type':'image/png'}
+        if case == 'retry-after':
+            headers['Retry-After'] = '60'
+        return httpx.Response(status, headers=headers, content=png())
+
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path, upstream, http=images) as client:
+            snapshot = (await submit_snapshot(client, BODY))['snapshot']
+            ident = snapshot['id']
+            page = ledger.page(ident, 0)
+            job = {**BODY, 'snapshot_id':ident, 'snapshot_detail_limit':1, 'snapshot_verify_photos':True}
+            first = await submit_snapshot(client, {**job, 'max_requests':first_limit})
+            saved = ledger.details(ident,FIRST_SKU)[FIRST_SKU]
+            assert first['stop_reason'] == initial_stop
+            assert first['details_attempted'] == 1
+            assert first['snapshot']['field_coverage']['exact_name']['confirmed'] == 1
+            assert first['snapshot']['field_coverage']['working_photo']['confirmed'] == 0
+            assert saved['native_nutrition_check']['state'] == 'partial'
+        if resume_url:
+            remaining = gallery[gallery.index(base+resume_url):]
+            assert saved['photo_observation']['remaining_gallery_urls'] == remaining
+        else:
+            assert 'remaining_gallery_urls' not in saved['photo_observation']
+
+        async with scan_client(tmp_path, upstream, http=images) as client:
+            resumed = await submit_snapshot(client, {**job,'max_requests':3})
+
+    assert upstream.card_reads == 1
+    expected_requests = ([] if first_limit == 3 else [front]) + ([base+resume_url] if resume_url else [])
+    assert photo_requests == expected_requests
+    assert resumed['details_attempted'] == bool(resume_url)
+    assert resumed['request_budget']['used'] == (3 if resume_url else 2)
+    assert resumed['snapshot']['field_coverage']['working_photo']['confirmed'] == bool(resume_url)
+    after = ledger.details(ident,FIRST_SKU)[FIRST_SKU]
+    assert {key:value for key,value in saved.items() if key != 'photo_observation'} == {
+        key:value for key,value in after.items() if key != 'photo_observation'}
+    assert ledger.page(ident, 0) == page
+    if resume_url:
+        assert after['photo_observation']['url'] == base+resume_url
+        assert 'remaining_gallery_urls' not in after['photo_observation']
+    else:
+        assert saved == after
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('case',['fresh','legacy-gallery','variant-during-image'])
 async def test_magnit_targeted_gallery_photo_preserves_primary_and_checks_variant(tmp_path,case):
     base = 'https://images-foodtech.magnit.ru/fixture/'
