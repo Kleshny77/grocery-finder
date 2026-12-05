@@ -22,6 +22,8 @@ FIELD_SCOPE = 'lenta_product_label'
 PUBLISHED_SCOPE = 'lenta_published_product_nutrition'
 PUBLIC_CARD_SCOPE = 'lenta_public_catalog_product_label'
 PUBLIC_CARD_WARNING = 'КБЖУ опубликовано в публичной карточке «Ленты».'
+MANUFACTURER_CARD_SCOPE = 'lenta_manufacturer_catalog_product_label'
+MANUFACTURER_CARD_WARNING = 'КБЖУ опубликовано производителем для этой фасовки.'
 OBSERVATION_TABLES = {'conflicting':'conflicts','agree':'agreements','published_agree':'published_agreements'}
 
 
@@ -62,18 +64,31 @@ def readings_agree(pictured, published):
                 and all(item['values']==pictured for item in published))
 
 
+def manufacturer_url(address):
+    url = urlsplit(address) if isinstance(address,str) else None
+    if (url is None or url.scheme!='https' or not url.hostname or url.username or url.password
+            or url.hostname.endswith(('.lenta.com', '.lenta.ru')) or url.hostname in {'lenta.com','lenta.ru'}
+            or url.port not in (None,443) or url.query or url.fragment or not url.path.strip('/')):
+        raise ValueError('Нужен публичный URL материала производителя.')
+    return address
+
+
 def manufacturer_reading(data, clock):
     if not isinstance(data,dict):
         raise ValueError('Некорректное наблюдение производителя.')
-    address, stamp = data.get('source_url'), data.get('read_at')
-    url = urlsplit(address) if isinstance(address,str) else None
+    address, stamp = manufacturer_url(data.get('source_url')), data.get('read_at')
     seen = card_observed_time(stamp)
-    if (url is None or url.scheme!='https' or not url.hostname or url.username or url.password
-            or url.hostname.endswith(('.lenta.com', '.lenta.ru')) or url.hostname in {'lenta.com','lenta.ru'}
-            or url.port not in (None,443) or url.query or url.fragment or not url.path.strip('/')
-            or seen is None or seen>clock):
+    if seen is None or seen>clock:
         raise ValueError('Для сверки нужна публичная карточка производителя и время чтения.')
     return {'source':'manufacturer_catalog','source_url':address,'read_at':stamp,'values':reading(data.get('values'))}
+
+
+def exact_manufacturer_reading(data, clock):
+    observation = manufacturer_reading(data,clock)
+    if any(field not in observation['values'] for field in NUTRIENTS):
+        raise ValueError('В наблюдении производителя нужны все четыре значения КБЖУ.')
+    observation['basis_source_url'] = manufacturer_url(data.get('basis_source_url'))
+    return observation
 
 
 def nutrition_panel(evidence):
@@ -91,6 +106,21 @@ def chart_disagreement(first, second):
     if first['basis'] != second['basis']:
         return ['basis']
     return [field for field in NUTRIENTS if first[field] != second[field]]
+
+
+def merge_cards(cards):
+    if not cards:
+        return None
+    first = cards[0]
+    fields = sorted({field for card in cards[1:] for field in chart_disagreement(first['values'],card['values'])})
+    return {'state':'conflicting','different_fields':fields,'published_cards':cards} if fields else first
+
+
+def selected_manufacturer(card, urls):
+    if not card:
+        return None
+    candidates = card['published_cards'] if card.get('state')=='conflicting' else [card]
+    return merge_cards([entry for entry in candidates if entry['photo']['url'] in urls])
 
 
 class LentaNutritionEvidence:
@@ -119,6 +149,52 @@ class LentaNutritionEvidence:
                 PRIMARY KEY(variant,observed,evidence))''')
             changed = db.execute('INSERT OR IGNORE INTO public_cards VALUES(?,?,?)',(key,observed,saved)).rowcount
         return {'inserted':bool(changed),'sku':target.id,**observation}
+
+    def record_manufacturer_card(self, target, card):
+        identity = target.identity()
+        name = card.get('variant_name') if isinstance(card,dict) else None
+        if (not identity or target.price_basis!='package' or not isinstance(name,str)
+                or canonical_text(name)!=canonical_text(target.name)
+                or amount_from_name(name)!=(target.amount,target.amount_unit)):
+            raise ValueError('Нужна сверенная упаковка производителя и точный адресный вариант.')
+        url, digest = card.get('photo_url'),card.get('photo_sha256')
+        proof = LentaPhotos(self.path.parent).label_photo(target.store.id,target.id,url,digest)
+        if (not proof or proof[0] not in stored_photo_identities([identity])
+                or not target.relevant_proofs([proof[1]])):
+            raise ValueError('Фотография упаковки должна быть подтверждена для этого филиала и варианта.')
+        observation = exact_manufacturer_reading(card,time.time())
+        observed = card_observed_time(observation['read_at'])
+        with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
+            self.path.chmod(0o600)
+            db.execute('''CREATE TABLE IF NOT EXISTS manufacturer_cards(
+                identity TEXT NOT NULL, url TEXT NOT NULL, digest TEXT NOT NULL,
+                observed REAL NOT NULL, evidence TEXT NOT NULL,
+                PRIMARY KEY(identity,url,digest,observed,evidence))''')
+            changed = db.execute('INSERT OR IGNORE INTO manufacturer_cards VALUES(?,?,?,?,?)',
+                                 (identity,url,digest,observed,json.dumps(observation,ensure_ascii=False,sort_keys=True))).rowcount
+        return {'inserted':bool(changed),'sku':target.id,**observation}
+
+    def manufacturer_cards(self, keys, photos, clock):
+        if not keys or not photos or not self.path.is_file():
+            return {}
+        latest = {}
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manufacturer_cards'").fetchone():
+                    return {}
+                for start in range(0,len(keys),100):
+                    rows = db.execute('''SELECT identity,url,digest,observed,evidence FROM manufacturer_cards
+                        WHERE identity IN (SELECT value FROM json_each(?)) AND observed BETWEEN ? AND ?
+                        ORDER BY observed DESC''',(json.dumps(keys[start:start+100]), clock-PHOTO_MAX_AGE, clock))
+                    for key,url,digest,observed,raw in rows:
+                        if (key,url,digest) not in photos or key in latest and latest[key][0]!=observed:
+                            continue
+                        card = exact_manufacturer_reading(json.loads(raw),clock)
+                        if card_observed_time(card['read_at'])==observed:
+                            latest.setdefault(key,(observed,[]))[1].append(card | {'photo':photos[key,url,digest]})
+        except (OSError,ValueError,TypeError,sqlite3.Error):
+            return {}
+        return {key:merge_cards(cards) for key,(_,cards) in latest.items()}
 
     def public_cards(self, identities, clock):
         if not identities or not self.path.is_file():
@@ -150,9 +226,7 @@ class LentaNutritionEvidence:
             return {}
         found = {}
         for key, (_, readings) in latest.items():
-            first = readings[0]
-            fields = sorted({field for value in readings[1:] for field in chart_disagreement(first['values'],value['values'])})
-            evidence = {'state':'conflicting','different_fields':fields,'published_cards':readings} if fields else first
+            evidence = merge_cards(readings)
             for identity in by_variant[key]:
                 found[identity] = evidence
         return found
@@ -241,11 +315,14 @@ class LentaNutritionEvidence:
     def apply_offers(self, offers):
         identities = [photo_identity(offer) for offer in offers] if self.path.is_file() else [None]*len(offers)
         keys = list(dict.fromkeys(key for key in identities if key))
-        verified = LentaPhotos(self.path.parent).lookup(keys,time.time())
+        clock = time.time()
+        verified = LentaPhotos(self.path.parent).lookup(keys,clock)
         photos = {(key,photo['url'],photo['sha256']):photo for key,proofs in verified.items() for photo in proofs}
         evidence = self.lookup(keys,photos)
-        public = self.public_cards(keys,time.time())
-        return [apply_evidence(offer,evidence.get(key,()),public.get(key)) for offer,key in zip(offers,identities,strict=True)]
+        public = self.public_cards(keys,clock)
+        makers = self.manufacturer_cards(keys,photos,clock)
+        return [apply_evidence(offer,evidence.get(key,()),public.get(key),makers.get(key))
+                for offer,key in zip(offers,identities,strict=True)]
 
 
 def read_observation(row, state, photo, read_at):
@@ -279,17 +356,19 @@ def read_observation(row, state, photo, read_at):
     return None
 
 
-def apply_evidence(offer, observations, public=None):
+def apply_evidence(offer, observations, public=None, manufacturer=None):
     if offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL:
         return offer
-    urls = (saved_photo(offer) or {}).get('images',()) if observations else ()
+    urls = (saved_photo(offer) or {}).get('images',()) if observations or manufacturer else ()
     current = [item for item in observations if nutrition_panel(item)['photo']['url'] in urls]
-    evidence = merge_public_evidence(select_observation(current),public)
+    manufacturer = selected_manufacturer(manufacturer,urls)
+    evidence = merge_public_evidence(select_observation(current),public,manufacturer)
+    card = public or manufacturer
     metrics = {key:value for key,value in offer.metrics.items() if key!='nutrition_evidence'}
     nutrition = offer.nutrition
-    warnings = [warning for warning in offer.warnings if warning != PUBLIC_CARD_WARNING]
+    warnings = [warning for warning in offer.warnings if warning not in (PUBLIC_CARD_WARNING,MANUFACTURER_CARD_WARNING)]
     origin = metrics.get('nutrition_observation')
-    if isinstance(origin,dict) and origin.get('scope') in {FIELD_SCOPE,PUBLISHED_SCOPE,PUBLIC_CARD_SCOPE}:
+    if isinstance(origin,dict) and origin.get('scope') in {FIELD_SCOPE,PUBLISHED_SCOPE,PUBLIC_CARD_SCOPE,MANUFACTURER_CARD_SCOPE}:
         metrics.pop('nutrition_observation')
         nutrition = Nutrition()
         if NUTRITION_MISSING_WARNING not in warnings:
@@ -305,25 +384,34 @@ def apply_evidence(offer, observations, public=None):
             metrics['nutrition_observation'] = {'scope':scope,'source_url':photo['url'],
                 'photo_sha256':photo['sha256'],'observed_at':label['read_at'],'cache_hit':True}
             warnings = [warning for warning in warnings if warning!=NUTRITION_MISSING_WARNING]
-    elif public and nutrition.basis=='unknown' and all(getattr(nutrition,field) is None for field in NUTRIENTS):
-        nutrition = Nutrition(**public['values'])
-        metrics['nutrition_observation'] = {'scope':PUBLIC_CARD_SCOPE,'source_url':public['source_url'],
-            'observed_at':public['read_at'],'cache_hit':True,'archived':public['archived']}
-        warnings = [warning for warning in warnings if warning!=NUTRITION_MISSING_WARNING] + [PUBLIC_CARD_WARNING]
+    elif card and nutrition.basis=='unknown' and all(getattr(nutrition,field) is None for field in NUTRIENTS):
+        nutrition = Nutrition(**card['values'])
+        origin = {'source_url':card['source_url'],'observed_at':card['read_at'],'cache_hit':True}
+        if public:
+            origin.update(scope=PUBLIC_CARD_SCOPE,archived=public['archived'])
+            warning = PUBLIC_CARD_WARNING
+        else:
+            origin.update(scope=MANUFACTURER_CARD_SCOPE,basis_source_url=card['basis_source_url'],
+                          photo_sha256=card['photo']['sha256'])
+            warning = MANUFACTURER_CARD_WARNING
+        metrics['nutrition_observation'] = origin
+        warnings = [item for item in warnings if item!=NUTRITION_MISSING_WARNING] + [warning]
     if metrics == offer.metrics and nutrition == offer.nutrition and warnings == offer.warnings:
         return offer
     return offer.model_copy(update={'metrics':metrics,'nutrition':nutrition,'warnings':warnings})
 
 
-def merge_public_evidence(independent, public):
-    if not public or independent and independent['state']=='conflicting':
+def merge_public_evidence(independent, public, manufacturer=None):
+    if independent and independent['state']=='conflicting':
         return independent
-    if public.get('state')=='conflicting':
-        return public
-    if independent:
-        fields = chart_disagreement(nutrition_panel(independent)['values'],public['values'])
-        if fields:
-            return {'state':'conflicting','different_fields':fields,'published_cards':[public]}
+    cards = [card for card in (public,manufacturer) if card]
+    if conflict := next((card for card in cards if card.get('state')=='conflicting'),None):
+        return conflict
+    observations = ([nutrition_panel(independent)] if independent else []) + cards
+    combined = merge_cards(observations)
+    if combined and combined.get('state')=='conflicting':
+        return {**(independent or {}),'state':'conflicting','different_fields':combined['different_fields'],
+                'published_cards':cards}
     return independent
 
 

@@ -8,7 +8,7 @@ import sqlite3
 from grocery.lenta_nutrition import LentaNutritionEvidence
 
 
-def public_category_reading(args):
+def category_reading(args):
     from grocery.catalog_progress import CatalogProgress
     from grocery.lenta import PICKUP_CHANNEL
     from grocery.lenta_catalog import SCOPE
@@ -16,8 +16,9 @@ def public_category_reading(args):
 
     if not (args.runtime/'catalog-progress.sqlite3').is_file():
         raise ValueError('Хранилище адресных разделов «Ленты» не найдено.')
+    category = args.public_category if args.public_category is not None else args.manufacturer_category
     row = CatalogProgress(args.runtime).saved_pass(
-        'lenta', args.store_id, PICKUP_CHANNEL, f'раздел {args.public_category}', str(args.public_category))
+        'lenta', args.store_id, PICKUP_CHANNEL, f'раздел {category}', str(category))
     if (not row or row.get('scope') != SCOPE or not row.get('complete')
             or row.get('published_category',{}).get('head_verified') is not True):
         raise ValueError('Нужен проверенный адресный раздел «Ленты».')
@@ -25,7 +26,9 @@ def public_category_reading(args):
     if target is None:
         raise ValueError('Раздел не подтверждает точный вариант артикула.')
     reading = json.loads(args.reading.read_text())
-    return LentaNutritionEvidence(args.runtime).record_public_card(target,reading)
+    ledger = LentaNutritionEvidence(args.runtime)
+    record = ledger.record_public_card if args.public_category is not None else ledger.record_manufacturer_card
+    return record(target,reading)
 
 
 def main():
@@ -43,12 +46,14 @@ def main():
                        help='Record a disagreement between a gallery panel and retailer or manufacturer readings')
     modes.add_argument('--public-category',type=int,metavar='ID',
                        help='Use a public product reading and match it to this completed pickup category')
+    modes.add_argument('--manufacturer-category',type=int,metavar='ID',
+                       help='Use a reviewed manufacturer reading anchored to the exact packaging photo')
     args = parser.parse_args()
-    if args.public_category is not None:
+    if args.public_category is not None or args.manufacturer_category is not None:
         if args.photo:
             parser.error('Для публичной карточки укажите JSON без файла фотографии.')
         try:
-            result = public_category_reading(args)
+            result = category_reading(args)
         except (OSError,ValueError,TypeError,KeyError,OverflowError,sqlite3.Error) as error:
             parser.error(str(error))
         print(json.dumps({'store_id':args.store_id,**result},ensure_ascii=False))

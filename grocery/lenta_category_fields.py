@@ -11,7 +11,9 @@ from .catalog_progress import card_observed_time, pass_key
 from .deep_catalog import branch_card_freshness
 from .lenta import PICKUP_CHANNEL
 from .lenta_catalog import SCOPE, category_id, category_read_evidence
-from .lenta_nutrition import LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation
+from .lenta_nutrition import (
+    LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation, selected_manufacturer,
+)
 from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
 from .normalize import amount_from_name
@@ -68,15 +70,17 @@ def category_field_coverage(runtime, rows, clock):
     shared = store.lookup_other_branches(keys,clock)
     cards = store.category_cards(keys,clock)
     ledger = LentaNutritionEvidence(runtime)
-    labels = ledger.lookup(keys,{
-        (key,photo['url'],photo['sha256']):photo for key,proofs in photos.items() for photo in proofs})
+    verified = {(key,photo['url'],photo['sha256']):photo for key,proofs in photos.items() for photo in proofs}
+    labels = ledger.lookup(keys,verified)
     public = ledger.public_cards(keys,clock)
+    manufacturers = ledger.manufacturer_cards(keys,verified,clock)
     result = {}
     for row in rows:
         working, availability, nutrition = set(), {}, {}
         reused_photos = 0
         published_nutrition = 0
         public_cards = 0
+        manufacturer_cards = 0
         nutrition_conflicts = 0
         targets = by_row[row['key']]
         for key,target in targets.items():
@@ -93,7 +97,8 @@ def category_field_coverage(runtime, rows, clock):
             independent = select_observation([observation for observation in labels.get(key,())
                                               if nutrition_panel(observation)['photo']['url'] in urls])
             publication = public.get(key)
-            label = merge_public_evidence(independent,publication)
+            manufacturer = selected_manufacturer(manufacturers.get(key),urls)
+            label = merge_public_evidence(independent,publication,manufacturer)
             if label and label['state']=='conflicting':
                 nutrition_conflicts += 1
             elif label:
@@ -101,6 +106,8 @@ def category_field_coverage(runtime, rows, clock):
                 published_nutrition += label['state']=='published_agree'
             elif publication:
                 public_cards += 1
+            elif manufacturer:
+                manufacturer_cards += 1
         freshness = branch_card_freshness(row['ids'],row.get('sku_prices',{}),availability,
             datetime.fromtimestamp(clock,timezone.utc),stock_statuses={'available':'available','unavailable':'unavailable'})
         active = {sku for sku,card in availability.items() if card['published_availability'] in ('available','unavailable')
@@ -112,6 +119,7 @@ def category_field_coverage(runtime, rows, clock):
             'freshness':freshness,'physical_shelf_verified':False,'single_retailer_revision_verified':False,
             'lenta_photo_reused_from_other_branch':reused_photos,
             'lenta_public_catalog_nutrition':{'confirmed':public_cards,'total':len(row['ids'])},
+            'lenta_manufacturer_catalog_nutrition':{'confirmed':manufacturer_cards,'total':len(row['ids'])},
             'lenta_nutrition_sources':{'package_photo':len(nutrition)-published_nutrition,'conflicts':nutrition_conflicts,
                                        'manufacturer_and_retailer':published_nutrition}}
     return result

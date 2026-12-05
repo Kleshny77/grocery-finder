@@ -454,3 +454,51 @@ def test_public_card_conflict_removes_previously_projected_label(tmp_path):
     assert conflict.metrics['nutrition_evidence']['state']=='conflicting'
     assert conflict.metrics['nutrition_evidence']['different_fields']==['fat']
     assert verified_label_origin(conflict) is None
+
+
+def test_manufacturer_nutrition_requires_current_variant_photo_and_exposes_retailer_conflict(tmp_path):
+    from grocery.lenta_category_fields import category_field_coverage
+    from grocery.lenta_nutrition import MANUFACTURER_CARD_SCOPE
+
+    title = 'Крупа гречневая, 500 г'
+    original = listed_offer().model_copy(update={
+        'name':title,'amount':500.0,'amount_unit':'g','price_basis':'package','metrics':{}})
+    attach_photo(original,SKU,title,[IMAGE],original.observed_at)
+    target = offer_target(original)
+    proof = store_photo(tmp_path,original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    card = {'variant_name':title,'source_url':'https://example.com/products/buckwheat/',
+            'basis_source_url':'https://example.com/pack/buckwheat.png','read_at':proof['checked_at'],
+            'photo_url':IMAGE,'photo_sha256':proof['sha256'],'values':PICTURED}
+    other_url = IMAGE.replace('package.png','replacement.png')
+    with pytest.raises(ValueError,match='Фотография упаковки'):
+        ledger.record_manufacturer_card(replace(target,images=(other_url,)),card)
+    with pytest.raises(ValueError,match='публичный URL'):
+        ledger.record_manufacturer_card(target,card | {'basis_source_url':None})
+    assert ledger.record_manufacturer_card(target,card)['inserted']
+    assert not ledger.record_manufacturer_card(target,card)['inserted']
+    enriched, = ledger.apply_offers([original])
+    assert enriched.nutrition == Nutrition(**PICTURED)
+    assert verified_label_origin(enriched)['scope'] == MANUFACTURER_CARD_SCOPE
+    changed = enriched.model_copy(deep=True)
+    attach_photo(changed,SKU,title,[other_url],original.observed_at)
+    revoked, = ledger.apply_offers([changed])
+    assert revoked.nutrition == Nutrition() and verified_label_origin(revoked) is None
+
+    row = {'key':'category','store':STORE.model_dump(),'ids':[SKU],'starts_at_zero':True,'total':1,
+           'last_observed_at':datetime.fromisoformat(original.observed_at).timestamp(),
+           'variant_anchors':{SKU:{'exact_name':True,'name':title,'price_basis':'package','images':[IMAGE]}}}
+    summary = category_field_coverage(tmp_path,[row],datetime.now(timezone.utc).timestamp())['category']
+    assert summary['lenta_manufacturer_catalog_nutrition'] == {'confirmed':1,'total':1}
+    assert summary['catalog_field_coverage']['nutrition']['confirmed'] == 0
+
+    ledger.record_public_card(target,published(PICTURED | {'kcal':328}) | {'published_name':title})
+    conflict, = ledger.apply_offers([enriched])
+    assert conflict.nutrition == Nutrition() and verified_label_origin(conflict) is None
+    evidence = conflict.metrics['nutrition_evidence']
+    assert evidence['state'] == 'conflicting' and evidence['different_fields'] == ['kcal']
+    assert [card['values']['kcal'] for card in evidence['published_cards']] == [328,350]
+    assert conflict.price_rub == original.price_rub and conflict.observed_at == original.observed_at
+    summary = category_field_coverage(tmp_path,[row],datetime.now(timezone.utc).timestamp())['category']
+    assert summary['lenta_manufacturer_catalog_nutrition']['confirmed'] == 0
+    assert summary['lenta_nutrition_sources']['conflicts'] == 1

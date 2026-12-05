@@ -14,7 +14,8 @@ LABEL_SCOPES = {
     "dixy": {"general_product_detail", "dixy_product_label"},
     "magnit": {"magnit_package_photo_label"},
     "magnolia": {"selected_store_product_detail", "magnolia_product_label"},
-    "lenta": {"lenta_product_label", "lenta_published_product_nutrition", "lenta_public_catalog_product_label"},
+    "lenta": {"lenta_product_label", "lenta_published_product_nutrition", "lenta_public_catalog_product_label",
+              "lenta_manufacturer_catalog_product_label"},
 }
 
 
