@@ -784,3 +784,112 @@ async def test_lenta_background_refresh_preserves_complete_pass_until_valid_term
                     assert not db.execute('SELECT 1 FROM lenta_category_refreshes').fetchone()
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change',['moved','returned'])
+async def test_lenta_verified_menu_reopens_an_existing_section_without_mixing_generations(tmp_path,monkeypatch,change):
+    import json
+    import sqlite3
+    import time
+    from contextlib import closing
+    from datetime import datetime, timezone
+
+    from grocery.background_maintenance import prepare_catalog_attempt
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.engine import Engine
+    from grocery.lenta import PICKUP_CHANNEL
+    from tests.test_magnolia_category import category_api
+
+    engine = Engine(tmp_path)
+    calls = []
+    roots = [{'id':25,'name':'Крупы','parentId':0,'level':1},
+             {'id':26,'name':'Бакалея','parentId':0,'level':1}]
+    section = {'id':28,'name':'Гречка','parentId':25,'level':2}
+    menu = [*roots,section]
+    products = [101,102]
+
+    async def cached_json(url, **kwargs):
+        return {'hubs':[HUB]} if url.endswith('/hub') else {'stores':[DIRECTORY]}
+
+    async def read_json(url,params):
+        assert params['stores']=='1515' and params['channel']=='locc'
+        if url.endswith('/categories'):
+            return {'categories':menu}
+        assert params['categoryId']==28
+        offset=params['offset']
+        calls.append(offset)
+        return {'total':len(products),'items':[{'id':i,'storeId':1515,'categoryId':menu[-1]['parentId'],
+                'isWeight':False,'name':f'Гречка {i} 200 г','prices':{'price':12900}}
+                for i in products[offset:offset+40]]}
+
+    monkeypatch.setattr(engine.transport,'cached_json',cached_json)
+    monkeypatch.setattr(engine.transport,'json',read_json)
+    q=engine.catalog_queue
+    progress=CatalogProgress(tmp_path)
+    def saved():
+        return progress.saved_pass('lenta','1515',PICKUP_CHANNEL,'раздел 28','28')
+
+    try:
+        async with category_api(engine) as api:
+            async def submit(body,key):
+                reply=(await api.post('/api/catalog-queue/continue',json=body,
+                                       headers={'Idempotency-Key':'lenta-menu-change-'+key})).raise_for_status().json()
+                while reply.get('status')=='running':
+                    reply=(await api.get(f"/api/catalog-queue/jobs/{reply['job_id']}")).raise_for_status().json()
+                return reply
+
+            location=REQ.location.model_dump() | {'address':DIRECTORY['address']}
+            plan={'store_id':'1515','location':location}
+            old_stamp=time.time()-25*3600
+            with monkeypatch.context() as earlier:
+                earlier.setattr('grocery.catalog_queue.time',SimpleNamespace(time=lambda:old_stamp))
+                earlier.setattr('grocery.lenta_catalog.now',lambda:datetime.fromtimestamp(old_stamp,timezone.utc).isoformat())
+                first=await submit({'lenta_category':plan | {'category_id':28}},'old-window')
+            key=first['queue_id']
+            original=saved()
+            assert original['ids']==['101','102'] and calls==[0]
+            assert original['published_category']['parent_ids']==[25]
+
+            menu=[*roots,section | {'parentId':26}] if change=='moved' else roots
+            refusal=await submit({'queue_id':key,'expected_last_attempt':q.get(key)['last_attempt']},'old-menu')
+            assert refusal['status']==('lenta_category_changed' if change=='moved' else 'lenta_category_not_in_menu')
+            assert saved()==original and calls==[0]
+            if change=='returned':
+                pending=prepare_catalog_attempt(tmp_path,{})
+                assert pending is None or pending['request']['queue_id']!=key
+                menu=[*roots,section]
+                await submit({'lenta_category':plan},'return-menu')
+
+            products=list(range(200,241))
+            stale=q.get(key)
+            attempt=prepare_catalog_attempt(tmp_path,{})
+            new_cursor=q.get(key)
+            assert new_cursor['state']['next_offset']==0 and new_cursor['last_attempt']!=stale['last_attempt']
+            assert new_cursor['state']['lenta_category']['parent_ids']==([26] if change=='moved' else [25])
+            assert new_cursor['state']['lenta_refresh']['from_started_at']==original['started_at']
+            # The scheduler replaced the original cursor atomically. An older
+            # request cannot use its former offset against this menu.
+            replay=await submit({'queue_id':key,'expected_last_attempt':stale['last_attempt']},'stale-cursor')
+            assert replay['status']=='cursor_already_advanced' and calls==[0]
+            if attempt['request']['queue_id']==key:
+                opening=attempt['request']
+            else:
+                opening={'queue_id':key,'max_requests':6,'expected_last_attempt':new_cursor['last_attempt']}
+            await submit(opening,'new-window')
+            assert saved()==original and calls==[0,0]
+            children=(await api.get('/api/catalog-progress?lenta_store_id=1515')).raise_for_status().json()
+            assert children['passes'][0]['refresh_pending']['observed_skus']==40
+
+            await submit({'queue_id':key,'max_requests':6,'expected_last_attempt':q.get(key)['last_attempt']},'new-tail')
+            assert calls==[0,0,0,40,0]
+            accepted=saved()
+            assert accepted['complete'] and accepted['ids']==[str(i) for i in products]
+            assert accepted['published_category']['parent_ids']==([26] if change=='moved' else [25])
+            with closing(sqlite3.connect(progress.path)) as db:
+                archived,=db.execute('SELECT snapshot FROM lenta_category_archives WHERE pass_key=?',
+                                     (original['key'],)).fetchone()
+                assert json.loads(archived)==original
+            assert sum(row['id']==key for row in q.rows())==1
+    finally:
+        await engine.transport.close()

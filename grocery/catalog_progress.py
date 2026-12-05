@@ -471,10 +471,13 @@ class CatalogProgress:
 
                 previous_lenta = old
                 generation = lenta_refresh['generation']
+                category = published_category or {}
+                category_id = category.get('category_id')
                 if (source!='lenta' or channel!=PICKUP_CHANNEL or scope!=SCOPE or not old.get('complete')
                         or old['started_at'] != lenta_refresh['from_started_at']
                         or not branch_matches(old['store'],store) or stamp <= old['last_attempt_at']
-                        or not same_section(old.get('published_category',{}),published_category or {})):
+                        or type(category_id) is not int or str(category_id)!=pass_context
+                        or category_id!=old.get('published_category',{}).get('category_id')):
                     return old
                 pending = db.execute('SELECT generation,snapshot FROM lenta_category_refreshes WHERE pass_key=?',
                                      (k,)).fetchone()
@@ -488,7 +491,8 @@ class CatalogProgress:
                             return previous_lenta
                         old = staged
                 if not starts_at_zero and (not old or old['next_offset']!=offset or old['day']!=day
-                        or old['published_category'].get('menu_sha256')!=(published_category or {}).get('menu_sha256')):
+                        or old['published_category'].get('menu_sha256')!=category.get('menu_sha256')
+                        or not same_section(old['published_category'],category)):
                     return previous_lenta
             if magnolia_refresh is not None:
                 from .deep_catalog import branch_matches

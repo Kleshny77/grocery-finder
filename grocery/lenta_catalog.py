@@ -49,7 +49,7 @@ def refresh_context(runtime, state):
     store = state['store']
     current = CatalogProgress(runtime).saved_pass('lenta',store['id'],PICKUP_CHANNEL,state['query'],str(category_id(state)))
     if (current and current['complete'] and branch_matches(current['store'],store)
-            and same_section(current.get('published_category',{}),state['lenta_category'])):
+            and current.get('published_category',{}).get('category_id')==category_id(state)):
         return {'generation':uuid4().hex,'from_started_at':current['started_at']}
     return None
 
@@ -161,7 +161,7 @@ def next_unread_category(menus, rows, paused_branches, clock):
     for row in rows:
         state = row['state']
         if (cid := category_id(state)) is not None:
-            work[state['store']['id']][cid] = row['last_attempt']
+            work[state['store']['id']][cid] = row
     options = []
     for menu in menus:
         store = menu['store']
@@ -171,13 +171,33 @@ def next_unread_category(menus, rows, paused_branches, clock):
         entries = {item['category_id']:item for item in menu['categories']}
         parents = {item['parent_id'] for item in entries.values()}
         history = work[store_id]
-        unread = min(entries.keys()-history.keys(), key=lambda cid:(cid in parents,cid), default=None)
+        observed = observed_time(menu.get('observed_at'))
+        reopened = {cid for cid,row in history.items() if cid in entries
+                    and observed and category_changed_in_menu(row,store,category_path(entries,cid),
+                                                              menu['menu_sha256'],observed.timestamp(),clock)}
+        unread = min((entries.keys()-history.keys())|reopened,
+                     key=lambda cid:(cid not in reopened,cid in parents,cid),default=None)
         if unread is not None:
-            options.append((max(history.values(),default=0), store_id, menu, category_path(entries,unread)))
+            previous = history.get(unread)
+            options.append((max((row['last_attempt'] for row in history.values()),default=0),store_id,
+                            menu,category_path(entries,unread),previous))
     if not options:
         return None
-    _, _, menu, category = min(options, key=lambda item:item[:2])
-    return menu, category
+    _, _, menu, category, previous = min(options, key=lambda item:item[:2])
+    return menu, category, previous
+
+
+def category_changed_in_menu(row, store, category, digest, stamp, clock):
+    state = row['state']
+    error = row.get('last_error')
+    if not branch_matches(state['store'],store):
+        return False
+    if error=='lenta_category_not_in_menu':
+        return stamp>row['last_attempt']
+    if error!='lenta_category_changed' and row.get('retry_after',0)>clock:
+        return False
+    return (stamp>=(state.get('read_at') or row['last_attempt']) and digest!=state.get('lenta_menu_sha256')
+            and state['lenta_category']!=category)
 
 
 def menu_progress(queue_path, store_id, passes, clock):

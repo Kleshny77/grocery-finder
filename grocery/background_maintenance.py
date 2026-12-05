@@ -582,7 +582,7 @@ def prepare_catalog_attempt(runtime, state):
         state['source_paused_until']['lenta'] = max(pause,state['source_paused_until'].get('lenta',0))
     rows = queue.rows()
     if seeded := queue.seed_lenta_category(rows,state,clock=clock):
-        rows.append(seeded)
+        rows = [row for row in rows if row['id']!=seeded['id']] + [seeded]
     branches = load_journal(runtime / 'coverage-observations.json')['branches']
     next_batch = state.get('batches_started', 0)+1
     row = select_cursor(rows, state['source_paused_until'], branches,

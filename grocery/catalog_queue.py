@@ -1572,15 +1572,15 @@ class CatalogQueue:
                 or max(self.source_retry_after('lenta'),maintenance.get('source_paused_until',{}).get('lenta',0))>clock):
             return None
         lenta_rows = [row for row in rows if row['source']=='lenta' and lenta_category_id(row['state']) is not None]
-        if any(row['status']!='complete' and (due:=scheduled_at(row,maintenance)) is not None and due<=clock
-               for row in lenta_rows):
-            return None
         with closing(sqlite3.connect(self.path)) as db, db:
             menus = [json.loads(data) for data, in db.execute('SELECT data FROM lenta_menus WHERE observed<=?',(clock,))]
             target = next_unread_category(menus,lenta_rows,maintenance.get('branch_paused_until',{}),clock)
             if target is None:
                 return None
-            menu, category = target
+            menu, category, previous = target
+            if previous is None and any(row['status']!='complete' and (due:=scheduled_at(row,maintenance)) is not None
+                                        and due<=clock for row in lenta_rows):
+                return None
             store = menu['store']
             query = f"раздел {category['category_id']}"
             request = SearchRequest(query=query,sources=['lenta'],location={
@@ -1588,14 +1588,24 @@ class CatalogQueue:
             })
             state = lenta_category_cursor(store,category,query) | {'read_at':clock,'offset':0,
                 'product_ids':[],'lenta_menu_sha256':menu['menu_sha256']}
+            if previous is not None:
+                from .lenta_catalog import refresh_context
+
+                if refresh := refresh_context(self.path.parent,state):
+                    state['lenta_refresh'] = refresh
             row = {'id':self.key(state,request),'source':'lenta','state':state,'request':request.model_dump(),
                    'read_day':observation_day(clock),'seen_ids':[],'unique_products_read':0,'unresolved_ids':[],
                    'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,'pages_read':0,
                    'status':'pending','last_error':None,'retry_after':0,'last_attempt':clock,
                    'full_assortment_verified':False}
-            added = db.execute('INSERT OR IGNORE INTO cursors VALUES(?,?,?)',
-                               (row['id'],json.dumps(row,ensure_ascii=False),clock))
-            return row if added.rowcount else None
+            payload = json.dumps(row,ensure_ascii=False)
+            if previous is None:
+                changed = db.execute('INSERT OR IGNORE INTO cursors VALUES(?,?,?)',(row['id'],payload,clock))
+            else:
+                changed = db.execute('''UPDATE cursors SET data=?,updated=? WHERE id=? AND updated=?
+                    AND EXISTS(SELECT 1 FROM lenta_menus WHERE store_id=? AND json_extract(data,'$.menu_sha256')=?)''',
+                    (payload,clock,row['id'],previous['last_attempt'],store['id'],menu['menu_sha256']))
+            return row if changed.rowcount else None
 
     @staticmethod
     def _perekrestok_category(db, store_id, category_id, sap=None):
