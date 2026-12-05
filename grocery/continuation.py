@@ -128,7 +128,9 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
         if not repair_evidence:
             anchors, due, next_saved = saved_dixy_retry_selection(row,candidates,time.time())
             legacy = candidates - anchors.keys()
-            if due and (not legacy or last_retry.get('retry_kind') != 'saved_articles'):
+            reasons = row.get('unresolved_reasons') or {}
+            expired_quote_due = any(reasons.get(sku)=='price_expired' for sku in due)
+            if due and (expired_quote_due or not legacy or last_retry.get('retry_kind') != 'saved_articles'):
                 saved = [anchors[sku] for sku in due[:INDEX_PAGE_SIZE]]
                 candidates = {anchor['id'] for anchor in saved}
             elif legacy:
@@ -180,7 +182,9 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
             previous_anchors = row.get('dixy_retry_anchors',{})
             different = {sku for offer in (*result.offers,*result.catalog_price_evidence)
                          if (sku := dixy_price_article(state,offer)) in claimed and sku in previous_anchors
-                         and canonical_text(offer.name) != canonical_text(previous_anchors[sku]['name'])}
+                         and (canonical_text(offer.name) != canonical_text(previous_anchors[sku]['name'])
+                              or previous_anchors[sku].get('product_id',offer.catalog_product_id or offer.id)
+                              != (offer.catalog_product_id or offer.id))}
             if different:
                 claimed -= different
                 checkpoint['unresolved_ids'] = sorted(set(checkpoint['unresolved_ids']) | different)

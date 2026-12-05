@@ -1062,7 +1062,8 @@ def dixy_retry_depth(row, result, confirmed, retry, attempted, started, checked_
             variant = product_key(sku,card.get('product_id'),card.get('exact_name'),card.get('url'))
             anchor = anchors.get(sku)
             if (variant and observed >= started
-                    and (not anchor or canonical_text(anchor['name']) == variant[2])):
+                    and (not anchor or (canonical_text(anchor['name']) == variant[2]
+                                        and anchor.get('product_id',variant[1]) == variant[1]))):
                 cards[sku] = card
     if not prices and not cards:
         return None
@@ -1088,6 +1089,9 @@ def dixy_retry_anchors(evidence, unresolved, previous, checked_at, *, update_exi
         if (sku in unresolved and (update_existing or sku not in saved)
                 and (anchor := dixy_article_anchor(raw)) and anchor['id'] == sku
                 and stamp >= (card_observed_time((saved.get(sku) or {}).get('index_observed_at')) or 0)):
+            if (saved.get(sku) or {}).get('product_id'):
+                # Until the old quote is checked, a later index discovery cannot replace its exact variant.
+                continue
             saved[sku] = {**anchor, 'index_observed_at': evidence['index_observed_at']}
     return saved
 
@@ -1104,7 +1108,9 @@ def saved_dixy_retry_selection(row, candidates, clock):
             anchors[sku] = anchor
     checked = row.get('dixy_saved_retry_times',{})
     next_attempt = {sku:checked.get(sku,0) + DIXY_EMPTY_SWEEP_FIRST_DELAY for sku in anchors}
-    due = sorted((sku for sku,stamp in next_attempt.items() if stamp <= clock),key=lambda sku:(next_attempt[sku],sku))
+    reasons = row.get('unresolved_reasons') or {}
+    due = sorted((sku for sku,stamp in next_attempt.items() if stamp <= clock),
+                 key=lambda sku:(reasons.get(sku)!='price_expired',next_attempt[sku],sku))
     return anchors, due, min(next_attempt.values(),default=0)
 
 
@@ -2355,6 +2361,8 @@ class CatalogQueue:
                         recheck -= set(processed)
                     if recheck:
                         row['dixy_retry_recheck'] = sorted(recheck)
+                if saved_dixy.get('dixy_price_refresh_observations'):
+                    row['dixy_price_refresh_observations'] = saved_dixy['dixy_price_refresh_observations']
                 row['state'].pop('dixy_article_anchors',None)
                 row['state'].pop('dixy_card_observations',None)
             if old_key and old_key!=key:
@@ -2585,6 +2593,69 @@ class CatalogQueue:
             row=db.execute('SELECT data FROM cursors WHERE id=?',(key,)).fetchone()
         if not row:raise ValueError('Продолжение не найдено')
         return self._read_row(row[0],observation_day(time.time()))
+
+    def enqueue_dixy_price_refresh(self, branch):
+        """Reuse a completed addressed pass for one previously verified variant."""
+        from .deep_catalog import branch_matches
+        from .dixy import article_code, dixy_article_anchor
+        from .dixy_field_store import product_key
+        from .market import canonical_text
+
+        store = branch['store']
+        quote = branch.get('last_price_example') or {}
+        routes = {'dixy_web_store':('dixy_web_store','native_store_directory_and_product_address'),
+                  'direct':('dixy_http_store','dixy_http_address_card')}
+        route = routes.get(quote.get('sales_channel'))
+        observed = card_observed_time(quote.get('observed_at'))
+        identity = product_key(None,quote.get('id'),quote.get('name'),quote.get('url'))
+        if (branch['source']!='dixy' or not route or quote.get('price_context_method')!=route[1]
+                or quote.get('price_is_reference_only') is not False or quote.get('price_audience')=='personal'
+                or not identity or observed is None or observed>time.time()):
+            return None
+        sku_code, product_id, title, _ = identity
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            records = db.execute('''SELECT data FROM cursors WHERE json_extract(data,'$.source')='dixy'
+                AND json_extract(data,'$.status')='complete' AND json_extract(data,'$.state.store.id')=?
+                ORDER BY updated DESC,id''',(store['id'],)).fetchall()
+            target = None
+            for raw, in records:
+                row = json.loads(raw)
+                cursor = row['state']
+                if (cursor_channel(cursor)!=route[0] or cursor.get('scope')!='network_index_then_store_article_prices'
+                        or not branch_matches(cursor.get('store'),store)):
+                    continue
+                matching = {sku for sku in row.get('seen_ids',()) if article_code(sku)==sku_code}
+                if len(matching)!=1:
+                    continue
+                sku, = matching
+                seen = row.get('dixy_price_refresh_observations',{}).get(sku)
+                if seen and seen['product_id']==product_id and seen['observed_at']>=observed:
+                    return row['id']
+                if sku in unresolved_days(row):
+                    saved = row.get('dixy_retry_anchors',{}).get(sku,{})
+                    if (canonical_text(saved.get('name') or '')==title and saved.get('product_id')==product_id):
+                        return row['id']
+                    # Preserve a retry whose original variant has not been reconciled with this quote.
+                    return None
+                if target is None:
+                    target = row, sku
+            if target is None:
+                return None
+            row, sku = target
+            anchor = dixy_article_anchor({'id':sku,'name':quote['name']})
+            if anchor is None:
+                return None
+            days = unresolved_days(row)
+            reasons = unresolved_reasons(row,days)
+            days[sku] = observation_day(observed)
+            reasons[sku] = 'price_expired'
+            row.update(unresolved_days=days,unresolved_ids=sorted(days),unresolved_reasons=reasons)
+            row.setdefault('dixy_retry_anchors',{})[sku] = {**anchor,'index_observed_at':quote['observed_at'],
+                                                           'product_id':product_id}
+            row.setdefault('dixy_price_refresh_observations',{})[sku] = {'observed_at':observed,'product_id':product_id}
+            db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row,ensure_ascii=False),row['id']))
+            return row['id']
 
     def finish_price_retry(self, previous, retry, *, observation=None, started=None):
         key=previous['id']

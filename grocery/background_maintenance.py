@@ -148,7 +148,8 @@ def select_price_retry(rows, source_cooldowns, cursor_cooldowns, *, now, branch_
     state={'source_paused_until':source_cooldowns,'cursor_paused_until':cursor_cooldowns,
            'branch_paused_until':branch_cooldowns or {}}
     eligible = [row for row in rows if (due:=scheduled_at(row,state,retry_prices=True)) is not None and due<=now]
-    return min(eligible, key=lambda row: (row.get('price_retry', {}).get('checked_at', 0),
+    return min(eligible, key=lambda row: ('price_expired' not in (row.get('unresolved_reasons') or {}).values(),
+                                          row.get('price_retry', {}).get('checked_at', 0),
                                           row['last_attempt']), default=None)
 
 
@@ -1028,6 +1029,15 @@ def refresh_branch(runtime, client, state, ledger):
         store = row['store']
         source = row['source']
         sample = row.get('last_price_example')
+        if source=='dixy' and sample and (queue_id := CatalogQueue(runtime).enqueue_dixy_price_refresh(row)):
+            attempted[f'{source}:{row["store_id"]}'] = now
+            state['branch_refresh_at'] = now
+            state['last_branch_refresh'] = {'source':source, 'store_id':str(row['store_id']),
+                                            'probe_kind':'stale_price', 'status':'queued',
+                                            'queue_id':queue_id, 'price_rows':0}
+            state['status'] = 'branch_refresh_queued'
+            save_status(runtime,state)
+            return
         request = {
             'sources': [source], 'query': sample['name'][:150] if sample else 'хлеб',
             'location': {'latitude': store['latitude'], 'longitude': store['longitude'],

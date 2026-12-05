@@ -94,6 +94,74 @@ async def retry(api, saved, requests=12):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('same_variant', [True, False])
+async def test_expired_address_price_enters_the_saved_article_queue(tmp_path, monkeypatch, same_variant):
+    import grocery.background_maintenance as maintenance
+
+    fixture = DixyIndexFixture(monkeypatch)
+    fixture.index_articles = ['100']
+    fixture.articles_without_card.clear()
+    async with local_dixy(tmp_path) as (engine, _):
+        await engine.search(dixy_search())
+        saved, = engine.catalog_queue.rows()
+        assert saved['status']=='complete' and not saved['unresolved_ids']
+        before, = CatalogProgress(tmp_path).rows()
+        branch = engine.coverage_journal.data['branches']['dixy:'+STORE_ID]
+        quote = branch['last_price_example']
+        assert quote['id']==store_card(100)['id'] and quote['price_rub']==79.99
+        quote['price_valid_until'] = '2000-01-01T00:00:00+00:00'
+        other = branch | {'store':branch['store'] | {'address':'Москва, Другая улица, 9'}}
+        assert engine.catalog_queue.enqueue_dixy_price_refresh(other) is None
+        monkeypatch.setattr(maintenance,'load_journal',lambda _: {'branches':{'dixy:'+STORE_ID:branch}})
+
+        def registry_only(request):
+            assert request.method=='GET' and request.url.path=='/api/coverage'
+            return httpx.Response(200,json={'stores':[],'mandatory_progress':{'closed_exclusions':[]}})
+
+        with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(registry_only)) as client:
+            # Start twice with no saved scheduler state to simulate a crash after the SQLite write.
+            for _ in range(2):
+                background = {}
+                maintenance.refresh_branch(tmp_path,client,background,None)
+                assert background['last_branch_refresh']['queue_id']==saved['id']
+                assert 'active_branch_refresh' not in background
+        queued = engine.catalog_queue.get(saved['id'])
+        assert queued['unresolved_reasons']=={'100':'price_expired'}
+        assert queued['last_attempt']==saved['last_attempt']
+        attempt = maintenance.prepare_catalog_attempt(tmp_path,{})
+        assert attempt['request']['queue_id']==saved['id'] and attempt['request']['retry_prices']
+
+    fixture.index_reads.clear()
+    fixture.article_reads.clear()
+    fixture.card_overrides['100'] = {'priceSimple':'83.99'}
+    if not same_variant:
+        fixture.card_overrides['100']['id'] = '90100'
+    body = {'queue_id':saved['id'],'expected_last_attempt':saved['last_attempt'],'retry_prices':True,
+            'budget_seconds':25,'max_requests':6}
+    headers = {'Idempotency-Key':'dixy-saved-price-expiry-fixture'}
+    async with local_dixy(tmp_path) as (engine, api):
+        first = (await api.post('/api/catalog-queue/continue',json=body,headers=headers)).raise_for_status().json()
+        result = first
+        while result['status']=='running':
+            result = (await api.get('/api/catalog-queue/jobs/'+first['job_id'])).raise_for_status().json()
+        repeated = (await api.post('/api/catalog-queue/continue',json=body,headers=headers)).raise_for_status().json()
+        assert repeated['job_id']==first['job_id']
+        assert (result['retry_kind'],result['checked'],result['confirmed'])==('saved_articles',1,int(same_variant))
+        assert fixture.article_reads==['100'] and not fixture.index_reads
+        assert engine.catalog_queue.enqueue_dixy_price_refresh(branch)==saved['id']
+        engine.catalog_queue.project_observations()
+        again = engine.catalog_queue.get(saved['id'])
+        assert again['state']==saved['state'] and again['last_attempt']==saved['last_attempt']
+        assert again['unresolved_reasons']==({} if same_variant else {'100':'variant_mismatch'})
+        after, = CatalogProgress(tmp_path).rows()
+        for field in ('unique_products_read','pages','total','last_attempt_at'):
+            assert after[field]==before[field]
+        dated = engine.coverage_journal.data['branches']['dixy:'+STORE_ID]['last_price_example']
+        assert dated['id']==quote['id'] and dated['price_rub']==(83.99 if same_variant else 79.99)
+        assert (dated['observed_at']==quote['observed_at']) is (not same_variant)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first_price_found", [True, False], ids=["first_has_price", "first_still_unpriced"])
 async def test_dixy_retries_retained_articles_after_index_rotation_and_budget_stop(tmp_path, monkeypatch,
                                                                                    first_price_found):
