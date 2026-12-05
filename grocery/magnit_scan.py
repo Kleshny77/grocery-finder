@@ -18,11 +18,11 @@ from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
 from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
                            detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
-                           listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls)
+                           latest_listing_rows, listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
 from .offer_state import evidence_age, fresh_observation
-from .product_media import gallery_urls, image_url, verify_photo
+from .product_media import gallery_urls, image_url, verified_photo, verify_photo
 from .transport import NetworkBlocked
 
 PAGE_SIZE=40
@@ -367,6 +367,57 @@ async def verify_snapshot_gallery_position(reader, snapshots, ident, target, gal
     return result | photo | {'state':state,'stored':stored}, stop
 
 
+def checked_gallery_photo(detail, gallery, url):
+    observed = (detail.get('photo_gallery_observations') or {}).get(url) or {}
+    primary = detail.get('photo_observation') or {}
+    if primary.get('url') == url and primary.get('checked_at','') > observed.get('checked_at',''):
+        observed = primary
+    stamp = observed.get('checked_at')
+    if (not fresh_observation(stamp,max_age=PHOTO_GALLERY_MAX_AGE_SECONDS)
+            or stamp < gallery['observed_at'] or not detail_field_matches_variant(detail,stamp)):
+        return None
+    if observed.get('state') in {'not_found','invalid_image'}:
+        return {'state':observed['state'],'checked_at':stamp}
+    return verified_photo('magnit',observed)
+
+
+def gallery_batch_readout(results, pending, stop, **snapshot):
+    return {'status':'partial' if stop else 'complete','source':'magnit','scope':'published_catalog_detail_evidence',
+            'gallery_photos':results,'pending_gallery_photos':[entry.model_dump() for entry in pending],
+            'details_attempted':0,'stop_reason':stop,**snapshot}
+
+
+async def scan_saved_gallery_batch(reader, snapshots, generations, ident, targets, deadline):
+    listings = latest_listing_rows(snapshots.pages(ident))
+    details = {sku:snapshots.details(ident,sku).get(sku,{}) for sku in {target.sku for target in targets}}
+    results = []
+    pending = []
+    stop = None
+    for index, target in enumerate(targets):
+        response = target.model_dump() | {'stored':False}
+        _, listing = listings.get(target.sku,(None,{}))
+        name = listing.get('name')
+        if not name or listing.get('price_state') == 'excluded_adult' or assorted_product(name):
+            results.append(response | {'state':'gallery_sku_not_eligible_in_snapshot'})
+            continue
+        detail = details[target.sku]
+        gallery = saved_photo_gallery(detail,name) if detail.get('last_attempt_state') == 'verified' else None
+        if gallery is None:
+            results.append(response | {'state':'gallery_not_verified'})
+            continue
+        urls = gallery['urls']
+        if (len(urls) >= target.position
+                and (photo := checked_gallery_photo(detail,gallery,urls[target.position-1]))):
+            results.append(response | photo | {'already_checked':True})
+            continue
+        response, stop = await verify_snapshot_gallery_position(reader,snapshots,ident,target,gallery,deadline)
+        results.append(response)
+        if stop:
+            pending = targets[index:]
+            break
+    return gallery_batch_readout(results,pending,stop,snapshot=snapshots.manifest(ident) | generations.status(ident))
+
+
 async def enrich_snapshot(reader, snapshots, generations, ident, store, store_type, request, deadline):
     attempted = 0
     stop = None
@@ -535,9 +586,14 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                     category = {key:value for key,value in category.items() if key != 'child_ids'}
         except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as error:
             reason = str(error) if isinstance(error,ValueError) else type(error).__name__
+            if request.snapshot_gallery_batch and isinstance(error,httpx.HTTPStatusError):
+                reason = f'HTTP {error.response.status_code}'
             return {'status':'error','stop_reason':reason,'source':'magnit'}
     if ident:
         try:
+            if request.snapshot_gallery_batch:
+                return await scan_saved_gallery_batch(reader,snapshots,generations,ident,
+                                                      request.snapshot_gallery_batch,deadline)
             if request.snapshot_detail_limit or getattr(request,'snapshot_gallery_photo',None):
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)
@@ -715,12 +771,20 @@ async def scan_magnit(engine,request):
     offers=[];checks=[];stores=[];stop=None;next_store=request.store_offset
     depth = CatalogProgress(engine.transport.runtime)
     async with engine.search_lock:
-        if request.snapshot_category_batch:
+        if request.snapshot_category_batch or request.snapshot_gallery_batch:
             from .magnit_category_batch import batch_paused, batch_readout, scan_category_batch
 
             if batch_paused(engine.transport.runtime, request.store_ids[0]):
+                if request.snapshot_gallery_batch:
+                    return gallery_batch_readout([],request.snapshot_gallery_batch,'source_paused')
                 return batch_readout(request,'source_paused')
-        raw,locator_partial=await reader.store_payload(request)
+        try:
+            raw,locator_partial=await reader.store_payload(request)
+        except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError) as error:
+            if not request.snapshot_gallery_batch:
+                raise
+            reason = f'HTTP {error.response.status_code}' if isinstance(error,httpx.HTTPStatusError) else type(error).__name__
+            return gallery_batch_readout([],request.snapshot_gallery_batch,reason)
         candidates={}
         for r in raw:
             code=str((r.get('externalId') or {}).get('storeCode') or '');st=reader.OFFLINE_TYPES.get(r.get('storeTypeV2'))
@@ -732,7 +796,11 @@ async def scan_magnit(engine,request):
         if request.snapshot_category_batch:
             return await scan_category_batch(reader,depth,request,candidates,deadline)
         if request.record_snapshot:
-            return await scan_snapshot(reader,depth,request,candidates,deadline)
+            result = await scan_snapshot(reader,depth,request,candidates,deadline)
+            if request.snapshot_gallery_batch and 'gallery_photos' not in result:
+                early = gallery_batch_readout([],request.snapshot_gallery_batch,result['stop_reason'])
+                return result | early
+            return result
         paused_stores = set(request.skip_store_ids)
         for index,(store,st) in enumerate(candidates[request.store_offset:],request.store_offset):
             if len(checks) >= request.max_stores:

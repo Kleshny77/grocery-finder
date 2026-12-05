@@ -54,6 +54,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_verify_photos: bool = False
     snapshot_quantity_prices_only: bool = False
     snapshot_gallery_photo: SnapshotGalleryPhoto | None = None
+    snapshot_gallery_batch: list[SnapshotGalleryPhoto] = Field(default_factory=list, max_length=8)
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
     max_requests: int = Field(default=300, ge=1, le=1000)
@@ -65,6 +66,8 @@ class PromotionScanRequest(SearchRequest):
             data.pop('snapshot_category_batch', None)
         if not self.snapshot_quantity_prices_only:
             data.pop('snapshot_quantity_prices_only', None)
+        if not self.snapshot_gallery_batch:
+            data.pop('snapshot_gallery_batch', None)
         return data
 
     @model_validator(mode='after')
@@ -75,7 +78,7 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Категория доступна только при записи снимка Магнита')
         if self.snapshot_category_batch and (
                 not self.record_snapshot or self.snapshot_category_id is not None or self.snapshot_id
-                or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo
+                or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo or self.snapshot_gallery_batch
                 or len(self.snapshot_category_batch) != len(set(self.snapshot_category_batch))):
             raise ValueError('Для партии Магнита укажи уникальные ID категорий без отдельного снимка или смещения')
         if self.snapshot_sort != 'price' and not self.record_snapshot:
@@ -93,6 +96,10 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Для проверки цен от количества укажи лимит карточек сохранённого снимка')
         if self.snapshot_gallery_photo and (not self.snapshot_id or self.page_offset or self.snapshot_detail_limit):
             raise ValueError('Для проверки ракурса укажи сохранённый снимок без смещения и пакетного чтения')
+        if self.snapshot_gallery_batch and (
+                not self.snapshot_id or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo
+                or len({(entry.sku,entry.position) for entry in self.snapshot_gallery_batch}) != len(self.snapshot_gallery_batch)):
+            raise ValueError('Для партии фото укажи один сохранённый снимок и разные пары артикула и ракурса')
         if self.page_offset and len(self.store_ids) != 1:
             raise ValueError('Продолжение страниц требует одного точного магазина')
         if self.skip_store_ids and (self.source != 'magnit' or self.store_ids):
