@@ -104,7 +104,7 @@ def published_stock_state(quantity, preorder, blocked):
         return "unknown"
     if quantity > 0 and preorder is not True and not blocked:
         return "in_stock"
-    if quantity == 0 and preorder is False:
+    if quantity == 0 and preorder is not True:
         return "out_of_stock"
     return "unknown"
 
@@ -132,21 +132,23 @@ def stock_observation(product, ident, store, observed_at):
                 nutrition_status="not_read", physical_stock_verified=False)
 
 
-def native_offer(product, ident, store, observed_at):
+def native_offer(product, store, inventory):
     price = ordinary_price(product)
     name = clean(product.get("name"))
     if price is None or not name:
         return None
-    stock_data = product.get("stock")
-    stock = number(stock_data.get("stockLevel")) if isinstance(stock_data,dict) else None
-    blocked = order_blocked(product)
-    availability = ("unavailable" if blocked or stock is not None and stock<=0 else
-                    "confirmed" if stock is not None else "unknown")
+    published = inventory["published_availability"]
+    availability = {"in_stock":"confirmed", "out_of_stock":"unavailable"}.get(published,"unknown")
+    if inventory["order_blocked"]:
+        availability = "unavailable"
+    # Generic offer consumers interpret any numeric stock as immediate availability.
+    stock = inventory["catalog_quantity"] if published != "unknown" else None
+    ident = inventory["retailer_article"]
     return finalize_offer(Offer(
         id=ident,catalog_product_id=ident,source="winelab",name=name,price_rub=price,
         store=store,fulfillment="pickup",store_context_verified=True,
         price_context_method="winelab_pos_code_and_address_readback",
-        stock=stock,availability=availability,observed_at=observed_at,
+        stock=stock,availability=availability,observed_at=inventory["observed_at"],
         url=urljoin(BASE,str(product.get("url") or f"/product/{ident}")),
         evidence_urls=[BASE+f"/stores/{store.id}/json",BASE+CONTEXT,BASE+"/search/results"],
         nutrition=nutrition_from_text(product.get("nutrition") or ""),
@@ -306,8 +308,9 @@ class WinelabNative:
                         raise PosReadError("pagination_gap")
                     observed_at = now()
                     for sku,product in zip(ids,products):
-                        stock_observations.append(stock_observation(product,sku,store,observed_at))
-                        offer = native_offer(product,sku,store,observed_at)
+                        inventory = stock_observation(product,sku,store,observed_at)
+                        stock_observations.append(inventory)
+                        offer = native_offer(product,store,inventory)
                         if offer is None:
                             gaps[sku] = "base_price_unverified"
                             continue

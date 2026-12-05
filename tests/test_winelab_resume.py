@@ -14,6 +14,7 @@ from grocery.catalog_queue import cursor_position
 from grocery.engine import Engine
 from grocery.jobs import SearchJobs
 from grocery.models import SearchRequest
+from grocery.offer_state import availability_observation
 from grocery.price_history import key
 from grocery.shopping_api import install
 from grocery.winelab import CONTEXT, WinelabNative
@@ -197,6 +198,7 @@ async def test_winelab_queue_preserves_stock_independently_of_base_price(tmp_pat
     fixture.page_products = [
         [product(), dict(product(7), code='without-base', volumePrices=[])],
         [dict(product(0), code='preorder', isPreorder=True, maxQty=5, volumePrices=[]),
+         dict(product(9), code='preorder-priced', isPreorder=True),
          dict(product(0), code='out', isPreorder=False),
          dict(product('8 bottles'), code='unverified-stock'),
          dict(product(4), code='blocked', disabled=True)],
@@ -240,6 +242,8 @@ async def test_winelab_queue_preserves_stock_independently_of_base_price(tmp_pat
         assert current['sku_prices']['water']==initial['sku_prices']['water']
         assert evidence['preorder']['catalog_quantity']==0 and evidence['preorder']['preorder'] is True
         assert evidence['preorder']['published_availability']=='unknown' and 'preorder' not in current['sku_prices']
+        assert evidence['preorder-priced']['catalog_quantity']==9 and evidence['preorder-priced']['preorder'] is True
+        assert evidence['preorder-priced']['published_availability']=='unknown'
         assert evidence['out']['published_availability']=='out_of_stock'
         assert evidence['unverified-stock']['catalog_quantity'] is None
         assert evidence['blocked']['catalog_quantity']==4 and evidence['blocked']['order_blocked'] is True
@@ -247,9 +251,17 @@ async def test_winelab_queue_preserves_stock_independently_of_base_price(tmp_pat
         row, = progress['passes']
         stock = row['card_observations']
         assert row['scope']=='search_results' and not row['full_assortment_verified']
-        assert stock['checked_for_availability']==6 and stock['with_catalog_quantity']==5
+        assert stock['checked_for_availability']==7 and stock['with_catalog_quantity']==6
         assert stock['seller_in_stock']==2 and stock['seller_out_of_stock']==1
-        assert stock['seller_preorder']==stock['seller_order_blocked']==1
+        assert stock['seller_preorder']==2 and stock['seller_order_blocked']==1
+        published = reopened.get_search_catalog_prices(response['search_id'])['offers']
+        offers = {item['id']:item for item in published}
+        assert offers['preorder-priced']['availability']=='unknown' and offers['preorder-priced']['stock'] is None
+        assert offers['preorder-priced']['price_rub']==80
+        assert availability_observation(offers['preorder-priced'],as_of=clock)['state']=='unknown'
+        assert offers['out']['availability']=='unavailable' and offers['out']['stock']==0
+        assert offers['blocked']['availability']=='unavailable' and offers['blocked']['stock'] is None
+        assert offers['unverified-stock']['availability']=='unknown' and offers['unverified-stock']['stock'] is None
     finally:
         await app.state.cursor_jobs.close()
         await app.state.shopping_refresh_jobs.close()
