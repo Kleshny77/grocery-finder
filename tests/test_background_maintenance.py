@@ -262,6 +262,7 @@ def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_exp
     assert observed[0][1]['store_ids']==['501'] and observed[0][1]['snapshot_next_categories']==4
     assert len(polls)==2 and state['last_magnit_tree']['completed_categories']==int(menu_reconfirmed)
     assert state['last_magnit_tree']['pending_categories']==2
+    assert state['last_magnit_tree']['continue_before']==clock+2*maintenance.INTERVAL_SECONDS
     assert state['magnit_tree_next_at']==clock+maintenance.INTERVAL_SECONDS
     assert 'active_magnit_tree' not in state and 'last_magnit_scan' not in state
 
@@ -281,6 +282,64 @@ def test_magnit_tree_does_not_discover_or_start_during_durable_retailer_pause(tm
     assert state['magnit_tree_next_at']==until and 'active_magnit_tree' not in state
 
 
+def test_magnit_tree_rotates_after_each_completed_listing_batch(tmp_path):
+    import grocery.background_maintenance as maintenance
+
+    branch = {'source':'magnit','id':'501','address':'Филиал 501','latitude':55.8,'longitude':37.7,
+              'distance_m':200,'identity_status':'source_record','policy':{'connection_required':True}}
+    stores = [branch, dict(branch,id='502',distance_m=400),dict(branch,id='503',distance_m=450),
+              dict(branch,id='504',distance_m=500)]
+    started = []
+
+    def handle(request):
+        if request.url.path == '/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'magnit':{
+                'endpoint':'/api/promotion-scan-jobs/start','request_field':'snapshot_next_categories',
+                'max_batch_categories':8}}})
+        if request.url.path == '/api/coverage':
+            return httpx.Response(200,json={'stores':stores,'mandatory_progress':{'closed_exclusions':[]}})
+        assert request.method=='POST' and request.url.path=='/api/promotion-scan-jobs/start'
+        selection = json.loads(request.content)
+        store, = selection['store_ids']
+        started.append(store)
+        return httpx.Response(200,json={'status':'complete','job_id':f'batch-{len(started)}',
+                                       'menu_reconfirmed':True,'categories':[{'state':'read'}]})
+
+    state = {'branch_paused_until':{'magnit:503':time.time()+900}}
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        for _ in range(4):
+            maintenance.scan_magnit_tree_tick(tmp_path,client,state)
+            state = read_status(tmp_path)
+    assert started == ['501','502','504','501']
+    assert state['last_magnit_tree']['continue_before'] == 0
+
+
+def test_magnit_tree_retains_affinity_only_while_partial_snapshot_is_open():
+    from datetime import datetime, timezone
+    import grocery.background_maintenance as maintenance
+    from grocery.magnit_scan import UNVERSIONED_RESUME_SECONDS
+
+    clock = time.time()
+    branch = {'source':'magnit','id':'501','address':'Филиал 501','latitude':55.8,'longitude':37.7,
+              'distance_m':200,'identity_status':'source_record','policy':{'connection_required':True}}
+    registry = {'stores':[branch,dict(branch,id='502',distance_m=400)],
+                'mandatory_progress':{'closed_exclusions':[]}}
+    opened = clock - UNVERSIONED_RESUME_SECONDS + 30
+    partial = [{'first_observed_at':datetime.fromtimestamp(opened,timezone.utc).isoformat()}]
+    deadline = maintenance.magnit_tree_continuation_deadline(
+        partial,clock=clock,recoverable_order=False,interrupted=False)
+    assert deadline == pytest.approx(clock+30)
+    state = {'magnit_tree_store':'501','last_magnit_tree':{'continue_before':deadline}}
+    assert maintenance.magnit_tree_branch(registry,state,clock=clock)['id']=='501'
+    assert maintenance.magnit_tree_branch(registry,state,clock=deadline+1)['id']=='502'
+    assert maintenance.magnit_tree_branch(registry,state,clock=deadline+1,for_fields=True)['id']=='501'
+    legacy = dict(state,last_magnit_tree={'status':'partial','pending_categories':1,'finished_at':clock})
+    assert maintenance.magnit_tree_branch(registry,legacy,clock=clock+maintenance.INTERVAL_SECONDS)['id']=='501'
+    assert maintenance.magnit_tree_branch(registry,legacy,clock=clock+2*maintenance.INTERVAL_SECONDS)['id']=='502'
+    state['branch_paused_until'] = {'magnit:501':deadline+60}
+    assert maintenance.magnit_tree_branch(registry,state,clock=clock)['id']=='502'
+
+
 def test_magnit_background_prioritizes_an_alternate_order_without_deferring_branch(tmp_path,monkeypatch):
     import grocery.background_maintenance as maintenance
 
@@ -294,6 +353,7 @@ def test_magnit_background_prioritizes_an_alternate_order_without_deferring_bran
     with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
         maintenance.scan_magnit_tree_tick(tmp_path,client,state)
     assert state['magnit_tree_next_at']==clock+maintenance.INTERVAL_SECONDS
+    assert state['last_magnit_tree']['continue_before']==clock+2*maintenance.INTERVAL_SECONDS
     assert state['magnit_tree_deferred']=={}
     assert state['magnit_tree_fields_due'] is False
 
