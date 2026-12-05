@@ -120,6 +120,7 @@ class BackgroundCatalogWorker:
                 starting = time.monotonic()
                 self.process = await asyncio.create_subprocess_exec(str(python),
                     str(Path(__file__).resolve().parents[1] / f'background-{self.worker_name}-worker.py'), str(browser),
+                    str(runtime.resolve()),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                     env=env, start_new_session=True, limit=16 * 1024 * 1024)
                 try:
