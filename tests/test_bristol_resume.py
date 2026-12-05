@@ -60,7 +60,6 @@ async def test_bristol_queue_resumes_persisted_search_pages(tmp_path, monkeypatc
     observed = datetime.now(timezone.utc)
     original_stamp = (observed - timedelta(seconds=30)).isoformat()
     resumed_stamp = observed.isoformat()
-
     async def api(self, path, **params):
         if path == '/api/v3/shops/by_square':
             return {'shops': [shop]}
@@ -188,6 +187,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
     range_only = '2003'
     unpriced = {hidden, range_only}
     raw_error = 'private-fixture-sentinel'
+    photo_link = ('https://api.mobile.bristol.ru/rails/active_storage/blobs/redirect/test--'
+                  + 'a' * 40 + '/01234567-89ab-cdef-0123-456789abcdef.webp')
 
     def saved_cards():
         with closing(sqlite3.connect(CatalogProgress(tmp_path).path)) as db:
@@ -230,6 +231,7 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
                    'categories': [category_token]}
             if sku == hidden:
                 row['remnants_amount'] = 0
+                row['main_photo'] = photo_link
             if sku == range_only:
                 row['remnants_amount'] = 5
             if sku == tail[0]:
@@ -283,7 +285,7 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert original_cards[hidden] == {
             'name': f'Творог {hidden} 200 г', 'package_amount': 200, 'package_unit': 'g',
             'observed_at': original_stamp, 'published_availability': 'unknown',
-            'published_stock_indicator_segments': 0,
+            'published_stock_indicator_segments': 0, 'photo_candidate': photo_link,
         }
         assert original_cards[range_only]['published_stock_indicator_segments'] == 5
         assert 'bristol_category_cards' not in state
@@ -334,6 +336,8 @@ async def test_bristol_category_resumes_with_branch_prices_and_unknown_total(tmp
         assert fields['exact_name'] == {'confirmed': 24 if bad_tail else 25, 'total': total}
         assert fields['published_name'] == {'confirmed': total, 'total': total}
         assert fields['published_stock_indicator'] == {'confirmed': 2, 'total': total}
+        assert fields['published_photo_links'] == {'confirmed': 1, 'total': total}
+        assert fields['working_photo'] == {'confirmed': 0, 'total': total}
         assert fields['availability'] == {'confirmed': 0, 'total': total}
         assert depth['physical_shelf_verified'] is False
         group, = CatalogProgress(tmp_path).bristol_menu_progress(shop['number'])['categories']

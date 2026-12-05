@@ -31,15 +31,22 @@ def card_observed_time(value):
 
 
 def bristol_category_fields(row):
+    from .product_media import image_url
+
     cards = row.get('sku_card_observations', {})
     ids = set(row.get('ids', ()))
+    ids_with_cards = ids & cards.keys()
     reported_total = row.get('total') if (row.get('starts_at_zero') and not row.get('total_changed')
                                            and not row.get('duplicate_or_invalid_ids')) else None
     fields = catalog_field_coverage(ids, reported_total=reported_total, price=row.get('sku_prices'),
         exact_name=(sku for sku, card in cards.items() if card.get('package_unit') in ('g','ml','piece')))
-    fields['published_name'] = {'confirmed':len(ids & cards.keys()), 'total':len(ids)}
+    fields['published_name'] = {'confirmed':len(ids_with_cards), 'total':len(ids)}
     fields['published_stock_indicator'] = {
-        'confirmed':sum('published_stock_indicator_segments' in cards[sku] for sku in ids & cards.keys()),
+        'confirmed':sum('published_stock_indicator_segments' in cards[sku] for sku in ids_with_cards),
+        'total':len(ids),
+    }
+    fields['published_photo_links'] = {
+        'confirmed':sum(image_url('bristol',cards[sku].get('photo_candidate')) is not None for sku in ids_with_cards),
         'total':len(ids),
     }
     return fields

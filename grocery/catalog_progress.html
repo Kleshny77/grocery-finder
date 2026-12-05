@@ -170,7 +170,8 @@ function addressedFields(x,fields=x.catalog_field_coverage){
   +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
   +'<small>Проверенное фото '+count('working_photo')+(isCategory||isAmwine?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
   +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>'
-  +(isBristol?'<small>Опубликованное название '+count('published_name')+' · индикатор наличия '+count('published_stock_indicator')+'</small>':'');
+  +(isBristol?'<small>Опубликованное название '+count('published_name')+' · индикатор наличия '+count('published_stock_indicator')
+   +' · ссылки на фото '+count('published_photo_links')+'</small>':'');
 }
 function previousDixyPass(x){
  const previous=x.previous_pass;

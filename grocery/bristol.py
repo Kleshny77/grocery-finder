@@ -12,6 +12,7 @@ from .budget import BudgetExceeded, current_budget
 from .models import Offer, SourceResult, Store, now
 from .normalize import amount_from_name, assorted_product, clean, distance, finalize_offer, number
 from .ranking import normalized_address, relevance
+from .product_media import attach_photo, image_url
 from .transport import NetworkBlocked
 
 
@@ -116,12 +117,23 @@ def exact_price(product):
     return regular
 
 
+def native_product_photo(product, sku, name):
+    """The native DTO binds main_photo to its SKU; the image GUID is not a product id."""
+    if (not isinstance(product,dict) or not isinstance(sku,str) or not re.fullmatch(r'[1-9][0-9]{0,15}',sku)
+            or type(product.get('id')) not in (str,int) or str(product['id']) != sku
+            or not isinstance(product.get('name'),str) or not isinstance(name,str)
+            or clean(product['name']) != clean(name) or assorted_product(name)
+            or amount_from_name(name)[0] is None):
+        return None
+    return image_url('bristol',product.get('main_photo'))
+
+
 def product_offer(product, store, shop_id, endpoint='products/search'):
     price = exact_price(product)
     name = clean(product.get('name'))
     if price is None or product.get('sale_permission') is False or product.get('id') is None or not name:
         return None
-    return finalize_offer(Offer(id=str(product['id']), catalog_product_id=str(product['id']), source='bristol',
+    offer = finalize_offer(Offer(id=str(product['id']), catalog_product_id=str(product['id']), source='bristol',
         name=name, price_rub=price,
         regular_price_rub=numeric_price((product.get('prices') or {}).get('regular_price')),
         url='https://bristol.ru/product/' + str(product['id']), store=store,
@@ -129,6 +141,9 @@ def product_offer(product, store, shop_id, endpoint='products/search'):
         evidence_urls=['https://api.mobile.bristol.ru/api/v2/shops/' + str(shop_id),
             'https://api.mobile.bristol.ru/api/v3/' + endpoint + '?shop_number=' + store.id],
         warnings=['Цена опубликована для выбранного филиала. КБЖУ и точный физический остаток неизвестны.']))
+    if photo := native_product_photo(product,offer.catalog_product_id,offer.name):
+        attach_photo(offer,offer.catalog_product_id,offer.name,[photo],offer.observed_at)
+    return offer
 
 
 def listing_name(product):
@@ -149,6 +164,8 @@ def category_listing_card(product, observed_at):
     amount, unit = amount_from_name(name)
     if amount is not None and math.isfinite(amount) and not assorted_product(name):
         card.update(package_amount=amount, package_unit=unit)
+        if photo := native_product_photo(product,str(product.get('id')),name):
+            card['photo_candidate'] = photo
     segments = product.get('remnants_amount')
     # The retailer displays this value as a five-segment indicator.
     if type(segments) is int and 0 <= segments <= 5:
