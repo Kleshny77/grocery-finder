@@ -20,6 +20,7 @@ from .product_media import attach_photo, image_url
 BASE='https://www.perekrestok.ru'
 API=BASE+'/api/customer/1.4.1.0/'
 MAX_CATALOG_REQUESTS=25
+PEREKRESTOK_ACCESS_PAUSE_SECONDS = 15 * 60
 QUANTITY_TERMS = {'basePriceType','discountPercent','finalUnitPrice','minQuantity'}
 WEIGHT_BADGE = re.compile(r'[-−]\s*([0-9]{1,2}(?:[.,][0-9]{1,2})?)\s*%\s+от\s+'
                           r'([0-9]{1,3}(?:[.,][0-9]{1,3})?)\s*кг\.?',re.I)
@@ -235,7 +236,7 @@ def parse_product(row,store,stamp,*,rejections=None,prior=None):
     if quote is None:
         if rejections is not None:
             rejections[reason] += 1
-        if (prior is None or availability != 'unavailable' or prior.catalog_product_id != product_sku(row)
+        if (prior is None or availability == 'unknown' or prior.catalog_product_id != product_sku(row)
                 or reason not in {'ordinary_price_missing', 'quantity_terms_unconfirmed', 'weighted_rate_unverified'}
                 or retail_basis(md) != prior.price_basis):
             return None
@@ -273,6 +274,14 @@ def product_sku(row):
     master_data = row.get('masterData')
     plu = master_data.get('plu') if isinstance(master_data, dict) else None
     return str(plu) if type(plu) in (str,int) and plu else None
+
+
+def has_saved_retail_identity(offer):
+    sku = offer.catalog_product_id or ''
+    store = offer.store
+    return (offer.sales_channel == 'direct' and offer.store_context_verified and store is not None
+            and store.id.isascii() and store.id.isdecimal() and sku.isascii() and sku.isdecimal()
+            and offer.id == store.id + ':' + sku)
 
 
 def product_categories(rows):
@@ -431,7 +440,7 @@ class Perekrestok(BackgroundX5):
                 message='Прямой каталог Перекрёстка не прочитан.')
         finally:
             if self.access_blocked and self.access_scope=='source':
-                cooldown.write_text(json.dumps({'until':time.time()+900}));cooldown.chmod(0o600)
+                cooldown.write_text(json.dumps({'until':time.time()+PEREKRESTOK_ACCESS_PAUSE_SECONDS}));cooldown.chmod(0o600)
             await self.close()
 
     async def read_saved(self, request, pairs, results):
@@ -440,13 +449,10 @@ class Perekrestok(BackgroundX5):
 
         grouped = {}
         for index, offer in pairs:
-            store = offer.store
-            sku = offer.catalog_product_id or ''
-            if (offer.sales_channel != 'direct' or not offer.store_context_verified or not store
-                    or not store.id.isdecimal() or not sku.isdecimal() or offer.id != store.id+':'+sku):
+            if not has_saved_retail_identity(offer):
                 results[index] = (None, 'not_supported')
                 continue
-            grouped.setdefault(store.id, []).append((index, offer))
+            grouped.setdefault(offer.store.id, []).append((index, offer))
         if not grouped:
             return
         directory = (await self.rpc('shop/points')).get('items')

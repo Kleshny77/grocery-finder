@@ -167,8 +167,15 @@ async def test_refresh_api_separates_stock_from_missing_price_and_requires_exact
             assert datetime.fromisoformat(current['stock_observed_at']) > datetime.fromisoformat(old.observed_at)
             assert not missing['observation']['physical_stock_guaranteed']
 
+            for level in ('many','few'):
+                response_rows[:] = [{**row,'balanceState':level}]
+                available = await check()
+                assert available['status']=='availability_only'
+                assert available['observation']['availability_observation']['state']=='available'
+                assert not available['observation']['price_observation_fresh']
+                assert available['current']['observed_at']==old.observed_at
+
             for rows, expected in (
-                ([{**row, 'balanceState': 'many'}], 'unconfirmed'),
                 ([{**row, 'balanceState': None}], 'unconfirmed'),
                 ([{**row, 'title': 'Добрый Cola без сахара, 2л'}], 'identity_changed'),
                 ([row, row], 'unconfirmed'),
@@ -182,6 +189,73 @@ async def test_refresh_api_separates_stock_from_missing_price_and_requires_exact
         await app.state.cursor_jobs.close()
         await jobs.close()
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_wishlist_uses_other_retailer_while_magnit_is_paused(tmp_path,monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+    from fastapi import FastAPI
+    from grocery.budget import consume
+    from grocery.engine import Engine
+    from grocery.models import Offer
+    from grocery.wishlist import install, key_of
+
+    now = datetime.now(timezone.utc)
+    old_stamp = (now-timedelta(hours=30)).isoformat()
+    saved = parse_product(ROW,STORE,old_stamp).model_dump()
+    magnit = Offer(source='magnit',id='1010',name='Сыр контрольный 200 г',
+        sales_channel='magnit_in_store',store=STORE,store_context_verified=True,amount=200,amount_unit='g',
+        price_rub=90,observed_at=old_stamp,evidence_urls=[
+            'https://magnit.ru/webgate/v2/goods/1010/stores/410?storetype=1&catalogtype=1']).model_dump()
+    engine = Engine(tmp_path)
+    engine.catalog_queue.pause_source('magnit',now.timestamp()+3600)
+    app = FastAPI()
+    jobs = install(app,engine)
+    wishlist = app.state.wishlist
+    token = wishlist.register('perekrestok-stock',[saved,magnit],'Проверка')
+    wishlist.import_selection('perekrestok-stock',token,[key_of(saved),key_of(magnit)],1)
+    calls = []
+
+    async def rpc(self, route, method='GET', body=None):
+        consume()
+        calls.append(route)
+        if route=='shop/points':
+            return {'items':[{'id':410,'location':{'coordinates':[STORE.longitude,STORE.latitude]}}]}
+        if route=='delivery/mode/pickup/410':
+            return SELECTION
+        assert route=='catalog/product/feed' and body['filter']['textQuery']==saved['name']
+        return {'sapId':'2017','paginator':{'current':1},'items':[{**ROW,'priceTag':None,'balanceState':'few'}]}
+
+    async def without_worker(self, operation):
+        return await operation()
+
+    monkeypatch.setattr(Perekrestok,'rpc',rpc)
+    monkeypatch.setattr(Perekrestok,'with_worker',without_worker)
+    headers = {'Idempotency-Key':'fixture-perekrestok-due-stock'}
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            first = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            done = (await client.get('/api/wishlist/jobs/'+first['job_id'])).raise_for_status().json()
+            replay = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            view = (await client.get('/api/wishlist')).raise_for_status().json()
+            next_slot = (await client.post('/api/wishlist/refresh-due-prices',headers={
+                'Idempotency-Key':'fixture-next-pause'})).raise_for_status().json()
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+    assert first['job_id']==replay['job_id'] and next_slot['status']=='backoff'
+    assert calls==['shop/points','delivery/mode/pickup/410','catalog/product/feed']
+    assert done['request_budget']['used']==3
+    assert done['check_summary']['availability_read']==1 and done['check_summary']['price_read']==0
+    assert view['counts']['wishlist']==2
+    item = next(row for row in view['items'] if row['key']==key_of(saved))
+    observation = item['observation']
+    assert observation['availability_observation']['state']=='available'
+    assert observation['availability_observation']['observed_at']>old_stamp
+    assert observation['price_observed_at']==old_stamp and not observation['price_observation_fresh']
+    assert not observation['physical_stock_guaranteed']
 
 
 @pytest.mark.asyncio

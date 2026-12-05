@@ -512,13 +512,29 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                         from .globus_selected import read_saved
                         await read_saved(engine.transport, request, pairs, results)
                 elif source=='perekrestok':
-                    from .perekrestok import Perekrestok
+                    from .perekrestok import PEREKRESTOK_ACCESS_PAUSE_SECONDS, Perekrestok
+                    from .perekrestok_progress import category_access_pause, save_branch_access_pause
+
+                    queue = getattr(engine,'catalog_queue',None)
+                    pending = []
+                    for i,offer in pairs:
+                        if not allowed(offer):
+                            continue
+                        if queue and offer.store and category_access_pause(engine,offer.store.id)>time.time():
+                            results[i] = (None,'network_blocked')
+                        else:
+                            pending.append((i,offer))
+                    if not pending:
+                        return
                     reader = Perekrestok(engine.transport)
-                    failure = await reader.with_worker(lambda: reader.read_saved(
-                        request, [(i,o) for i,o in pairs if allowed(o)], results))
+                    failure = await reader.with_worker(lambda: reader.read_saved(request,pending,results))
                     if isinstance(failure,SourceResult):
-                        for i,_ in pairs:
-                            results.setdefault(i,(None, failure.status if failure.error_code!='context_unverified' else 'context_changed'))
+                        branches = {offer.store.id for _,offer in pending if offer.store}
+                        if queue and len(branches)==1:
+                            save_branch_access_pause(queue,next(iter(branches)),failure.browser_evidence or {},
+                                                     time.time()+PEREKRESTOK_ACCESS_PAUSE_SECONDS)
+                        for i,_ in pending:
+                            results.setdefault(i, (None, failure.status if failure.error_code!='context_unverified' else 'context_changed'))
                 elif source=='dixy':
                     fallback = []
                     for i, o in pairs:
@@ -611,8 +627,12 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
             else:
-                status = 'unavailable' if (new.availability == 'unavailable'
-                    or catalog_order_unavailable(catalog_availability_observation(new.model_dump()))) else 'refreshed'
+                if new.availability == 'unavailable' or catalog_order_unavailable(catalog_availability_observation(new.model_dump())):
+                    status = 'unavailable'
+                elif new.source == 'perekrestok' and new.stock_evidence and new.price_is_reference_only:
+                    status = 'availability_only'
+                else:
+                    status = 'refreshed'
         output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
             'current':new.model_dump() if new else None,
             'price_change_rub':round(new.price_rub-old.price_rub,2)
@@ -620,7 +640,8 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             'terms_changed':bool(new and any(getattr(old,key)!=getattr(new,key)
                 for key in ('requires_loyalty','quantity_promotion','weight_promotion'))),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
-            'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+            'note':('Подтверждено онлайн-наличие в выбранном филиале. Цена не подтверждена.' if status=='availability_only'
+                    else 'Проверка выбранной позиции. Физический остаток не гарантирован.')})
     from .catalog_labels import apply_product_labels, supports_product_fields
     positions=[i for i,row in enumerate(output) if row['current']
                and supports_product_fields(row['current']['source'], row['current']['sales_channel'])]

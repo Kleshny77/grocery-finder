@@ -1119,7 +1119,8 @@ def refresh_due_wishlist_prices(runtime, client, state):
     state['last_wishlist_price_refresh'] = {'finished_at':clock,'job_id':active.get('job_id'),'status':status,
                                             **{key:checked[key] for key in ('selected_at_start','read','unverified','price_read','availability_read')
                                                if key in checked}}
-    state['wishlist_price_next_at'] = max(clock+interval,result.get('retry_after',0))
+    # Retailer pauses are enforced per network and branch by the API.
+    state['wishlist_price_next_at'] = clock+interval
     state.pop('active_wishlist_price_refresh')
     state['status'] = 'wishlist_price_refresh_checked'
     save_status(runtime,state)
@@ -1168,7 +1169,7 @@ def tick(runtime):
                 magnit_ready = max(queue.source_retry_after('magnit'),state.get('source_paused_until',{}).get('magnit',0)) <= clock
                 magnit_due = magnit_ready and clock-state.get('last_magnit_scan_at',0) >= MAGNIT_SCAN_INTERVAL
                 magnit_tree_due = magnit_ready and clock >= state.get('magnit_tree_next_at',0)
-                wishlist_price_due = magnit_ready and clock >= state.get('wishlist_price_next_at',0)
+                wishlist_price_due = clock >= state.get('wishlist_price_next_at',0)
                 magnit_active = state.get('active_magnit_tree') or state.get('active_magnit_scan')
                 can_probe = (not (state.get('active_job') or state.get('pending_start') or magnit_active)
                              and (refresh_due or fresh_due or magnit_due or magnit_tree_due or wishlist_price_due)
