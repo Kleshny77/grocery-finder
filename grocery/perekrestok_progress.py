@@ -297,7 +297,8 @@ def catalog_read_failure(engine, store_id, report):
         return {'status':'backoff','retry_after':category_access_pause(engine,store_id) or None}
     if report.get('status')=='network_blocked' and scope!='branch' and reason not in {'timeout','request_budget'}:
         queue.pause_source(SOURCE,retry_after)
-        return {'status':reason,'retry_after':retry_after,'failure_scope':'source'}
+        evidence = {key:report[key] for key in ('http_status','startup') if key in report}
+        return {'status':reason,'retry_after':retry_after,'failure_scope':'source',**evidence}
     if save_branch_access_pause(queue,store_id,report,retry_after):
         return {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
     return {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}

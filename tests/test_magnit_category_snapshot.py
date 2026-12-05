@@ -12,7 +12,7 @@ from grocery.budget import consume
 from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CatalogSnapshots
-from grocery.magnit_scan import SORT
+from grocery.magnit_scan import SORT, native_nutrition_observation
 from grocery.models import Store, now
 from grocery.promotion_scan import install
 from tests.test_product_media import png
@@ -133,6 +133,99 @@ async def submit_snapshot(client, body):
     return await asyncio.wait_for(submit(), timeout=10)
 
 
+def native_label(*parameters):
+    return {'type': 'nutritionFactsType', 'name': 'Пищевая ценность в 100 граммах',
+            'parameters': [{'name': name, 'value': value} for name, value in parameters]}
+
+
+@pytest.mark.parametrize('details, state', [
+    (None, 'not_published'),
+    ([{'type': 'compositionType'}], 'not_published'),
+    ({'type': 'nutritionFactsType'}, 'unreadable'),
+    ([native_label()], 'unreadable'),
+    ([native_label(('Жиры', None))], 'unreadable'),
+    ([native_label(('Жиры', 0))], 'partial'),
+    ([native_label(('Ккал', 70), ('Белки', 8), ('Жиры', 0), ('Углеводы', 3))], 'complete'),
+    ([native_label(('Белки', 1), ('Белки', 2))], 'conflicting'),
+    ([native_label(('Жиры', '0,5–1,5 г'))], 'conflicting'),
+    ([native_label(('Жиры', '0,5–1,5 г')) | {'name': 'Пищевая ценность'}], 'unreadable'),
+    ([native_label(('Жиры', 1)), native_label(('Жиры', 2))], 'conflicting'),
+    ([native_label(('Жиры', 0), ('Упаковка', '1–2 кг'))], 'partial'),
+])
+def test_native_magnit_label_distinguishes_publication_states(details, state):
+    observation = native_nutrition_observation(details)
+    assert observation['native_nutrition_state'] == state
+    assert observation.get('nutrition_blocks_conflict', False) is (state == 'conflicting')
+    if state in {'partial', 'complete'}:
+        assert observation['nutrition']['fat'] == 0
+    else:
+        assert 'nutrition' not in observation
+
+
+@pytest.mark.asyncio
+async def test_magnit_nutrition_diagnostics_keep_exact_evidence_dates_and_conflicts(tmp_path):
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+    full_label = native_label(('Ккал', 70), ('Белки', 8), ('Жиры', 0), ('Углеводы', 3))
+
+    class WithNutrition(MagnitCategoryAPI):
+        details = [full_label]
+        calls = 0
+        variant_changed = False
+
+        async def read(self, url, **kwargs):
+            data = await super().read(url, **kwargs)
+            if urlsplit(url).path == detail_path:
+                self.calls += 1
+                data['details'] = self.details
+                if self.variant_changed:
+                    data['name'] += ' другие'
+            return data
+
+    upstream = WithNutrition()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with scan_client(tmp_path, upstream) as client:
+        snapshot_id = (await submit_snapshot(client, BODY))['snapshot']['id']
+        url = f'/api/catalog-snapshots/{snapshot_id}'
+        listing = ledger.page(snapshot_id, 0)
+        stamp = now()
+        _, row = ledger.latest_listing(snapshot_id, FIRST_SKU)
+        ledger.record_detail(snapshot_id, FIRST_SKU, {'state': 'verified', 'verified_name': row['name']}, stamp)
+        trace = (await client.get(url, params={'sku': FIRST_SKU})).raise_for_status().json()
+        assert trace['detail_observation']['native_nutrition_check'] == {'state': 'unknown'}
+        assert (await client.get(url)).json()['native_nutrition_checks']['unknown'] == 40
+
+        retry = {**BODY, 'snapshot_id': snapshot_id, 'snapshot_retry_details': True,
+                 'snapshot_detail_limit': 1, 'snapshot_verify_photos': True}
+        for state, details, coverage in [('complete', [full_label], 1), ('not_published', [], 1),
+                                         ('conflicting', [native_label(('Жиры', '1–2 г'))], 0)]:
+            upstream.details = details
+            manifest = (await submit_snapshot(client, retry))['snapshot']
+            trace = (await client.get(url, params={'sku': FIRST_SKU})).raise_for_status().json()
+            recorded = trace['detail_observation']
+            check = recorded['native_nutrition_check']
+            assert check['state'] == state and check['observed_at'] > stamp
+            assert manifest['native_nutrition_checks'][state] == 1
+            assert manifest['native_nutrition_checks']['unknown'] == 39
+            assert manifest['field_coverage']['nutrition']['confirmed'] == coverage
+            if state == 'complete':
+                label_stamp = check['observed_at']
+            elif state == 'conflicting':
+                assert trace['nutrition_evidence']['state'] == 'conflicting'
+                assert recorded['last_conflicts']['nutrition_blocks']['observed_at'] == check['observed_at']
+            assert recorded['nutrition']['fat'] == 0
+            assert recorded['nutrition_observed_at'] == label_stamp
+            stamp = check['observed_at']
+
+        upstream.variant_changed = True
+        await submit_snapshot(client, retry)
+        trace = (await client.get(url, params={'sku': FIRST_SKU})).raise_for_status().json()
+        assert trace['detail_observation']['native_nutrition_check'] == {'state': 'unknown'}
+        assert ledger.details(snapshot_id, FIRST_SKU)[FIRST_SKU]['native_nutrition_check']['observed_at'] == stamp
+
+    assert upstream.calls == 4
+    assert ledger.page(snapshot_id, 0) == listing
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('verify_photos', [True, False], ids=['verify-photo', 'default-without-photo-read'])
 async def test_magnit_photo_coverage_requires_opt_in_and_verified_exact_variant(tmp_path, monkeypatch, verify_photos):
@@ -226,6 +319,7 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
         stamp = now()
         legacy_name = listing['rows'][0]['name']
         ledger.record_detail(sid,FIRST_SKU,{'state':'verified','verified_name':legacy_name,'nutrition':nutrition,
+            'native_nutrition_state':'complete',
             'photo_observation':{'state':'working','url':photo_url,'mime':'image/webp','sha256':'a'*64,
                                  'checked_at':stamp}},stamp)
         saved = ledger.details(sid,FIRST_SKU)
@@ -242,13 +336,15 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
     assert trace['variant_state'] == 'assortment_unspecified' and trace['name'] == legacy_name
     assert trace['freshness']['price']['observed_at'] == published_page['observed_at']
     assert trace['freshness']['stock']['observed_at'] == published_row['stock_observed_at']
-    for field in ('verified_name','nutrition','photo_observation'):
+    for field in ('verified_name','nutrition','native_nutrition_check','photo_observation'):
         assert field not in trace['detail_observation']
     assert gallery['stop_reason'] == 'gallery_sku_not_eligible_in_snapshot'
     assert card_requests == [exact_sku] and photo_requests == [photo_url]
     assert enriched['details_attempted'] == 1
     assert report['detail_observations']['unresolved_assortment_skus'] == 2
     assert enriched['snapshot']['detail_observations']['unresolved_assortment_skus'] == 2
+    assert report['native_nutrition_checks']['complete'] == 0
+    assert sum(report['native_nutrition_checks'].values()) == 38
     for key in ('exact_name','working_photo','nutrition','complete_card'):
         assert report['field_coverage'][key]['confirmed'] == 0
         assert enriched['snapshot']['field_coverage'][key]['confirmed'] == 1

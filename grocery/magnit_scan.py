@@ -16,8 +16,9 @@ from .normalize import assorted_product, clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
-from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, detail_field_matches_variant,
-                           detail_needs_card_retry, listing_variant_fingerprint, ordered_listing_variants)
+from .deep_catalog import (CATEGORY_SCOPE, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
+                           detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
+                           listing_variant_fingerprint, ordered_listing_variants)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
 from .offer_state import evidence_age, fresh_observation
@@ -30,6 +31,8 @@ SNAPSHOT_SORTS = {'price':SORT, 'popularity':{'order':'desc','type':'popularity'
 CHANNEL = 'magnit_in_store'
 UNVERSIONED_RESUME_SECONDS = 900
 PHOTO_GALLERY_MAX_AGE_SECONDS = 24 * 60 * 60
+MACRO_LABELS = {'белки', 'белок', 'белков', 'жиры', 'жир', 'жиров', 'углеводы', 'углеводов', 'ккал'}
+MACRO_INTERVAL = re.compile(r'(\d+(?:[.,]\d+)?)\s*[-–—]\s*(\d+(?:[.,]\d+)?)(?:\s*(?:г|ккал))?', re.I)
 
 
 async def current_category(reader, store, store_type, category_id):
@@ -207,6 +210,41 @@ def snapshot_row(raw, store, store_type, observed_at=None):
             **({'published_quantity_price':quantity_price} if quantity_price else {})}
 
 
+def native_nutrition_observation(details):
+    unreadable = {'native_nutrition_state': 'unreadable'}
+    if details is not None and not isinstance(details, list):
+        return unreadable
+    blocks = [block for block in (details or ())
+              if isinstance(block, dict) and block.get('type') == 'nutritionFactsType']
+    if not blocks:
+        if any(not isinstance(block, dict) or not isinstance(block.get('type'), str) for block in (details or ())):
+            return unreadable
+        return {'native_nutrition_state': 'not_published'}
+
+    conflict = {'native_nutrition_state': 'conflicting', 'nutrition_blocks_conflict': True}
+    labels = []
+    for block in blocks:
+        parsed = extract_nutrition(block)
+        if parsed.basis not in {'100g', '100ml'}:
+            continue
+        parameters = block.get('parameters')
+        if isinstance(parameters, list):
+            for entry in parameters:
+                if (isinstance(entry, dict) and clean(entry.get('name')).casefold() in MACRO_LABELS
+                        and (bounds := MACRO_INTERVAL.fullmatch(clean(entry.get('value'))))
+                        and float(bounds[1].replace(',', '.')) != float(bounds[2].replace(',', '.'))):
+                    return conflict
+        if any(getattr(parsed, field) is not None for field in (*NUTRITION_FIELDS, 'fiber')):
+            labels.append(parsed.model_dump(exclude_none=True, exclude={'evidence'}))
+    if not labels:
+        return unreadable
+    label = labels[0]
+    if (any(field in label.get('ranges', {}) for field in NUTRITION_FIELDS)
+            or any(other != label for other in labels[1:])):
+        return conflict
+    return {'native_nutrition_state': 'complete' if kbju_complete(label) else 'partial', 'nutrition': label}
+
+
 def magnit_detail_observation(data, sku, listing_name, store, store_type):
     if not isinstance(data,dict):
         raise ValueError('catalog_schema_invalid')
@@ -230,21 +268,13 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
 
     categories = data.get('categories')
     ids = sorted({str(value) for value in categories if type(value) is int and value > 0}) if isinstance(categories,list) else []
-    details = None if assorted_product(listing_name) else data.get('details')
-    labels = [extract_nutrition(block) for block in (details if isinstance(details,list) else [])
-              if isinstance(block,dict) and block.get('type') == 'nutritionFactsType']
-    labels = [label.model_dump(exclude_none=True,exclude={'evidence'}) for label in labels
-              if label.basis in {'100g','100ml'} and any(getattr(label,field) is not None
-                  for field in ('kcal','protein','fat','carbs','fiber'))]
     evidence = {'state':'verified','verified_name':clean(data['name']),'category_ids':ids,'nutrition':None}
     _, availability = magnit_stock(data)
     if availability in {'confirmed','unavailable'}:
         evidence['stock_observation'] = {'availability':'available' if availability=='confirmed' else availability,
                                          'evidence':'magnit_exact_pdp'}
-    if labels and all(label == labels[0] for label in labels):
-        evidence['nutrition'] = labels[0]
-    elif labels:
-        evidence['nutrition_blocks_conflict'] = True
+    if not assorted_product(listing_name):
+        evidence.update(native_nutrition_observation(data.get('details')))
     return evidence
 
 
