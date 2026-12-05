@@ -275,10 +275,18 @@ function dixyProgress(coverage, access){
    const counts=category.catalog_field_coverage;
    const cell=field=>esc(counts[field]?.confirmed??'—');
    return '<tr><td>'+esc(category.category_name??'Раздел №'+category.category_id)+'</td><td>'
-    +cell('assortment')+'</td><td>'+cell('price')+'</td><td>'+cell('working_photo')+'</td><td>'+cell('nutrition')+'</td></tr>';
+    +cell('assortment')+'</td><td>'+esc(category.latest_price_observation?.confirmed_last_24h??'—')
+    +'</td><td>'+cell('working_photo')+'</td><td>'+cell('nutrition')+'</td></tr>';
   }).join('');
-  return '<p>'+esc(branch.address)+'</p><div class="scroll"><table><thead><tr>'
-   +'<th>Раздел</th><th>Точных товаров</th><th>С ценой</th><th>С фото</th><th>С КБЖУ</th>'
+  const prices=branch.latest_price_observation;
+  const priceSummary=prices
+   ? '<small>Сопоставимая цена в последней проверке за сутки · '+esc(prices.confirmed_last_24h)+' из '+esc(prices.total)
+     +(prices.states.price_hidden?' · Цена скрыта у '+esc(prices.states.price_hidden):'')
+     +(prices.states.weighted_price_unverified?' · Единица цены не подтверждена у '+esc(prices.states.weighted_price_unverified):'')
+     +'</small>'
+   : '';
+  return '<p>'+esc(branch.address)+priceSummary+'</p><div class="scroll"><table><thead><tr>'
+   +'<th>Раздел</th><th>Точных товаров</th><th>Сопоставимая цена за 24 ч</th><th>С фото</th><th>С КБЖУ</th>'
    +'</tr></thead><tbody>'+rows+'</tbody></table></div>';
  }).join('');
  const attempts=access.map(signal=>{
