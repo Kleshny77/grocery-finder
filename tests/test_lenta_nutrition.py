@@ -103,6 +103,42 @@ def test_published_lenta_nutrition_requires_separate_matching_manufacturer_evide
     assert enriched.price_rub == original.price_rub and enriched.observed_at == original.observed_at
 
 
+def test_lenta_catalog_panel_conflict_is_counted_and_revokes_previously_accepted_nutrition(tmp_path):
+    from grocery.lenta_category_fields import category_field_coverage
+
+    original = listed_offer()
+    proof = store_photo(tmp_path, original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    maker = {'source_url':'https://example.com/products/exact-variant/', 'read_at':proof['checked_at'],
+             'values':PICTURED}
+    cards = [published(PICTURED)]
+    args = (STORE.id, SKU, IMAGE, proof['sha256'], PICTURED, cards)
+    ledger.record_published_agreement(*args, maker)
+    agreed, = ledger.apply_offers([original])
+    assert agreed.nutrition == Nutrition(**PICTURED)
+    with pytest.raises(ValueError, match='основе КБЖУ не расходится'):
+        ledger.record_published_conflict(*args, maker)
+    different = PICTURED | {'protein':23.9}
+    recorded = ledger.record_published_conflict(*args, maker | {'values':different})
+    assert recorded['different_fields'] == ['protein']
+    assert 'package_photo' not in recorded and recorded['catalog_panel']['photo'] == proof
+    assert recorded['published_cards'][-1]['source']=='manufacturer_catalog'
+
+    exposed, = LentaNutritionEvidence(tmp_path).apply_offers([agreed])
+    assert exposed.metrics['nutrition_evidence'] == {key:value for key,value in recorded.items() if key!='inserted'}
+    assert 'nutrition_observation' not in exposed.metrics
+    assert exposed.nutrition == Nutrition()
+    assert exposed.price_rub == original.price_rub and exposed.observed_at == original.observed_at
+
+    row = {'key':'category', 'store':STORE.model_dump(), 'ids':[SKU], 'starts_at_zero':True, 'total':1,
+           'last_observed_at':datetime.fromisoformat(original.observed_at).timestamp(),
+           'variant_anchors':{SKU:{'exact_name':True, 'name':TITLE, 'price_basis':'kg', 'images':[IMAGE]}}}
+    summary = category_field_coverage(tmp_path, [row], datetime.now(timezone.utc).timestamp())['category']
+    assert summary['lenta_nutrition_sources'] == {'package_photo':0,'manufacturer_and_retailer':0,'conflicts':1}
+    assert summary['catalog_field_coverage']['nutrition']['confirmed'] == 0
+    assert summary['catalog_field_coverage']['working_photo']['confirmed'] == 1
+
+
 def test_lenta_nutrition_surfaces_conflict_without_choosing_values_or_rebinding(tmp_path):
     original = listed_offer()
     proof = store_photo(tmp_path, original)
