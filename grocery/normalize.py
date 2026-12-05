@@ -59,6 +59,11 @@ def ambiguous_amount(name: str) -> bool:
 _NET_AMOUNT = r'\b(?:масса|вес)\s+нетто\s*[:—-]?\s*(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g)\b'
 _EDIBLE_AMOUNT = (r'\b(?:масса|вес)\s+(?:основного продукта|без\s+(?:заливки|глазури|панциря))'
                   r'\s*[:—-]?\s*(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g)\b')
+_MASS_OR_VOLUME_UNIT = r"(кг|kg|г|гр|g|мл|ml|л|l)\b"
+_MARKED_MULTIPACK = re.compile(
+    r"(?<![\d.])(\d+)\s*(?:пак(?:ет(?:иков|ика|ик|ов|а)?)?|шт(?:ук(?:и|а)?)?|pcs)\.?\s*"
+    r"(?:[xх×*]\s*|по\s+)(\d+(?:\.\d+)?)\s*" + _MASS_OR_VOLUME_UNIT
+)
 
 
 def amount_from_name(name: str) -> tuple[float | None, str]:
@@ -69,7 +74,9 @@ def amount_from_name(name: str) -> tuple[float | None, str]:
     if net := re.search(_NET_AMOUNT, text):
         return convert_amount(net[1], net[2])
     # Multi-packs: 4 x 125 g is 500 g, not 125 g. Also supports 125 g x 4.
-    units = r"(кг|kg|г|гр|g|мл|ml|л|l)\b"
+    if marked := _MARKED_MULTIPACK.search(text):
+        return convert_amount(int(marked[1]) * float(marked[2]), marked[3])
+    units = _MASS_OR_VOLUME_UNIT
     for pattern, reverse in [(r"(\d+)\s*[xх×*]\s*(\d+(?:\.\d+)?)\s*" + units, False),
                              (r"(\d+(?:\.\d+)?)\s*" + units + r"\s*[xх×*]\s*(\d+)", True)]:
         m = re.search(pattern, text)
@@ -84,6 +91,17 @@ def amount_from_name(name: str) -> tuple[float | None, str]:
     if pieces and int(pieces[1]) > 0:
         return int(pieces[1]), "piece"
     return None, "unknown"
+
+
+def legacy_multipack_total(name: str, amount: float, unit: str) -> float | None:
+    """Recognize saved amounts that used the inner packet as the retail package."""
+    marked = _MARKED_MULTIPACK.search(clean(name).lower().replace(',', '.'))
+    if not marked or (amount, unit) != convert_amount(marked[2], marked[3]):
+        return None
+    expected, expected_unit = convert_amount(int(marked[1]) * float(marked[2]), marked[3])
+    if expected is not None and expected > amount and (expected,expected_unit) == amount_from_name(name):
+        return expected
+    return None
 
 
 def convert_amount(value, unit: str) -> tuple[float | None, str]:

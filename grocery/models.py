@@ -204,6 +204,18 @@ class Offer(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     metrics: dict = Field(default_factory=dict)
 
+    @model_validator(mode='after')
+    def restore_magnit_multipack_size(self):
+        if (self.source == 'magnit' and self.sales_channel == 'magnit_in_store'
+                and self.price_basis == 'package' and self.amount is not None):
+            from .normalize import legacy_multipack_total
+
+            if total := legacy_multipack_total(self.name,self.amount,self.amount_unit):
+                self.amount = total
+                self.unit_price = round(self.price_rub * 1000 / total,2)
+                self.unit_price_unit = 'kg' if self.amount_unit == 'g' else 'liter'
+        return self
+
 
 class SourceResult(BaseModel):
     source: str

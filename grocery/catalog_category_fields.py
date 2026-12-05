@@ -11,7 +11,7 @@ from .coverage_signals import stamp
 from .deep_catalog import (DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, detail_field_matches_variant,
                            encoded, kbju_complete, listing_gtin, pictured_package_evidence,
                            snapshot_nutrition_evidence, unresolved_detail_conflicts)
-from .normalize import amount_from_name, assorted_product, clean
+from .normalize import amount_from_name, assorted_product, clean, legacy_multipack_total
 from .product_media import verified_photo
 
 
@@ -76,8 +76,12 @@ def listing_variant(row):
     basis = offer.get('price_basis')
     if basis == 'kg' and package[0] is None and offer.get('amount') is None and offer.get('amount_unit') == 'unknown':
         return row['sku'], title.casefold(), ('kg', None)
-    if (basis not in ('package', None) or package[0] is None
-            or offer.get('amount') is not None and (offer['amount'], offer.get('amount_unit')) != package):
+    if basis not in ('package', None) or package[0] is None:
+        return None
+    amount, unit = offer.get('amount'), offer.get('amount_unit')
+    if amount is not None and (amount,unit) != package and not (
+            offer.get('source') == 'magnit' and offer.get('sales_channel') == 'magnit_in_store'
+            and legacy_multipack_total(title,amount,unit) is not None):
         return None
     return row['sku'], title.casefold(), package
 
