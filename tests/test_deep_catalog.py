@@ -790,3 +790,69 @@ async def test_magnit_resume_checks_the_saved_boundary_before_recording_more(tmp
         assert source.calls == ([0,0,40] if case == 'overlap_next' else [0,0])
         assert result['stop_reason'] == expected
         assert snapshot['snapshot_decision']['status'] == 'quarantined'
+
+
+def test_magnit_package_label_projects_only_into_the_proved_branch_variant(tmp_path):
+    from datetime import timedelta
+
+    from grocery.catalog_labels import apply_product_labels, verified_label_origin
+    from grocery.models import Nutrition, Offer, now
+    from grocery.product_media import attach_photo
+
+    stamp = now()
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/back.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':stamp}
+    values = {'basis':'100g','kcal':340,'protein':13,'fat':2.5,'carbs':61}
+    old = Offer(id='1', source='magnit', sales_channel='magnit_in_store', name='Гречка 5пак*80г',
+                price_rub=89.99, amount=400, amount_unit='g', store=STORE, stock=5, stock_observed_at=stamp,
+                observed_at=stamp, store_context_verified=True, fulfillment='pickup')
+    attach_photo(old, old.id, old.name, [photo['url']], stamp)
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+
+    def record_label(nutrition):
+        store = STORE.model_dump()
+        ident = snapshots.start('magnit',store,'magnit_in_store',SORT,3)
+        row = dict(ROW, name=old.name, price_state='current', offer=old.model_dump())
+        snapshots.record(ident,store=store,channel='magnit_in_store',offset=0,total=1,
+                         next_offset=None,rows=[row],observed_at=stamp)
+        detail = {'state':'verified','verified_name':old.name,'photo_observation':photo,
+                  'photo_gallery':{'urls':[photo['url']],'observed_at':stamp},
+                  'source_url':f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{STORE.id}?storetype=1&catalogtype=1'}
+        snapshots.record_detail(ident,old.id,detail,stamp)
+        snapshots.record_package_label(ident,old.id,photo['sha256'],name=old.name,gtin='4607016245485',
+                                       package_amount=400,package_unit='g',nutrition=nutrition)
+        return ident
+
+    ident = record_label(values)
+    other_store = STORE.model_copy(update={'address':'Москва, ул Тестовая, д 3'})
+    incompatible = old.model_copy(update={'nutrition':Nutrition(basis='100ml', protein=13)})
+    expired = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+    old_gallery = old.model_copy(deep=True)
+    old_gallery.metrics['product_photo']['observed_at'] = expired
+    foreign = [
+        old.model_copy(update={'store':other_store}),
+        old.model_copy(update={'amount':80}),
+        old.model_copy(update={'sales_channel':'direct'}),
+        old.model_copy(update={'gtin':'4640167418681', 'gtin_verified':True}),
+        incompatible, old_gallery,
+    ]
+    projected, *untouched = apply_product_labels(tmp_path, [old,*foreign])
+    assert untouched == foreign
+    assert projected.nutrition == Nutrition.model_validate(values)
+    assert projected.model_dump(exclude={'nutrition','metrics'}) == old.model_dump(exclude={'nutrition','metrics'})
+    assert verified_label_origin(projected)['observed_at'] == stamp
+    assert verified_label_origin(projected)['photo_sha256'] == photo['sha256']
+    assert old.nutrition.basis == 'unknown'
+    partial = old.model_copy(update={'nutrition':Nutrition(basis='100g', protein=13, fiber=5)})
+    assert apply_product_labels(tmp_path, [partial])[0].nutrition == Nutrition.model_validate(values | {'fiber':5})
+
+    changed_gallery = projected.model_copy(deep=True)
+    changed_gallery.metrics['product_photo']['images'] = ['https://images-foodtech.magnit.ru/new.webp']
+    assert apply_product_labels(tmp_path,[changed_gallery])[0].nutrition.basis == 'unknown'
+
+    second = record_label(values | {'carbs':60})
+    assert apply_product_labels(tmp_path, [projected])[0] == old
+    snapshots.record_photo_variant_conflict(second,old.id,photo['sha256'],attribute='package',
+                                            catalog_value='5 пакетов',photo_value='4 пакета')
+    assert apply_product_labels(tmp_path, [projected])[0] == old
+    assert 'pictured_package_nutrition' not in snapshots.trace(ident,old.id)
