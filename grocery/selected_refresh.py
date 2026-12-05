@@ -151,7 +151,7 @@ def magnit_store_type(old):
     return st if st in set(Magnit.OFFLINE_TYPES.values()) else None
 
 
-async def read_magnit(t,old,*,require_title=False):
+async def read_magnit(t,old,*,independent_fields=False):
     if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis not in {'package','kg','liter'} or not old.id.isdigit():return None
     if not (st:=magnit_store_type(old)):return None
     endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
@@ -159,7 +159,7 @@ async def read_magnit(t,old,*,require_title=False):
     data=await t.json(endpoint,params=params)
     if str(data.get('storeCode'))!=old.store.id or str(data.get('id'))!=old.id:return None
     name = clean(data.get('name'))
-    if not name and require_title:
+    if not name and independent_fields:
         return None
     name = name or old.name
     if data.get('pageUrl'):
@@ -169,8 +169,9 @@ async def read_magnit(t,old,*,require_title=False):
     from .magnit_promotions import magnit_bundle
     condition = magnit_multibuy_badge(data)
     bundle = magnit_bundle(data) if condition else None
-    if condition and not bundle:return None
-    if (old.store.id,old.id) in Magnit.price_disputes():return None
+    price_blocked = (condition and not bundle) or (old.store.id,old.id) in Magnit.price_disputes()
+    if price_blocked and not independent_fields:
+        return None
     is_weighted = bool((data.get('weighted') or {}).get('isWeighted'))
     stock, availability = magnit_stock(data)
     if is_weighted:
@@ -183,7 +184,9 @@ async def read_magnit(t,old,*,require_title=False):
             return None
         raw_price = number(data.get('price'))
         price = raw_price / 100 if raw_price and raw_price > 0 else None
-    if not price and availability != 'unavailable':
+    if price_blocked:
+        price, bundle = None, None
+    if not price and availability != 'unavailable' and not (independent_fields and availability == 'confirmed'):
         return None
     regular = magnit_regular_price(data) if price and not is_weighted else None
     ingredients=next((clean(entry.get('value')) for entry in data.get('details',[])
@@ -458,7 +461,7 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
 
 
 async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
-                         magnolia_access_stopped=False, globus_access_stopped=False, require_magnit_title=False):
+                         magnolia_access_stopped=False, globus_access_stopped=False, magnit_independent_fields=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -583,10 +586,10 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                     if queue and queue.source_retry_after('magnit')>time.time():
                         results.update((i,(None,'network_blocked')) for i,_ in pairs)
                         return
-                    title_check = {'require_title':True} if require_magnit_title else {}
+                    detail_options = {'independent_fields':True} if magnit_independent_fields else {}
                     for i, o in pairs:
                         try:
-                            results[i] = (await read_magnit(engine.transport,o,**title_check) if allowed(o) else None, 'unconfirmed')
+                            results[i] = (await read_magnit(engine.transport,o,**detail_options) if allowed(o) else None, 'unconfirmed')
                         except httpx.HTTPStatusError as error:
                             if error.response.status_code in {401,403,407,429,451,503} or error.response.headers.get('Retry-After'):
                                 if (runtime := getattr(engine.transport,'runtime',None)) is not None:
@@ -630,7 +633,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
-async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,require_magnit_title=False):
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,magnit_independent_fields=False):
     """One bounded refresh, yielding completed batches for durable partial results."""
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
@@ -644,7 +647,7 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
         else:
             options = {f'{source}_access_stopped': True for source in stopped}
             rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,
-                                       require_magnit_title=require_magnit_title,**options))['items']
+                                       magnit_independent_fields=magnit_independent_fields,**options))['items']
         stopped.update(r['old']['source'] for r in rows
                        if r['old']['source'] in {'globus', 'magnolia'} and r['status'] == 'network_blocked')
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])

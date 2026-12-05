@@ -6,6 +6,7 @@ from .globus_availability import EVIDENCE, ORDER_UNAVAILABLE, SCOPE, matching_st
 
 
 PRICE_MAX_AGE_SECONDS = 24 * 60 * 60
+STOCK_MAX_AGE_SECONDS = 5 * 60
 
 
 def price_refresh_due_at(offer):
@@ -79,7 +80,7 @@ def catalog_order_unavailable(status):
     return bool(status and status['fresh'] and status['state'] in ORDER_UNAVAILABLE)
 
 
-def availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
+def availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=STOCK_MAX_AGE_SECONDS):
     state = offer.get('availability', 'unknown')
     quantity = offer.get('stock')
     if offer.get('source') == 'globus' and quantity is None and not offer.get('stock_evidence'):
@@ -107,7 +108,7 @@ def availability_observation(offer, check_status='not_checked', *, as_of=None, m
             'reported_state':reported}
 
 
-def observation(offer, check_status='not_checked', attempted_at=None, max_age=300, *, as_of=None):
+def observation(offer, check_status='not_checked', attempted_at=None, max_age=300, *, as_of=None, stock=None):
     o=offer or {}
     age=evidence_age(o.get('observed_at'), as_of=as_of)
     fresh=age is not None and 0<=age<=max_age and not o.get('cache_hit',False)
@@ -116,7 +117,8 @@ def observation(offer, check_status='not_checked', attempted_at=None, max_age=30
     quote=checkout_prices(o, 1, at=as_of) if valid_price else None
     payable=bool(quote and quote['best_unit_rub'] is not None)
     failed=check_status in FAILED_CHECKS
-    stock=availability_observation(o, check_status, as_of=as_of, max_age=max_age)
+    if stock is None:
+        stock=availability_observation(o, check_status, as_of=as_of, max_age=max_age)
     explicit_absence=stock['state']=='unavailable'
     if failed:state='unread'
     elif check_status in {'not_checked','not_requested'} and not o:state='not_checked'
@@ -127,11 +129,15 @@ def observation(offer, check_status='not_checked', attempted_at=None, max_age=30
     else:state='fresh'
     labels={'fresh':'Свежая цена каталога со скидкой','no_discount':'Свежая цена каталога; скидка не указана','stale':'Старое наблюдение',
             'price_unconfirmed':'Действующая цена не подтверждена','unread':'Не удалось прочитать; наличие неизвестно','unavailable':'Каталог явно сообщает об отсутствии','not_checked':'Ещё не проверялось'}
+    price_observation_fresh = fresh and payable and not failed
     result = {'state':state,'label':READ_FAILURES.get(check_status, labels[state]),
-            'price_fresh':fresh and payable and not failed and not explicit_absence,
+            'price_observation_fresh':price_observation_fresh,
+            'price_fresh':price_observation_fresh and not explicit_absence,
             'availability_observation':stock,'price_observed_at':o.get('observed_at'),'attempted_at':attempted_at,
             'age_seconds':int(age) if age is not None and age>=0 else None,
             'discount_confirmed':state=='fresh','physical_stock_guaranteed':False}
+    if failed and stock['state']!='unknown' and check_status not in READ_FAILURES:
+        result['label'] = 'Цену не удалось подтвердить'
     if catalog := catalog_availability_observation(o, check_status, as_of=as_of, max_age=max_age):
         result['catalog_availability'] = catalog
     return result

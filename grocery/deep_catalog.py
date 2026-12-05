@@ -15,7 +15,7 @@ from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
 from .normalize import amount_from_name, assorted_product, clean, distance
-from .offer_state import PRICE_MAX_AGE_SECONDS, evidence_age
+from .offer_state import PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS, evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
 
@@ -123,9 +123,6 @@ def snapshot_listing_manifest(context, pages):
         'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
         **evidence,
     }, rows, ids)
-
-
-STOCK_MAX_AGE_SECONDS = 5 * 60
 
 
 def field_freshness(stamp, maximum_age, clock, *, valid_until=None, cached=False):

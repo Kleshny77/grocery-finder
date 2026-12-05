@@ -1117,7 +1117,7 @@ def refresh_due_wishlist_prices(runtime, client, state):
                 'process_interrupted':INTERVAL_SECONDS}.get(status,WISHLIST_PRICE_INTERVAL)
     checked = result.get('check_summary') or {}
     state['last_wishlist_price_refresh'] = {'finished_at':clock,'job_id':active.get('job_id'),'status':status,
-                                            **{key:checked[key] for key in ('selected_at_start','read','unverified')
+                                            **{key:checked[key] for key in ('selected_at_start','read','unverified','price_read','availability_read')
                                                if key in checked}}
     state['wishlist_price_next_at'] = max(clock+interval,result.get('retry_after',0))
     state.pop('active_wishlist_price_refresh')

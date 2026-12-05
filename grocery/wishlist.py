@@ -20,27 +20,56 @@ from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .normalize import assorted_product
 from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant, magnit_store_type
-from .offer_state import catalog_order_unavailable, evidence_age, observation, price_refresh_due_at
+from .offer_state import (STOCK_MAX_AGE_SECONDS, availability_observation, catalog_order_unavailable,
+                          evidence_age, fresh_observation, observation, price_refresh_due_at)
 from .discounts import legacy_globus_weight_price
 from .progress import current_progress, save_progress
 
 
-MAGNIT_PRICE_BATCH_SIZE = 6
-MAGNIT_PRICE_RETRY_SECONDS = 3600
+MAGNIT_WISHLIST_BATCH_SIZE = 6
+MAGNIT_WISHLIST_RETRY_SECONDS = 3600
+MAGNIT_STOCK_ONLY_BATCH_SIZE = 2
 
 
-def due_magnit_prices(selected, clock):
-    candidates = []
+def magnit_in_store(offer):
+    return (offer.get('source') == 'magnit' and offer.get('sales_channel') == 'magnit_in_store'
+            and offer.get('store_context_verified'))
+
+
+def saved_magnit_stock(offer, status='not_checked', *, as_of=None):
+    if not (magnit_in_store(offer) and offer.get('stock_observed_at')
+            and offer.get('stock_evidence') in {'magnit_branch_search','magnit_branch_detail'}):
+        return {'state':'unknown','observed_at':None,'evidence':None}
+    return availability_observation(offer, status, as_of=as_of)
+
+
+def wishlist_stock(row, offer, *, as_of=None):
+    saved = row.get('online_stock_check')
+    if not saved:
+        return saved_magnit_stock(offer, row.get('check_status','not_checked'), as_of=as_of)
+    stock = saved['last_confirmed']
+    fresh = saved['outcome'] == 'confirmed' and fresh_observation(
+        stock['observed_at'], max_age=STOCK_MAX_AGE_SECONDS, as_of=as_of)
+    return {**stock, 'state':stock['reported_state'] if fresh else 'unknown', 'attempted_at':saved['checked_at']}
+
+
+def due_magnit_offers(selected, clock):
+    prices, stock = [], []
     for row in selected:
         raw = row['current'] or row['original']
-        if (not isinstance(raw,dict) or raw.get('source')!='magnit' or raw.get('sales_channel')!='magnit_in_store'
-                or not raw.get('store_context_verified')):
+        if not isinstance(raw,dict) or not magnit_in_store(raw):
             continue
         due = price_refresh_due_at(raw)
-        if due is None or due>clock.timestamp():
-            continue
-        tried = evidence_age(row.get('checked_at'), as_of=clock)
-        if row.get('check_status')!='refreshed' and tried is not None and 0<=tried<MAGNIT_PRICE_RETRY_SECONDS:
+        price_tried = evidence_age(row.get('checked_at'), as_of=clock)
+        price_paused = row.get('check_status') != 'refreshed' and price_tried is not None and 0 <= price_tried < MAGNIT_WISHLIST_RETRY_SECONDS
+        price_due = due is not None and due <= clock.timestamp() and not price_paused
+        availability = wishlist_stock(row, raw, as_of=clock)
+        last_stock_attempt = row.get('online_stock_check') or {}
+        stock_tried = evidence_age(last_stock_attempt.get('checked_at'), as_of=clock)
+        stock_paused = (last_stock_attempt.get('outcome') != 'confirmed' and stock_tried is not None
+                        and 0 <= stock_tried < MAGNIT_WISHLIST_RETRY_SECONDS)
+        stock_due = availability['state'] == 'unknown' and not stock_paused
+        if not (price_due or stock_due):
             continue
         try:
             offer = Offer.model_validate(raw)
@@ -50,8 +79,15 @@ def due_magnit_prices(selected, clock):
                 or None in (offer.store.latitude,offer.store.longitude) or assorted_product(offer.name)
                 or offer.price_basis=='package' and offer.amount is None or not magnit_store_type(offer)):
             continue
-        candidates.append((due,row['key'],row))
-    return [row for _,_,row in sorted(candidates)[:MAGNIT_PRICE_BATCH_SIZE]]
+        if price_due:
+            prices.append((due, row['key'], row))
+        else:
+            # Once tried, a missing stock field waits behind rows with older check times.
+            ages = [age for age in (evidence_age(availability['observed_at'], as_of=clock), stock_tried) if age is not None]
+            stock.append((-min(ages, default=float('inf')), row['key'], row))
+    price_rows = sorted(prices)[:MAGNIT_WISHLIST_BATCH_SIZE]
+    stock_limit = min(MAGNIT_WISHLIST_BATCH_SIZE-len(price_rows), MAGNIT_STOCK_ONLY_BATCH_SIZE)
+    return [row for _,_,row in price_rows + sorted(stock)[:stock_limit]]
 
 
 def key_of(o):
@@ -219,7 +255,11 @@ class Wishlist:
                 row['weighted_rate_unverified']=True
             if legacy_globus_weight_price(original):
                 row['original_weighted_rate_unverified']=True
-            row['observation']=observation(row['current'] or row['original'],row['check_status'],row['checked_at'])
+            stock = wishlist_stock(row, o) if magnit_in_store(o) else None
+            row['observation']=observation(o,row['check_status'],row['checked_at'],stock=stock)
+            if stock and (reported := stock.get('reported_state')):
+                label = {'available':'Доступен в каталоге филиала','unavailable':'Недоступен в каталоге филиала'}[reported]
+                stock['label'] = label if stock['state']!='unknown' else 'Прошлая проверка: '+label.lower()
             row['field_feedback']=feedback.for_offer(o,states)
             row['shelf_assessment']=shelf_assessment(o)
             selected = row.get('selected_offer') or row['original']
@@ -302,13 +342,15 @@ class Wishlist:
             db.execute('UPDATE products SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
         return row
 
-    def update_check(self, key, current, status, stamp, expected_version=None, *, preserve_choices=False):
+    def update_check(self, key, current, status, stamp, expected_version=None, *, preserve_choices=False,
+                     background_fields=False):
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('BEGIN IMMEDIATE')
             raw=db.execute('SELECT data FROM products WHERE key=?',(key,)).fetchone()[0]
             row=json.loads(raw)
             if expected_version is not None and expected_version!=row['version']:return False
-            if row.get('checked_at') and stamp<row['checked_at']:return False
+            last_attempt = max(row.get('checked_at') or '', (row.get('online_stock_check') or {}).get('checked_at') or '')
+            if stamp < last_attempt:return False
             selected=row.get('selected_offer') or row['original']
             if current and key_of(current)!=key:
                 status,current='identity_changed',None
@@ -329,6 +371,27 @@ class Wishlist:
                         status,current='identity_changed',None
                 except ValueError:
                     status,current='invalid_saved_offer',None
+            previous = row['current'] or row['original']
+            if scoped_magnit := magnit_in_store(previous):
+                stock = saved_magnit_stock(current, as_of=datetime.fromisoformat(stamp)) if current else {}
+                stock_confirmed = stock.get('state') in {'available', 'unavailable'}
+                last_stock = stock if stock_confirmed else wishlist_stock(row, previous)
+                row['online_stock_check'] = {
+                    'checked_at':stamp, 'outcome':'confirmed' if stock_confirmed else 'unconfirmed',
+                    'last_confirmed':{field:last_stock.get(field) for field in ('observed_at','reported_state','evidence')},
+                }
+            if background_fields and scoped_magnit:
+                # A scoped response can confirm stock while withholding a price. Keep the two clocks separate.
+                priced = current and observation(current,status)['price_observation_fresh']
+                if not priced:
+                    price_due = price_refresh_due_at(previous)
+                    if price_due is not None and price_due <= datetime.fromisoformat(stamp).timestamp():
+                        row['check_status'] = status if current is None else 'unconfirmed'
+                        row['checked_at'] = stamp
+                    db.execute('UPDATE products SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
+                    if stock_confirmed:
+                        return 'availability_only'
+                    return status if current is None else 'unconfirmed'
             observed = observation(current, status)
             archived = False
             unavailable = status == 'unavailable' and (observed['state'] == 'unavailable'
@@ -359,7 +422,7 @@ class Wishlist:
         selected = [row for row in self.selected() if keys is None or row['key'] in keys]
         progress=current_progress.get()
         if due_prices and 'wishlist_checkpoint' not in (progress or {}):
-            selected = due_magnit_prices(selected,datetime.now(timezone.utc))
+            selected = due_magnit_offers(selected,datetime.now(timezone.utc))
         checkpoint=(progress if progress is not None else {}).setdefault('wishlist_checkpoint',{
             'versions':{row['key']:row['version'] for row in selected},'attempted':{},'retried':{}})
         versions=checkpoint['versions']
@@ -369,9 +432,17 @@ class Wishlist:
             started = datetime.fromisoformat(checkpoint.setdefault('started_at',now()))
             for row in selected:
                 checked_age = evidence_age(row.get('checked_at'), as_of=started)
-                if row['version']==versions.get(row['key']) and checked_age is not None and checked_age<=0:
-                    # The row can commit immediately before the job checkpoint is persisted.
+                stock = row.get('online_stock_check') or {}
+                stock_age = evidence_age(stock.get('checked_at'), as_of=started)
+                if row['version']!=versions.get(row['key']):
+                    continue
+                # The row can commit immediately before the job checkpoint is persisted.
+                if stock_age is not None and stock_age<=0 and stock['outcome']=='confirmed' and row['check_status']=='unconfirmed':
+                    attempted.setdefault(row['key'],'availability_only')
+                elif checked_age is not None and checked_age<=0:
                     attempted.setdefault(row['key'],row['check_status'])
+                elif stock_age is not None and stock_age<=0:
+                    attempted.setdefault(row['key'],'availability_only' if stock['outcome']=='confirmed' else 'unconfirmed')
         deadline=time.monotonic()+min(280,(progress or {}).get('deadline',time.time()+300)-time.time()-2)
         if progress is not None:
             progress['phase']='wishlist_check'
@@ -422,6 +493,18 @@ class Wishlist:
         read=archived+sum(value in {'refreshed','unavailable'} for value in outcomes.values())
         summary={'selected_at_start':len(versions),'read':read,'unverified':len(versions)-read,
                  'archived':archived,'outcomes':outcomes}
+        if due_prices:
+            summary.update(price_read=0, availability_read=0)
+            for row in view['items']:
+                key = row['key']
+                if key not in attempted or row['version']!=versions[key]:
+                    continue
+                evidence = row['observation']
+                price_age = evidence_age(evidence['price_observed_at'], as_of=started)
+                summary['price_read'] += bool(evidence['price_observation_fresh'] and price_age is not None and price_age<=0)
+                stock = evidence['availability_observation']
+                stock_age = evidence_age(stock['observed_at'], as_of=started)
+                summary['availability_read'] += bool(stock['state']!='unknown' and stock_age is not None and stock_age<=0)
         return {'status':'complete','resumed':bool((progress or {}).get('resumed')),
                 'recovery':recovery,'check_summary':summary,**view}
 
@@ -441,16 +524,14 @@ class Wishlist:
             for offset in range(0,len(rows),batch_size):
                 chunk=rows[offset:offset+batch_size]
                 remaining=deadline-time.monotonic()
-                if remaining<=3:
+                if remaining<=3 or access_stopped:
                     if mark_skipped:
+                        skipped = 'network_blocked' if access_stopped else 'not_checked_budget'
                         for row in chunk:
-                            self.update_check(row['key'],None,'not_checked_budget',now(),row['version'])
-                            remember(row['key'],'not_checked_budget')
-                    continue
-                if access_stopped:
-                    for row in chunk:
-                        self.update_check(row['key'], None, 'network_blocked', now(), row['version'])
-                        remember(row['key'], 'network_blocked')
+                            # Unsent requests do not invalidate independently observed stock or prices.
+                            if not due_prices:
+                                self.update_check(row['key'],None,skipped,now(),row['version'])
+                            remember(row['key'],skipped)
                     continue
                 request=SearchRequest(query='Желаемое',sources=[source],allow_loyalty=True)
                 if source in REFRESH_SOURCES:
@@ -466,7 +547,7 @@ class Wishlist:
                     if not valid:
                         continue
                     try:
-                        options = {'require_magnit_title':True} if due_prices else {}
+                        options = {'magnit_independent_fields':True} if due_prices else {}
                         result=await refresh(engine,[offer for _,offer in valid],request,
                                              budget_seconds=min(remaining,110),**options)
                         items=result['items']
@@ -479,10 +560,8 @@ class Wishlist:
                         current=item.get('current');status=item['status']
                         # Missing/error responses do not establish absence or expiry.
                         if status=='unavailable' and current is None:status='unconfirmed'
-                        if due_prices and status=='refreshed' and not observation(current,status)['price_fresh']:
-                            current,status=None,'unconfirmed'
                         saved=self.update_check(row['key'],current,status,item['checked_at'],row['version'],
-                                                preserve_choices=preserve_choices)
+                                                preserve_choices=preserve_choices, background_fields=due_prices)
                         remember(row['key'],saved or 'selection_changed')
                 else:
                     for row in chunk:
@@ -586,9 +665,10 @@ def install(app,engine):
                                          compact=compact)
         return await jobs.start_http(request, attempt_key=attempt_key)
 
+    # Keep the existing request and attempt fingerprint while refreshing both observations.
     @app.post('/api/wishlist/refresh-due-prices')
     async def start_due_prices(attempt_key:AttemptKey=None):
-        request = WishlistRefreshRequest(query='Желаемое',budget_seconds=45,max_requests=MAGNIT_PRICE_BATCH_SIZE,
+        request = WishlistRefreshRequest(query='Желаемое',budget_seconds=45,max_requests=MAGNIT_WISHLIST_BATCH_SIZE,
                                          preserve_choices=True,compact=True,due_prices=True)
         try:
             existing = jobs.attempt_job(request,attempt_key)
@@ -598,7 +678,7 @@ def install(app,engine):
             retry_after = engine.catalog_queue.source_retry_after('magnit')
             if retry_after>time.time():
                 return {'status':'backoff','retry_after':retry_after}
-            if not due_magnit_prices(state.selected(),datetime.now(timezone.utc)):
+            if not due_magnit_offers(state.selected(),datetime.now(timezone.utc)):
                 return {'status':'not_due'}
         return await jobs.start_http(request,attempt_key=attempt_key)
 
