@@ -3,6 +3,7 @@ import asyncio
 import time
 from collections import Counter
 from itertools import islice
+from pathlib import Path
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -504,7 +505,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             else:
                 stop = f'HTTP {status}'
                 if status in {401,403,407,429,451,503} or 'Retry-After' in error.response.headers:
-                    record_publisher_pause(reader.t.runtime,error)
+                    record_publisher_pause(Path(snapshots.path).parent,error)
                     break
                 evidence = {'state':'card_read_failed','last_failure_reason':stop}
         except ValueError:
