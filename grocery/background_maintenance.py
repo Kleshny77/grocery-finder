@@ -37,6 +37,8 @@ JOB_FAILURE_COOLDOWN = CURSOR_FAILURE_COOLDOWN
 PRICE_RETRY_INTERVAL = 4
 FIELD_AUDIT_SLOT = 2
 MAGNOLIA_REFRESH_INTERVAL = 16
+MAGNOLIA_BATCH_SIZE = 3
+MAGNOLIA_BATCH_REQUESTS = 10
 FIELD_AUDIT_LIMIT = 4
 FIELD_AUDIT_REQUESTS = 14
 X5_FIELD_AUDIT_LIMIT = 3
@@ -138,6 +140,52 @@ def select_price_retry(rows, source_cooldowns, cursor_cooldowns, *, now, branch_
     eligible = [row for row in rows if (due:=scheduled_at(row,state,retry_prices=True)) is not None and due<=now]
     return min(eligible, key=lambda row: (row.get('price_retry', {}).get('checked_at', 0),
                                           row['last_attempt']), default=None)
+
+
+def magnolia_batch_target(row):
+    from .models import Store
+    from .ranking import normalized_address
+
+    cursor = row['state']
+    if (row['source'] != 'magnolia' or row['status'] not in {'pending', 'paused', 'complete'}
+            or cursor_channel(cursor) != 'direct'):
+        return None
+    try:
+        category = magnolia_cursor_scope(cursor)
+        store = Store.model_validate(cursor['store'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (category and normalized_address(store.address)
+            and store.latitude is not None and abs(store.latitude) <= 90
+            and store.longitude is not None and abs(store.longitude) <= 180):
+        return category[1], store
+    return None
+
+
+def magnolia_batch_members(primary, rows, state, *, now):
+    from .continuation import same_branch
+
+    if not (target := magnolia_batch_target(primary)):
+        return []
+    path, store = target
+    refresh = magnolia_refresh_work(primary)
+    paths = {path}
+    branches = [store]
+    chosen = [primary]
+    for row in rows:
+        if not (candidate := magnolia_batch_target(row)):
+            continue
+        path, branch = candidate
+        if (path in paths or not all(same_branch(branch, other) for other in branches)
+                or magnolia_refresh_work(row) != refresh
+                or (due := scheduled_at(row, state)) is None or due > now):
+            continue
+        chosen.append(row)
+        paths.add(path)
+        branches.append(branch)
+        if len(chosen) == MAGNOLIA_BATCH_SIZE:
+            break
+    return [{'queue_id': row['id'], 'expected_last_attempt': row['last_attempt']} for row in chosen]
 
 
 def field_work_key(queue_id, expected_last_attempt, generation=None):
@@ -371,6 +419,7 @@ def finish_catalog_job(runtime, client, state, ledger):
         state.pop('active_job')
         return finish_globus_discovery(runtime, state, result)
     field_audit = any(active.get(name) for name in FIELD_AUDIT_LIMIT_FIELDS)
+    magnolia_batch = active.get('magnolia_batch', [])
     page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
@@ -392,6 +441,8 @@ def finish_catalog_job(runtime, client, state, ledger):
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
         cursor_pauses = state.setdefault('cursor_paused_until', {})
         cursor_id = active['queue_id']
+        if (stopped := result.get('stop_queue_id')) in {entry['queue_id'] for entry in magnolia_batch}:
+            cursor_id = stopped
         cursor_pauses[cursor_id] = max(cursor_pauses.get(cursor_id,0),clock+JOB_FAILURE_COOLDOWN,retry_after)
         if scope == 'branch' and active.get('store_id') and reason in RETAILER_BLOCKS:
             branch_pauses = state.setdefault('branch_paused_until', {})
@@ -427,6 +478,10 @@ def finish_catalog_job(runtime, client, state, ledger):
                                           if batches else page.get('pages_read', 0)), 'price_rows': price_rows,
                            'new_deal_event_ids': discoveries, 'journal_status': journal_status,
                            'failure_scope':scope,'timing':result.get('timing')}
+    if magnolia_batch:
+        state['last_batch']['category_results'] = result.get('category_results', [])
+        if not batches:
+            state['last_batch']['pages_read'] = result.get('pages_read', 0)
     if active.get('retry_prices'):
         state['last_batch']['price_retry'] = {key: result.get(key, 0) for key in ('checked', 'confirmed', 'remaining')}
     if field_audit:
@@ -536,30 +591,43 @@ def prepare_catalog_attempt(runtime, state):
         request.update(max_pages=1,max_requests=6)
     else:
         request.update(max_pages=3,max_requests=100)
-    return {'attempt_key': uuid.uuid4().hex, 'number': next_batch, 'request':request,
-            'source': row['source'], 'store_id': (row['state'].get('store') or {}).get('id'),
-            'created_at': clock}
+    attempt = {'attempt_key': uuid.uuid4().hex, 'number': next_batch, 'request':request,
+               'source': row['source'], 'store_id': (row['state'].get('store') or {}).get('id'),
+               'created_at': clock}
+    if not field and not retry and row['source'] == 'magnolia':
+        members = magnolia_batch_members(row, rows, state, now=clock)
+        if len(members) > 1:
+            batch_request = {key: value for key, value in request.items()
+                             if key not in {'queue_id', 'expected_last_attempt'}}
+            batch_request.update(magnolia_batch=members,max_pages=1,max_requests=MAGNOLIA_BATCH_REQUESTS)
+            attempt.update(queue_id=row['id'], single_request=request, request=batch_request)
+    return attempt
+
+
+def catalog_source_capability(client, source):
+    response = client.get('/api/shopping-capabilities')
+    if response.status_code == 404:
+        return {}
+    capabilities = response.raise_for_status().json()
+    catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities, dict) else None
+    capability = catalog.get(source) if isinstance(catalog, dict) else None
+    return capability if isinstance(capability, dict) else {}
 
 
 def supports_globus_discovery(client):
-    response = client.get('/api/shopping-capabilities')
-    if response.status_code == 404:
-        return False
-    capabilities = response.raise_for_status().json()
-    catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities, dict) else None
-    globus = catalog.get('globus') if isinstance(catalog, dict) else None
-    return isinstance(globus, dict) and globus.get('discovery_field') == 'globus_discovery'
+    return catalog_source_capability(client, 'globus').get('discovery_field') == 'globus_discovery'
+
+
+def supports_magnolia_batch(client, size):
+    capability = catalog_source_capability(client, 'magnolia')
+    limit = capability.get('max_batch_categories')
+    return capability.get('category_batch') == 'magnolia_batch' and type(limit) is int and size <= limit
 
 
 def supports_field_audit(client, source, request_field, *, recovery=False):
-    response = client.get('/api/shopping-capabilities')
-    if response.status_code == 404:
-        return False
-    capabilities = response.raise_for_status().json()
-    catalog = capabilities.get('catalog_category_queue') if isinstance(capabilities,dict) else None
-    capability = catalog.get(source) if isinstance(catalog,dict) else None
+    capability = catalog_source_capability(client, source)
     capability_field = 'nutrition_audit_limit' if request_field == AMWINE_NUTRITION_CAPABILITY[0] else 'field_audit_limit'
-    return (isinstance(capability,dict) and capability.get(capability_field)==request_field
+    return (capability.get(capability_field)==request_field
             and (not recovery or capability.get('field_audit_recover')=='amwine_photo_recover'))
 
 
@@ -598,17 +666,23 @@ def catalog_tick(runtime, client, state, ledger):
             save_status(runtime,state)
             return
     if not state.get('pending_start'):
+        if (batch := attempt['request'].get('magnolia_batch')):
+            single = attempt.pop('single_request')
+            if not supports_magnolia_batch(client, len(batch)):
+                attempt['request'] = single
+                attempt.pop('queue_id')
         state['pending_start'] = attempt
         state['status'] = 'starting'
         save_status(runtime, state)
     discovery = attempt.get('kind') == 'globus_discovery'
+    primary_queue_id = attempt.get('queue_id', attempt['request'].get('queue_id'))
     response = client.post('/api/catalog-queue/continue', json=attempt['request'],
                            headers={'Idempotency-Key': attempt['attempt_key']})
     if response.status_code in {409, 422}:
         state.pop('pending_start', None)
         if discovery:
             return finish_globus_discovery(runtime, state, {'status':'start_rejected'})
-        state.setdefault('cursor_paused_until', {})[attempt['request']['queue_id']] = time.time() + JOB_FAILURE_COOLDOWN
+        state.setdefault('cursor_paused_until', {})[primary_queue_id] = time.time() + JOB_FAILURE_COOLDOWN
         state.update(status='start_rejected', error=f'HTTP {response.status_code}')
         save_status(runtime, state)
         return
@@ -627,17 +701,19 @@ def catalog_tick(runtime, client, state, ledger):
         state.setdefault('source_last_attempts', {})['globus'] = attempt['created_at']
         save_status(runtime, state)
         return finish_catalog_job(runtime,client,state,ledger)
-    state['active_job'] = {'job_id': start['job_id'], 'queue_id': attempt['request']['queue_id'],
+    state['active_job'] = {'job_id': start['job_id'], 'queue_id': primary_queue_id,
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
                            'started_at': attempt['created_at']}
+    if batch := attempt['request'].get('magnolia_batch'):
+        state['active_job']['magnolia_batch'] = batch
     field_params = {name:attempt['request'][name] for name in FIELD_AUDIT_LIMIT_FIELDS
                     if name in attempt['request']}
     if field_params:
         generations = {name:attempt['request'][name] for name in FIELD_AUDIT_GENERATION_FIELDS if name in attempt['request']}
         marker = (AMWINE_NUTRITION_ATTEMPT if 'amwine_nutrition_limit' in field_params
                   else next(iter(generations.values()),None))
-        key = field_work_key(attempt['request']['queue_id'],attempt['request']['expected_last_attempt'],marker)
+        key = field_work_key(primary_queue_id,attempt['request']['expected_last_attempt'],marker)
         state['active_job'].update(field_params | generations,field_work_key=key)
         if attempt['request'].get('amwine_photo_recover'):
             state['active_job']['amwine_photo_recover'] = True
