@@ -864,7 +864,8 @@ def scan_magnit_tree_tick(runtime, client, state):
     progress = result.get('partial') if interrupted else result
     categories = (progress or {}).get('categories',[])
     clock = time.time()
-    completed = sum(row.get('state')=='read' for row in categories)
+    menu_reconfirmed = result.get('menu_reconfirmed') is True
+    completed = sum(row.get('state')=='read' for row in categories) if menu_reconfirmed else 0
     resumable = any(type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0
                     for row in categories if row.get('state')=='partial')
     reason = result.get('stop_reason') or result.get('error_code')
@@ -881,7 +882,7 @@ def scan_magnit_tree_tick(runtime, client, state):
     state['last_magnit_tree'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,'status':result.get('status'),
                                  'stop_reason':reason,'completed_categories':completed,
                                  'pending_categories':len((progress or {}).get('pending_category_ids',[])),
-                                 'menu_reconfirmed':result.get('menu_reconfirmed') is True}
+                                 'menu_reconfirmed':menu_reconfirmed}
     if pause>clock:
         state['last_magnit_tree']['retry_after'] = pause
         paused = state.setdefault('source_paused_until',{})
