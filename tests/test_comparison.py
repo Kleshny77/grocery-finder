@@ -13,10 +13,26 @@ def offer(id="a", name="Творог 180 г", price=90, **kwargs):
 
 
 @pytest.mark.parametrize("name, expected", [("Творог 4 х 125 г", (500, "g")), ("Творог 125 г × 4", (500, "g")),
+                                          ("Крупа Увелка Экстра 5пак*80г", (400, "g")),
+                                          ("Крупа 5 пакетиков по 80 г", (400, "g")),
+                                          ("Сок 4 шт. × 200 мл", (800, "ml")),
                                           ("Йогурт 0,5 кг", (500, "g")), ("Молоко 0.95 л", (950, "ml")),
                                           ("Творог 5%", (None, "unknown"))])
 def test_package_normalization(name, expected):
     assert amount_from_name(name) == expected
+
+
+def test_saved_magnit_multipack_restores_unit_price_without_changing_the_offer_price():
+    raw = {'id':'1000175641','source':'magnit','sales_channel':'magnit_in_store',
+           'name':'Крупа Увелка Гречневая ядрица Экстра 5пак*80г',
+           'price_rub':89.99,'amount':80,'amount_unit':'g','unit_price':1124.88,'unit_price_unit':'kg',
+           'observed_at':'2026-12-05T10:57:00+00:00','stock':7}
+    fixed = Offer.model_validate(raw)
+    assert (fixed.amount,fixed.amount_unit,fixed.unit_price)==(400,'g',224.97)
+    assert (fixed.price_rub,fixed.observed_at,fixed.stock)==(raw['price_rub'],raw['observed_at'],raw['stock'])
+    assert Offer.model_validate(raw | {'amount':300}).amount==300
+    assert Offer.model_validate(raw | {'sales_channel':'magnit_delivery'}).amount==80
+    assert Offer.model_validate(raw | {'name':raw['name']+' масса нетто 450 г'}).amount==80
 
 
 @pytest.mark.parametrize('name',['Шоколад 180/200г','Филе 0,8–0,9 кг','Филе от 800 до 900 г',
