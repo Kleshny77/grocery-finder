@@ -119,6 +119,42 @@ async def test_dixy_branch_coverage_combines_exact_variants_and_preserves_channe
 
 
 @pytest.mark.asyncio
+async def test_dixy_photo_coverage_respects_each_address_card_and_latest_branch_photo(tmp_path):
+    clock = datetime.now(timezone.utc)
+    older = clock - timedelta(minutes=10)
+    latest = clock - timedelta(minutes=2)
+    progress = CatalogProgress(tmp_path)
+    sku = variant("100", 180, True)
+    old_photo = "https://dixy.ru/upload/iblock/test/old.webp"
+    new_photo = "https://dixy.ru/upload/iblock/test/new.webp"
+    save_pass(progress, "старое окно", older, cards=[sku | {"photo_candidates": [old_photo]}],
+              prices=[(sku, older)])
+    save_pass(progress, "новое окно", latest, cards=[sku | {"photo_candidates": [new_photo]}],
+              prices=[(sku, latest)])
+
+    anchor = {"product_id": sku["product_id"], "title": sku["exact_name"], "url": sku["url"]}
+    observation = {"status": "verified", "observed_at": older.isoformat(), "exact_name": sku["exact_name"],
+        "identity": {"article": sku["sku"], "product_id": sku["product_id"], "source_url": sku["url"]},
+        "photo": {"state": "working", "url": old_photo, "mime": "image/webp", "sha256": "a" * 64,
+                  "checked_at": older.isoformat()}}
+    assert DixyProductFields(tmp_path).publish({sku["sku"]: anchor}, {sku["sku"]: observation}) == 1
+
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get("/api/catalog-progress?dixy_store_id=1604")).raise_for_status().json()
+    finally:
+        await engine.transport.close()
+
+    pass_photos = {row["query"]: row["catalog_field_coverage"]["working_photo"]["confirmed"]
+                   for row in response["passes"] if row["source"] == "dixy"}
+    assert pass_photos == {"старое окно": 1, "новое окно": 0}
+    branch, = response["dixy_branch_coverage"]
+    assert branch["catalog_field_coverage"]["working_photo"] == {"confirmed": 0, "total": 1}
+    assert branch["catalog_field_coverage"]["price"] == {"confirmed": 1, "total": 1}
+
+
+@pytest.mark.asyncio
 async def test_dixy_branch_categories_require_latest_card_for_each_exact_variant(tmp_path):
     clock = datetime.now(timezone.utc)
     old = clock - timedelta(hours=26)

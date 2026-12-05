@@ -18,7 +18,7 @@ from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
 from grocery.dixy_detail_fields import dixy_public_fields, preferred_nutrition
-from grocery.dixy_field_store import DixyProductFields, product_key
+from grocery.dixy_field_store import DixyProductFields, photo_matches_candidates, product_key
 from grocery.dixy_progress import (ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anchors, addressed_pass,
                                    distinct_photo_keys, exact_nutrition)
 from grocery.market import canonical_text
@@ -106,7 +106,8 @@ def reusable_fields(runtime, anchors, observed, read_at):
     keys = {sku:product_key(sku,anchor['product_id'],anchor['title'],anchor['url'])
             for sku,anchor in anchors.items()}
     matches = DixyProductFields(runtime).lookup_observations((key for key in keys.values() if key),read_at)
-    photos = {sku:matches[key][1] for sku,key in keys.items() if key in matches and matches[key][1]}
+    photos = {sku:matches[key][1] for sku,key in keys.items() if key in matches
+              and photo_matches_candidates(matches[key][1],anchors[sku].get('address_photo_candidates'))}
     reused = {}
     for sku in distinct_photo_keys(photos) - observed.keys():
         label, stamp = exact_nutrition(anchors[sku],matches[keys[sku]][0],read_at)
@@ -126,7 +127,8 @@ def checkpoint(path, report, anchors):
         if kbju_complete(label):
             labels[sku] = label['basis']
     photos = {sku:row['photo'] for sku,row in {**reused,**items}.items()
-              if snapshot_photo_working(SOURCE,row.get('photo'))}
+              if snapshot_photo_working(SOURCE,row.get('photo'))
+              and photo_matches_candidates(row['photo'],anchors[sku].get('address_photo_candidates'))}
     report['catalog_fields'] = catalog_field_coverage(
         anchors, price={sku for sku, anchor in anchors.items() if 'price_observed_at' in anchor},
         exact_name=anchors, nutrition=labels,

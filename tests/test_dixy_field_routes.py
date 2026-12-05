@@ -95,6 +95,32 @@ def assert_trade_unchanged(current, original):
             if key not in {"nutrition_observation", "product_photo"}} == original.metrics
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_url_still_listed", [False, True])
+async def test_dixy_search_retains_current_photo_urls_and_only_reuses_matching_proof(
+        tmp_path, monkeypatch, old_url_still_listed):
+    from grocery.product_media import attach_photo
+
+    engine = Engine(tmp_path)
+    original = original_offer(observed_at=stamp(0))
+    changed = PHOTO.replace('example.webp','update.webp')
+    candidates = [changed, PHOTO] if old_url_still_listed else [changed]
+    attach_photo(original, PRODUCT_ID, TITLE, candidates, original.observed_at)
+    source_fixture(monkeypatch, engine, original)
+    try:
+        published, _, proof = publish(tmp_path, original_offer())
+        assert published == 1
+        outcome = await engine.run_source('dixy', SearchRequest(query='творог', sources=['dixy'], refresh=True))
+        product, = outcome.offers
+        photo = product.metrics['product_photo']
+        assert photo['images'] == candidates and photo['observed_at'] == original.observed_at
+        assert photo.get('verification') == (proof if old_url_still_listed else None)
+        assert product.nutrition == NUTRITION
+        assert product.price_rub == original.price_rub and product.observed_at == original.observed_at
+    finally:
+        await engine.transport.close()
+
+
 @pytest.mark.parametrize('kcal, retain_previous', [(100,False),(121,True)])
 def test_dixy_publication_keeps_an_older_full_label_only_when_new_partial_label_agrees(
         tmp_path, monkeypatch, kcal, retain_previous):

@@ -53,6 +53,10 @@ def current_field(stamp, read_at):
     return observed if observed is not None and 0 <= read_at-observed <= FIELD_MAX_AGE else None
 
 
+def photo_matches_candidates(photo, candidates):
+    return bool(photo and (not candidates or photo['url'] in candidates))
+
+
 def explicit_label(values):
     if not isinstance(values,dict) or values.get('basis') not in ('100g','100ml'):
         return None
@@ -256,8 +260,9 @@ def apply_fields(offer, key, saved, read_at):
     previous_photo = current_field(existing,read_at)
     if isinstance(raw_binding,dict) and 'verification' in raw_binding and previous_photo is None:
         metrics['product_photo'] = {field:value for field,value in raw_binding.items() if field != 'verification'}
-    if photo and (previous_photo is None or card_observed_time(photo['checked_at']) >= previous_photo):
-        bound = photo_binding(offer,key[1],offer.name,[photo['url']],photo['checked_at'])
+    if (photo_matches_candidates(photo,(binding or {}).get('images'))
+            and (previous_photo is None or card_observed_time(photo['checked_at']) >= previous_photo)):
+        bound = binding or photo_binding(offer,key[1],offer.name,[photo['url']],photo['checked_at'])
         if bound:
             metrics['product_photo'] = bound | {'verification':photo}
 
