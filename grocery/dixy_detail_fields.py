@@ -65,6 +65,20 @@ class _Props(HTMLParser):
 _FIELDS = {'калории': 'kcal', 'ккал': 'kcal', 'белки': 'protein', 'жиры': 'fat',
            'углеводы': 'carbs', 'клетчатка': 'fiber', 'пищевые волокна': 'fiber'}
 _BASIS = re.compile(r'пищевая ценность\s+(?:в|на)\s+100\s*(г|мл)', re.I)
+_DECIMAL = r'[0-9]+(?:[.,][0-9]+)?'
+_NUTRIENT_VALUE = {unit: re.compile(rf'({_DECIMAL})(?:\s*[-–—−]\s*({_DECIMAL}))?(?:\s*{unit})?')
+                   for unit in ('г','ккал')}
+
+
+def nutrient_value(text, unit):
+    match = _NUTRIENT_VALUE[unit].fullmatch(clean(text).casefold())
+    if not match:
+        return None
+    low = float(match[1].replace(',', '.'))
+    high = float(match[2].replace(',', '.')) if match[2] else low
+    if not math.isfinite(low) or not math.isfinite(high) or low > high:
+        return None
+    return low if low == high else [low,high]
 
 
 def dixy_nutrition(markup):
@@ -90,7 +104,6 @@ def dixy_nutrition(markup):
         blocks = holder.children('div', 'block')
         if len(blocks) != 1 or not (rows := blocks[0].children('div', 'block__wrap')):
             return None
-        values = {}
         observed = {}
         for row in rows:
             labels, numbers = row.children('p', 'text'), row.children('span', 'block__title')
@@ -99,26 +112,23 @@ def dixy_nutrition(markup):
             key = _FIELDS.get(clean(labels[0].text()).casefold())
             if key is None:
                 continue
-            unit = 'ккал' if key == 'kcal' else 'г'
-            raw = clean(numbers[0].text()).casefold()
-            match = re.fullmatch(r'([0-9]+(?:[.,][0-9]+)?)(?:\s*' + unit + r')?', raw)
-            number = float(match[1].replace(',', '.')) if match else None
-            if number is not None and not math.isfinite(number):
-                number = None
-            if key in observed and observed[key] != number:
+            value = nutrient_value(numbers[0].text(), 'ккал' if key == 'kcal' else 'г')
+            if key in observed and observed[key] != value:
                 return None
-            observed[key] = number
-            if number is not None:
-                values[key] = number
-        if not values:
+            observed[key] = value
+        exact = {key:value for key,value in observed.items() if isinstance(value,float)}
+        ranges = {key:value for key,value in observed.items() if isinstance(value,list)}
+        if not exact and not ranges:
             return None
-        tables.append({'basis': '100g' if basis[1].casefold() == 'г' else '100ml', **values})
+        tables.append({'basis': '100g' if basis[1].casefold() == 'г' else '100ml', **exact,
+                       **({'ranges':ranges} if ranges else {})})
     return tables[0] if tables and all(table == tables[0] for table in tables) else None
 
 
 def preferred_nutrition(public, address):
     """Reuse a full address label only if a later partial label agrees with it."""
-    if kbju_complete(public) or not kbju_complete(address):
+    has_published_ranges = isinstance(public,dict) and bool(public.get('ranges'))
+    if has_published_ranges or kbju_complete(public) or not kbju_complete(address):
         return public
     if public is None:
         return address

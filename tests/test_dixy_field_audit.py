@@ -449,7 +449,8 @@ async def test_dixy_new_audit_reuses_complete_public_fields_without_republishing
 
 
 @pytest.mark.parametrize('new_label, confirmed', [({'basis':'100g','kcal':90},1), ({'basis':'100g','kcal':72},0),
-                                                   ({'basis':'100ml','kcal':90},0), ({'basis':'100g','fiber':3},0)])
+                                                   ({'basis':'100ml','kcal':90},0), ({'basis':'100g','fiber':3},0),
+                                                   ({'basis':'100g','kcal':90,'ranges':{'fat':[0,2]}},0)])
 def test_dixy_new_partial_branch_label_controls_older_complete_label(tmp_path, new_label, confirmed):
     read_at = datetime.now(timezone.utc)
     observed_at = (read_at - timedelta(seconds=2)).isoformat()

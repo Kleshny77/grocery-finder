@@ -104,7 +104,9 @@ def exact_nutrition(anchor, saved, read_at):
     if saved is None:
         return (address,address_stamp) if address_at is not None else (None,None)
     label, stamp = saved
-    public = label.model_dump(include={'basis','kcal','protein','fat','carbs','fiber'},exclude_none=True)
+    public = label.model_dump(include={'basis','kcal','protein','fat','carbs','fiber','ranges'},exclude_none=True)
+    if not public['ranges']:
+        public.pop('ranges')
     if address_at is None:
         return public, stamp
     newer, older = (address,public) if address_at >= card_observed_time(stamp) else (public,address)
