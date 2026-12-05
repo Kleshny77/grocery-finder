@@ -309,9 +309,28 @@ class LentaPhotos:
         return found
 
     def apply_offers(self, offers):
-        keys = [photo_identity(offer) for offer in offers]
-        found = self.lookup(list(dict.fromkeys(key for key in keys if key)),time.time())
-        return [self.apply_photo(offer,found.get(key,())) for offer,key in zip(offers,keys,strict=True)]
+        targets = [offer_target(offer) for offer in offers]
+        keys = [target.identity() if target else None for target in targets]
+        clock = time.time()
+        found = self.lookup(list(dict.fromkeys(key for key in keys if key)),clock)
+        need_shared = {
+            key for target,key in zip(targets,keys,strict=True)
+            if key and target.images and not target.relevant_proofs(found.get(key,()))
+        }
+        cards = self.category_cards(sorted(need_shared),clock)
+        shared = self.lookup_other_branches([key for key,card in cards.items() if card.get('images')],clock)
+        result = []
+        for offer,target,key in zip(offers,targets,keys,strict=True):
+            proofs = found.get(key,())
+            if key in shared:
+                card = cards[key]
+                listed = card_observed_time(offer.observed_at)
+                checked = card_observed_time(card.get('observed_at'))
+                if listed is not None and checked is not None and listed <= checked:
+                    borrowed = target.matching_shared_proofs(shared[key],card['images'])
+                    proofs = [*borrowed,*proofs]
+            result.append(self.apply_photo(offer,proofs))
+        return result
 
     @staticmethod
     def apply_photo(offer, proofs):
@@ -324,11 +343,13 @@ class LentaPhotos:
         urls = (binding or {}).get('images',[])
         by_url = {proof['url']:proof for proof in proofs}
         photo = next((by_url[url] for url in urls if url in by_url),None)
-        if photo == raw.get('verification'):
-            return offer
         updated = {key:value for key,value in raw.items() if key != 'verification'}
         if photo:
             updated['verification'] = photo
+            primary = photo['url']
+            updated['images'] = [primary,*[url for url in urls if url!=primary]]
+        if updated == raw:
+            return offer
         return offer.model_copy(update={'metrics':offer.metrics | {'product_photo':updated}})
 
 

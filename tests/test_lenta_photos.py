@@ -148,7 +148,9 @@ async def test_lenta_category_reuses_bytes_only_after_exact_second_branch_card(t
     source_target = replace(offer_target(donor),listing_time=clock-60)
     store.record_category_card(source_target,exact_card() | {
         'count':50,'saleLimit':{'maxSaleQuantity':50,'minSaleQuantity':1}},checked_at)
-    target = replace(offer_target(listed_offer(store=secondary)),listing_time=clock-30)
+    recipient = listed_offer(store=secondary)
+    target = replace(offer_target(recipient),listing_time=clock-30)
+    assert store.apply_offers([recipient]) == [recipient]
 
     def upstream(request):
         assert request.url.host == INTEGRATION and request.url.params['stores'] == secondary.id
@@ -162,6 +164,13 @@ async def test_lenta_category_reuses_bytes_only_after_exact_second_branch_card(t
     if not modified:
         assert result['items'][SKU]['photo'] == decoded
         assert result['items'][SKU]['reused_photo_from_other_branch']
+        projected, = store.apply_offers([recipient])
+        assert projected.metrics['product_photo']['verification'] == decoded
+        assert projected.price_rub == recipient.price_rub and projected.observed_at == recipient.observed_at
+        later = recipient.model_copy(update={'observed_at':(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()})
+        assert store.apply_offers([later]) == [later]
+    else:
+        assert store.apply_offers([recipient]) == [recipient]
     if expected_state!='context_unverified':
         assert store.category_cards([target.identity()],time.time())[target.identity()]['published_availability']=='unavailable'
     assert not store.lookup([target.identity()],time.time())
@@ -177,6 +186,39 @@ async def local_api(runtime, upstream):
             yield engine, api
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_lenta_list_prefers_verified_gallery_frame_to_old_thumbnail(tmp_path):
+    from grocery.lenta_photos import LentaPhotos
+    from grocery.list_workflow import Media
+    from grocery.product_media import attach_photo
+
+    original = listed_offer()
+    alternate = IMAGE.replace('package.png','side.png')
+    attach_photo(original,original.id,original.name,[IMAGE,alternate],original.observed_at)
+    sample = png()
+    proof = {'state':'working','url':alternate,'mime':'image/png','sha256':sha256(sample).hexdigest(),
+             'checked_at':datetime.now(timezone.utc).isoformat()}
+    store = LentaPhotos(tmp_path)
+    assert store.record(original,proof,original.observed_at)
+    updated, = store.apply_offers([original])
+    assert updated.metrics['product_photo']['images'] == [alternate,IMAGE]
+
+    def upstream(request):
+        body = sample if str(request.url)==alternate else png(b'\x00\x00\x00\x00')
+        return httpx.Response(200,content=body,headers={'Content-Type':'image/png'})
+
+    async with local_api(tmp_path,upstream) as (engine,_):
+        media = Media(engine)
+        cached = await media.download(original,IMAGE)
+        assert cached is not None
+        media.save(original,{'id':original.id,'name':original.name,'images':[IMAGE],**cached})
+        assert media.cached(original)['primary_url']==IMAGE
+        current = media.cached(updated)
+        assert current['primary_url']==alternate and current['cached_image'] is None
+        assert await media.download(updated,IMAGE) is None
+        assert await media.download(updated,alternate)
 
 
 @pytest.mark.asyncio
