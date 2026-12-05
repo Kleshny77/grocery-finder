@@ -713,6 +713,26 @@ class CatalogProgress:
             ''',(key,row['started_at']))}
             return row
 
+    def magnolia_field_index(self, store_id, read_at):
+        from .magnolia_field_store import category_field_index
+
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('BEGIN')
+            parameters = (store_id,)
+            rows = db.execute('''SELECT data FROM passes
+                WHERE json_extract(data,'$.source')='magnolia' AND json_extract(data,'$.store.id')=?
+            ''',parameters).fetchall()
+            fields = {}
+            for key, sku, proof in db.execute('''
+                SELECT p.key,f.sku,f.data FROM passes p
+                JOIN magnolia_field_observations f ON f.pass_key=p.key
+                AND f.generation=json_extract(p.data,'$.started_at')
+                WHERE json_extract(p.data,'$.source')='magnolia'
+                AND json_extract(p.data,'$.store.id')=?
+            ''',parameters):
+                fields.setdefault(key,{})[sku] = json.loads(proof)
+        return category_field_index((json.loads(data) for data, in rows),fields,read_at)
+
     def record_magnolia_fields(self, target, sku, anchor, fields):
         from .magnolia_fields import field_anchors
 
@@ -992,6 +1012,7 @@ class CatalogProgress:
         from .globus_fields import field_summary as globus_field_summary
         from .globus_package_labels import read_package_labels
         from .magnolia_fields import field_summary
+        from .magnolia_field_store import category_field_index, reusable_category_fields
         from .ranking import normalized_address
         with closing(sqlite3.connect(self.path)) as db:
             db.execute('BEGIN')
@@ -1031,6 +1052,7 @@ class CatalogProgress:
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         clock = datetime.fromtimestamp(now, timezone.utc)
+        magnolia_fields = category_field_index(rows,fields,now)
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
         globus_packages = read_package_labels(self.path.parent) if any(r['source']=='globus' for r in rows) else {}
         category_rows = [r for r in rows if r['source']=='perekrestok' and r.get('scope')=='selected_store_category_feed']
@@ -1067,9 +1089,11 @@ class CatalogProgress:
                     r.get('sku_card_observations',{}),clock)
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 r['sku_fields'] = fields.get(r['key'],{})
+                r['reused_fields'] = reusable_category_fields(r,magnolia_fields,now)
                 r.update(field_summary(r))
                 r.pop('variant_anchors',None)
                 r.pop('sku_fields',None)
+                r.pop('reused_fields',None)
             if r['source']=='globus' and r.get('published_category'):
                 r['sku_fields'] = fields.get(r['key'],{})
                 r.update(globus_field_summary(r, globus_packages))

@@ -52,6 +52,7 @@ def field_anchors(row):
 def field_summary(row):
     anchors = field_anchors(row)
     fields = row.get('sku_fields',{})
+    reused = row.get('reused_fields',{})
     checked = {sku:entry for sku,entry in fields.items() if sku in anchors and entry.get('detail_status')=='verified'}
     failures = Counter(entry['detail_status'] for sku,entry in fields.items()
                        if sku in anchors and entry['detail_status'] not in {'verified','pending'})
@@ -61,16 +62,20 @@ def field_summary(row):
         ranges = label.get('ranges') or {}
         if all(label.get(name) is not None or name in ranges for name in ('kcal','protein','fat','carbs')):
             nutrition[sku] = label.get('basis')
+    photos = {sku for sku,entry in checked.items() if entry['photo']['state']=='working'}
+    related_labels = {sku:entry['nutrition']['basis'] for sku,entry in reused.items()
+                      if 'nutrition' in entry and sku not in nutrition}
+    related_photos = {sku for sku,entry in reused.items() if 'photo' in entry and sku not in photos}
     total = row.get('total') if (row['starts_at_zero'] and not row.get('total_changed')
                                  and not row.get('duplicate_or_invalid_ids')) else None
     return {
         'field_coverage':catalog_field_coverage(row['ids'], reported_total=total, price=row.get('sku_prices',{}),
             availability=(sku for sku,entry in checked.items() if entry['published_availability']!='unknown'),
-            nutrition=nutrition, exact_name=anchors,
-            working_photo=(sku for sku,entry in checked.items() if entry['photo']['state']=='working')),
+            nutrition=nutrition | related_labels, exact_name=anchors, working_photo=photos | related_photos),
         'field_audit':{
             'eligible':len(anchors), 'without_variant_anchor':len(row['ids'])-len(anchors),
-            'details_verified':len(checked), 'pending':sum(_pending(fields.get(sku)) for sku in anchors),
+            'details_verified':len(checked), 'pending':len(pending_field_skus(row)),
+            'reused_nutrition':len(related_labels), 'reused_photos':len(related_photos),
             'detail_failures':dict(sorted(failures.items())),
             'physical_stock_verified':False,
         },
@@ -83,18 +88,29 @@ def _pending(fields):
 
 def pending_field_skus(row):
     fields = row.get('sku_fields',{})
-    pending = (sku for sku in field_anchors(row) if _pending(fields.get(sku)))
+    reused = row.get('reused_fields',{})
+    pending = (sku for sku in field_anchors(row) if _pending(fields.get(sku))
+               and not {'nutrition','photo'} <= reused.get(sku,{}).keys())
     return sorted(pending,key=lambda sku: fields.get(sku,{}).get('retry_attempt_at',''))
 
 
-def catalogue_field_target(progress, state, path):
+def catalogue_field_target(progress, state, path, *, indices=None, clock=None):
     from .continuation import same_branch
+    from .magnolia_field_store import reusable_category_fields
 
     store = Store.model_validate(state['store'])
     target = progress.saved_magnolia_category(store.id,state['query'],path)
-    if target and target['scope']==CATEGORY_SCOPE and same_branch(Store.model_validate(target['store']),store):
-        return target
-    return None
+    if not target or target['scope']!=CATEGORY_SCOPE or not same_branch(Store.model_validate(target['store']),store):
+        return None
+    expected = state['magnolia_category']
+    if any((target.get('published_category') or {}).get(key)!=expected[key] for key in ('path','title','path_titles')):
+        return None
+    clock = time.time() if clock is None else clock
+    indices = {} if indices is None else indices
+    if store.id not in indices:
+        indices[store.id] = progress.magnolia_field_index(store.id,clock)
+    target['reused_fields'] = reusable_category_fields(target,indices[store.id],clock)
+    return target
 
 
 class GenerationChanged(Exception):

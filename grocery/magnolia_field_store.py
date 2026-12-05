@@ -1,11 +1,12 @@
 """Read exact Magnolia fields from the current addressed category generation."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
 from time import time
+from typing import NamedTuple
 
 from .catalog_progress import card_observed_time
 from .magnolia import BASE, _variant_name, product_path
@@ -84,6 +85,132 @@ def _proof(row, sku, fields, read_at):
             or photo['url'] not in fields['photo_candidates'])):
         photo = None
     return anchor,label,photo,fields
+
+
+def _category_lineage(row):
+    category = row.get('published_category') or {}
+    return tuple((item['path'],item['title']) for item in category.get('path_titles',()))
+
+
+def _variant(anchor):
+    return _variant_name(anchor['name']),anchor['path'],anchor['measure']
+
+
+def _listed_urls(row):
+    return Counter(url for anchor in row.get('variant_anchors',{}).values() for url in anchor.get('photo_urls',()))
+
+
+def _fresh_category(row, read_at):
+    observed = row.get('last_observed_at')
+    return row.get('complete') is True and type(observed) in (float,int) and 0 <= read_at-observed <= FIELD_MAX_AGE
+
+
+def _distinct_previews(anchor, counts):
+    previews = frozenset(anchor['photo_urls'])
+    return previews if all(counts[url]==1 for url in previews) else frozenset()
+
+
+class CategoryFieldProof(NamedTuple):
+    store: Store
+    lineage: tuple[tuple[str,str], ...]
+    complete: bool
+    anchor: dict
+    label: Nutrition | None
+    photo: dict | None
+    observation: dict
+    previews: frozenset[str]
+
+
+def category_field_index(rows, fields, read_at):
+    """Index current direct proofs once, including contradictory card observations."""
+    index = defaultdict(list)
+    for row in rows:
+        observations = fields.get(row['key'])
+        if (not observations or row['source']!='magnolia' or row['channel']!='direct'
+                or row.get('scope')!='published_product_category'):
+            continue
+        store = Store.model_validate(row['store'])
+        lineage = _category_lineage(row)
+        if not store.address or not lineage:
+            continue
+        proofs = {}
+        for sku, entry in observations.items():
+            try:
+                proof = _proof(row,sku,entry,read_at)
+            except (KeyError,TypeError,ValueError,OverflowError):
+                continue
+            if proof and _current(entry['observed_at'],read_at):
+                proofs[sku] = proof
+        urls = _listed_urls(row)
+        hashes = Counter(photo['sha256'] for _,_,photo,_ in proofs.values() if photo)
+        verified_urls = Counter(photo['url'] for _,_,photo,_ in proofs.values() if photo)
+        complete = _fresh_category(row,read_at)
+        for sku,(anchor,label,photo,entry) in proofs.items():
+            previews = _distinct_previews(anchor,urls)
+            if photo and (not previews or hashes[photo['sha256']]!=1 or verified_urls[photo['url']]!=1):
+                photo = None
+            index[store.id,sku].append(CategoryFieldProof(store,lineage,complete,anchor,label,photo,entry,previews))
+    return index
+
+
+def reusable_category_fields(target, index, read_at):
+    from .continuation import same_branch
+
+    if not _fresh_category(target,read_at):
+        return {}
+    store = Store.model_validate(target['store'])
+    lineage = _category_lineage(target)
+    if not store.address or not lineage:
+        return {}
+    urls = _listed_urls(target)
+    reused = {}
+    for sku,anchor in target.get('variant_anchors',{}).items():
+        if assorted_product(anchor['name']):
+            continue
+        variant = _variant(anchor)
+        previews = _distinct_previews(anchor,urls)
+        branch = [row for row in index.get((store.id,sku),()) if same_branch(row.store,store)]
+        conflict_at = max((card_observed_time(row.observation['observed_at']) for row in branch
+                           if row.observation['detail_status']!='verified' or _variant(row.anchor)!=variant),default=0)
+        labels, photos = [], []
+        for donor in branch:
+            chain = donor.lineage
+            prefix = min(len(lineage),len(chain))
+            if (not donor.complete or len(lineage)==len(chain) or lineage[:prefix]!=chain[:prefix]
+                    or _variant(donor.anchor)!=variant or donor.observation['detail_status']!='verified'):
+                continue
+            observed = card_observed_time(donor.observation['observed_at'])
+            if observed <= conflict_at:
+                continue
+            if donor.label:
+                labels.append((observed,donor.label))
+            if donor.photo and previews and (donor.photo['url'] in previews or previews==donor.previews):
+                photos.append(donor.photo)
+        result = {}
+        if labels:
+            stamp,label = max(labels,key=lambda pair:pair[0])
+            result['nutrition'] = {'basis':label.basis,'observed_at':stamp}
+        if photos:
+            newest = max(photos,key=lambda proof:card_observed_time(proof['checked_at']))
+            revoked_at = max((card_observed_time(photo['checked_at']) or 0
+                              for row in branch if _variant(row.anchor)==variant
+                              and (photo := row.observation.get('photo')) and photo.get('state') in {'not_found','invalid_image'}
+                              and newest['url'] in row.observation.get('photo_candidates',())),default=0)
+            if card_observed_time(newest['checked_at']) > revoked_at:
+                result['photo'] = newest
+        if result:
+            reused[sku] = result
+    hashes = {}
+    for sku in target['ids']:
+        fields = target.get('sku_fields',{}).get(sku,{})
+        photo = verified_photo('magnolia', fields.get('photo')) or reused.get(sku,{}).get('photo')
+        if photo:
+            hashes[sku] = photo['sha256']
+    shared = Counter(hashes.values())
+    for sku, fields in reused.items():
+        if fields.get('photo') and shared[fields['photo']['sha256']]>1:
+            del fields['photo']
+    return reused
 
 
 def _without_previous_supplement(offer):

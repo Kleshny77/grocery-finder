@@ -216,6 +216,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
     active = ((key,row) for key,row in latest.items() if key not in ambiguous_perekrestok)
     candidates = sorted(active,key=lambda entry: (last_field_attempt(entry[1]),-entry[1]['last_attempt']))
     pending = False
+    magnolia_indices = {}
     for (source,_,category), row in candidates:
         if source == 'pyaterochka':
             summary = row['x5_field_progress']
@@ -270,7 +271,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             target = progress.saved_globus_category(row['state'])
             pending_skus = globus_pending_fields(target) if target else []
         else:
-            target = catalogue_field_target(progress,row['state'],category)
+            target = catalogue_field_target(progress,row['state'],category,indices=magnolia_indices,clock=now)
             pending_skus = pending_field_skus(target) if target else []
         if not target or not target['end_reached'] or not pending_skus:
             continue
