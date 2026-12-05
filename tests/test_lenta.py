@@ -400,3 +400,90 @@ async def test_addressed_pickup_continuation_through_http(tmp_path, monkeypatch,
         await app.state.cursor_jobs.close()
         await jobs.close()
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault,expected_status', [
+    (None, None), ('late_variant_change', 'index_restarted'),
+    ('wrong_category', 'lenta_category_membership_unverified'), ('capped', 'lenta_category_window_unverified'),
+])
+async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(tmp_path, monkeypatch, fault, expected_status):
+    from grocery.engine import Engine
+    from tests.test_magnolia_category import category_api
+
+    calls = []
+    engine = Engine(tmp_path)
+    menu = [{'id':3,'name':'Молочные продукты','parentId':0,'level':1},
+            {'id':128,'name':'Молоко','parentId':3,'level':2},
+            {'id':25733,'name':'Молоко пастеризованное','parentId':128,'level':3},
+            {'id':99,'name':'Другой раздел','parentId':0,'level':1}]
+
+    async def cached_json(url, **kwargs):
+        return {'hubs': [HUB]} if url.endswith('/hub') else {'stores': [DIRECTORY]}
+
+    async def read_json(url, params):
+        assert params['stores'] == '1515' and params['channel'] == 'locc'
+        if url.endswith('/categories'):
+            assert 'query' not in params
+            return {'categories':menu}
+        assert url.endswith('/items')
+        assert 'query' not in params and params['categoryId'] == 128 and params['limit'] == 40
+        offset = params['offset']
+        calls.append(offset)
+        total = 1000 if fault == 'capped' else 41
+        rows = [{'id':sku,'storeId':1515,'categoryId':3,'isWeight':False,
+                 'name':f'Молоко {sku} 200 г','prices':{'price':10000}}
+                for sku in range(offset+1,min(offset+40,total)+1)]
+        if fault == 'wrong_category' and offset:
+            rows[0]['categoryId'] = 99
+        if calls == [0,0,40,0]:
+            rows[0]['prices']['price'] = 12000
+            if fault == 'late_variant_change':
+                rows[0]['name'] = 'Молоко 1 400 г'
+        return {'items':rows,'total':total}
+
+    monkeypatch.setattr(engine.transport,'cached_json',cached_json)
+    monkeypatch.setattr(engine.transport,'json',read_json)
+    try:
+        async with category_api(engine) as api:
+            async def submit(body):
+                result = (await api.post('/api/catalog-queue/continue',json=body)).raise_for_status().json()
+                while result.get('status') == 'running':
+                    result = (await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+                return result
+
+            location = REQ.location.model_dump() | {'address':DIRECTORY['address']}
+            menu_result = await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3})
+            assert menu_result['status'] == 'lenta_menu_observed'
+            assert menu_result['menu_sections'] == 4 and not calls and not engine.catalog_queue.rows()
+            section = {'store_id':'1515','location':location,'category_id':128}
+            starting = await submit({'lenta_category':section,'max_requests':5})
+            if fault == 'capped':
+                assert starting['status'] == expected_status and starting['reported_count'] == 1000
+                assert not engine.catalog_queue.rows()
+                return
+            assert starting['status'] == 'lenta_category_page_read' and starting['unique_products_read'] == 40
+            assert starting['next_position'] == 40
+            engine.search_snapshots.clear()
+            next_batch = await submit({'queue_id':starting['queue_id'],'max_requests':6})
+            catalog, = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+        assert catalog['scope'] == 'published_product_category'
+        assert catalog['channel'] == 'lenta_online_pickup'
+        assert catalog['published_category']['category_id'] == 128
+        assert catalog['published_category']['parent_ids'] == [3]
+        assert not catalog['full_assortment_verified'] and not catalog['physical_shelf_verified']
+        saved = engine.catalog_queue.get(starting['queue_id'])
+        if expected_status:
+            assert next_batch['status'] == expected_status
+            assert not catalog['complete'] and catalog['catalog_field_coverage']['price']['confirmed'] == 40
+            assert saved['state']['next_offset'] == (0 if fault == 'late_variant_change' else 40)
+        else:
+            assert calls == [0,0,40,0]
+            assert saved['status'] == 'complete' and catalog['complete']
+            assert catalog['published_category']['head_verified']
+            fields = catalog['catalog_field_coverage']
+            assert fields['assortment']['confirmed'] == fields['assortment']['total'] == 41
+            assert fields['price']['confirmed'] == fields['exact_name']['confirmed'] == 41
+            assert fields['availability']['confirmed'] == fields['working_photo']['confirmed'] == fields['nutrition']['confirmed'] == 0
+    finally:
+        await engine.transport.close()

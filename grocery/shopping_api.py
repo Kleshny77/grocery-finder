@@ -98,6 +98,13 @@ class GlobusCategoryPlan(BaseModel):
     paths:list[Annotated[str,Field(min_length=1,max_length=256)]]|None=Field(default=None,min_length=1,max_length=12)
 
 
+class LentaCategoryPlan(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    store_id:str=Field(pattern=r'^[1-9][0-9]{0,9}$')
+    location:Location
+    category_id:int|None=Field(default=None,strict=True,ge=1,le=999999999999)
+
+
 class PerekrestokMenuRead(BaseModel):
     model_config=ConfigDict(extra='forbid')
     store_id:str=Field(pattern=r'^[1-9][0-9]{0,11}$')
@@ -138,6 +145,7 @@ class QueueRequest(BaseModel):
     magnolia_categories:MagnoliaCategoryPlan|None=None
     magnolia_batch:list[MagnoliaBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
     globus_categories:GlobusCategoryPlan|None=None
+    lenta_category:LentaCategoryPlan|None=None
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False
@@ -165,6 +173,13 @@ class QueueRequest(BaseModel):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
                        self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None)
+        if self.lenta_category is not None:
+            if (self.queue_id is not None or self.expected_last_attempt is not None or any(field_modes)
+                    or self.magnolia_batch or self.magnolia_categories or self.globus_categories or self.globus_discovery
+                    or self.perekrestok_category or self.perekrestok_menu or self.retry_prices
+                    or self.repair_price_evidence or self.max_pages != 1 or self.max_requests < 1):
+                raise ValueError('Запустите чтение меню или первой страницы «Ленты» отдельной операцией очереди.')
+            self.max_requests = min(self.max_requests,5)
         if self.magnolia_batch is not None:
             if (self.queue_id is not None or self.expected_last_attempt is not None
                     or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -227,6 +242,8 @@ class QueueRequest(BaseModel):
             payload.pop('magnolia_batch',None)
         if self.globus_categories is None:
             payload.pop('globus_categories',None)
+        if self.lenta_category is None:
+            payload.pop('lenta_category',None)
         if self.perekrestok_category is None:
             payload.pop('perekrestok_category',None)
         if self.perekrestok_menu is None:
@@ -277,6 +294,7 @@ def install(app,engine,jobs):
                 'fixprice':'Запрос «категория Кондитерские изделия» выбирает раздел по названию из проверенного меню филиала. Путь раздела также подходит. /api/catalog-progress?fixprice_store_id=… показывает дочитанные разделы текущего меню. Цены, КБЖУ и наличие по данным продавца учитываются отдельно.',
                 'bristol':'Запрос «категория 135» или точное название выбирает раздел из меню филиала. «Категория 367» читает детское питание, «категория 477» — сладости из раздела «Для детей». Сводка по меню доступна в /api/catalog-progress?bristol_store_id=…. Если размер выдачи не опубликован, достижение её конца не даёт процента покрытия.',
                 'amwine':'Запросы «категория шоколада», «категория снеки», «категория продукты» и «категория безалкогольные напитки» читают официальные разделы выбранных филиалов. Очередь дочитывает список и отдельно сохраняет числовую цену и статус наличия, опубликованный в карточке. Физический остаток неизвестен.',
+                'lenta':'Очередь читает официальное меню и адресные списки категорий самовывоза. Итог категории относится к опубликованным страницам выбранного филиала.',
                 'magnolia':'Запрос «категория Молоко» или путь раздела выбирает опубликованную категорию. Очередь читает страницы самовывоза выбранного филиала. Конец списка фиксируется отдельно. Процент рассчитывается только при опубликованном числе товаров.',
                 'globus':'Очередь читает опубликованные разделы выбранного филиала. Сводка меню доступна в /api/catalog-progress?globus_store_id=…. Онлайн-статусы и физическое наличие учитываются отдельно.'},
             'remaining_gaps':{'pyaterochka_review_texts':'Чтение API подключено; у шести проверенных творогов/напитков источник сообщает reviews_count=0. Тексты самой Пятёрочки пока не наблюдались.',
@@ -297,6 +315,8 @@ def install(app,engine,jobs):
                                                      'refresh_completed_field':'refresh_completed',
                                                      'field_audit_limit':'perekrestok_label_limit',
                                                      'field_generation':'perekrestok_label_generation'},
+                                      'lenta':{'endpoint':'/api/catalog-queue/continue','request_field':'lenta_category',
+                                               'menu_when_category_id_omitted':True},
                                       'amwine':{'endpoint':'/api/catalog-queue/continue',
                                                 'field_audit_limit':'amwine_photo_limit',
                                                 'field_audit_recover':'amwine_photo_recover',
@@ -568,6 +588,9 @@ def install(app,engine,jobs):
             return await queue_magnolia_categories(request.magnolia_categories)
         if request.globus_categories:
             return await queue_globus_categories(request.globus_categories)
+        if request.lenta_category:
+            from .lenta_catalog import start
+            return await start(engine,request.lenta_category,request.budget_seconds)
         if request.magnolia_field_limit is not None:
             from .magnolia_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,

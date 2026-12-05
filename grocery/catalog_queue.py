@@ -12,6 +12,8 @@ from uuid import uuid4
 from urllib.parse import urlencode
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, amwine_nutrition_record, observation_day, card_observed_time
+from .lenta_catalog import PRICE_CONTEXT as LENTA_CATEGORY_PRICE_CONTEXT, category_id as lenta_category_id
+from .lenta import BASE as LENTA_BASE, PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL, catalog_params as lenta_catalog_params
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .globus_queue import (SCOPE as GLOBUS_CATEGORY_SCOPE, cursor_scope as globus_cursor_scope,
                            menu_projection as globus_menu_projection, status_cards as globus_status_cards,
@@ -506,8 +508,10 @@ def fixprice_progress(state, previous=None):
 
 def exact_branch_price_offers(state, result, skus):
     source = state['source']
+    lenta_category = lenta_category_id(state)
+    channel = LENTA_PICKUP_CHANNEL if lenta_category is not None else 'direct'
     if (result is None or result.source != source or result.status not in {'ok','partial'}
-            or result.cache_hit or result.read_method == 'access_check' or cursor_channel(state) != 'direct'):
+            or result.cache_hit or result.read_method == 'access_check' or cursor_channel(state) != channel):
         return []
     bristol_category = bristol_cursor_scope(state)
     magnolia_category = magnolia_cursor_scope(state)
@@ -518,12 +522,18 @@ def exact_branch_price_offers(state, result, skus):
     accepted = []
     for offer in (*result.offers, *result.catalog_price_evidence):
         actual = offer.store
-        if (offer.source != source or offer.sales_channel != 'direct' or price_sku(offer) not in skus
+        if (offer.source != source or offer.sales_channel != channel or price_sku(offer) not in skus
                 or not actual or actual.id != store['id'] or not offer.store_context_verified
                 or normalized_address(actual.address) != normalized_address(store.get('address'))
                 or offer.fulfillment != 'pickup' or offer.cache_hit or offer.price_is_reference_only
                 or offer.price_audience == 'personal' or not math.isfinite(offer.price_rub) or offer.price_rub <= 0):
             continue
+        if lenta_category is not None:
+            expected_url = LENTA_BASE + '/catalog/v1/items?' + urlencode(lenta_catalog_params(
+                actual,offset=state['offset'],limit=state['limit'],category=lenta_category))
+            if (result.read_method != 'api' or offer.price_context_method != LENTA_CATEGORY_PRICE_CONTEXT
+                    or offer.id != offer.catalog_product_id or expected_url not in offer.evidence_urls):
+                continue
         if source == 'amwine':
             candidates = state.get('am_candidates')
             matches = [row for row in candidates if isinstance(row,dict) and row.get('article') == price_sku(offer)] \
@@ -1479,6 +1489,9 @@ class CatalogQueue:
 
     @staticmethod
     def key(state,request,*,legacy=False):
+        if (category := lenta_category_id(state)) is not None:
+            context = ('lenta', state['store']['id'], cursor_channel(state), state['scope'], category)
+            return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()[:24]
         if category := globus_cursor_scope(state) or perekrestok_cursor_scope(state) or perekrestok_candidate_scope(state):
             context = (state['source'], state['store']['id'], cursor_channel(state), *category)
             return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()[:24]
@@ -2078,6 +2091,9 @@ class CatalogQueue:
             return
         bristol_category = bristol_cursor_scope(state)
         magnolia_category = magnolia_cursor_scope(state)
+        lenta_category = lenta_category_id(state)
+        if lenta_category is not None and not advance:
+            return
         bristol_cards = None
         if bristol_category and 'bristol_category_cards' in state:
             state = state.copy()
@@ -2090,7 +2106,11 @@ class CatalogQueue:
         processed=processed_ids(state)
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         published_category = None
-        if state['source']=='fixprice':
+        if lenta_category is not None:
+            published_category = state['lenta_category'] | {'head_verified':state.get('lenta_head_verified') is True}
+            if pages_read and following is None and not published_category['head_verified']:
+                raise ValueError('lenta_category_head_unverified')
+        elif state['source']=='fixprice':
             fixprice_progress(state)
             if state['scope']==FIXPRICE_CATEGORY_SCOPE:
                 published_category = fixprice_published_category(state)
@@ -2132,11 +2152,13 @@ class CatalogQueue:
         city_depth = None
         if state['source']=='krasnoe_beloe' and not advance:
             city_depth = kb_city_category_depth(state, catalog_result, observed_at)
-        if state['source'] in {'bristol','winelab','amwine','fixprice'} or (magnolia_category or globus_category) and pages_read:
+        if (state['source'] in {'bristol','winelab','amwine','fixprice'}
+                or (magnolia_category or globus_category or lenta_category is not None) and pages_read):
             if state['source']=='amwine':
                 state = {**state, 'scope': 'category_then_branch_cards' if state.get('am_category') else
                          'suggestions_then_branch_cards'}
-            elif state['source'] != 'fixprice' and not (bristol_category or magnolia_category or globus_category):
+            elif state['source'] != 'fixprice' and not (
+                    bristol_category or magnolia_category or globus_category or lenta_category is not None):
                 state = {**state, 'scope': 'search_results'}
             result = observation[1] if observation else catalog_result
             if (state['source']=='amwine' and state.get('am_category') and state.get('am_listing_batch')
@@ -2268,6 +2290,8 @@ class CatalogQueue:
                         processed,branch_cards,listing_validated=listing_batch is not None)
                 state.pop('am_listing_batch',None)
             same_day=old.get('read_day')==day and same_address and not restart_index
+            if lenta_category is not None and pages_read and position == 0:
+                same_day = False
             if globus_category:
                 same_day = bool(old and same_address and not restart_index
                                 and state['globus_generation'] == old['state']['globus_generation'])
@@ -2412,6 +2436,11 @@ class CatalogQueue:
                                  sku_categories={sku:[str(globus_category[1])] for sku in processed},
                                  sku_card_observations=branch_cards,
                                  variant_anchors={sku:variants[sku] for sku in processed if sku in variants})
+                if lenta_category is not None:
+                    result = observation[1] if observation else catalog_result
+                    variants = (result.browser_evidence.get('lenta_variant_anchors') or {}) if result else {}
+                    depth.update(pass_context=str(lenta_category), published_category=published_category,
+                                 variant_anchors={sku:variants[sku] for sku in processed if sku in variants})
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -2438,6 +2467,8 @@ class CatalogQueue:
                     SELECT c.id FROM cursors c
                     WHERE json_extract(c.data, '$.status')='complete'
                       AND COALESCE(json_extract(c.data, '$.source'),'')!='globus'
+                      AND NOT (json_extract(c.data, '$.source')='lenta'
+                               AND COALESCE(json_extract(c.data, '$.state.scope'),'')='published_product_category')
                       AND COALESCE(json_array_length(c.data, '$.unresolved_ids'), 0)=0
                       AND NOT EXISTS (
                           SELECT 1 FROM magnolia_menus m
@@ -2472,6 +2503,10 @@ class CatalogQueue:
         if state['source']=='pyaterochka':
             for field in ('processed_product_ids','x5_detail_anchors','x5_detail_observations','x5_stock_observations'):
                 state.pop(field,None)
+        if lenta_category_id(state) is not None:
+            state.update(unresolved_reasons={},lenta_head_verified=False)
+            state.pop('lenta_head',None)
+            state.pop('lenta_boundary',None)
         if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):

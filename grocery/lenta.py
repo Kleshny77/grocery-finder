@@ -142,7 +142,18 @@ def product_images(raw):
             for row in images if isinstance(row,dict)]
 
 
-def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
+def catalog_params(store, query=None, *, offset=None, limit=None, category=None):
+    params = dict(stores=store.id, channel=CHANNEL, retailBrand='lo')
+    if query is not None:
+        params['query'] = query
+    if offset is not None:
+        params.update(offset=offset, limit=limit)
+    if category is not None:
+        params['categoryId'] = category
+    return params
+
+
+def parse_product(raw, store, stamp, query, *, offset=None, limit=None, category=None):
     if str(raw.get('storeId')) != store.id or not raw.get('id') or pickup_price_issue(raw):
         return None
     features, prices = raw.get('features') or {}, raw.get('prices') or {}
@@ -156,9 +167,7 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None):
     blocked = raw.get('isBlockedForSale') is True or features.get('isBlockedForSale') is True
     if loyalty:
         warnings.append('Эта цена требует карты Лента; без разрешения цен по карте в рекомендациях не участвует.')
-    params = dict(stores=store.id, channel=CHANNEL, retailBrand='lo', query=query)
-    if offset is not None:
-        params.update(offset=offset, limit=limit)
+    params = catalog_params(store, query, offset=offset, limit=limit, category=category)
     offer = finalize_offer(Offer(id=str(raw['id']), source='lenta', sales_channel=PICKUP_CHANNEL,
         catalog_product_id=str(raw['id']), name=clean(raw['name']), price_rub=price / 100,
         regular_price_rub=regular / 100 if regular and isfinite(regular) and regular > 0 else None,
@@ -200,11 +209,11 @@ def page_error(items, store_id, offset, limit, total):
     return None
 
 
-def addressed_prices(items, store, stamp, query, offset, limit):
+def addressed_prices(items, store, stamp, query, offset, limit, *, category=None):
     local = [row for row in items if str(row.get('storeId')) == store.id]
     counts = Counter(str(row.get('id')) for row in local)
     return [offer for row in local if counts[str(row.get('id'))] == 1
-            and (offer := parse_product(row, store, stamp, query, offset=offset, limit=limit))]
+            and (offer := parse_product(row, store, stamp, query, offset=offset, limit=limit, category=category))]
 
 
 @dataclass
@@ -225,8 +234,12 @@ class Lenta:
         self.continuation_state = None
         self.verify_boundary = True
 
-    async def read_page(self, store, query, offset, limit):
-        params = dict(stores=store.id, channel=CHANNEL, retailBrand='lo', query=query, limit=limit, offset=offset)
+    async def directory(self):
+        directory = await self.t.cached_json(BASE + '/v1/stores', params={'retailBrand':'lo'}, ttl=21600)
+        return directory.get('stores', [])
+
+    async def read_page(self, store, query, offset, limit, *, category=None):
+        params = catalog_params(store, query, offset=offset, limit=limit, category=category)
         data = await self.t.json(BASE + '/catalog/v1/items', params=params)
         items = data.get('items') if isinstance(data, dict) else None
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
@@ -264,6 +277,7 @@ class Lenta:
 
     async def continue_search(self, req, groups):
         from .continuation import same_branch
+        from .lenta_catalog import category_error, category_id, http_failure, read_window
 
         state = self.continuation_state
         expected = Store.model_validate(state['store'])
@@ -274,6 +288,8 @@ class Lenta:
             store, store_format = await self.resolve_group(matching[0], req)
             if not store or not same_branch(store, expected):
                 return SourceResult(source=self.id, status='error', error_code='context_unverified')
+            if category_id(state) is not None:
+                return await read_window(self, store, state)
             offset, limit = state['next_offset'], state['limit']
             if offset and self.verify_boundary:
                 prior, prior_total = await self.read_page(store, req.query, state['offset'], limit)
@@ -287,8 +303,18 @@ class Lenta:
             return SourceResult(source=self.id, status='partial', error_code='request_budget')
         except httpx.HTTPStatusError as error:
             status = ACCESS_STOPS.get(error.response.status_code, 'http_error')
+            if category_id(state) is not None:
+                failure = http_failure(error)
+                status = failure['error_code']
+                return SourceResult(source=self.id, status='error', error_code=status,
+                                    browser_evidence={'read_failure':failure,'failure_scope':'source'}
+                                    if status in ACCESS_STOPS.values() else {})
             return SourceResult(source=self.id, status='error', error_code=status)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except ValueError as error:
+            if category_id(state) is not None:
+                return SourceResult(source=self.id, status='error', error_code=category_error(error))
+            return SourceResult(source=self.id, status='error', error_code='pagination_unverified')
+        except (httpx.HTTPError, KeyError, TypeError):
             return SourceResult(source=self.id, status='error', error_code='pagination_unverified')
         if any(str(row.get('storeId')) != store.id for row in items):
             return SourceResult(source=self.id, status='error', error_code='context_unverified')
@@ -317,13 +343,13 @@ class Lenta:
 
     async def search(self, req):
         try:
-            directory = await self.t.cached_json(BASE + '/v1/stores', params={'retailBrand':'lo'}, ttl=21600)
+            directory = await self.directory()
         except BudgetExceeded:
             return SourceResult(source=self.id, status='partial', error_code='request_budget')
         except httpx.HTTPStatusError as error:
             return SourceResult(source=self.id, status='error',
                                 error_code=ACCESS_STOPS.get(error.response.status_code, 'http_error'))
-        groups = directory_groups(directory.get('stores', []), req)
+        groups = directory_groups(directory, req)
         if self.continuation_state is not None:
             return await self.continue_search(req, groups)
         if not groups:
