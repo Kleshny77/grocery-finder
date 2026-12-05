@@ -11,7 +11,7 @@ from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS
 from .magnit_listing_fields import link_automatic_listing_fields
 from .magnit_scan import (SNAPSHOT_SORTS, UNVERSIONED_RESUME_SECONDS, read_category_menu,
                           scan_snapshot)
-from .magnit_tree_evidence import batch_checkpoints, complete_listing
+from .magnit_tree_evidence import batch_checkpoints, complete_listing, previous_category_checkpoints
 from .offer_state import evidence_age
 from .progress import current_progress, save_progress
 from .transport import NetworkBlocked
@@ -84,9 +84,10 @@ def category_plan(primary, secondary, requested_sort):
     return primary, requested_sort, None
 
 
-def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
+def select_categories(nodes, checkpoints, alternate, requested_sort, limit, *, previous_menu=None):
     queues = {state:[] for state in ('resumable','recoverable','not_read','restartable','unresolved',
-                                     'already_read','refreshable')}
+                                     'already_read','refreshable','recheck_previous_menu')}
+    previous_menu = previous_menu or {}
     plans = {}
     for category, node in nodes.items():
         checkpoint, sort, failed = plans[category] = category_plan(
@@ -103,6 +104,8 @@ def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
             state = 'resumable'
         elif failed:
             state = 'recoverable'
+        elif checkpoint is None and category in previous_menu:
+            state = 'recheck_previous_menu'
         else:
             state = 'restartable' if checkpoint else 'not_read'
         # Preserve open cursors first, then recover a rejected order before new sections.
@@ -110,9 +113,13 @@ def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
     open_work = sorted(queues['resumable']) + sorted(queues['recoverable'])
     discovery = sorted(queues['not_read']) + sorted(queues['restartable'])
     refreshable = sorted(queues['refreshable'],key=lambda item:(item[1],item[2]))
+    rechecks = sorted(queues['recheck_previous_menu'])
     if open_work or discovery:
         refreshable = refreshable[:1] if not queues['resumable'] and limit>1 else []
-    selected = [entry[2] for entry in (open_work + refreshable + discovery)[:limit]]
+    # Keep one slot for discovery when rebuilding earlier coverage.
+    if discovery and rechecks:
+        rechecks = rechecks[:max(0, limit - len(open_work) - len(refreshable) - 1)]
+    selected = [entry[2] for entry in (open_work + refreshable + rechecks + discovery)[:limit]]
     return selected, {state:len(queue) for state, queue in queues.items()}, plans
 
 
@@ -184,6 +191,7 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
     requested_sort = request.snapshot_sort
     other_sort = alternate_sort(requested_sort)
     alternate = {}
+    previous_menu = {}
     try:
         nodes, menu = observed_menu = await checked_menu(reader, snapshots, store, store_type, deadline)
         result.update(menu)
@@ -197,7 +205,10 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         if automatic:
             alternate = await asyncio.to_thread(batch_checkpoints,snapshots,branch,inspected,
                                                 menu | {'sort':SNAPSHOT_SORTS[other_sort]},include_failed_heads=True)
-            requested, counts, plans = select_categories(nodes,checkpoints,alternate,requested_sort,automatic)
+            unread = {key:node for key,node in nodes.items() if key not in checkpoints and key not in alternate}
+            previous_menu = await asyncio.to_thread(previous_category_checkpoints, snapshots, branch, unread, menu)
+            requested, counts, plans = select_categories(nodes,checkpoints,alternate,requested_sort,automatic,
+                                                        previous_menu=previous_menu)
             result.update(selected_category_ids=requested, pending_category_ids=list(requested),
                           category_candidates=counts)
         else:
@@ -249,6 +260,8 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
                 readout['retry_of_snapshot_id'] = recovering['id']
             if refreshing:
                 readout['refresh_of_snapshot_id'] = checkpoint['id']
+            if category in previous_menu:
+                readout['rechecked_from_snapshot_id'] = previous_menu[category]
             continue_batch = automatic and reason in ORDER_FAILURES and order_failure(snapshot)
             if continue_batch and not recovering and not terminal_failure(alternate.get(category)):
                 readout['alternate_sort_pending'] = alternate_sort(sort)

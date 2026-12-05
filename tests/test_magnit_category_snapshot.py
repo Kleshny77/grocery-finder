@@ -157,17 +157,24 @@ async def test_magnit_tree_coverage_excludes_an_older_menu_even_when_the_selecte
         assert before['full_assortment_verified'] is False
         assert (await client.get('/api/catalog-tree-coverage/magnit/999')).status_code == 404
 
-        upstream.rename_milk = True
-        changed = await submit_snapshot(client, {**BODY, 'snapshot_id':initial['id'],'page_offset':40})
-        assert changed['stop_reason'] is None
-        assert changed['snapshot']['category_listing']['declared_count_matched']
-        assert upstream.pages.count(40) == 1
-        after = (await client.get(endpoint)).raise_for_status().json()
-        assert after['menu_sha256'] != initial['menu_sha256']
-        assert after['category_counts']['read'] == 0
-        assert all(row['state'] == 'not_read' for row in after['categories'])
+        for renamed in (True, False):
+            upstream.rename_milk = renamed
+            changed = await submit_snapshot(client, {**BODY, 'snapshot_id':initial['id'],'page_offset':40})
+            assert changed['status'] == 'error' and changed['stop_reason'] == 'snapshot_menu_epoch_changed'
+            assert upstream.pages == [0]
+            current = (await client.get(endpoint)).raise_for_status().json()
+            assert (current['menu_sha256'] == initial['menu_sha256']) is not renamed
+            assert current['menu_first_observed_at'] != initial['menu_first_observed_at']
+            assert current['category_counts']['read'] == 0
+            assert all(row['state'] == 'not_read' for row in current['categories'])
+
         old = (await client.get(f"/api/catalog-snapshots/{initial['id']}")).raise_for_status().json()
-        assert old['menu_sha256'] == initial['menu_sha256'] and old['unique_skus'] == 41
+        assert old['menu_sha256'] == initial['menu_sha256'] and old['unique_skus'] == 40
+        fresh = await submit_snapshot(client, {**BODY, 'max_pages':2})
+        assert fresh['stop_reason'] is None
+        assert fresh['snapshot']['category_listing']['declared_count_matched']
+        assert fresh['snapshot']['id'] != initial['id']
+        assert upstream.pages.count(40) == 1
 
 
 def native_label(*parameters):
