@@ -379,6 +379,19 @@ def scan_magnit_tick(runtime, client, state, ledger):
     state['status'] = 'magnit_catalog_checked'
 
 
+def branch_price_observations(client, result):
+    if isinstance(saved := result.get('branch_price_observations'), list):
+        return saved
+    if search_id := result.get('search_id'):
+        try:
+            return get(client, f'/api/search/{search_id}/catalog-prices')['offers']
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            return None
+    return []
+
+
 def refresh_branch(runtime, client, state, ledger):
     active = state.get('active_branch_refresh')
     if active and not active.get('job_id') and (str(active.get('store_id','')).startswith(('edadeal:','osm:'))
@@ -434,41 +447,35 @@ def refresh_branch(runtime, client, state, ledger):
     match = next((row for row in result.get('sources', []) if row['source'] == active['source']), {})
     prices = []
     unconfirmed_prices = 0
-    if search_id := result.get('search_id'):
-        try:
-            offers = get(client, f'/api/search/{search_id}/catalog-prices')['offers']
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
-                raise
-        else:
-            checked_at = time.time()
-            expected = (active.get('request') or {}).get('location')
-            for offer in offers:
-                store = offer.get('store') or {}
-                if (offer['source'] != active['source'] or store.get('id') != active['store_id']
-                        or offer.get('fulfillment')!='pickup' or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
-                        or offer.get('price_audience') == 'personal'):
-                    continue
-                if expected and (normalized_address(store.get('address'))!=normalized_address(expected['address'])
-                        or None in (store.get('latitude'),store.get('longitude'))
-                        or distance(store['latitude'],store['longitude'],expected['latitude'],expected['longitude'])>30):
-                    unconfirmed_prices += 1
-                    continue
-                channel = offer.get('sales_channel')
-                price = offer.get('price_rub')
-                observed_at = timestamp(offer.get('observed_at'))
-                deadline = price_refresh_due_at(offer)
-                if ((active.get('sales_channel') and channel != active['sales_channel'])
-                        or channel in EXCLUDED_SALES_CHANNELS or offer.get('cache_hit')
-                        or price_scope(active['source'],channel,offer.get('price_context_method'))!='branch_catalog'
-                        or type(price) not in {int,float} or not isfinite(price) or price <= 0
-                        or observed_at is None or not active.get('started_at', 0) <= observed_at <= checked_at
-                        or deadline is None or deadline <= checked_at):
-                    unconfirmed_prices += 1
-                    continue
-                prices.append(offer)
-            if prices:
-                ledger.compare(home_prices(prices), get(client, '/api/wishlist?monitor=true&include_items=false'), check_wishes=False)
+    offers = branch_price_observations(client,result)
+    checked_at = time.time()
+    expected = (active.get('request') or {}).get('location')
+    for offer in offers or []:
+        store = offer.get('store') or {}
+        if (offer['source'] != active['source'] or store.get('id') != active['store_id']
+                or offer.get('fulfillment')!='pickup' or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
+                or offer.get('price_audience') == 'personal'):
+            continue
+        if expected and (normalized_address(store.get('address'))!=normalized_address(expected['address'])
+                or None in (store.get('latitude'),store.get('longitude'))
+                or distance(store['latitude'],store['longitude'],expected['latitude'],expected['longitude'])>30):
+            unconfirmed_prices += 1
+            continue
+        channel = offer.get('sales_channel')
+        price = offer.get('price_rub')
+        observed_at = timestamp(offer.get('observed_at'))
+        deadline = price_refresh_due_at(offer)
+        if ((active.get('sales_channel') and channel != active['sales_channel'])
+                or channel in EXCLUDED_SALES_CHANNELS or offer.get('cache_hit')
+                or price_scope(active['source'],channel,offer.get('price_context_method'))!='branch_catalog'
+                or type(price) not in {int,float} or not isfinite(price) or price <= 0
+                or observed_at is None or not active.get('started_at', 0) <= observed_at <= checked_at
+                or deadline is None or deadline <= checked_at):
+            unconfirmed_prices += 1
+            continue
+        prices.append(offer)
+    if prices:
+        ledger.compare(home_prices(prices), get(client, '/api/wishlist?monitor=true&include_items=false'), check_wishes=False)
     clock = time.time()
     evidence = (match.get('last_check') or {}).get('browser_evidence') or {}
     if match.get('error_code') in RETAILER_BLOCKS or match.get('status') in RETAILER_BLOCKS:
@@ -482,7 +489,7 @@ def refresh_branch(runtime, client, state, ledger):
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
                                     'price_rows': len(prices), 'unconfirmed_price_rows': unconfirmed_prices,
-                                    'reason': match.get('error_code')}
+                                    'reason': match.get('error_code') or ('catalog_snapshot_expired' if offers is None else None)}
     state['branch_refresh_at'] = clock
     state.pop('active_branch_refresh')
     state['status'] = 'branch_refresh_checked'
