@@ -410,3 +410,41 @@ async def test_gallery_proofs_keep_front_image_and_reuse_all_verified_angles(tmp
     proof = gallery['items'][SKU]['photos'][1]
     assert store.label_photo(STORE.id,SKU,proof['url'],proof['sha256'])[1] == proof
     assert store.label_photo('327',SKU,proof['url'],proof['sha256']) is None
+
+
+@pytest.mark.asyncio
+async def test_gallery_continues_after_three_photos_shared_by_two_skus(tmp_path):
+    from grocery.lenta_photos import LentaPhotos
+    from grocery.product_media import attach_photo
+
+    original = listed_offer()
+    urls = [IMAGE.replace('package.png',f'frame-{index}.png') for index in range(5)]
+    images = {url:png(bytes((0,index,255,255))) for index,url in enumerate(urls)}
+    attach_photo(original,original.id,original.name,urls,original.observed_at)
+    other_sku = '527671'
+    other = listed_offer(sku=other_sku,title='Сыр Маасдам весовой',image=IMAGE.replace(SKU,other_sku))
+    duplicate_urls = [url.replace(SKU,other_sku) for url in urls[:3]]
+    attach_photo(other,other.id,other.name,duplicate_urls,other.observed_at)
+    store = LentaPhotos(tmp_path)
+    for duplicate,url in zip(duplicate_urls,urls[:3],strict=True):
+        assert store.record(other,{
+            'state':'working','url':duplicate,'mime':'image/png','sha256':sha256(images[url]).hexdigest(),
+            'checked_at':datetime.now(timezone.utc).isoformat(),
+        },other.observed_at)
+
+    def upstream(request):
+        if request.url.host == INTEGRATION:
+            return httpx.Response(200,json=exact_card() | {'images':[{'pathLarge':url} for url in urls]})
+        return httpx.Response(200,content=images[str(request.url)],headers={'Content-Type':'image/png'})
+
+    async with local_api(tmp_path,upstream) as (engine,api):
+        path,_,_ = save_search(engine,original)
+        body = {'items':[reference(original)],'gallery':True}
+        first = (await api.post(path,json=body)).raise_for_status().json()
+        assert first['retailer_requests']==4 and first['items'][SKU]['state']=='proof_conflict'
+        second = (await api.post(path,json=body)).raise_for_status().json()
+        assert second['retailer_requests']==3
+        assert second['items'][SKU]['candidate_count']==5
+        assert [photo['url'] for photo in second['items'][SKU]['photos']]==urls[3:]
+        third = (await api.post(path,json=body)).raise_for_status().json()
+        assert third['retailer_requests']==0 and third['items']==second['items']

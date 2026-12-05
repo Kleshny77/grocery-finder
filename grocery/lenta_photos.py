@@ -196,6 +196,27 @@ class LentaPhotos:
             return {}
         return found
 
+    def conflicting_urls(self, keys, read_at):
+        if not keys or not self.path.is_file():
+            return {}
+        found = {}
+        cutoff = read_at - PHOTO_MAX_AGE
+        identities = stored_photo_identities(keys)
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
+                rows = db.execute('''SELECT p.identity,p.url FROM photos p
+                    WHERE p.identity IN (SELECT value FROM json_each(?))
+                    AND p.checked BETWEEN ? AND ? AND p.listed<=p.checked
+                    AND EXISTS(SELECT 1 FROM photos q WHERE q.digest=p.digest AND q.sku!=p.sku
+                      AND q.checked BETWEEN ? AND ?)''',
+                    (json.dumps(list(identities)),cutoff,read_at,cutoff,read_at))
+                for stored,url in rows:
+                    for key in identities[stored]:
+                        found.setdefault(key,set()).add(url)
+        except (OSError,sqlite3.Error):
+            return {}
+        return found
+
     @staticmethod
     def _read_photos(db, predicate, parameters, read_at):
         cutoff = read_at - PHOTO_MAX_AGE
@@ -393,6 +414,7 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
     keys = list(dict.fromkeys(key for key in identities if key))
     clock = time.time()
     saved = store.lookup(keys,clock)
+    conflicts = store.conflicting_urls(keys,clock) if gallery else {}
     cards = store.category_cards(keys,clock) if record_cards else {}
     shared = store.lookup_other_branches(keys,clock) if record_cards else {}
     item = {}
@@ -410,12 +432,15 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                 need_card = record_cards and (card_time is None or card_time < (target.listing_time or 0))
                 item = {}
                 if gallery:
-                    candidates = candidates[:MAX_GALLERY_PHOTOS]
+                    disputed = conflicts.get(identity,set()) - previous.keys()
                     item.update(candidate_count=len(candidates),
                                 photos=[previous[url] for url in candidates if url in previous])
                     items[sku] = item
-                    if candidates and len(item['photos'])==len(candidates):
-                        item['state'] = 'reused'
+                    if candidates and all(url in previous or url in disputed for url in candidates):
+                        if len(item['photos'])==len(candidates):
+                            item['state'] = 'reused'
+                        else:
+                            item['state'] = 'partial' if item['photos'] else 'proof_conflict'
                         continue
                 elif not need_card:
                     matches = previous or borrowed
@@ -462,7 +487,7 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                     if gallery:
                         urls = [url for url in candidates if url in detail_urls]
                         item['photos'] = [previous[url] for url in urls if url in previous]
-                        pending = [url for url in urls if url not in previous]
+                        pending = [url for url in urls if url not in previous and url not in disputed][:MAX_GALLERY_PHOTOS]
                     else:
                         urls = [url for url in detail_urls if url in candidates][:1]
                         pending = [url for url in urls if url not in previous]
@@ -488,7 +513,7 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                     if gallery:
                         count = len(item['photos'])
                         item['state'] = ('working' if count==len(candidates)
-                                         else 'partial' if count else 'read_unverified')
+                                         else 'partial' if count else 'proof_conflict' if disputed else 'read_unverified')
                 except httpx.HTTPStatusError as error:
                     status = error.response.status_code
                     if status in ACCESS_STOPS or 'Retry-After' in error.response.headers:
