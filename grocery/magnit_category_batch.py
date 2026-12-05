@@ -1,5 +1,6 @@
 """Resume several addressed category reads against one observed Magnit menu."""
 import asyncio
+from datetime import datetime, timezone
 import time
 
 import httpx
@@ -7,6 +8,7 @@ import httpx
 from .background_maintenance import read_status
 from .budget import Budget, BudgetExceeded, current_budget
 from .deep_catalog import CatalogSnapshots
+from .magnit_listing_fields import link_automatic_listing_fields
 from .magnit_scan import (SNAPSHOT_SORTS, UNVERSIONED_RESUME_SECONDS, read_category_menu,
                           scan_snapshot)
 from .magnit_tree_evidence import batch_checkpoints, complete_listing
@@ -100,6 +102,19 @@ def batch_readout(request, stop_reason=None):
             'full_assortment_verified':False, 'physical_shelf_verified':False}
 
 
+def link_completed_categories(snapshots, store, nodes, menu, categories):
+    completed = {row['category_id']:row['snapshot_id'] for row in categories
+                 if row['state'] in {'read','already_read'}}
+    if not completed:
+        return
+    latest = batch_checkpoints(snapshots,store,{key:nodes[key] for key in completed},menu)
+    clock = datetime.now(timezone.utc)
+    for category, ident in completed.items():
+        checkpoint = latest.get(category)
+        if complete_listing(checkpoint) and checkpoint['id']==ident:
+            link_automatic_listing_fields(snapshots,ident,clock)
+
+
 async def scan_category_batch(reader, depth, request, candidates, deadline):
     requested = request.snapshot_category_batch
     automatic = request.snapshot_next_categories
@@ -185,6 +200,8 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         result['last_menu_observed_at'] = after['menu_observed_at']
         if (after['menu_sha256'], after['menu_first_observed_at']) != (menu['menu_sha256'], menu['menu_first_observed_at']):
             return result | {'stop_reason':'catalog_tree_changed', 'pending_category_ids':requested}
+        await asyncio.to_thread(link_completed_categories,snapshots,store.model_dump(),nodes,
+                                after | {'sort':sort},result['categories'])
         result['menu_reconfirmed'] = True
         if automatic and not requested and counts['unresolved']:
             result['stop_reason'] = 'category_gaps_require_review'
