@@ -82,6 +82,49 @@ def published_evidence(*, scope, revision, full_positions, consistency, source_l
     }
 
 
+def snapshot_listing_manifest(context, pages):
+    """Describe the saved listing windows without reading any product fields."""
+    totals = {page['total'] for page in pages}
+    total = next(iter(totals)) if len(totals) == 1 else None
+    size = context['page_size']
+    indexed = {page['offset']:page for page in pages}
+    rows = [row for page in pages for row in page['rows']]
+    ids = {row['sku'] for row in rows}
+    duplicates = len(rows)-len(ids)
+    gaps = []
+    reached_tail = bool(pages and pages[-1]['next_offset'] is None)
+    if total is not None:
+        for offset in range(0,total,size):
+            page = indexed.get(offset)
+            received = len(page['rows']) if page else 0
+            expected = min(size,total-offset)
+            if received < expected:
+                gap = {'offset':offset,'expected':expected,'received':received,
+                       'reason':'source_short_page' if page else 'not_requested'}
+                if page and page.get('empty_prefix_probe'):
+                    gap['empty_prefix_probe'] = page['empty_prefix_probe']
+                gaps.append(gap)
+    full_positions = bool(total is not None and total==len(ids) and not gaps and reached_tail)
+    consistency = len(totals)==1 and not duplicates
+    limited = any(page['source_limited'] for page in pages)
+    evidence = published_evidence(scope=context['scope'],revision=context['source_revision'],
+        full_positions=full_positions,consistency=consistency,source_limited=limited)
+    if category := context.get('category'):
+        echo = {'id':category['id'],'title':category['title']}
+        reader_verified = bool(pages) and all(page.get('category_echo')==echo for page in pages)
+        replay = (pages[-1].get('category_head_replay') or {}) if reached_tail else {}
+        evidence['category_listing'] = {**category,'reported_total':total,'observed_unique_skus':len(ids),
+            'category_echo_verified_for_all_windows':reader_verified,'head_rechecked':bool(replay),
+            'head_rechecked_at':replay.get('observed_at'),'head_variants_rechecked':'ordered_variants_sha256' in replay,
+            'declared_count_matched':bool(reader_verified and replay and full_positions and consistency and not limited)}
+    return ({
+        'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),
+        'duplicate_rows':duplicates,'gaps':gaps,'source_limited':limited,'reached_tail':reached_tail,
+        'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
+        **evidence,
+    }, rows, ids)
+
+
 PRICE_MAX_AGE_SECONDS = 24 * 60 * 60
 STOCK_MAX_AGE_SECONDS = 5 * 60
 
@@ -759,41 +802,7 @@ class CatalogSnapshots:
 
         context = self.context(ident)
         pages = self.pages(ident)
-        totals = {p['total'] for p in pages}
-        total = next(iter(totals)) if len(totals)==1 else None
-        size = context['page_size']
-        indexed = {p['offset']:p for p in pages}
-        all_rows = [r for p in pages for r in p['rows']]
-        ids = {r['sku'] for r in all_rows}
-        duplicates = len(all_rows)-len(ids)
-        gaps = []
-        end = bool(pages and pages[-1]['next_offset'] is None)
-        if total is not None:
-            for start in range(0,total,size):
-                page = indexed.get(start)
-                count = len(page['rows']) if page else 0
-                expected = min(size,total-start)
-                if count < expected:
-                    gap = {'offset':start,'expected':expected,'received':count,
-                           'reason':'source_short_page' if page else 'not_requested'}
-                    if page and page.get('empty_prefix_probe'):
-                        gap['empty_prefix_probe'] = page['empty_prefix_probe']
-                    gaps.append(gap)
-        full_positions = bool(total is not None and total==len(ids) and not gaps and end)
-        consistency = len(totals)==1 and not duplicates
-        limited = any(p['source_limited'] for p in pages)
-        authority = published_evidence(scope=context['scope'],revision=context['source_revision'],
-            full_positions=full_positions,consistency=consistency,source_limited=limited)
-        if category := context.get('category'):
-            echo = {'id':category['id'],'title':category['title']}
-            reader_verified = bool(pages) and all(page.get('category_echo')==echo for page in pages)
-            head_replay = (pages[-1].get('category_head_replay') or {}) if end else {}
-            authority['category_listing'] = {**category,'reported_total':total,'observed_unique_skus':len(ids),
-                'category_echo_verified_for_all_windows':reader_verified,'head_rechecked':bool(head_replay),
-                'head_rechecked_at':head_replay.get('observed_at'),
-                'head_variants_rechecked':'ordered_variants_sha256' in head_replay,
-                'declared_count_matched':bool(reader_verified and head_replay and full_positions
-                                              and consistency and not limited)}
+        listing, all_rows, ids = snapshot_listing_manifest(context, pages)
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
         newest = {}
         for page in sorted(pages, key=lambda p: p['observed_at']):
@@ -896,8 +905,7 @@ class CatalogSnapshots:
             **{key:context[key] for key in ('menu_sha256','menu_observed_at','menu_first_observed_at') if key in context},
             'first_observed_at':min((p['observed_at'] for p in pages),default=None),
             'end':max((p['observed_at'] for p in pages),default=None),'source_revision':context['source_revision'],
-            'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),
-            'duplicate_rows':duplicates,'gaps':gaps,'source_limited':limited,'reached_tail':end,
+            **listing,
             'resume_boundary_checks':[
                 check | {'variants_rechecked':'ordered_variants_sha256' in check}
                 for page in pages if (check := page.get('resume_boundary'))],
@@ -909,7 +917,7 @@ class CatalogSnapshots:
             'price_states':dict(counts), 'verified_priced_skus':len(priced),
             'conditional_price_coverage':{'confirmed':conditional_prices['fresh'], 'total':counts['quantity_required'],
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
-            'field_coverage':catalog_field_coverage(ids,reported_total=total,price=priced,availability=stock,
+            'field_coverage':catalog_field_coverage(ids,reported_total=listing['reported_total'],price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
             'nutrition_evidence':{
                 'confirmed':len(resolved_nutrition),'total':len(ids),
@@ -947,9 +955,7 @@ class CatalogSnapshots:
                 'unresolved_nutrition_conflict_skus':len(nutrition_conflicts),
                 'unresolved_identity_conflict_skus':len(identity_conflicts),
                 'full_kbju_without_conflicts_skus':len(confirmed_detail_kbju)},
-            'freshness':freshness,
-            'next_unread_offset':next((gap['offset'] for gap in gaps if gap['reason']=='not_requested'),None),
-            **authority}
+            'freshness':freshness}
 
     def trace(self, ident, sku, query=None, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
               stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):

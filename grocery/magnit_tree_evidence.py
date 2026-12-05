@@ -9,7 +9,8 @@ import re
 
 from .catalog_category_fields import listing_variant
 from .coverage_signals import stamp
-from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches, checked_category, encoded
+from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, checked_category, encoded,
+                           snapshot_listing_manifest)
 from .normalize import assorted_product, clean
 
 
@@ -109,7 +110,7 @@ class _ReportSnapshots(CatalogSnapshots):
         return self._connection
 
 
-def latest_observations(db, store, digest, first_observed_at, nodes):
+def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=None, strict_epoch=False):
     candidates = db.execute('''SELECT s.id,s.context,s.started_at,json_group_array(p.recorded_at)
         FROM deep_snapshots s JOIN deep_pages p ON p.snapshot_id=s.id
         WHERE json_extract(s.context,'$.source')=?
@@ -117,20 +118,22 @@ def latest_observations(db, store, digest, first_observed_at, nodes):
         AND json_extract(s.context,'$.scope')=?
         AND CAST(json_extract(s.context,'$.store.id') AS TEXT)=?
         AND json_extract(s.context,'$.menu_sha256')=?
-        GROUP BY s.id''', (SOURCE, CHANNEL, CATEGORY_SCOPE, store['id'], digest))
+        AND json_extract(s.context,'$.category.id') IN (SELECT value FROM json_each(?))
+        GROUP BY s.id''', (SOURCE, CHANNEL, CATEGORY_SCOPE, str(store['id']), digest, encoded(list(nodes))))
     selected = {}
     for ident, raw_context, started_at, times in candidates:
         context = json.loads(raw_context)
         category = context.get('category') or {}
         category_id = category.get('id')
-        if category != nodes.get(category_id) or not branch_matches(store, context.get('store')):
+        if (category != nodes.get(category_id) or not branch_matches(store, context.get('store'))
+                or sort is not None and context['sort'] != sort):
             continue
         start = stamp(started_at)
         menu_time = stamp(context.get('menu_observed_at', started_at))
         menu_first = context.get('menu_first_observed_at')
         if start is None or menu_time is None or not first_observed_at <= menu_time <= start:
             continue
-        if menu_first is not None and stamp(menu_first) != first_observed_at:
+        if (strict_epoch or menu_first is not None) and stamp(menu_first) != first_observed_at:
             continue
         page_times = [stamp(value) for value in json.loads(times)]
         if not page_times or any(value is None or value < start for value in page_times):
@@ -171,7 +174,7 @@ def missing_fields(categories):
     return {'scope': 'category_observations', 'observed_rows': observed_rows, 'missing': missing}
 
 
-def menu_coverage(reader, db, store_id, clock):
+def stored_menu(db, store_id):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_magnit_menus'").fetchone():
         return None
     row = db.execute('''SELECT store,menu,menu_sha256,first_observed_at,last_observed_at
@@ -179,8 +182,14 @@ def menu_coverage(reader, db, store_id, clock):
     if row is None:
         return None
     raw_store, raw_menu, digest, first, last = row
-    store = json.loads(raw_store)
-    menu = json.loads(raw_menu)
+    return json.loads(raw_store), json.loads(raw_menu), digest, first, last
+
+
+def menu_coverage(reader, db, store_id, clock):
+    stored = stored_menu(db, store_id)
+    if stored is None:
+        return None
+    store, menu, digest, first, last = stored
     nodes = {node['id']: node for node in menu['nodes']}
     selected = latest_observations(db, store, digest, stamp(first), nodes)
     observed = []
@@ -236,3 +245,50 @@ def tree_progress(snapshots, store_id):
     with closing(ledger.connect()) as db, db:
         db.execute('BEGIN')
         return menu_coverage(_ReportSnapshots(path, db), db, str(store_id), clock)
+
+
+def _checkpoint(reader, ident, decision):
+    context = reader.context(ident)
+    pages = reader.pages(ident)
+    listing, _, _ = snapshot_listing_manifest(context, pages)
+    observed_times = [page['observed_at'] for page in pages]
+    return {
+        'id': ident, 'start': context['started_at'], 'sort': context['sort'],
+        'source_revision': context['source_revision'],
+        'first_observed_at': min(observed_times, key=stamp), 'end': max(observed_times, key=stamp),
+        'snapshot_decision': decision,
+        **{key:listing[key] for key in ('reported_total','unique_skus','reached_tail','next_unread_offset',
+                                        'source_limited','category_listing')},
+        'menu_sha256': context['menu_sha256'], 'menu_observed_at': context['menu_observed_at'],
+        'menu_first_observed_at': context['menu_first_observed_at'],
+    }
+
+
+def batch_checkpoints(snapshots, store, categories, menu):
+    """Find checkpoint cursors for the exact menu epoch without reading product fields."""
+    path = Path(snapshots.path)
+    if not path.is_file():
+        raise ValueError('catalog_tree_changed')
+    with closing(CatalogSnapshots(path, read_only=True).connect()) as db, db:
+        db.execute('BEGIN')
+        saved = stored_menu(db, store['id'])
+        if saved is None:
+            raise ValueError('catalog_tree_changed')
+        branch, current, digest, first, last = saved
+        epoch = stamp(first)
+        observation = stamp(menu.get('menu_observed_at', first))
+        nodes = {node['id']: node for node in current['nodes']}
+        if (not branch_matches(branch, store) or menu.get('menu_sha256') != digest
+                or stamp(menu.get('menu_first_observed_at')) != epoch or observation is None
+                or not epoch <= observation <= stamp(last)
+                or any(nodes.get(key) != node for key, node in categories.items())):
+            raise ValueError('catalog_tree_changed')
+        selected = latest_observations(db, branch, digest, epoch, categories, sort=menu.get('sort'), strict_epoch=True)
+        decisions = db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_snapshot_decisions'").fetchone()
+        reader = _ReportSnapshots(path, db)
+        checkpoints = {}
+        for category_id, ident in selected.items():
+            saved_decision = (db.execute('SELECT data FROM deep_snapshot_decisions WHERE snapshot_id=?',
+                                         (ident,)).fetchone() if decisions else None)
+            checkpoints[category_id] = _checkpoint(reader, ident, json.loads(saved_decision[0]) if saved_decision else None)
+        return checkpoints
