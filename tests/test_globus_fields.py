@@ -343,6 +343,29 @@ async def test_globus_reuses_verified_photo_without_complete_nutrition(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_globus_online_status_ages_without_aging_same_day_prices(tmp_path, snapshot_clock):
+    transport = GlobusFieldsTransport()
+    async with local_api(tmp_path, transport) as (engine, api):
+        await catalogue(api, engine)
+        first, = (await progress(api))['passes']
+        assert first['freshness']['catalog_availability'] == {
+            'available': 1, 'temporarily_unavailable': 1, 'unavailable': 0, 'unknown': 1,
+        }
+        assert first['freshness']['stock']['fresh'] == 2
+        assert first['freshness']['price']['fresh'] == 3
+        snapshot_clock[0] += 301
+        later, = (await progress(api))['passes']
+        assert later['freshness']['catalog_availability'] == {
+            'available': 0, 'temporarily_unavailable': 0, 'unavailable': 0, 'unknown': 3,
+        }
+        assert later['freshness']['stock']['stale'] == 2
+        assert later['freshness']['price']['fresh'] == 3
+        assert later['catalog_availability_counts'] == first['catalog_availability_counts']
+        assert later['catalog_field_coverage'] == first['catalog_field_coverage']
+        assert later['last_observed_at'] == first['last_observed_at']
+
+
+@pytest.mark.asyncio
 async def test_globus_field_audit_resumes_saved_labels_and_photo_budget(tmp_path):
     initial = GlobusFieldsTransport()
     async with local_api(tmp_path, initial) as (engine, api):

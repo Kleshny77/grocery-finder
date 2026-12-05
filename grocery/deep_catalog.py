@@ -174,11 +174,12 @@ def freshness_policy(clock, price, stock):
     return {'as_of': clock.isoformat(), 'price_max_age_seconds': price, 'stock_max_age_seconds': stock}
 
 
-def branch_card_freshness(skus, prices, cards, clock):
+def branch_card_freshness(skus, prices, cards, clock, *, stock_statuses=None):
     states = ('fresh', 'stale', 'expired', 'unknown')
     counts = {field: dict.fromkeys(states, 0) for field in ('price', 'stock')}
-    statuses = {'in_stock':'available', 'out_of_stock':'unavailable', 'limited':'limited'}
-    available = dict.fromkeys((*statuses.values(), 'unknown'), 0)
+    if stock_statuses is None:
+        stock_statuses = {'in_stock':'available', 'out_of_stock':'unavailable', 'limited':'limited'}
+    available = dict.fromkeys((*stock_statuses.values(), 'unknown'), 0)
     for sku in skus:
         price = prices.get(sku, {})
         amount = price.get('price_rub')
@@ -192,7 +193,7 @@ def branch_card_freshness(skus, prices, cards, clock):
         counts['price'][quote['state']] += 1
 
         card = cards.get(sku, {})
-        listing_status = statuses.get(card.get('published_availability'))
+        listing_status = stock_statuses.get(card.get('published_availability'))
         stock = field_freshness(card.get('observed_at') if listing_status else None,
                                 STOCK_MAX_AGE_SECONDS, clock, cached=card.get('cache_hit', False))
         counts['stock'][stock['state']] += 1
