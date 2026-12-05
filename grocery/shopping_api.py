@@ -578,7 +578,8 @@ def install(app,engine,jobs):
                                       repair_evidence=request.repair_price_evidence,
                                       expected_last_attempt=request.expected_last_attempt)
         from .wishlist import Wishlist
-        from .catalog_queue import cursor_in_sales_scope, cursor_position, perekrestok_cursor_eligible, perekrestok_refresh_due
+        from .catalog_queue import (cursor_in_sales_scope, cursor_position, magnolia_refresh_due,
+                                    magnolia_refresh_work, perekrestok_cursor_eligible, perekrestok_refresh_due)
         from .perekrestok_progress import menu_candidate_cursor_scope, refresh_completed_cursor, start_menu_candidate
         from .background_maintenance import read_status
         from .progress import save_progress
@@ -628,10 +629,13 @@ def install(app,engine,jobs):
             return await start_menu_candidate(engine,row,request.budget_seconds)
         if (refresh := perekrestok_refresh_due(row)) is not None and refresh <= time.time():
             return await refresh_completed_cursor(engine,row,request.budget_seconds)
+        magnolia_due = magnolia_refresh_due(row)
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
-            max_pages=request.max_pages,budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True),
-            expected_last_attempt=row['last_attempt'])
+            max_pages=1 if magnolia_refresh_work(row) else request.max_pages,
+            budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True),
+            expected_last_attempt=row['last_attempt'],
+            refresh_magnolia=magnolia_due is not None and magnolia_due<=time.time())
     cursor_jobs=SearchJobs(run_cursor,capacity=1,storage_path=engine.transport.runtime/'cursor-jobs.sqlite3',
                            resume_model=QueueRequest,diagnostics_path=engine.transport.runtime/'cursor-job-errors.json')
     app.state.cursor_jobs=cursor_jobs
@@ -664,8 +668,12 @@ def install(app,engine,jobs):
         branches = load_journal(runtime / 'coverage-observations.json')['branches']
         pending=[]
         perekrestok_refreshes={}
+        magnolia_refreshes={}
         for row in rows:
             saved=row['state']
+            if cursor_channel(saved)=='direct' and saved.get('magnolia_refresh'):
+                path = saved['magnolia_category']['path']
+                magnolia_refreshes[pass_key(row['source'],saved['store']['id'],'direct',saved['query'],path)] = row
             finished = (row['status']=='complete' and not row.get('unresolved_ids')
                         and not saved.get('am_article_resolution_failures'))
             if saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved) or finished:
@@ -712,6 +720,20 @@ def install(app,engine,jobs):
         passes=[p for p in saved_passes if sales_scope_allowed(p['source'], p['channel'])]
         for observed in passes:
             if (refresh_pending := observed.get('refresh_pending')) is None:
+                continue
+            if observed['source']=='magnolia':
+                cursor = magnolia_refreshes.get(observed['key'])
+                saved = cursor['state'] if cursor else {}
+                refresh = saved.get('magnolia_refresh') or {}
+                if (not cursor or refresh['from_started_at']!=observed['started_at']
+                        or refresh['generation']!=refresh_pending['generation']
+                        or cursor_position(saved,following=True)!=refresh_pending['next_offset']
+                        or saved['read_at']!=refresh_pending['observed_at']
+                        or cursor['unique_products_read']!=refresh_pending['observed_skus']
+                        or not branch_matches(saved['store'],observed['store'])):
+                    observed.pop('refresh_pending')
+                elif cursor['status']=='complete':
+                    refresh_pending['ended_without_publication'] = True
                 continue
             cursor = perekrestok_refreshes.get(observed['key'])
             saved = cursor['state'] if cursor else {}

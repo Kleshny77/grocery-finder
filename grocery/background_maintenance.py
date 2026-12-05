@@ -15,7 +15,7 @@ import httpx
 
 from .catalog_progress import CatalogProgress, observation_day, queue_priority
 from .catalog_queue import (CatalogQueue, CURSOR_FAILURE_COOLDOWN, can_retry_prices,
-                            catalog_cooldown, cursor_channel, magnolia_cursor_scope,
+                            catalog_cooldown, cursor_channel, magnolia_cursor_scope, magnolia_refresh_due, magnolia_refresh_work,
                             perekrestok_cursor_eligible, scheduled_at)
 from .coverage import branch_groups
 from .coverage_journal import load_journal
@@ -36,6 +36,7 @@ PROBE_COOLDOWN = 45 * 60
 JOB_FAILURE_COOLDOWN = CURSOR_FAILURE_COOLDOWN
 PRICE_RETRY_INTERVAL = 4
 FIELD_AUDIT_SLOT = 2
+MAGNOLIA_REFRESH_INTERVAL = 16
 FIELD_AUDIT_LIMIT = 4
 FIELD_AUDIT_REQUESTS = 14
 X5_FIELD_AUDIT_LIMIT = 3
@@ -115,7 +116,7 @@ def branch_key(row):
 
 
 def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
-                  branch_cooldowns=None, source_last_attempts=None):
+                  branch_cooldowns=None, source_last_attempts=None, magnolia_refresh_slot=False):
     def priority(row):
         store = row['state'].get('store') or {}
         branch = observations.get(f"{row['source']}:{store.get('id')}", {})
@@ -126,8 +127,9 @@ def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
 
     state={'source_paused_until':cooldowns,'cursor_paused_until':cursor_cooldowns or {},
            'branch_paused_until':branch_cooldowns or {}}
-    ready = (row for row in rows if (due:=scheduled_at(row,state)) is not None and due<=now)
-    return max(ready, key=priority, default=None)
+    ready = [row for row in rows if (due:=scheduled_at(row,state)) is not None and due<=now]
+    preferred = [row for row in ready if magnolia_refresh_work(row)==magnolia_refresh_slot]
+    return max(preferred or ready, key=priority, default=None)
 
 
 def select_price_retry(rows, source_cooldowns, cursor_cooldowns, *, now, branch_cooldowns=None):
@@ -271,6 +273,8 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             target = progress.saved_globus_category(row['state'])
             pending_skus = globus_pending_fields(target) if target else []
         else:
+            if (refresh_due := magnolia_refresh_due(row)) is not None and refresh_due<=now:
+                continue
             target = catalogue_field_target(progress,row['state'],category,indices=magnolia_indices,clock=now)
             pending_skus = pending_field_skus(target) if target else []
         if not target or not target['end_reached'] or not pending_skus:
@@ -485,11 +489,12 @@ def prepare_catalog_attempt(runtime, state):
     queue = CatalogQueue(runtime)
     rows = queue.rows()
     branches = load_journal(runtime / 'coverage-observations.json')['branches']
+    next_batch = state.get('batches_started', 0)+1
     row = select_cursor(rows, state['source_paused_until'], branches,
                         now=clock, cursor_cooldowns=state['cursor_paused_until'],
                         branch_cooldowns=state['branch_paused_until'],
-                        source_last_attempts=state.get('source_last_attempts'))
-    next_batch = state.get('batches_started', 0)+1
+                        source_last_attempts=state.get('source_last_attempts'),
+                        magnolia_refresh_slot=next_batch % MAGNOLIA_REFRESH_INTERVAL == 1)
     retry = None
     if row is None or next_batch % PRICE_RETRY_INTERVAL == 0:
         retry = select_price_retry(rows, state['source_paused_until'],
@@ -526,7 +531,8 @@ def prepare_catalog_attempt(runtime, state):
             request.update(amwine_photo_recover=True,max_requests=AMWINE_PHOTO_RECOVERY_REQUESTS)
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
-    elif menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None:
+    elif (menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None
+          or magnolia_refresh_work(row)):
         request.update(max_pages=1,max_requests=6)
     else:
         request.update(max_pages=3,max_requests=100)

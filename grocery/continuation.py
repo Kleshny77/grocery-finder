@@ -1,6 +1,7 @@
 """Continue verified catalog slices and saved lookup manifests."""
 import asyncio
 import time
+from uuid import uuid4
 import httpx
 from pydantic import BaseModel,Field
 from .models import SearchRequest,SourceResult,Store
@@ -21,11 +22,12 @@ from .ranking import normalized_address
 from .normalize import distance
 from .shopping import reference_key
 from .catalog_queue import (DIXY_PRICE_ACCESS_STOPS, DIXY_STORE_CHANNELS, can_retry_prices,
-                            completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
+                            catalog_cooldown, completed_dixy_price_cursor, cursor_channel, cursor_in_sales_scope,
                             cursor_position, dixy_price_article, dixy_publisher_retry_after, dixy_retry_result,
                             price_retry_backoff, processed_ids, am_listing_progress,
                             saved_dixy_retry_selection,
-                            bristol_cursor_scope, magnolia_cursor_scope, fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
+                            bristol_cursor_scope, magnolia_cursor_scope, magnolia_refresh_due,
+                            fixprice_cursor_scope, fixprice_progress, exact_branch_price_offers)
 from .catalog_progress import CatalogProgress, observation_day
 from .globus_queue import cursor_scope as globus_cursor_scope
 from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
@@ -43,9 +45,11 @@ class ContinueRequest(BaseModel):
     yield_at_page_boundary:bool=False
 
 
-def options(snapshot):
+def options(snapshot, *, refresh_magnolia=False):
     return [row for r in snapshot.results if not r.cache_hit for row in r.browser_evidence.get('pagination',[])
-            if sales_scope_allowed(row['source'], cursor_channel(row)) and cursor_position(row,following=True) is not None]
+            if sales_scope_allowed(row['source'], cursor_channel(row))
+            and (cursor_position(row,following=True) is not None
+                 or refresh_magnolia and magnolia_cursor_scope(row))]
 
 
 def same_cursor(a,b):
@@ -251,12 +255,12 @@ async def more_globus(engine, snapshot, search_id, request, state):
     return response
 
 
-async def more(engine,search_id,request,*,expected_last_attempt=None):
+async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_magnolia=False):
     async with engine.search_lock:
         snapshot=engine._get_snapshot(search_id)
         if request.source not in SUPPORTED_SOURCES:return {'status':'not_supported','source':request.source,
             'message':'Продолжение страниц этого источника не подтверждено. Поисковые подсказки не выдаются за полный каталог.'}
-        states=[p for p in options(snapshot) if p['source']==request.source
+        states=[p for p in options(snapshot,refresh_magnolia=refresh_magnolia) if p['source']==request.source
                 and (p.get('store') or {}).get('id')==request.store_id
                 and (not request.query or p['query']==request.query)]
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
@@ -302,8 +306,27 @@ async def more(engine,search_id,request,*,expected_last_attempt=None):
                 return {'status':'backoff','retry_after':saved['retry_after'],'pages_read':0,'search_id':search_id}
             state=saved['state']
             if cursor_position(state,following=True) is None:
-                return {'status':'no_next_page','pages_read':0,'search_id':search_id}
-            if saved.get('read_day')==observation_day(time.time()):
+                if not refresh_magnolia or (due := magnolia_refresh_due(saved)) is None or due>time.time():
+                    return {'status':'no_next_page','pages_read':0,'search_id':search_id}
+                from .background_maintenance import read_status
+                from .deep_catalog import branch_matches
+
+                runtime = engine.transport.runtime
+                pause = catalog_cooldown(saved,read_status(runtime))
+                if pause>time.time():
+                    return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
+                store = Store.model_validate(state['store'])
+                category = state['magnolia_category']
+                accepted = CatalogProgress(runtime).saved_magnolia_category(store.id,state['query'],category['path'])
+                if (not accepted or not accepted['complete']
+                        or not branch_matches(accepted['store'],state['store'])
+                        or any(accepted['published_category'][key]!=category[key]
+                               for key in ('path','title','path_titles'))):
+                    return {'status':'magnolia_category_pass_required','pages_read':0,'search_id':search_id}
+                refresh = {'from_started_at':accepted['started_at'],'generation':uuid4().hex}
+                state = engine.catalog_queue.restart_paged_index(snapshot.request,state | {'magnolia_refresh':refresh})
+                previous_day = observation_day(state['read_at'])
+            elif saved.get('read_day')==observation_day(time.time()):
                 state['seen_ids']=saved['seen_ids']
         if request.source=='pyaterochka' and (pause:=engine.catalog_queue.source_retry_after('pyaterochka'))>time.time():
             return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id,
@@ -581,6 +604,8 @@ async def more(engine,search_id,request,*,expected_last_attempt=None):
                         next_state={**next_state,'stop_reason':result.error_code,'read_failure':details}
                 next_state.update(seen_ids=sorted(seen|set(observed)),
                                   read_at=next_state.get('read_at',stamp) if packet_reader else stamp)
+                if magnolia_category and (refresh := state.get('magnolia_refresh')):
+                    next_state['magnolia_refresh'] = refresh
                 state=next_state;pages.append(result)
                 reason=state.get('stop_reason') or (result.error_code if kb or bristol or packet_reader else None)
                 saved_page = engine.catalog_queue.record(snapshot.request,state,advance=True,

@@ -1080,6 +1080,23 @@ def perekrestok_refresh_due(row):
     return None
 
 
+def magnolia_refresh_due(row):
+    state = row['state']
+    read_at = state.get('read_at')
+    if (row['source']=='magnolia' and row['status']=='complete'
+            and cursor_channel(state)=='direct' and state.get('next_page') is None
+            and (state.get('total_index_hits') is not None or state.get('magnolia_refresh'))
+            and magnolia_cursor_scope(state)
+            and type(read_at) in (float,int) and math.isfinite(read_at) and read_at>0):
+        return read_at + 24 * 3600
+    return None
+
+
+def magnolia_refresh_work(row):
+    return (magnolia_refresh_due(row) is not None
+            or row['source']=='magnolia' and row['status']!='complete' and bool(row['state'].get('magnolia_refresh')))
+
+
 def scheduled_at(row, state, *, retry_prices=False):
     source = row['source']
     if not source_policy(source)['scheduled_discovery'] or not cursor_in_sales_scope(row):
@@ -1110,6 +1127,8 @@ def scheduled_at(row, state, *, retry_prices=False):
         return max(pause, row.get('retry_after', 0))
     if (refresh := perekrestok_refresh_due(row)) is not None:
         return max(pause, refresh)
+    if (refresh := magnolia_refresh_due(row)) is not None:
+        return max(pause, row.get('retry_after',0), refresh)
     return None
 
 
@@ -2328,6 +2347,8 @@ class CatalogQueue:
                                  published_category=published_category,
                                  variant_anchors=category_anchors(state.get('magnolia_category_boundary', []),
                                                                  state.get('magnolia_category_photo_urls')))
+                    if refresh := state.get('magnolia_refresh'):
+                        depth['magnolia_refresh'] = refresh
                 if globus_category:
                     result = observation[1] if observation else catalog_result
                     variants = (result.browser_evidence.get('globus_variants') or {}) if result else {}
@@ -2358,10 +2379,17 @@ class CatalogQueue:
             # Keep all unfinished work, including completed indexes whose exact prices need another check.
             db.execute("""
                 DELETE FROM cursors WHERE id IN (
-                    SELECT id FROM cursors
-                    WHERE json_extract(data, '$.status')='complete'
-                      AND COALESCE(json_extract(data, '$.source'),'')!='globus'
-                      AND COALESCE(json_array_length(data, '$.unresolved_ids'), 0)=0
+                    SELECT c.id FROM cursors c
+                    WHERE json_extract(c.data, '$.status')='complete'
+                      AND COALESCE(json_extract(c.data, '$.source'),'')!='globus'
+                      AND COALESCE(json_array_length(c.data, '$.unresolved_ids'), 0)=0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM magnolia_menus m
+                          WHERE json_extract(c.data, '$.source')='magnolia'
+                            AND m.store_id=json_extract(c.data, '$.state.store.id')
+                            AND json_extract(m.data, '$.paths."' ||
+                                json_extract(c.data, '$.state.magnolia_category.path') || '"') IS NOT NULL
+                      )
                     ORDER BY updated DESC LIMIT -1 OFFSET 500
                 )
             """)
@@ -2622,4 +2650,4 @@ class CatalogQueue:
         rows=[r for r in self.rows() if (due:=scheduled_at(r,state or {})) is not None and due<=clock]
         # Oldest attempted source first, then its oldest cursor.
         from .catalog_progress import queue_priority
-        return max(rows,key=lambda r:queue_priority(r,wanted),default=None)
+        return max(rows,key=lambda r:(not magnolia_refresh_work(r),queue_priority(r,wanted)),default=None)
