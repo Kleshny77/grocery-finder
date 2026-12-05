@@ -4,7 +4,7 @@ import hashlib
 import io
 import re
 import warnings
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -24,6 +24,7 @@ PHOTO_HOSTS = {
     'globus': {'image.globus.ru'},
     'ozon_fresh': {'ir.ozone.ru'},
     'amwine': {'amwine.ru'},
+    'bristol': {'api.mobile.bristol.ru'},
 }
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000
@@ -52,11 +53,35 @@ def _decoded_photo(data, mime):
         return False
 
 
+def _bristol_photo_redirect(url):
+    """A transient native blob target; never used as saved product metadata."""
+    if not isinstance(url, str):
+        return None
+    try:
+        p = urlsplit(url)
+        if (p.scheme != 'https' or p.hostname != 'prod-cdn.mobile.bristol.ru'
+                or p.username or p.password or p.port not in (None, 443) or p.fragment
+                or not re.fullmatch(r'/images/[a-z0-9]{28}', p.path)):
+            return None
+        params = parse_qsl(p.query, keep_blank_values=True, strict_parsing=True)
+        required = {'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires',
+                    'X-Amz-Signature', 'X-Amz-SignedHeaders'}
+        keys = [key for key, _ in params]
+        if (not required.issubset(keys) or len(keys) != len(set(keys))
+                or not set(keys).issubset(required | {'response-content-disposition', 'response-content-type'})
+                or any(not value for _, value in params)):
+            return None
+        return url
+    except ValueError:
+        return None
+
+
 async def verify_photo(http, source, url):
-    """One public-image read, bounded in bytes and time; callers own the request budget.
+    """Bounded public-image reads; callers own the request budget.
 
     Static images must fully decode within the pixel cap and match their declared MIME.
     Access refusals propagate so a batch cannot continue probing the same source.
+    Bristol alone permits one validated native blob redirect (at most two requests).
     """
     def result(state, **fields):
         return {'state': state, 'checked_at': now(), **fields}
@@ -64,29 +89,36 @@ async def verify_photo(http, source, url):
         return result('invalid_image')
     try:
         async with asyncio.timeout(PHOTO_TIMEOUT_SECONDS):
-            async with http.stream('GET', allowed, follow_redirects=False, timeout=httpx.Timeout(10, connect=5),
-                                   headers={'Accept': 'image/jpeg,image/png,image/webp', 'Accept-Encoding': 'identity'}) as response:
-                if response.status_code in (401, 403, 429) or 'retry-after' in response.headers:
-                    raise httpx.HTTPStatusError('Image source refused verification', request=response.request, response=response)
-                if response.status_code in (404, 410):
-                    return result('not_found')
-                if response.status_code != 200 or response.headers.get('content-encoding', 'identity').lower() != 'identity':
-                    return result('unverified')
-                mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
-                length = response.headers.get('content-length', '')
-                if mime not in PHOTO_FORMATS or length.isdecimal() and int(length) > MAX_PHOTO_BYTES:
-                    return result('invalid_image')
-                body = bytearray()
-                if response.is_stream_consumed:
-                    body.extend(response.content[:MAX_PHOTO_BYTES+1])
-                else:
-                    async for chunk in response.aiter_raw(chunk_size=65536):
-                        if len(body)+len(chunk) > MAX_PHOTO_BYTES:
-                            return result('invalid_image')
-                        body.extend(chunk)
-                if len(body) > MAX_PHOTO_BYTES or not await asyncio.to_thread(_decoded_photo, body, mime):
-                    return result('invalid_image')
-                return result('working', url=allowed, mime=mime, sha256=hashlib.sha256(body).hexdigest())
+            target = allowed
+            for hop in range(2 if source == 'bristol' else 1):
+                async with http.stream('GET', target, follow_redirects=False, timeout=httpx.Timeout(10, connect=5),
+                                       headers={'Accept': 'image/jpeg,image/png,image/webp', 'Accept-Encoding': 'identity'}) as response:
+                    if response.status_code in (401, 403, 429) or 'retry-after' in response.headers:
+                        raise httpx.HTTPStatusError('Image source refused verification', request=response.request, response=response)
+                    if source == 'bristol' and hop == 0 and response.status_code == 302:
+                        target = _bristol_photo_redirect(response.headers.get('location'))
+                        if target is None:
+                            return result('unverified')
+                        continue
+                    if response.status_code in (404, 410):
+                        return result('not_found')
+                    if response.status_code != 200 or response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                        return result('unverified')
+                    mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+                    length = response.headers.get('content-length', '')
+                    if mime not in PHOTO_FORMATS or length.isdecimal() and int(length) > MAX_PHOTO_BYTES:
+                        return result('invalid_image')
+                    body = bytearray()
+                    if response.is_stream_consumed:
+                        body.extend(response.content[:MAX_PHOTO_BYTES+1])
+                    else:
+                        async for chunk in response.aiter_raw(chunk_size=65536):
+                            if len(body)+len(chunk) > MAX_PHOTO_BYTES:
+                                return result('invalid_image')
+                            body.extend(chunk)
+                    if len(body) > MAX_PHOTO_BYTES or not await asyncio.to_thread(_decoded_photo, body, mime):
+                        return result('invalid_image')
+                    return result('working', url=allowed, mime=mime, sha256=hashlib.sha256(body).hexdigest())
     except httpx.TimeoutException:
         raise
     except httpx.RequestError:
@@ -107,6 +139,10 @@ def image_url(source, url):
         if source == 'amwine' and (p.query or p.fragment or not re.fullmatch(
                 r'/upload/(?:iblock/[a-f0-9]{3}/|resize_cache/iblock/[a-f0-9]{3}/[0-9]+_[0-9]+_[01]/)'
                 r'[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)', p.path, re.I)):
+            return None
+        if source == 'bristol' and (p.query or p.fragment or not re.fullmatch(
+                r'/rails/active_storage/blobs/redirect/[A-Za-z0-9_=-]+--[a-f0-9]{40}/'
+                r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:webp|png|jpe?g)',p.path,re.I)):
             return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):
