@@ -118,8 +118,11 @@ async def test_dixy_photo_denial_keeps_confirmed_fields_and_blocks_report_retry(
 
     with pytest.raises(ValueError, match='Источник ограничил'):
         await audit.run(args)
+    args.resume_from, args.report = args.report, tmp_path / 'more.json'
+    with pytest.raises(ValueError, match='Источник ограничил'):
+        await audit.run(args)
     assert len(transports) == 1 and transports[0].http.is_closed
-    assert len(calls) == 2 and args.report.read_bytes() == saved and ledger.read_bytes() == original
+    assert len(calls) == 2 and args.resume_from.read_bytes() == saved and ledger.read_bytes() == original
 
 
 @pytest.mark.asyncio
@@ -181,6 +184,56 @@ async def test_dixy_audit_resumes_only_the_remaining_read_only_archive_anchors(t
     with pytest.raises(ValueError, match='расходятся с сохранёнными артикулами'):
         await audit.run(args)
     assert len(transports) == 2
+
+
+@pytest.mark.asyncio
+async def test_dixy_seeded_audit_reads_only_new_or_changed_anchors(tmp_path, monkeypatch, audit):
+    args, ledger, prices = archive(tmp_path)
+    urls = {evidence['url']:sku for sku,evidence in prices.items()}
+    calls = []
+
+    def handle(request):
+        url = str(request.url)
+        calls.append(url)
+        sku = urls[url]
+        return page(sku,prices[sku])
+
+    use_mock_transport(audit, monkeypatch, handle)
+    await audit.run(args)
+    seed = args.report
+    original = seed.read_bytes()
+    before = json.loads(original)
+    assert set(before['observations']) == {FIRST,SECOND}
+
+    added = '2000001007'
+    new_url = f'https://dixy.ru/product/tvorog-{added}/'
+    prices[added] = prices[FIRST] | {'id':'91007','name':'Творог новый 450 г','url':new_url}
+    urls[new_url] = added
+    prices[SECOND]['price_rub'] += 1
+    progress = CatalogProgress(args.runtime)
+    progress.record('dixy', STORE, 'dixy_http_store', QUERY, prices, total=9, complete=True,
+                    observed_at=datetime.fromisoformat(STAMP).timestamp() + 1,
+                    scope='network_index_then_store_article_prices', sku_prices=prices)
+    extended = ledger.read_bytes()
+    args.resume_from, args.report = seed, tmp_path / 'extended.json'
+    calls.clear()
+    continued = await audit.run(args)
+    assert continued['resumed_observations'] == 1
+    assert calls == [prices[SECOND]['url'],new_url]
+    latest = json.loads(args.report.read_bytes())
+    assert latest['observations'][FIRST] == before['observations'][FIRST]
+    assert latest['anchors'][SECOND]['price_rub'] == prices[SECOND]['price_rub']
+    assert latest['catalog_fields']['exact_name']['confirmed'] == 3
+    assert seed.read_bytes() == original and ledger.read_bytes() == extended
+
+    revised_store = STORE | {'address':'Москва, Другая улица, 9'}
+    progress.record('dixy', revised_store, 'dixy_http_store', QUERY, prices, total=9, complete=True,
+                    observed_at=datetime.fromisoformat(STAMP).timestamp() + 2,
+                    scope='network_index_then_store_article_prices', sku_prices=prices)
+    args.report = tmp_path / 'other-address.json'
+    with pytest.raises(ValueError, match='не подтверждает сохранённые адресные карточки'):
+        await audit.run(args)
+    assert calls == [prices[SECOND]['url'],new_url] and seed.read_bytes() == original
 
 
 @pytest.mark.asyncio
@@ -369,7 +422,7 @@ async def test_dixy_new_audit_reuses_complete_public_fields_without_republishing
                                                                                    mixed_field_archive):
     sample = mixed_field_archive
     args, unpriced = sample.args, sample.unpriced
-    _, anchors = audit.load_sample(args.runtime, args.store, args.query)
+    _, anchors, _ = audit.load_sample(args.runtime, args.store, args.query)
     observed_at = now()
     photo = {'state': 'working', 'url': sample.photo_url, 'checked_at': observed_at,
              'mime': 'image/png', 'sha256': 'e' * 64}

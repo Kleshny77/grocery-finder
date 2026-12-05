@@ -18,7 +18,7 @@ from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import card_observed_time, pass_key
 from grocery.deep_catalog import kbju_complete, snapshot_photo_working
 from grocery.dixy_detail_fields import dixy_public_fields, preferred_nutrition
-from grocery.dixy_field_store import DixyProductFields, photo_matches_candidates, product_key
+from grocery.dixy_field_store import DixyProductFields, current_field, photo_matches_candidates, product_key
 from grocery.dixy_progress import (ANCHOR_SCOPE, PRICE_CONTEXT, address_field_anchors, addressed_pass,
                                    distinct_photo_keys, exact_nutrition)
 from grocery.market import canonical_text
@@ -33,6 +33,11 @@ CHANNEL = 'dixy_http_store'
 REPORT_SCOPE = 'public_fields_on_archived_branch_articles'
 MAX_HTML_BYTES = 2 * 1024 * 1024
 REQUEST_INTERVAL = 1.0
+
+
+def sample_fingerprint(context, address, anchors):
+    payload = json.dumps([context, address, anchors], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def load_sample(runtime, store_id, query, channel=CHANNEL):
@@ -54,9 +59,9 @@ def load_sample(runtime, store_id, query, channel=CHANNEL):
     context = {'source': SOURCE, 'branch_id': store_id, 'channel': channel, 'query': query,
                'anchor_day': row['day'], 'anchor_scope': ANCHOR_SCOPE, 'network_index_candidates': row['total'],
                'network_index_candidates_read': len(set(row['ids'])), 'anchor_skus': len(anchors)}
-    payload = json.dumps([context, store['address'], anchors], sort_keys=True, ensure_ascii=False)
-    context['anchor_fingerprint'] = hashlib.sha256(payload.encode()).hexdigest()
-    return context, anchors
+    address = store['address']
+    context['anchor_fingerprint'] = sample_fingerprint(context,address,anchors)
+    return context, anchors, address
 
 
 def identity(sku, anchor):
@@ -100,6 +105,30 @@ def observations_match(anchors, observations):
                     and any(url not in anchor.get('address_photo_candidates',[]) for url in candidates)):
                 return False
     return True
+
+
+def resume_observations(path, context, anchors, address, read_at):
+    previous = json.loads(path.read_text(encoding='utf-8'))
+    old_context = previous.get('context') if isinstance(previous,dict) else None
+    if not isinstance(old_context,dict) or previous.get('scope') != REPORT_SCOPE:
+        raise ValueError('Предыдущий отчёт не относится к адресному аудиту «Дикси».')
+    scope = ('source','branch_id','channel','query','anchor_scope')
+    if any(old_context.get(key) != context[key] for key in scope):
+        raise ValueError('Предыдущий отчёт относится к другому филиалу, каналу или запросу «Дикси».')
+    last_run = previous.get('last_run')
+    if isinstance(last_run,dict) and last_run.get('status') == 'source_restricted':
+        raise ValueError('Источник ограничил предыдущий проход. Продолжение по этому отчёту недоступно.')
+    old_anchors = previous.get('anchors')
+    old_observations = previous.get('observations')
+    fields = {key:value for key,value in old_context.items() if key != 'anchor_fingerprint'}
+    if (not isinstance(old_anchors,dict)
+            or old_context.get('anchor_fingerprint') != sample_fingerprint(fields,address,old_anchors)
+            or not observations_match(old_anchors,old_observations)):
+        raise ValueError('Предыдущий отчёт не подтверждает сохранённые адресные карточки «Дикси».')
+    return {sku:observation for sku,observation in old_observations.items()
+            if old_anchors[sku] == anchors.get(sku)
+            and current_field(observation['observed_at'],read_at) is not None
+            and (observation.get('status') == 'verified' or snapshot_photo_working(SOURCE,observation.get('photo')))}
 
 
 def reusable_fields(runtime, anchors, observed, read_at):
@@ -232,16 +261,19 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
 
 
 async def run(args):
-    context, anchors = load_sample(args.runtime, args.store, args.query, getattr(args,'channel',CHANNEL))
+    context, anchors, address = load_sample(args.runtime, args.store, args.query, getattr(args,'channel',CHANNEL))
     exact = {sku:anchor for sku,anchor in anchors.items()
              if product_key(sku,anchor['product_id'],anchor['title'],anchor['url'])}
     path = args.report
     destination = getattr(args,'publish_to',None)
+    seed = getattr(args,'resume_from',None)
     if path.is_relative_to(args.runtime):
         raise ValueError('Сохраняйте измерение за пределами исходного архива SQLite.')
     with path.with_suffix(path.suffix + '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if path.exists():
+            if seed is not None:
+                raise ValueError('Для продолжения из предыдущего отчёта укажите новый выходной файл.')
             report = json.loads(path.read_text(encoding='utf-8'))
             if (report.get('scope') != REPORT_SCOPE or report.get('context') != context
                     or report.get('anchors') != anchors):
@@ -258,6 +290,9 @@ async def run(args):
                 raise ValueError('Сначала нужен сохранённый отчёт проверки полей «Дикси».')
             report = {'scope': REPORT_SCOPE, 'context': context, 'anchors': anchors, 'observations': {},
                       'price_is_archived': True, 'branch_catalog_total_known': False, 'shelf_reference': 'missing'}
+            if seed is not None:
+                report['observations'] = resume_observations(seed,context,exact,address,time.time())
+                report['resumed_observations'] = len(report['observations'])
         if getattr(args,'reuse_verified',False) or 'reused_fields' in report:
             report['reused_fields'] = reusable_fields(args.runtime,exact,report['observations'],time.time())
         transport = Transport(args.runtime)
@@ -269,6 +304,8 @@ async def run(args):
                                           'public_details_pending', 'last_run','unresolved_variant_articles')}
     if 'reused_fields' in report:
         result['reused_fields'] = len(report['reused_fields'])
+    if 'resumed_observations' in report:
+        result['resumed_observations'] = report['resumed_observations']
     return result
 
 
@@ -283,12 +320,16 @@ def main():
     parser.add_argument('--seconds', type=int, default=45, choices=range(10, 91), metavar='10..90')
     parser.add_argument('--reuse-verified', action='store_true',
                         help='Пропустить карточки с проверенными КБЖУ и фото в этом архиве.')
-    parser.add_argument('--publish-to', type=Path, help='Перенести проверенные поля из готового отчёта. Без запросов в магазин.')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--resume-from', type=Path, help='Взять доказательства неизменившихся карточек из предыдущего отчёта.')
+    modes.add_argument('--publish-to', type=Path, help='Перенести проверенные поля из готового отчёта. Без запросов в магазин.')
     args = parser.parse_args()
     args.runtime = args.runtime.expanduser().resolve()
     args.report = args.report.expanduser().resolve()
     if args.publish_to:
         args.publish_to = args.publish_to.expanduser().resolve()
+    if args.resume_from:
+        args.resume_from = args.resume_from.expanduser().resolve()
     try:
         result = asyncio.run(run(args))
     except (OSError, sqlite3.Error, ValueError) as failure:
