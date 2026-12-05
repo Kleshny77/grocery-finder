@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
+from urllib.parse import urlencode
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, amwine_nutrition_record, observation_day, card_observed_time
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
@@ -616,6 +617,37 @@ def exact_branch_price_evidence(offers):
                     if isinstance(read.get(key),str):
                         evidence[sku][key] = read[key]
     return evidence
+
+
+def x5_window_prices(state, result, detail_rows):
+    """Only current exact package prices from this accepted SAP window enter its pass."""
+    from .market import variant_name_tokens
+    from .product_links import pyaterochka_product_url
+
+    anchors = {sku:(anchor,detail) for sku,_,_,anchor,_,detail in detail_rows}
+    accepted = exact_branch_price_offers(state,result,set(anchors))
+    verified = []
+    for offer in accepted:
+        sku = offer.catalog_product_id
+        anchor,detail = anchors[sku]
+        if (offer.id != sku or offer.url != pyaterochka_product_url(sku) or offer.price_basis != 'package'
+                or (offer.amount,offer.amount_unit) != (anchor['amount'],anchor['amount_unit'])
+                or variant_name_tokens(offer.name,(offer.amount,offer.amount_unit))
+                   != variant_name_tokens(anchor['name'],(anchor['amount'],anchor['amount_unit']))
+                or detail and detail['state'] == 'context_unverified'):
+            continue
+        search_url = anchor['listing_url'] + '?' + urlencode({'q':state['query'],'mode':'store'})
+        if offer.price_context_method == 'x5_selected_store_search':
+            if offer.observed_at != anchor['listed_at'] or search_url not in offer.evidence_urls:
+                continue
+        elif offer.price_context_method == 'x5_selected_store_product_detail':
+            if (not detail or detail['state'] != 'verified' or offer.observed_at != detail['observed_at']
+                    or detail['source_url'] not in offer.evidence_urls):
+                continue
+        else:
+            continue
+        verified.append(offer)
+    return exact_branch_price_evidence(verified)
 
 
 def amwine_manifest_articles(rows):
@@ -1977,6 +2009,8 @@ class CatalogQueue:
         error=error or state.get('stop_reason')
         x5_rows = x5_window_details(state,observation[1] if observation else catalog_result,stamp)
         branch_prices = None
+        if state['source']=='pyaterochka' and cursor_channel(state)=='direct' and pages_read:
+            branch_prices = x5_window_prices(state,observation[1] if observation else catalog_result,x5_rows)
         branch_cards = None
         listing_batch = None
         city_depth = None
@@ -2253,7 +2287,8 @@ class CatalogQueue:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
                     depth['sku_prices'] = branch_prices
-                    depth['sku_price_gaps'] = state['unresolved_reasons']
+                    depth['sku_price_gaps'] = (dict.fromkeys(set(processed)-branch_prices.keys(),'price_evidence_missing')
+                        if state['source']=='pyaterochka' else state['unresolved_reasons'])
                 if (pages_read and state['source']=='dixy' and depth['channel'] in DIXY_STORE_CHANNELS
                         and 'unresolved_product_ids' in state):
                     result = observation[1] if observation else catalog_result

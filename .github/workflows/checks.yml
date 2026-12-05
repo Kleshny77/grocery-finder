@@ -44,7 +44,7 @@ jobs:
           tests/test_perekrestok_category_cursor.py tests/test_perekrestok_category_head.py tests/test_shopping_extensions.py
           tests/test_perekrestok_category_refresh.py tests/test_perekrestok_refresh_reporting.py
           tests/test_perekrestok_field_audit.py tests/test_perekrestok_label_queue_api.py
-          tests/test_x5.py tests/test_x5_label_provenance.py tests/test_x5_detail_progress.py
+          tests/test_x5.py tests/test_x5_label_provenance.py tests/test_x5_detail_progress.py tests/test_x5_price_evidence.py
           tests/test_x5_detail_store.py tests/test_x5_fields.py tests/test_background_x5.py
           tests/test_perekrestok_weighted_fields.py
           tests/test_background_ozon.py tests/test_ozon_fresh.py tests/test_ozon_selected_refresh.py
