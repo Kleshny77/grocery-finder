@@ -425,13 +425,30 @@ class CatalogSnapshots:
         return sqlite3.connect(self.path)
 
     def start(self, source, store, channel, sort, page_size, *, zone=None, revision=None,
-              scope='published_catalog', schema=1, category=None):
+              scope='published_catalog', schema=1, category=None, menu_sha256=None, menu_observed_at=None,
+              menu_first_observed_at=None):
         context = {'source':source, 'store':store, 'channel':channel, 'sort':sort, 'page_size':page_size,
                    'zone':zone, 'source_revision':revision, 'scope':scope, 'schema':schema}
         if scope==CATEGORY_SCOPE:
             context['category'] = checked_category(category)
         elif category is not None:
             raise ValueError('snapshot_category_context_invalid')
+        if menu_sha256 is not None:
+            if (source != 'magnit' or channel != 'magnit_in_store' or scope != CATEGORY_SCOPE
+                    or not isinstance(menu_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', menu_sha256)):
+                raise ValueError('snapshot_category_menu_invalid')
+            context['menu_sha256'] = menu_sha256
+        if menu_observed_at is not None or menu_first_observed_at is not None:
+            from .coverage_signals import stamp
+
+            observed = stamp(menu_observed_at)
+            first = stamp(menu_first_observed_at)
+            if (menu_sha256 is None or observed is None
+                    or menu_first_observed_at is not None and (first is None or first > observed)):
+                raise ValueError('snapshot_category_menu_invalid')
+            context['menu_observed_at'] = menu_observed_at
+            if menu_first_observed_at is not None:
+                context['menu_first_observed_at'] = menu_first_observed_at
         ident = uuid.uuid4().hex
         with closing(self.connect()) as db, db:
             db.execute('INSERT INTO deep_snapshots VALUES(?,?,?)', (ident,encoded(context),now()))
@@ -876,6 +893,7 @@ class CatalogSnapshots:
                                               ('available','unavailable','unknown')}
         return {'id':ident,'source':context['source'],'store_id':context['store']['id'],'channel':context['channel'],
             'zone':context['zone'],'schema':context['schema'],'sort':context['sort'],'start':context['started_at'],
+            **{key:context[key] for key in ('menu_sha256','menu_observed_at','menu_first_observed_at') if key in context},
             'first_observed_at':min((p['observed_at'] for p in pages),default=None),
             'end':max((p['observed_at'] for p in pages),default=None),'source_revision':context['source_revision'],
             'reported_total':total,'reported_totals':sorted(totals),'pages':len(pages),'unique_skus':len(ids),

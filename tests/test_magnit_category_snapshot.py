@@ -41,6 +41,7 @@ class MagnitCategoryAPI:
         self.resumed = False
         self.pages = []
         self.add_child = False
+        self.rename_milk = False
 
     async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
         consume()
@@ -55,10 +56,11 @@ class MagnitCategoryAPI:
             eggs = {'id': EGGS['id'], 'name': EGGS['title'], 'seoCode': 'yaytsa', 'catalogType': '1'}
             if self.add_child:
                 eggs['children'] = [{'id': 64049, 'name': 'Куриные яйца', 'catalogType': '1'}]
+            milk_title = 'Молоко питьевое' if self.rename_milk else MILK['title']
             return {'items': [{'id': DAIRY['id'], 'name': DAIRY['title'], 'seoCode': 'molochnyy-prilavok',
                                'catalogType': '1', 'children': [
                                    eggs,
-                                   {'id': MILK['id'], 'name': MILK['title'], 'seoCode': 'moloko', 'catalogType': '1'},
+                                   {'id': MILK['id'], 'name': milk_title, 'seoCode': 'moloko', 'catalogType': '1'},
                                ]}]}
         if path == f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}':
             assert method == 'GET' and params == {'storetype': '1', 'catalogtype': '1'}
@@ -132,6 +134,40 @@ async def submit_snapshot(client, body):
         return result
 
     return await asyncio.wait_for(submit(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_magnit_tree_coverage_excludes_an_older_menu_even_when_the_selected_category_is_unchanged(tmp_path):
+    upstream = MagnitCategoryAPI()
+    endpoint = f'/api/catalog-tree-coverage/magnit/{STORE.id}'
+    async with scan_client(tmp_path, upstream) as client:
+        assert (await client.get(endpoint)).status_code == 404
+        initial = (await submit_snapshot(client, BODY))['snapshot']
+        assert initial['menu_observed_at'] == initial['menu_first_observed_at']
+
+    async with scan_client(tmp_path, upstream) as client:
+        before = (await client.get(endpoint)).raise_for_status().json()
+        assert before['menu_sha256'] == initial['menu_sha256']
+        assert before['menu_observed_at'] == initial['menu_observed_at']
+        assert before['category_counts'] == {'total':3,'read':1,'declared_count_matched':0,'partial':1,'not_read':2}
+        eggs = next(row for row in before['categories'] if row['id'] == EGGS['id'])
+        assert eggs['snapshot_id'] == initial['id'] and eggs['state'] == 'partial'
+        assert eggs['source_expected_count'] == 41 and eggs['observed_unique_skus'] == 40
+        assert before['observed_unique_skus'] == 40 and before['independent_assortment_total'] is None
+        assert before['full_assortment_verified'] is False
+        assert (await client.get('/api/catalog-tree-coverage/magnit/999')).status_code == 404
+
+        upstream.rename_milk = True
+        changed = await submit_snapshot(client, {**BODY, 'snapshot_id':initial['id'],'page_offset':40})
+        assert changed['stop_reason'] is None
+        assert changed['snapshot']['category_listing']['declared_count_matched']
+        assert upstream.pages.count(40) == 1
+        after = (await client.get(endpoint)).raise_for_status().json()
+        assert after['menu_sha256'] != initial['menu_sha256']
+        assert after['category_counts']['read'] == 0
+        assert all(row['state'] == 'not_read' for row in after['categories'])
+        old = (await client.get(f"/api/catalog-snapshots/{initial['id']}")).raise_for_status().json()
+        assert old['menu_sha256'] == initial['menu_sha256'] and old['unique_skus'] == 41
 
 
 def native_label(*parameters):
@@ -864,6 +900,9 @@ async def test_magnit_snapshot_resume_only_compares_child_ids_when_previously_ob
         async def old_category(*args):
             category = await current_category(*args)
             category.pop('child_ids')
+            category.pop('menu_sha256', None)
+            category.pop('menu_observed_at', None)
+            category.pop('menu_first_observed_at', None)
             return category
 
         with monkeypatch.context() as legacy_patch:

@@ -236,7 +236,7 @@ def install(app, engine):
 
     from .catalog_generations import CatalogGenerations
     from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS
-    from fastapi import HTTPException, Query
+    from fastapi import HTTPException, Path as ApiPath, Query
 
     @app.get('/api/coverage-signals')
     def coverage_signals(include_resolved: bool = False):
@@ -261,6 +261,17 @@ def install(app, engine):
         options = dict(price_max_age_seconds=price_max_age_seconds, stock_max_age_seconds=stock_max_age_seconds)
         reading = snapshots.trace(snapshot_id, sku, query, **options) if sku else snapshots.manifest(snapshot_id, **options)
         return reading | CatalogGenerations(snapshots).status(snapshot_id, sku)
+
+    @app.get('/api/catalog-tree-coverage/magnit/{store_id}')
+    def catalog_tree_coverage(store_id: str = ApiPath(pattern=r'^[0-9]{1,14}$')):
+        from .magnit_tree_evidence import tree_progress
+
+        path = engine.transport.runtime / 'catalog-progress.sqlite3'
+        if path.is_file():
+            result = tree_progress(CatalogSnapshots(path, read_only=True), store_id)
+            if result is not None:
+                return result
+        raise HTTPException(404, 'Сохранённое меню филиала не найдено')
 
     @app.post('/api/catalog-snapshots/{snapshot_id}/field-reuse')
     def field_reuse(snapshot_id: SnapshotId, request: SnapshotFieldReuseRequest):

@@ -35,7 +35,7 @@ MACRO_LABELS = {'белки', 'белок', 'белков', 'жиры', 'жир'
 MACRO_INTERVAL = re.compile(r'(\d+(?:[.,]\d+)?)\s*[-–—]\s*(\d+(?:[.,]\d+)?)(?:\s*(?:г|ккал))?', re.I)
 
 
-async def current_category(reader, store, store_type, category_id):
+async def current_category(reader, store, store_type, category_id, snapshots=None):
     if type(category_id) is not int or category_id <= 0:
         raise ValueError('category_context_mismatch')
     data = await reader.t.json('https://magnit.ru/webgate/v3/categories/store/' + store.id,
@@ -44,7 +44,7 @@ async def current_category(reader, store, store_type, category_id):
     if not isinstance(roots, list):
         raise ValueError('category_context_mismatch')
     pending = [(node, []) for node in roots]
-    seen, selected, selected_children = set(), None, None
+    nodes = {}
     while pending:
         node, path = pending.pop()
         if not isinstance(node, dict) or str(node.get('catalogType')) != '1':
@@ -55,19 +55,26 @@ async def current_category(reader, store, store_type, category_id):
             ident = int(ident)
         children = node.get('children')
         children = [] if children is None else children
-        if type(ident) is not int or ident <= 0 or ident in seen or not title or not isinstance(children, list):
+        if type(ident) is not int or ident <= 0 or ident in nodes or not title or not isinstance(children, list):
             raise ValueError('category_context_mismatch')
-        seen.add(ident)
+        if path:
+            nodes[path[-1]['id']]['child_ids'].append(ident)
         path = [*path, {'id':ident,'title':title}]
-        if ident == category_id:
-            selected = {'id':ident,'title':title,'path':path}
-            selected_children = children
+        nodes[ident] = {'id':ident,'title':title,'path':path,'child_ids':[]}
         pending.extend((child, path) for child in children)
+    menu = {}
+    if snapshots is not None and nodes:
+        from .magnit_tree_evidence import record_menu
+
+        observed_at = now()
+        digest, first_observed_at = record_menu(
+            snapshots, store.model_dump(), store_type, list(nodes.values()), observed_at)
+        menu = {'menu_sha256':digest, 'menu_observed_at':observed_at,
+                'menu_first_observed_at':first_observed_at}
+    selected = nodes.get(category_id)
     if selected is None:
         raise ValueError('category_context_mismatch')
-    # Every child has passed the same strict node checks before this is exposed.
-    selected['child_ids'] = sorted(int(child['id']) for child in selected_children)
-    return selected
+    return {**selected, 'child_ids':sorted(selected['child_ids']), **menu}
 
 
 def category_echo(data, category):
@@ -471,6 +478,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
     sort = SNAPSHOT_SORTS[request.snapshot_sort]
     category_id = getattr(request, 'snapshot_category_id', None)
     category, context = None, None
+    menu = {}
     seen = set()
     verify_boundary = False
     previous = None
@@ -494,7 +502,9 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or budget and not budget.remaining():
                 return {'status':'complete','stop_reason':'budget','source':'magnit'}
-            category = await asyncio.wait_for(current_category(reader,store,store_type,category_id),remaining)
+            category = await asyncio.wait_for(current_category(reader,store,store_type,category_id,snapshots),remaining)
+            menu = {key:category.pop(key) for key in ('menu_sha256','menu_observed_at','menu_first_observed_at')
+                    if key in category}
             if context is not None:
                 previous_category = context['category']
                 if (any(previous_category.get(key) != category[key] for key in ('id','title','path'))
@@ -539,7 +549,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
         except ValueError as error:
             return {'status':'error','stop_reason':str(error),'source':'magnit'}
     else:
-        options = {'category':category,'scope':CATEGORY_SCOPE} if category is not None else {}
+        options = {'category':category, 'scope':CATEGORY_SCOPE, **menu} if category is not None else {}
         ident = snapshots.start('magnit',selected,CHANNEL,sort,PAGE_SIZE,**options)
         reported_total = None
     error = None

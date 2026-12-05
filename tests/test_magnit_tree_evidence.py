@@ -1,0 +1,238 @@
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, listing_variant_fingerprint, ordered_listing_variants
+from grocery.magnit_tree_evidence import CHANNEL, record_menu, tree_progress
+
+
+STORE = {'id': '541', 'name': 'Магнит', 'address': 'Москва, Тестовая улица, 9',
+         'latitude': 55.8, 'longitude': 37.75}
+
+
+def menu():
+    root = {'id': 100, 'title': 'Молочный прилавок'}
+    children = [{'id': 101, 'title': 'Молоко'}, {'id': 102, 'title': 'Творог'}, {'id': 103, 'title': 'Сыры'}]
+    return [{**root, 'path': [root], 'child_ids': [node['id'] for node in children]},
+            *[{**node, 'path': [root, node], 'child_ids': []} for node in children]]
+
+
+@pytest.fixture
+def history(tmp_path, monkeypatch):
+    base = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    def at(seconds):
+        return (base + timedelta(seconds=seconds)).isoformat()
+
+    def start_at(seconds):
+        monkeypatch.setattr('grocery.deep_catalog.now', lambda: at(seconds))
+
+    return CatalogSnapshots(tmp_path/'catalog-progress.sqlite3'), at, start_at
+
+
+def listing(sku, name, store=STORE, *, priced=True):
+    state = 'priced' if priced else 'price_missing'
+    offer = {'id': sku, 'store': store, 'source': 'magnit', 'sales_channel': CHANNEL,
+             'store_context_verified': True, 'price_rub': 115.0}
+    return {'sku': sku, 'name': name, 'price_state': state,
+            'offer': offer if priced else None, 'availability': 'available' if priced else 'unknown'}
+
+
+def save_listing(ledger, category, rows, observed_at, *, store=STORE, digest=None, menu_time=None,
+                 menu_first=None, total=None, next_offset=None, verify_variants=True):
+    total = len(rows) if total is None else total
+    category_echo = {key: category[key] for key in ('id', 'title')}
+    epoch = {'menu_first_observed_at': menu_first} if menu_first is not None else {}
+    ident = ledger.start('magnit', store, CHANNEL, {'order': 'asc', 'type': 'price'}, max(len(rows), 1),
+                         scope=CATEGORY_SCOPE, category=category, menu_sha256=digest, menu_observed_at=menu_time,
+                         **epoch)
+    replay = None
+    if next_offset is None:
+        replay = {'category_id': category['id'], 'total': total, 'observed_at': observed_at,
+                  'ordered_sku_ids': [row['sku'] for row in rows]}
+        if verify_variants:
+            replay['ordered_variants_sha256'] = listing_variant_fingerprint(ordered_listing_variants(rows))
+    ledger.record(ident, store=store, channel=CHANNEL, offset=0, total=total, next_offset=next_offset,
+                  observed_at=observed_at, rows=rows, category_echo=category_echo, category_head_replay=replay)
+    return ident
+
+
+def categories(report):
+    return {entry['id']: entry for entry in report['categories']}
+
+
+def test_menu_is_canonical_and_newer_validated_observations_win(history):
+    ledger, at, _ = history
+    nodes = menu()
+    digest, first_observed_at = record_menu(ledger, STORE, '1', nodes, at(1))
+    shuffled = deepcopy(nodes)
+    shuffled[0]['child_ids'].reverse()
+    assert record_menu(ledger, STORE, '1', list(reversed(shuffled)), at(5)) == (digest, first_observed_at)
+
+    assert record_menu(ledger, STORE, '6', nodes, at(0))[0] != digest
+    report = tree_progress(ledger, STORE['id'])
+    assert report['menu_observed_at'] == at(5)
+    assert report['menu_first_observed_at'] == at(1)
+    assert report['menu_sha256'] == digest
+    assert report['store_type'] == '1'
+    assert report['category_counts'] == {'total': 4, 'read': 0, 'not_read': 4,
+                                         'declared_count_matched': 0, 'partial': 0}
+    assert tree_progress(ledger, '9876') is None
+
+
+@pytest.mark.parametrize('bad_tree', ['empty', 'duplicate', 'missing_child', 'bad_parent', 'invalid_path'])
+def test_malformed_tree_cannot_replace_valid_branch_menu(history, bad_tree):
+    ledger, at, _ = history
+    nodes = menu()
+    digest, _ = record_menu(ledger, STORE, '1', nodes, at(1))
+    wrong = deepcopy(nodes)
+    if bad_tree == 'empty':
+        wrong.clear()
+    elif bad_tree == 'duplicate':
+        wrong.append(wrong[1])
+    elif bad_tree == 'missing_child':
+        wrong.pop()
+    elif bad_tree == 'bad_parent':
+        wrong[0]['child_ids'].pop()
+    elif bad_tree == 'invalid_path':
+        wrong[1]['path'][0]['title'] = 'Другой корень'
+    with pytest.raises(ValueError):
+        record_menu(ledger, STORE, '1', wrong, at(2))
+    report = tree_progress(ledger, STORE['id'])
+    assert report['menu_sha256'] == digest
+    assert report['menu_observed_at'] == at(1)
+
+
+def test_progress_selects_latest_actual_window_and_separates_fields_and_union(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, _ = record_menu(ledger, STORE, '1', nodes, at(1))
+    current = {'digest': digest, 'menu_time': at(1)}
+
+    start_at(11)
+    earlier = save_listing(ledger, nodes[0], [listing('1', 'Молоко 100 мл')], at(12), **current)
+    start_at(8)
+    partial = save_listing(ledger, nodes[0], [listing('1', 'Молоко 100 мл')], at(15),
+                           total=2, next_offset=1, **current)
+    assert partial != earlier
+    start_at(20)
+    save_listing(ledger, nodes[1], [listing('1', '  Молоко 100 мл  '),
+                                    listing('2', 'Творог 250 г')], at(21), **current)
+    save_listing(ledger, nodes[2], [listing('1', 'Молоко 150 мл'),
+                                    listing('3', 'Сыр в ассортименте', priced=False)], at(22), **current)
+
+    # These listings look complete but never belong to the current branch menu.
+    other_store = STORE | {'id': '669'}
+    moved_store = STORE | {'address': 'Москва, Другая улица, 9'}
+    start_at(25)
+    save_listing(ledger, nodes[3], [listing('4', 'Сыр 150 г', other_store)], at(26),
+                 store=other_store, **current)
+    save_listing(ledger, nodes[3], [listing('4', 'Сыр 150 г', moved_store)], at(27),
+                 store=moved_store, **current)
+    save_listing(ledger, nodes[3], [listing('4', 'Сыр 150 г')], at(28), digest='f'*64, menu_time=at(1))
+    save_listing(ledger, nodes[3], [listing('4', 'Сыр 150 г')], at(29))
+    ledger.start('magnit', STORE, CHANNEL, 'price', 40, scope=CATEGORY_SCOPE, category=nodes[3],
+                 menu_sha256=digest, menu_observed_at=at(1))
+
+    before_read = ledger.path.read_bytes()
+    report = tree_progress(ledger, STORE['id'])
+    assert ledger.path.read_bytes() == before_read
+    entries = categories(report)
+    assert report['category_counts'] == {'total': 4, 'read': 3, 'declared_count_matched': 2,
+                                         'partial': 1, 'not_read': 1}
+    assert entries[100]['state'] == 'partial'
+    assert entries[100]['snapshot_id'] == partial
+    assert entries[100]['last_observed_at'] == at(15)
+    assert entries[100]['source_expected_count'] == 2
+    assert entries[100]['next_unread_offset'] == 1
+    assert entries[101]['field_coverage']['price'] == {'confirmed': 2, 'total': 2}
+    assert entries[101]['field_coverage']['working_photo'] == {'confirmed': 0, 'total': 2}
+    assert entries[101]['freshness']['price']['fresh'] == 2
+    assert entries[101]['freshness']['stock']['stale'] == 2
+    assert entries[103]['state'] == 'not_read'
+    assert entries[103]['source_expected_count'] is None
+    assert report['observed_unique_skus'] == 3
+    assert report['observed_unique_variants'] == 3
+    assert report['overlapping_category_skus'] == 1
+    assert report['conflicting_variant_skus'] == 1
+    assert report['unknown_variant_skus'] == 1
+    assert report['category_field_unknowns'] == {
+        'scope': 'category_observations', 'observed_rows': 5,
+        'missing': {'price': 1, 'availability': 1, 'exact_name': 5, 'working_photo': 5, 'nutrition': 5},
+    }
+    assert report['independent_assortment_total'] is None
+    assert report['full_assortment_verified'] is False
+    assert report['physical_shelf_verified'] is False
+
+
+def test_restored_menu_excludes_older_same_digest_observations(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, _ = record_menu(ledger, STORE, '1', nodes, at(1))
+    start_at(2)
+    save_listing(ledger, nodes[1], [listing('1', 'Молоко 100 мл')], at(3),
+                 digest=digest, menu_time=at(1))
+    assert record_menu(ledger, STORE, '6', nodes, at(10))[0] != digest
+    assert record_menu(ledger, STORE, '1', nodes, at(20)) == (digest, at(20))
+    start_at(25)
+    save_listing(ledger, nodes[2], [listing('2', 'Творог 250 г')], at(26),
+                 digest=digest, menu_time=at(1))
+    old_history = tree_progress(ledger, STORE['id'])
+    assert old_history['category_counts']['read'] == 0
+    assert old_history['menu_first_observed_at'] == at(20)
+
+    start_at(30)
+    latest = save_listing(ledger, nodes[1], [listing('3', 'Молоко 500 мл')], at(31),
+                          digest=digest, menu_time=at(20))
+    report = tree_progress(ledger, STORE['id'])
+    assert categories(report)[101]['snapshot_id'] == latest
+    assert report['observed_unique_skus'] == report['observed_unique_variants'] == 1
+
+
+def test_late_different_tree_breaks_continuity_without_replacing_current_menu(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    assert record_menu(ledger, STORE, '1', nodes, at(10)) == (digest, first)
+    start_at(11)
+    save_listing(ledger, nodes[1], [listing('1', 'Молоко 100 мл')], at(12),
+                 digest=digest, menu_time=at(10), menu_first=first)
+    assert tree_progress(ledger, STORE['id'])['category_counts']['read'] == 1
+
+    late_digest, late_start = record_menu(ledger, STORE, '6', nodes, at(8))
+    assert late_digest != digest
+    assert late_start == at(8)
+    report = tree_progress(ledger, STORE['id'])
+    assert report['menu_sha256'] == digest
+    assert report['menu_first_observed_at'] == report['menu_observed_at'] == at(10)
+    assert report['category_counts']['read'] == 0
+    assert record_menu(ledger, STORE, '1', nodes, at(15)) == (digest, at(10))
+
+    start_at(16)
+    save_listing(ledger, nodes[1], [listing('3', 'Молоко 500 мл')], at(17),
+                 digest=digest, menu_time=at(15), menu_first=at(10))
+    assert tree_progress(ledger, STORE['id'])['category_counts']['read'] == 1
+
+
+def test_complete_menu_rows_never_prove_whole_store_or_shelf(history):
+    ledger, at, start_at = history
+    node = {'id': 101, 'title': 'Молоко', 'path': [{'id': 101, 'title': 'Молоко'}], 'child_ids': []}
+    digest, _ = record_menu(ledger, STORE, '1', [node], at(1))
+    start_at(2)
+    save_listing(ledger, node, [], at(3), digest=digest)
+
+    report = tree_progress(ledger, STORE['id'])
+    assert report['category_counts'] == {'total': 1, 'read': 1, 'declared_count_matched': 1,
+                                         'partial': 0, 'not_read': 0}
+    assert report['categories'][0]['source_expected_count'] == 0
+    assert report['independent_assortment_total'] is None
+    assert report['full_assortment_verified'] is False
+    assert report['physical_shelf_verified'] is False
+
+    start_at(4)
+    latest = save_listing(ledger, node, [listing('1', 'Молоко 100 мл')], at(5),
+                          digest=digest, verify_variants=False)
+    report = tree_progress(ledger, STORE['id'])
+    assert report['categories'][0]['snapshot_id'] == latest
+    assert report['categories'][0]['state'] == 'partial'
