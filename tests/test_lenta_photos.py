@@ -51,6 +51,79 @@ def reference(offer):
             "sales_channel": offer.sales_channel}
 
 
+@pytest.mark.asyncio
+async def test_saved_lenta_category_reads_exact_cards_without_refetching_prices(tmp_path):
+    import time
+    from grocery.background_maintenance import prepare_catalog_attempt
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.lenta_category_fields import category_field_coverage, saved_category
+
+    sku_without_price = '527671'
+    other_image = IMAGE.replace(SKU,sku_without_price)
+    address = STORE.address
+    location = {'address':address,'latitude':STORE.latitude,'longitude':STORE.longitude,'radius_m':100}
+    calls = []
+
+    def upstream(request):
+        assert request.method == 'GET'
+        if request.url.path == '/v1/stores':
+            return httpx.Response(200,json={'stores':[{'id':'1378','address':address,'lat':STORE.latitude,
+                                                      'long':STORE.longitude,'type':'supermarket'}]})
+        if request.url.path == '/v1/stores/nearest/hub':
+            return httpx.Response(200,json={'hubs':[{'id':326,'aliasId':1378,'address':address,
+                                                   'shopType':'SM','distance':0}]})
+        if request.url.path.endswith('/categories'):
+            return httpx.Response(200,json={'categories':[{'id':128,'parentId':0,'level':1,'name':'Молоко'}]})
+        if request.url.host == INTEGRATION:
+            assert request.url.params['stores'] == STORE.id and request.url.params['channel'] == 'locc'
+            first = exact_card() | {'categoryId':128,'prices':{'cost':112499,'price':33750}}
+            second = exact_card(sku=sku_without_price,title='Сыр Маасдам весовой',image=other_image) | {'categoryId':128}
+            if request.url.path.endswith('/items'):
+                return httpx.Response(200,json={'items':[first,second],'total':2})
+            calls.append(request.url.path)
+            if request.url.path.endswith('/'+SKU):
+                return httpx.Response(200,json=first | {'count':11,'saleLimit':{'maxSaleQuantity':11,'minSaleQuantity':1}})
+            assert request.url.path.endswith('/'+sku_without_price)
+            return httpx.Response(200,json=second | {'count':0,'saleLimit':{'maxSaleQuantity':0,'minSaleQuantity':1}})
+        calls.append(str(request.url))
+        return httpx.Response(200,content=png() if str(request.url)==IMAGE else png(b'\0\x00\x00\x00'),
+                              headers={'Content-Type':'image/png'})
+
+    async with local_api(tmp_path,upstream) as (engine,api):
+        async def submit(data):
+            result = (await api.post('/api/catalog-queue/continue',json=data)).raise_for_status().json()
+            while result.get('status') == 'running':
+                result = (await api.get('/api/catalog-queue/jobs/'+result['job_id'])).raise_for_status().json()
+            return result
+
+        listing = await submit({'lenta_category':{'store_id':STORE.id,'category_id':128,'location':location}})
+        assert listing['unique_products_read'] == 2
+        cursor = engine.catalog_queue.get(listing['queue_id'])
+        progress = CatalogProgress(tmp_path)
+        original = saved_category(progress,cursor)
+        assert len(original['sku_prices']) == 1
+        plan = prepare_catalog_attempt(tmp_path,{})
+        assert plan['source'] == 'lenta' and plan['request']['lenta_field_limit'] == 4
+        stale = await submit(plan['request'] | {'expected_last_attempt':cursor['last_attempt']-1})
+        assert stale['status'] == 'catalog_generation_changed' and not calls
+        checked = await submit(plan['request'])
+        assert checked['retailer_requests'] == len(calls) == 4
+        fields = checked['catalog_field_coverage']
+        assert fields['price']['confirmed'] == 1
+        assert fields['working_photo']['confirmed'] == fields['exact_name']['confirmed'] == fields['availability']['confirmed'] == 2
+        assert checked['freshness']['catalog_availability'] == {'available':1,'unavailable':1,'unknown':0}
+        assert not checked['physical_shelf_verified'] and fields['nutrition']['confirmed'] == 0
+        reread, = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+        assert reread['catalog_field_coverage'] == fields
+        assert saved_category(progress,engine.catalog_queue.get(cursor['id'])) == original
+        later = category_field_coverage(tmp_path,[original],time.time()+600)[original['key']]
+        assert later['catalog_field_coverage']['availability']['confirmed'] == 0
+        assert later['catalog_field_coverage']['working_photo']['confirmed'] == 2
+        repeated = await submit(plan['request'])
+        assert repeated['retailer_requests'] == 0 and len(calls) == 4
+        assert prepare_catalog_attempt(tmp_path,{}) is None
+
+
 @asynccontextmanager
 async def local_api(runtime, upstream):
     engine = Engine(runtime)
