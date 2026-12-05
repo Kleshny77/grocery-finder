@@ -186,7 +186,9 @@ function addressedFields(x,fields=x.catalog_field_coverage??x.field_coverage){
    +' · ссылки на фото '+count('published_photo_links')+'</small>':'')
   +(isLenta&&x.lenta_public_catalog_nutrition?.confirmed
    ?'<small>КБЖУ дополнительно из публичных карточек «Ленты» · '
-    +esc(x.lenta_public_catalog_nutrition.confirmed)+'/'+esc(x.lenta_public_catalog_nutrition.total)+'</small>':'');
+    +esc(x.lenta_public_catalog_nutrition.confirmed)+'/'+esc(x.lenta_public_catalog_nutrition.total)+'</small>':'')
+  +(isLenta&&x.lenta_nutrition_sources?.conflicts
+   ?'<small>Расхождения в КБЖУ · '+esc(x.lenta_nutrition_sources.conflicts)+' из '+esc(fields.assortment?.confirmed??'?')+'</small>':'');
 }
 function previousDixyPass(x){
  const previous=x.previous_pass;
