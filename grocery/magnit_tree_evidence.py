@@ -11,6 +11,7 @@ from .catalog_category_fields import listing_variant
 from .coverage_signals import stamp
 from .deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, branch_matches, checked_category, encoded,
                            snapshot_listing_manifest)
+from .magnit_variant_coverage import variant_coverage
 from .normalize import assorted_product, clean
 
 
@@ -230,12 +231,14 @@ def menu_coverage(reader, db, store_id, clock):
     selected = latest_observations(db, store, digest, stamp(first), nodes)
     observed = []
     memberships = defaultdict(set)
-    variants = defaultdict(set)
+    variants = set()
+    observations = defaultdict(list)
     listing_names = defaultdict(set)
     unknown_variants = set()
     for category_id, node in nodes.items():
         ident = selected.get(category_id)
-        manifest = reader.manifest(ident, clock=clock) if ident else None
+        witnesses = {}
+        manifest = reader.manifest(ident, clock=clock, variant_witnesses=witnesses) if ident else None
         observed.append(observed_category(node, manifest))
         if ident is None:
             continue
@@ -247,9 +250,12 @@ def menu_coverage(reader, db, store_id, clock):
                 if name and not assorted_product(name) and listing['price_state'] != 'excluded_adult':
                     listing_names[sku].add(name)
                 if variant := listing_variant(listing):
-                    variants[sku].add(variant[1:])
+                    variants.add(variant)
                 else:
                     unknown_variants.add(sku)
+        for witness in witnesses.values():
+            if variant := listing_variant(witness['row']):
+                observations[variant].append(witness)
     counts = Counter(node['state'] for node in observed)
     price_options = Counter()
     for node in observed:
@@ -264,13 +270,14 @@ def menu_coverage(reader, db, store_id, clock):
                             **{state: counts[state] for state in ('declared_count_matched', 'partial', 'not_read')}},
         'categories': observed,
         'observed_unique_skus': len(memberships),
-        'observed_unique_variants': sum(map(len, variants.values())),
+        'observed_unique_variants': len(variants),
         'overlapping_category_skus': sum(len(categories) > 1 for categories in memberships.values()),
         'conflicting_variant_skus': sum(len(keys) > 1 for keys in listing_names.values()),
         'unknown_variant_skus': len(unknown_variants),
         'category_field_unknowns': missing_fields(observed),
         'category_price_options': {'scope': 'category_observations',
                                    **{field: price_options[field] for field in PRICE_OPTION_FIELDS}},
+        'variant_coverage': variant_coverage(variants, observations, clock),
         'independent_assortment_total': None,
         'full_assortment_verified': False,
         'physical_shelf_verified': False,
