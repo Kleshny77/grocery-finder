@@ -94,6 +94,27 @@ def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts(home
     assert oldest_branch(branches, {}, {'magnit'}, now=now) is None
 
 
+def test_stale_branch_refresh_rotates_sources_without_skipping_cooldown(home_area):
+    now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
+    home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
+    dixy = {'source': 'dixy', 'store_id': '1354', 'store': home,
+            'last_price_example': price_example('2026-11-25T10:00:00+00:00', 'dixy_web_store')}
+    newer_dixy = {**dixy, 'store_id': '1314',
+                  'last_price_example': price_example('2026-11-26T10:00:00+00:00', 'dixy_web_store')}
+    lenta = {'source': 'lenta', 'store_id': '382', 'store': home,
+             'last_price_example': price_example('2026-11-28T10:00:00+00:00', 'lenta_online_pickup')}
+    branches = {'dixy:1354': dixy, 'dixy:1314': newer_dixy, 'lenta:382': lenta}
+    attempts = {'dixy:1291': now - 60}
+
+    assert oldest_branch(branches, {}, set(), now=now) is dixy
+    assert oldest_branch(branches, attempts, set(), now=now) is lenta
+    assert oldest_branch(branches, attempts, set(), now=now, prefer_direct=True) is dixy
+    assert oldest_branch(branches, attempts, set(), now=now, prefer_direct=False) is lenta
+    assert oldest_branch(branches, attempts, {'lenta'}, now=now, prefer_direct=False) is dixy
+    attempts['dixy:1354'] = now - 20
+    assert oldest_branch(branches, attempts, {'lenta'}, now=now) is newer_dixy
+
+
 def test_stale_branch_probe_revisits_an_expired_offer_before_daily_refresh(home_area):
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
     home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
@@ -203,13 +224,14 @@ def test_existing_pickup_branch_refresh_keeps_its_channel(tmp_path, home_area):
             assert [item['sales_channel'] for item in offers] == [channel]
 
     active = {'job_id': 'saved', 'started_at': now - 10, 'source': 'lenta', 'store_id': store['id'],
-              'sales_channel': channel, 'request': {'location': store}}
+              'sales_channel': channel, 'probe_kind': 'stale_price', 'request': {'location': store}}
     state = {'active_branch_refresh': active}
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=replies[request.url.path]))
     with httpx.Client(base_url='http://testserver', transport=transport) as client:
         refresh_branch(tmp_path, client, state, Ledger())
     assert state['last_branch_refresh']['price_rows'] == 1
     assert state['last_branch_refresh']['direct_price_rows'] == 0
+    assert state['last_stale_price_scope'] == 'existing_channel'
 
 
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
@@ -227,6 +249,19 @@ def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     assert unpriced_branch(raw, retry, now=now)['store_id'] == '3AFV'
     retry['branch_refresh_attempts'] = {'pyaterochka:3AFV':now-20}
     assert unpriced_branch(raw, retry, now=now) is None
+
+
+def test_first_price_probe_rotates_across_eligible_sources(home_area):
+    now = time.time()
+    dixy = {'id': '1660', 'source': 'dixy', 'identity_status': 'source_record',
+            'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
+    x5 = {**dixy, 'id': '3AFV', 'source': 'pyaterochka'}
+    data = {'stores': [dixy, x5], 'mandatory_progress': {'closed_exclusions': []}}
+    state = {'branch_refresh_attempts': {'dixy:1354': now - 60}}
+
+    assert unpriced_branch(data, state, now=now)['source'] == 'pyaterochka'
+    state['branch_paused_until'] = {'pyaterochka:3AFV': now + 60}
+    assert unpriced_branch(data, state, now=now)['source'] == 'dixy'
 
 
 def test_promotional_alias_does_not_make_an_addressed_branch_priced():
