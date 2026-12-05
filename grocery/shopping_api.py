@@ -630,12 +630,14 @@ def install(app,engine,jobs):
         if (refresh := perekrestok_refresh_due(row)) is not None and refresh <= time.time():
             return await refresh_completed_cursor(engine,row,request.budget_seconds)
         magnolia_due = magnolia_refresh_due(row)
+        continuation_options = {'expected_last_attempt':row['last_attempt']}
+        if magnolia_due is not None and magnolia_due<=time.time():
+            continuation_options['refresh_magnolia'] = True
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
             max_pages=1 if magnolia_refresh_work(row) else request.max_pages,
             budget_seconds=max(10,request.budget_seconds-2),yield_at_page_boundary=True),
-            expected_last_attempt=row['last_attempt'],
-            refresh_magnolia=magnolia_due is not None and magnolia_due<=time.time())
+            **continuation_options)
     cursor_jobs=SearchJobs(run_cursor,capacity=1,storage_path=engine.transport.runtime/'cursor-jobs.sqlite3',
                            resume_model=QueueRequest,diagnostics_path=engine.transport.runtime/'cursor-job-errors.json')
     app.state.cursor_jobs=cursor_jobs
