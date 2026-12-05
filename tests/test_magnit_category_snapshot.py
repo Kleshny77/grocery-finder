@@ -399,13 +399,14 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('condition, unit_minor, total_price, assorted', [
-    ('1 + 1 по карте', 501, 10.01, False),
-    ('от 2 шт по карте', 3999, 79.98, False),
-    ('от 2 шт по карте', 3999, 79.98, True),
+@pytest.mark.parametrize('condition, unit_minor, total_price, assorted, requires_loyalty', [
+    ('1 + 1 по карте', 501, 10.01, False, True),
+    ('от 2 шт по карте', 3999, 79.98, False, True),
+    ('от 2 шт по карте', 3999, 79.98, True, True),
+    ('Скидка от 2 шт', 4200, 84.00, False, None),
 ])
 async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_path, condition, unit_minor,
-                                                                      total_price, assorted):
+                                                                      total_price, assorted, requires_loyalty):
     detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
     title = f'Яйца {FIRST_SKU} 10 шт' + (' в ассортименте' if assorted else '')
     end = datetime.now(timezone.utc) + timedelta(days=1)
@@ -428,12 +429,16 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
                                     'parameters': [{'name': name, 'value': value} for name, value in (
                                         ('ккал', 125), ('Белки', 10), ('Жиры', 8), ('Углеводы', 0))]}]
                 if self.promotion:
+                    badge = {'text': condition}
+                    old_price = 1001 if condition.startswith('1 + 1') else 5299
+                    if requires_loyalty:
+                        badge['description'] = (
+                            'Купите два товара сразу. Если покажете карту Магнит Плюс, получите скидку. '
+                            'Иначе цена станет доакционной. Только в магазинах Магнит. '
+                            'Не распространяется на доставку или самовывоз.')
                     data.update(price=unit_minor, quantity=3, weighted={'isWeighted': False},
-                                promotion={'isPromotion': True, 'oldPrice': 1001, 'endDate': end.isoformat()},
-                                badges=[{'text': condition, 'description':
-                                         'Купите два товара сразу. Если покажете карту Магнит Плюс, получите скидку. '
-                                         'Иначе цена станет доакционной. Только в магазинах Магнит. '
-                                         'Не распространяется на доставку или самовывоз.'}])
+                                promotion={'isPromotion': True, 'oldPrice': old_price, 'endDate': end.isoformat()},
+                                badges=[badge])
                 if not self.matching:
                     data['name'] = f'Яйца {FIRST_SKU} 20 шт'
             return data
@@ -454,33 +459,45 @@ async def test_magnit_snapshot_uses_exact_card_terms_for_conditional_price(tmp_p
         manifest_path = f'/api/catalog-snapshots/{sid}'
         manifest = (await client.get(manifest_path)).raise_for_status().json()
         trace = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
-        quote = trace['verified_quantity_price']
+        quote_key = 'verified_quantity_price' if requires_loyalty else 'quantity_price_unknown_loyalty'
+        quote = trace[quote_key]
         assert quote['source'] == 'magnit_exact_pdp'
-        assert quote['condition'] == condition and quote['minimum_quantity'] == 2 and quote['requires_loyalty']
+        assert quote['condition'] == condition and quote['minimum_quantity'] == 2
+        assert quote['requires_loyalty'] is requires_loyalty
+        if not requires_loyalty:
+            assert 'verified_quantity_price' not in trace
+            assert trace['published_quantity_price']['requires_loyalty'] is None
         assert quote['advertised_price_rub'] == unit_minor / 100 and quote['minimum_total_rub'] == total_price
         assert quote['freshness']['state'] == 'fresh'
         assert quote['freshness']['observed_at'] == trace['detail_observation']['conditional_price_checked_at']
         assert trace['state'] == 'no_comparable_price'
-        assert manifest['conditional_price_coverage'] == {'confirmed': 1, 'total': 1, 'stale': 0, 'expired': 0}
+        assert manifest['conditional_price_coverage'] == {
+            'confirmed': int(bool(requires_loyalty)), 'total': 1, 'stale': 0, 'expired': 0,
+        }
+        assert manifest['quantity_prices_unknown_loyalty'] == {
+            'fresh': int(requires_loyalty is None), 'stale': 0, 'expired': 0,
+        }
         assert manifest['field_coverage']['nutrition']['confirmed'] == int(not assorted)
         assert manifest['field_coverage']['price'] == manifest['field_coverage']['complete_card'] == {'confirmed': 0, 'total': 1}
         assert ledger.pages(sid) == listing
-        assert ledger.manifest(sid, clock=end + timedelta(seconds=1))['conditional_price_coverage'] == {
-            'confirmed': 0, 'total': 1, 'stale': 0, 'expired': 1,
+        expired = ledger.manifest(sid, clock=end + timedelta(seconds=1))
+        assert expired['conditional_price_coverage'] == {
+            'confirmed': 0, 'total': 1, 'stale': 0, 'expired': int(bool(requires_loyalty)),
         }
+        assert expired['quantity_prices_unknown_loyalty']['expired'] == int(requires_loyalty is None)
         assert (await submit_snapshot(client, request))['details_attempted'] == 0
 
         upstream.matching = False
         retry = {**request, 'snapshot_retry_details': True}
         assert (await submit_snapshot(client, retry))['details_attempted'] == 1
         changed = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
-        assert 'verified_quantity_price' not in changed
+        assert quote_key not in changed
 
         upstream.matching = True
         upstream.promotion = False
         assert (await submit_snapshot(client, retry))['details_attempted'] == 1
         withdrawn = (await client.get(manifest_path, params={'sku': FIRST_SKU})).raise_for_status().json()
-        assert 'verified_quantity_price' not in withdrawn
+        assert quote_key not in withdrawn
         assert 'conditional_price_observation' not in withdrawn['detail_observation']
         assert ledger.pages(sid) == listing
 

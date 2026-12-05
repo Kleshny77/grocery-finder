@@ -172,7 +172,8 @@ def observed_category(node, manifest):
     if manifest is None:
         return node | {'state': 'not_read', 'snapshot_id': None, 'source_expected_count': None,
                        'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None,
-                       'conditional_price_coverage': None, 'price_options': None, 'exact_photo_evidence': None}
+                       'conditional_price_coverage': None, 'quantity_prices_unknown_loyalty': None,
+                       'price_options': None, 'exact_photo_evidence': None}
     category = manifest['category_listing']
     complete = category['declared_count_matched'] and category['head_variants_rechecked']
     conditional = manifest['conditional_price_coverage']
@@ -186,6 +187,7 @@ def observed_category(node, manifest):
         'field_coverage': manifest['field_coverage'], 'nutrition_evidence': manifest['nutrition_evidence'],
         'exact_photo_evidence': manifest['exact_photo_evidence'],
         'conditional_price_coverage': conditional,
+        'quantity_prices_unknown_loyalty': manifest['quantity_prices_unknown_loyalty'],
         'price_options': {
             'fresh_comparable_prices': comparable_count, 'fresh_quantity_quotes': quantity_count,
             'without_fresh_price': manifest['unique_skus'] - comparable_count - quantity_count,
