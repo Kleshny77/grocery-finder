@@ -1720,7 +1720,18 @@ class CatalogQueue:
                 if prior:
                     if not same_branch(Store.model_validate(prior['state']['store']), store):
                         raise ValueError('category_branch_changed')
-                    row = prior
+                    if prior['state']['magnolia_category'] == category:
+                        row = prior
+                    else:
+                        # The reader checks the published heading on every page.
+                        # A renamed category needs a new page-one observation.
+                        row.update(id=prior['id'], request=prior['request'])
+                        row['state']['query'] = prior['state']['query']
+                        if prior.get('retry_after',0) > stamp:
+                            row.update(status='paused', retry_after=prior['retry_after'],
+                                       last_error=prior['last_error'])
+                        db.execute('UPDATE cursors SET data=?, updated=? WHERE id=?',
+                                   (json.dumps(row,ensure_ascii=False),stamp,row['id']))
                 else:
                     db.execute('INSERT INTO cursors VALUES(?,?,?)', (row['id'], json.dumps(row,ensure_ascii=False), stamp))
                 queued.append({'path':category['path'],'title':category['title'],'queue_id':row['id'],
