@@ -387,6 +387,11 @@ def publish_catalog_batches(queue, batches, ledger, wishlist):
 
 def oldest_branch(observations, attempted, paused_sources, *, now):
     home = location_for()
+    last_source_attempt = {}
+    for key, stamp in attempted.items():
+        source, separator, _ = key.partition(':')
+        if separator:
+            last_source_attempt[source] = max(last_source_attempt.get(source, 0), stamp)
     candidates = []
     for key, observed in observations.items():
         source = observed['source']
@@ -402,8 +407,8 @@ def oldest_branch(observations, attempted, paused_sources, *, now):
             continue
         deadline = branch_price_deadline(sample)
         if deadline is not None and deadline<=now:
-            candidates.append((deadline, key, observed))
-    return min(candidates, default=(None, None, None))[2]
+            candidates.append((last_source_attempt.get(source, 0), deadline, key, observed))
+    return min(candidates, default=(None, None, None, None))[3]
 
 
 def unpriced_branch(coverage, state, *, now):

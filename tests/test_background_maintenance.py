@@ -113,6 +113,30 @@ def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts():
     assert oldest_branch(branches, {}, {'magnit'}, now=now) is None
 
 
+def test_stale_branch_probes_rotate_sources_before_revisiting_one():
+    from grocery.zones import location_for
+
+    now = datetime(2026, 12, 5, 19, tzinfo=timezone.utc).timestamp()
+    location = location_for()
+    store = {'latitude': location.latitude, 'longitude': location.longitude, 'address': 'Контрольная улица, 1'}
+    branches = {
+        f'{source}:{store_id}': {'source': source, 'store_id': store_id, 'store': store,
+                                 'last_price_example': {'name': 'Молоко 1 л', 'observed_at': stamp}}
+        for source, store_id, stamp in (
+            ('dixy', '127', '2026-11-25T10:00:00+00:00'),
+            ('dixy', '350', '2026-11-27T10:00:00+00:00'),
+            ('fixprice', '791', '2026-12-02T10:00:00+00:00'),
+            ('fixprice', '10306', '2026-12-03T10:00:00+00:00'),
+            ('winelab', 'Q587', '2026-12-03T10:00:00+00:00'),
+        )
+    }
+    attempted = {'dixy:1354': now - 60}
+    assert oldest_branch(branches, attempted, set(), now=now) == branches['fixprice:791']
+    attempted['fixprice:791'] = now
+    assert oldest_branch(branches, attempted, set(), now=now) == branches['winelab:Q587']
+    assert oldest_branch(branches, attempted, {'winelab'}, now=now) == branches['dixy:127']
+
+
 @pytest.mark.parametrize('upstream_ok', [True, False])
 def test_branch_price_expiry_reuses_lost_start_and_preserves_previous_quote(tmp_path, monkeypatch, upstream_ok):
     import grocery.background_maintenance as maintenance
