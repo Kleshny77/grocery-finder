@@ -283,8 +283,8 @@ def native_exact_photo(source, row, detail):
     return None
 
 
-def snapshot_photo_fields(source, rows, details, reused):
-    """Keep fetch results intact while rejecting photos shared by distinct listed SKUs."""
+def snapshot_photo_fields(source, rows, details, reused, variant_conflicts=None):
+    """Keep fetch results intact while withholding photos with contradictory evidence."""
     from .magnit_listing_fields import image_asset
 
     choices = {sku:(fields['photo'],'reused') for sku,fields in reused.items() if 'photo' in fields}
@@ -314,17 +314,21 @@ def snapshot_photo_fields(source, rows, details, reused):
                 owners[key].add(sku)
 
     projected = {}
-    for sku, (_, origin) in choices.items():
+    for sku, (photo, origin) in choices.items():
         matches = sorted(key[0] for key in chosen_keys[sku] if len(owners[key]) > 1)
-        if matches:
+        reviews = (variant_conflicts or {}).get(sku,{}).get(photo['sha256'])
+        if reviews:
+            projected[sku] = {'state':'variant_conflict','reviews':reviews}
+        elif matches:
             projected[sku] = {'state':'cross_sku_shared_photo','matched_by':matches}
-            if sku in reused:
-                # The inherited fields are a projection, never the saved source observations.
-                reused[sku].pop('photo',None)
-                if not reused[sku]:
-                    reused.pop(sku)
         else:
             projected[sku] = {'state':'confirmed','source':origin}
+            continue
+        if sku in reused:
+            # The inherited fields are a projection, never the saved source observations.
+            reused[sku].pop('photo',None)
+            if not reused[sku]:
+                reused.pop(sku)
     return projected
 
 
@@ -542,6 +546,9 @@ class CatalogSnapshots:
                 observed_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,sku))''')
             db.execute('''CREATE TABLE IF NOT EXISTS deep_package_labels(snapshot_id TEXT NOT NULL, sku TEXT NOT NULL,
                 photo_sha256 TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id,sku,photo_sha256))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_photo_variant_conflicts(
+                sku TEXT NOT NULL, variant TEXT NOT NULL, photo_sha256 TEXT NOT NULL,
+                attribute TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(sku,variant,photo_sha256,attribute))''')
 
     def connect(self):
         if self.read_only:
@@ -687,15 +694,69 @@ class CatalogSnapshots:
         return max(((page,row) for page in reversed(pages) for row in reversed(page['rows']) if row['sku']==sku),
                    key=lambda pair: pair[0]['observed_at'], default=None)
 
-    def package_labels(self, ident, sku=None):
+    def photo_variant_conflicts(self, rows):
+        if not rows:
+            return {}
+        variants = dict(ordered_listing_variants(rows.values()))
+        found = defaultdict(lambda:defaultdict(list))
+        with closing(self.connect()) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_photo_variant_conflicts'").fetchone():
+                return {}
+            for sku, name, digest, data in db.execute('''SELECT sku,variant,photo_sha256,data
+                    FROM deep_photo_variant_conflicts WHERE sku IN (SELECT value FROM json_each(?))
+                    ORDER BY sku,variant,photo_sha256,attribute''',(encoded(list(variants)),)):
+                if variants[sku]==name:
+                    found[sku][digest].append(json.loads(data))
+        return found
+
+    def record_photo_variant_conflict(self, ident, sku, photo_sha256, *, attribute, catalog_value, photo_value):
+        if (not isinstance(attribute,str) or not re.fullmatch(r'[a-z][a-z_]{1,39}',attribute)
+                or not all(isinstance(value,str) and 0<len(clean(value))<=120 for value in (catalog_value,photo_value))
+                or clean(catalog_value).casefold()==clean(photo_value).casefold()):
+            raise ValueError('photo_variant_conflict_invalid')
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            context = self.context(ident)
+            listing = self.latest_listing(ident,sku)
+            if context['source']!='magnit' or not listing:
+                raise ValueError('photo_variant_conflict_context_unverified')
+            _, row = listing
+            found = db.execute('SELECT data FROM deep_snapshot_details WHERE snapshot_id=? AND sku=?',
+                               (ident,sku)).fetchone()
+            detail = json.loads(found[0]) if found else {}
+            photo = next((p for p in label_photos('magnit',row,detail) if p['sha256']==photo_sha256),None)
+            if photo is None:
+                raise ValueError('photo_variant_conflict_image_unverified')
+            variant = clean(row['name']).casefold()
+            key = (sku,variant,photo_sha256,attribute)
+            claim = {'attribute':attribute,'catalog_value':clean(catalog_value),'photo_value':clean(photo_value)}
+            previous = db.execute('''SELECT data FROM deep_photo_variant_conflicts
+                                  WHERE sku=? AND variant=? AND photo_sha256=? AND attribute=?''',key).fetchone()
+            if previous:
+                recorded = json.loads(previous[0])
+                if any(recorded[field]!=value for field,value in claim.items()):
+                    raise ValueError('photo_variant_conflict_disagrees_with_review')
+                return False
+            record = claim | {'snapshot_id':ident,'photo':photo,'recorded_at':now()}
+            db.execute('INSERT INTO deep_photo_variant_conflicts VALUES (?,?,?,?,?)', (*key,encoded(record)))
+        return True
+
+    def package_labels(self, ident, sku=None, *, variant_conflicts=None):
         with closing(self.connect()) as db:
             if self.read_only and not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_package_labels'").fetchone():
                 return {}
             entries = db.execute("""SELECT sku,photo_sha256,data FROM deep_package_labels
                 WHERE snapshot_id=?1 AND (?2 IS NULL OR sku=?2)""",(ident,sku)).fetchall()
         result = defaultdict(dict)
+        if not entries:
+            return result
+        if variant_conflicts is None and self.context(ident)['source']=='magnit':
+            rows = {key:row for key,(_,row) in latest_listing_rows(self.pages(ident)).items()
+                    if sku is None or sku==key}
+            variant_conflicts = self.photo_variant_conflicts(rows)
         for key, digest, raw in entries:
-            result[key][digest] = json.loads(raw)
+            if digest not in (variant_conflicts or {}).get(key,{}):
+                result[key][digest] = json.loads(raw)
         return result
 
     def record_package_label(self, ident, sku, photo_sha256, *, name, package_amount, package_unit, gtin, nutrition=None):
@@ -928,13 +989,15 @@ class CatalogSnapshots:
         nutrition_bases = {}
         nutrition_states, resolved_nutrition = Counter(), {}
         native_nutrition_checks = Counter()
-        package_labels = self.package_labels(ident)
+        variant_conflicts = self.photo_variant_conflicts(rows) if context['source']=='magnit' else {}
+        package_labels = self.package_labels(ident,variant_conflicts=variant_conflicts)
         package_comparisons = Counter()
         package_conflicts = 0
         package_identities = 0
         package_identity_conflicts = 0
         provenance, reused = snapshot_field_evidence(self, ident, context, rows, details, clock)
-        photo_fields = snapshot_photo_fields(context['source'],rows,details,reused)
+        photo_fields = snapshot_photo_fields(context['source'],rows,details,reused,variant_conflicts)
+        photo_states = Counter(evidence['state'] for evidence in photo_fields.values())
         photos = {sku for sku, evidence in photo_fields.items() if evidence['state']=='confirmed'}
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
@@ -998,7 +1061,7 @@ class CatalogSnapshots:
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=listing['reported_total'],price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
-            **({'exact_photo_evidence':{'cross_sku_shared_photo':len(photo_fields)-len(photos)}}
+            **({'exact_photo_evidence':{state:photo_states[state] for state in ('cross_sku_shared_photo','variant_conflict')}}
                if context['source']=='magnit' else {}),
             'nutrition_evidence':{
                 'confirmed':len(resolved_nutrition),'total':len(ids),
@@ -1059,15 +1122,17 @@ class CatalogSnapshots:
             provenance,reused = snapshot_field_evidence(self,ident,context,{sku:row},{sku:detail},clock)
             check_photo = source=='magnit' and 'photo' in reused.get(sku,{})
         photo_evidence = {'state':'unknown'}
+        variant_conflicts = None
         if check_photo:
             newest = latest_listing_rows(pages)
             rows = {key:listing for key,(_,listing) in newest.items()}
             details = self.details(ident)
             detail = details.get(sku)
             provenance,reused = snapshot_field_evidence(self,ident,context,rows,details,clock)
-            photo_evidence = snapshot_photo_fields(source,rows,details,reused).get(sku,photo_evidence)
+            variant_conflicts = self.photo_variant_conflicts(rows)
+            photo_evidence = snapshot_photo_fields(source,rows,details,reused,variant_conflicts).get(sku,photo_evidence)
         package_projection = pictured_package_evidence(context['source'],row,detail or {},
-                                                        self.package_labels(ident,sku).get(sku))
+            self.package_labels(ident,sku,variant_conflicts=variant_conflicts).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
         conditional = snapshot_conditional_price(row, context, detail or {}, clock, price_max_age_seconds)
         verified_price = price_matches_snapshot(row, context)

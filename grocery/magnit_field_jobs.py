@@ -32,8 +32,9 @@ def scheduled_card_candidates(snapshots, ident, *, clock=None):
         return work, retries.keys()
     context = snapshots.context(ident)
     _, inherited = snapshot_field_evidence(snapshots,ident,context,rows,checked,clock)
-    photos = snapshot_photo_fields(context['source'],rows,checked,inherited)
-    labels = snapshots.package_labels(ident)
+    conflicts = snapshots.photo_variant_conflicts(rows)
+    photos = snapshot_photo_fields(context['source'],rows,checked,inherited,conflicts)
+    labels = snapshots.package_labels(ident,variant_conflicts=conflicts)
     for sku in set(work):
         if sku in quantities and not checked.get(sku,{}).get('conditional_price_checked_at'):
             continue
