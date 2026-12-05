@@ -17,6 +17,7 @@ from .normalize import assorted_product, clean
 SOURCE = 'magnit'
 CHANNEL = 'magnit_in_store'
 MENU_SCOPE = 'published_category_tree'
+PRICE_OPTION_FIELDS = ('fresh_comparable_prices', 'fresh_quantity_quotes', 'without_fresh_price')
 
 
 def validated_tree(nodes):
@@ -147,15 +148,25 @@ def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=Non
 def observed_category(node, manifest):
     if manifest is None:
         return node | {'state': 'not_read', 'snapshot_id': None, 'source_expected_count': None,
-                       'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None}
+                       'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None,
+                       'conditional_price_coverage': None, 'price_options': None, 'exact_photo_evidence': None}
     category = manifest['category_listing']
     complete = category['declared_count_matched'] and category['head_variants_rechecked']
+    conditional = manifest['conditional_price_coverage']
+    comparable_count = manifest['freshness']['price']['fresh']
+    quantity_count = conditional['confirmed']
     return node | {
         'state': 'declared_count_matched' if complete else 'partial',
         'snapshot_id': manifest['id'], 'source_expected_count': manifest['reported_total'],
         'observed_unique_skus': manifest['unique_skus'], 'first_observed_at': manifest['first_observed_at'],
         'last_observed_at': manifest['end'], 'source_revision': manifest['source_revision'],
         'field_coverage': manifest['field_coverage'], 'nutrition_evidence': manifest['nutrition_evidence'],
+        'exact_photo_evidence': manifest['exact_photo_evidence'],
+        'conditional_price_coverage': conditional,
+        'price_options': {
+            'fresh_comparable_prices': comparable_count, 'fresh_quantity_quotes': quantity_count,
+            'without_fresh_price': manifest['unique_skus'] - comparable_count - quantity_count,
+        },
         'freshness': manifest['freshness'], 'next_unread_offset': manifest['next_unread_offset'],
     }
 
@@ -215,6 +226,10 @@ def menu_coverage(reader, db, store_id, clock):
                 else:
                     unknown_variants.add(sku)
     counts = Counter(node['state'] for node in observed)
+    price_options = Counter()
+    for node in observed:
+        if node['price_options'] is not None:
+            price_options.update(node['price_options'])
     return {
         'source': SOURCE, 'store_id': store['id'], 'store': store, 'store_type': menu['store_type'],
         'channel': CHANNEL, 'scope': MENU_SCOPE, 'menu_sha256': digest,
@@ -229,6 +244,8 @@ def menu_coverage(reader, db, store_id, clock):
         'conflicting_variant_skus': sum(len(keys) > 1 for keys in listing_names.values()),
         'unknown_variant_skus': len(unknown_variants),
         'category_field_unknowns': missing_fields(observed),
+        'category_price_options': {'scope': 'category_observations',
+                                   **{field: price_options[field] for field in PRICE_OPTION_FIELDS}},
         'independent_assortment_total': None,
         'full_assortment_verified': False,
         'physical_shelf_verified': False,
