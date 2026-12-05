@@ -67,7 +67,10 @@ async def test_magnit_various_brands_does_not_treat_one_label_as_branch_nutritio
 
 
 @pytest.mark.asyncio
-async def test_magnit_inconsistent_label_is_hidden_from_product_and_address_price():
+async def test_magnit_inconsistent_label_is_hidden_from_product_and_address_price(tmp_path):
+    from grocery.catalog_labels import apply_magnit_package_fields
+    from grocery.models import Offer
+
     details = [{'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах',
                 'parameters':[{'name':'Ккал','value':'4'}, {'name':'Белки','value':'3'},
                               {'name':'Жиры','value':'3.2'}]}]
@@ -81,6 +84,12 @@ async def test_magnit_inconsistent_label_is_hidden_from_product_and_address_pric
     assert branch['status'] == 'priced' and branch['offer']['price_rub'] == 120
     assert branch['offer']['nutrition']['kcal'] is None
     assert any('калорийность и БЖУ' in line for line in branch['offer']['warnings'])
+
+    saved = Offer.model_validate(branch['offer'] | {
+        'nutrition':{'basis':'100g','kcal':4,'protein':3,'fat':3.2}})
+    restored, = apply_magnit_package_fields(tmp_path,[saved])
+    assert restored.nutrition.kcal is None and restored.price_rub == saved.price_rub
+    assert saved.nutrition.kcal == 4
 
 
 @pytest.mark.asyncio

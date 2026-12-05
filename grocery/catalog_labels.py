@@ -64,8 +64,19 @@ def apply_globus_image_fields(runtime, offers):
 
 def apply_magnit_package_fields(runtime, offers):
     from .magnit_package_labels import apply_package_labels
+    from .models import Nutrition
+    from .normalize import nutrition_energy_conflicts
 
-    return apply_package_labels(runtime, offers)
+    result = []
+    for offer in apply_package_labels(runtime, offers):
+        if (offer.source == 'magnit' and offer.sales_channel == 'magnit_in_store'
+                and nutrition_energy_conflicts(offer.nutrition)):
+            offer = offer.model_copy(update={
+                'nutrition': Nutrition(),
+                'warnings': [*offer.warnings, 'В карточке Магнита противоречат друг другу калорийность и БЖУ.'],
+            })
+        result.append(offer)
+    return result
 
 
 def apply_lenta_fields(runtime, offers):

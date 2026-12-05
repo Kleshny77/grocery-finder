@@ -14,7 +14,7 @@ from .catalog_fields import catalog_field_coverage
 from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
-from .normalize import amount_from_name, assorted_product, clean, distance
+from .normalize import amount_from_name, assorted_product, clean, distance, nutrition_energy_conflicts
 from .offer_state import PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS, evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
@@ -469,7 +469,11 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
     direct = (detail.get('nutrition')
               if detail_at and canonical_text(detail.get('verified_name',''))==canonical_text(row['name'])
               and detail_field_matches_variant(detail,detail_at) else None)
-    listed = (row.get('offer') or {}).get('nutrition')
+    offer = row.get('offer') or {}
+    listed = offer.get('nutrition')
+    if (offer.get('source') == 'magnit' and any(nutrition_energy_conflicts(label)
+                                               for label in (direct, listed) if isinstance(label,dict))):
+        return {'state':'conflicting'}
     catalog = None
     if kbju_complete(direct):
         catalog = {'source':'catalog_detail','values':direct,'observed_at':detail_at}

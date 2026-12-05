@@ -143,6 +143,17 @@ def nutrition_from_text(text: str, basis: str = "unknown") -> Nutrition:
                      evidence=clean(text)[:2000] or None, **values)
 
 
+def nutrition_energy_conflicts(nutrition: Nutrition | dict) -> bool:
+    read = nutrition.get if isinstance(nutrition, dict) else lambda key: getattr(nutrition, key)
+    kcal = read('kcal')
+    if read('basis') not in ('100g', '100ml') or type(kcal) not in (int, float) or not math.isfinite(kcal):
+        return False
+    # Use protein and fat alone, with room for rounding on the published label.
+    minimum_energy = sum(factor * grams for nutrient, factor in (('protein', 4), ('fat', 9))
+                         if type(grams := read(nutrient)) in (int, float) and math.isfinite(grams) and grams > 0)
+    return kcal + 10 < minimum_energy
+
+
 def finalize_offer(offer: Offer) -> Offer:
     if offer.amount is None and offer.price_basis not in {"kg", "liter"}:
         offer.amount, offer.amount_unit = amount_from_name(offer.name)
