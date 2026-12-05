@@ -1,8 +1,13 @@
+from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
+import zlib
+
 import pytest
 
-from grocery.coverage import merge_observations, saved_check
+from grocery.coverage import describe_price_scopes, merge_observations, saved_check, summarize_scoped_prices
 from grocery.coverage_journal import CoverageJournal, load_journal
+from grocery.jobs import COMPRESSED_JOB_PREFIX, SearchJobs
 from grocery.models import Offer, SearchRequest, SourceResult, Store
 
 STAMP='2026-11-15T10:00:00Z'
@@ -319,6 +324,103 @@ def test_native_magnit_promotion_walk_does_not_replace_the_ordinary_price_sample
     assert branch['last_promotion_read']['observed_at'] == discounts.observed_at
     assert branch['last_prices_by_scope']['branch_catalog']['price_rub'] == 80
     assert branch['last_prices_by_scope']['promotions']['price_rub'] == 65
+
+
+def test_legacy_magnit_promotion_recovery_requires_exact_receipts_and_preserves_ordinary_prices(tmp_path):
+    clock = datetime.now(timezone.utc)
+    observed_at = (clock - timedelta(hours=1)).isoformat()
+    ordinary_at = (clock - timedelta(hours=2)).isoformat()
+    journal = CoverageJournal(tmp_path)
+    jobs_path = tmp_path / 'promotion-jobs.sqlite3'
+    SearchJobs(None, storage_path=jobs_path)
+    cases = ('promotion', 'ordinary_and_promotion', 'wrong_store', 'wrong_address', 'wrong_time',
+             'wrong_sku', 'wrong_amount', 'wrong_basis', 'running_job', 'failed_receipt', 'other_job_scope', 'explicit_scope')
+    branches = {}
+    quotes = {}
+
+    def save_receipt(case, offer, *, state='finished', status='complete', scope='native_catalog_pages', compressed=False):
+        data = {'status':status, 'source':'magnit', 'sales_channel':'magnit_in_store', 'scope':scope,
+                'offers':[offer], 'observed_at':clock.isoformat()}
+        encoded = json.dumps(data, ensure_ascii=False)
+        if compressed:
+            encoded = COMPRESSED_JOB_PREFIX + zlib.compress(encoded.encode())
+        with sqlite3.connect(jobs_path) as db:
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?,?)', (case, state, encoded, clock.timestamp(), 0))
+
+    for number, case in enumerate(cases, start=501):
+        store = sample().stores[0].model_copy(update={'id':str(number), 'address':f'Москва, Амурская улица, {number}, к 3'})
+        quote = {'id':'1000000001', 'name':'Молоко 1 л', 'price_rub':65.0, 'price_basis':'package',
+                 'observed_at':observed_at, 'sales_channel':'magnit_in_store', 'price_is_reference_only':False,
+                 'price_audience':'public', 'price_context_method':'native_store_listing'}
+        if case == 'explicit_scope':
+            quote['scope'] = 'published_product_category'
+        branch_prices = {'branch_catalog':quote.copy()}
+        if case == 'ordinary_and_promotion':
+            branch_prices['branch_catalog'] = {**quote, 'price_rub':80.0, 'observed_at':ordinary_at,
+                                               'scope':'published_product_category'}
+            branch_prices['limited_program'] = {**quote, 'id':'1000000002', 'observed_at':ordinary_at,
+                                                'scope':'uniform_price_policy_subset', 'price_scope':'limited_program'}
+        key = f'magnit:{store.id}'
+        branches[key] = {'source':'magnit', 'store_id':store.id, 'store':store.model_dump(),
+                         'last_price_example':quote.copy(), 'last_prices_by_channel':{'magnit_in_store':quote.copy()},
+                         'last_prices_by_scope':branch_prices}
+
+        receipt_store = store.model_dump()
+        receipt_store['address'] = f'г. Москва, ул. Амурская, д. {number}, корпус 3'
+        receipt = {**quote, 'source':'magnit', 'store':receipt_store, 'fulfillment':'pickup',
+                   'store_context_verified':True, 'scope':None}
+        quotes[case] = receipt
+        receipt = {**receipt, 'store':receipt_store.copy()}
+        if case == 'wrong_store':
+            receipt['store']['id'] = '900'
+        elif case == 'wrong_address':
+            receipt['store']['address'] = f'Амурская улица, {number}, корпус 4'
+        else:
+            receipt.update({'wrong_time':{'observed_at':ordinary_at}, 'wrong_sku':{'id':'1000000099'},
+                            'wrong_amount':{'price_rub':65.01}, 'wrong_basis':{'price_basis':'kg'}}.get(case, {}))
+        save_receipt(case, receipt, state='running' if case == 'running_job' else 'finished',
+                     status='failed' if case == 'failed_receipt' else 'complete',
+                     scope='published_catalog' if case == 'other_job_scope' else 'native_catalog_pages',
+                     compressed=case == 'promotion')
+
+    journal.path.write_text(json.dumps({'version':2, 'branches':branches, 'networks':{}}))
+
+    def observed_metrics(data):
+        rollout = {'latitude':55.80835, 'longitude':37.76008, 'radius_m':3000, 'stores':[]}
+        merge_observations(rollout, data)
+        groups = []
+        for row in rollout['stores']:
+            describe_price_scopes(row, clock)
+            groups.append([row])
+        return summarize_scoped_prices(groups)
+
+    assert observed_metrics(journal.data)['with_branch_catalog_price_within_24h'] == len(cases)
+    req = SearchRequest(query='молоко')
+    unrelated = SourceResult(source='pyaterochka', status='error', observed_at=clock.isoformat())
+    saved_jobs = jobs_path.read_bytes()
+    journal.record(req, unrelated)
+    assert jobs_path.read_bytes() == saved_jobs
+    migrated = journal.data
+    assert migrated['magnit_promotion_scope_recovered'] is True
+    assert observed_metrics(migrated)['with_branch_catalog_price_within_24h'] == len(cases) - 1
+    assert observed_metrics(migrated)['with_promotions_only'] == 1
+    promo = migrated['branches']['magnit:501']
+    mixed = migrated['branches']['magnit:502']
+    for number, row in ((501, promo), (502, mixed)):
+        price = row['last_prices_by_scope']['promotions']
+        assert price['price_rub'] == 65.0 and price['observed_at'] == observed_at
+        assert row['last_price_example'] == row['last_prices_by_channel']['magnit_in_store'] == price
+        assert row['store'] == branches[f'magnit:{number}']['store']
+    assert 'branch_catalog' not in promo['last_prices_by_scope']
+    for scope in ('branch_catalog', 'limited_program'):
+        assert mixed['last_prices_by_scope'][scope] == branches['magnit:502']['last_prices_by_scope'][scope]
+    assert all(migrated['branches'][key] == branch for key, branch in branches.items()
+               if key not in {'magnit:501', 'magnit:502'})
+
+    save_receipt('late-match', quotes['wrong_time'])
+    reopened = CoverageJournal(tmp_path)
+    reopened.record(req, unrelated)
+    assert reopened.data == migrated
 
 
 def test_mixed_aggregate_promotion_scope_is_not_assigned_to_a_native_direct_offer(tmp_path):

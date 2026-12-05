@@ -165,6 +165,9 @@ class CoverageJournal:
             self._record(request, result, self.data)
 
     def _record(self,request,result,data):
+        from .magnit_coverage_recovery import recover_legacy_magnit_promotions
+
+        recover_legacy_magnit_promotions(data,self.path.parent/'promotion-jobs.sqlite3')
         source=result.source
         reads = branch_reads(result)
         if result.observed_at >= data['networks'].get(source, {}).get('observed_at', ''):
