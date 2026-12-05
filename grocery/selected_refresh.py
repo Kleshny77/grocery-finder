@@ -267,7 +267,9 @@ class OzonSelected(BackgroundOzon):
 
 
 async def read_lenta(t, old, *, exact_only=False):
-    from .lenta import BASE, catalog_params, exact_item_url, parse_product, parse_product_detail
+    from .lenta import (BASE, EXACT_PRICE_CONTEXT, catalog_params, exact_item_url, parse_product,
+                        parse_product_detail, pickup_availability, pickup_availability_metric)
+    from .lenta_photos import exact_variant, offer_target
 
     params = catalog_params(old.store)
     if old.id.isascii() and old.id.isdecimal() and old.store.id.isascii() and old.store.id.isdecimal():
@@ -285,7 +287,20 @@ async def read_lenta(t, old, *, exact_only=False):
                     return None, 'context_changed'
                 if not isinstance(detail.get('name'),str) or not clean(detail['name']):
                     return None, 'unconfirmed'
-                return parse_product_detail(detail, old.store, now(), old.name), 'unconfirmed'
+                stamp = now()
+                if priced := parse_product_detail(detail,old.store,stamp,old.name):
+                    return priced,'unconfirmed'
+                target = offer_target(old)
+                if target and target.identity() and exact_variant(detail,target):
+                    if stock := pickup_availability_metric(old,pickup_availability(detail),stamp):
+                        return old.model_copy(update={
+                            'metrics':old.metrics | {'catalog_availability':stock},
+                            'price_is_reference_only':True, 'price_context_method':EXACT_PRICE_CONTEXT,
+                            'evidence_urls':[exact_item_url(old.id)+'?'+urlencode(params)],
+                            'stock':None, 'stock_observed_at':None, 'stock_evidence':None,
+                            'availability':'unknown',
+                        }), 'availability_only'
+                return None,'unconfirmed'
     if exact_only:
         return None, 'unconfirmed'
     data = await t.json(BASE+'/catalog/v1/items', params={**params, 'query':old.name, 'limit':40, 'offset':0})
@@ -669,7 +684,10 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
             else:
-                if new.availability == 'unavailable' or catalog_order_unavailable(catalog_availability_observation(new.model_dump())):
+                catalog = catalog_availability_observation(new.model_dump())
+                if new.source=='lenta' and new.price_is_reference_only and catalog and catalog['fresh']:
+                    status = 'availability_only'
+                elif new.availability == 'unavailable' or catalog_order_unavailable(catalog):
                     status = 'unavailable'
                 elif new.source in {'perekrestok','pyaterochka'} and new.stock_evidence and new.price_is_reference_only:
                     status = 'availability_only'

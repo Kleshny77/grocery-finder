@@ -123,9 +123,12 @@ def verified_weight_price(raw):
 
 
 def pickup_price_issue(raw):
-    prices = raw.get('prices') or {}
     if not raw.get('name'):
         return 'label_missing'
+    if any(raw.get(field) is not None and not isinstance(raw[field],dict)
+           for field in ('prices','saleLimit','features','weight')):
+        return 'price_terms_unverified'
+    prices = raw.get('prices') or {}
     if not single_item_price(raw):
         return 'price_terms_unverified'
     if is_weighted(raw):

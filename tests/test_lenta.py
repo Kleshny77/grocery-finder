@@ -284,9 +284,10 @@ async def test_selected_lenta_reads_keep_working_after_one_sku_fails(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('branch, minimum, expected', [
-    (1515,1,'unconfirmed'), (326,1,'context_changed'), (1515,2,'unconfirmed'),
+    (1515,1,'unconfirmed'), (326,1,'context_changed'), (1515,2,'availability_only'),
 ])
 async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(branch, minimum, expected):
+    from grocery.offer_state import catalog_availability_observation
     from grocery.selected_refresh import read_lenta
     store = match_hub([DIRECTORY], [HUB], REQ)
     row = {'id':123,'storeId':1515,'name':'Творог 200 г','prices':{'price':11499}}
@@ -306,6 +307,10 @@ async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(br
         assert current.availability == 'unavailable' and current.stock is None
         assert current.price_rub == 114.99 and current.store_context_verified
         assert current.price_context_method == 'lenta_exact_item_store_readback'
+    elif expected=='availability_only':
+        assert current.price_is_reference_only and current.observed_at == old.observed_at
+        assert current.stock is None and current.availability == 'unknown'
+        assert catalog_availability_observation(current.model_dump())['state']=='unavailable'
     else:
         assert current is None
 
@@ -313,7 +318,10 @@ async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(br
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('case','outcome'), [
     ('price','refreshed'), ('zero_pickup','unavailable'), ('wrong_branch','context_changed'),
-    ('wrong_variant','identity_changed'), ('bundle_price','unconfirmed'), ('missing','product_page_missing'),
+    ('wrong_variant','identity_changed'), ('bundle_price','availability_only'), ('missing','product_page_missing'),
+    ('price_missing','availability_only'), ('invalid_price_shape','availability_only'),
+    ('zero_without_price','availability_only'),
+    ('count_only_without_price','unconfirmed'), ('wrong_variant_without_price','unconfirmed'),
     ('forbidden','network_blocked'), ('rate_limited','network_blocked'),
 ])
 async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choice(tmp_path,monkeypatch,case,outcome):
@@ -347,11 +355,15 @@ async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choic
             error = {'missing':404,'forbidden':403,'rate_limited':429}[case]
             response = httpx.Response(error,request=httpx.Request('GET',url), headers={'Retry-After':'1800'} if error==429 else {})
             response.raise_for_status()
+        count = 0 if case in {'zero_pickup','zero_without_price'} else 6
+        price = {} if case=='price_missing' or case.endswith('_without_price') else {'price':11999,'priceRegular':13999}
+        if case=='invalid_price_shape':
+            price = ['price',11999]
+        limits = {} if case=='count_only_without_price' else {'minSaleQuantity':2 if case=='bundle_price' else 1,
+                                                               'maxSaleQuantity':count,'foldQuantity':1}
         return {**item,'storeId':326 if case=='wrong_branch' else 1515,
-                'name':'Творог вишня 200 г' if case=='wrong_variant' else item['name'],
-                'prices':{'price':11999,'priceRegular':13999},'count':0 if case=='zero_pickup' else 6,
-                'saleLimit':{'minSaleQuantity':2 if case=='bundle_price' else 1,
-                             'maxSaleQuantity':0 if case=='zero_pickup' else 6,'foldQuantity':1}}
+                'name':'Творог вишня 200 г' if case.startswith('wrong_variant') else item['name'],
+                'prices':price,'count':count,'saleLimit':limits}
 
     def unexpected_fallback(*args):
         pytest.fail('A queued exact read or access denial must not start a fallback')
@@ -372,7 +384,8 @@ async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choic
             assert len(calls)==1 and repeated['job_id']==start['job_id']
             assert result['check_summary']['outcomes']=={key:outcome}
             assert result['check_summary']['price_read']==int(case in {'price','zero_pickup'})
-            assert result['check_summary']['availability_read']==0
+            saw_availability = outcome in {'refreshed','unavailable','availability_only'}
+            assert result['check_summary']['availability_read']==int(saw_availability)
 
             if outcome=='network_blocked':
                 assert engine.catalog_queue.source_retry_after('lenta')>0
@@ -385,6 +398,13 @@ async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choic
             offer = saved['current'] or saved['original']
             assert offer['fulfillment']=='pickup' and offer['stock'] is None
             assert saved['observation']['physical_stock_guaranteed'] is False
+            if saw_availability:
+                stock = saved['observation']['catalog_availability']
+                assert stock['fresh'] and not stock['physical_stock_verified']
+                expected_stock = 'unavailable' if case in {'zero_pickup','zero_without_price'} else 'available'
+                assert stock['state']==expected_stock
+            else:
+                assert 'catalog_availability' not in saved['observation']
             if case in {'price','zero_pickup'}:
                 assert offer['price_rub']==119.99 and offer['observed_at']!=outdated['observed_at']
                 assert saved['observation']['availability_observation']['state']==(
@@ -392,6 +412,9 @@ async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choic
             else:
                 assert offer['price_rub']==114.99 and offer['observed_at']==outdated['observed_at']
                 assert saved['observation']['price_fresh'] is False
+                if outcome=='availability_only':
+                    assert offer['price_is_reference_only'] and not saved['recommendation_eligible']
+                    assert stock['observed_at'] > offer['observed_at']
     finally:
         await jobs.close()
         await engine.transport.close()
