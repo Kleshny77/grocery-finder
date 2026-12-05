@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from grocery.deep_acceptance import validate_manifest
+from grocery.deep_acceptance import PROVEN_PRODUCT_FIELDS, proven_product_fields, validate_manifest
 from grocery.deep_catalog import CatalogSnapshots, branch_matches
 
 
@@ -44,13 +44,28 @@ def compare_release(baseline, baseline_id, candidate, candidate_id, controls):
             issues.append({'reason': 'snapshot_not_accepted', 'snapshot': role,
                            'decision': decision['reason'] if decision else 'missing'})
 
-    old_total, new_total = old['reported_total'], new['reported_total']
-    for field in DEPTH_COUNTS:
-        if new[field] < old[field]:
-            issues.append({'reason': 'depth_decreased', 'field': field, 'before': old[field], 'after': new[field]})
-        elif old_total and new_total and new[field] * old_total < old[field] * new_total:
-            issues.append({'reason': 'depth_share_decreased', 'field': field,
-                           'before': [old[field], old_total], 'after': [new[field], new_total]})
+    before_fields, after_fields = proven_product_fields(old), proven_product_fields(new)
+    totals = (old['reported_total'],new['reported_total'])
+    fields = ('unique_skus','nutrition_observed_skus') if before_fields and after_fields else DEPTH_COUNTS
+    measurements = {field: ((old[field],totals[0]),(new[field],totals[1])) for field in fields}
+    if before_fields is None or after_fields is None:
+        issues.append({'reason':'product_fields_unmeasured'})
+    else:
+        metric_name = {'price':'verified_priced_skus','availability':'availability_observed_skus','nutrition':'full_kbju'}
+        for field in PROVEN_PRODUCT_FIELDS:
+            before, after = before_fields[field], after_fields[field]
+            measurements[metric_name.get(field,field)] = (
+                (before['confirmed'],before['total']),(after['confirmed'],after['total']))
+        for basis in ('100g','100ml'):
+            before, after = before_fields['nutrition'], after_fields['nutrition']
+            measurements['full_kbju_'+basis] = ((before['bases'][basis],before['total']),
+                                                 (after['bases'][basis],after['total']))
+    for field, ((before,before_total),(after,after_total)) in measurements.items():
+        if after < before:
+            issues.append({'reason':'depth_decreased','field':field,'before':before,'after':after})
+        elif before_total and after_total and after * before_total < before * after_total:
+            issues.append({'reason':'depth_share_decreased','field':field,
+                           'before':[before,before_total],'after':[after,after_total]})
     if old['category_tree_observed'] and not new['category_tree_observed']:
         issues.append({'reason': 'category_tree_unproven'})
     if old['category_tree_observed'] and new['category_tree_observed']:
@@ -73,8 +88,8 @@ def compare_release(baseline, baseline_id, candidate, candidate_id, controls):
     return {'status': 'blocked' if issues else 'passed', 'issues': issues, 'scope': 'published_catalog_regression',
             'source': new['source'], 'store_id': new['store_id'], 'channel': new['channel'],
             'controls': len(set(controls)),
-            'baseline': {k: old[k] for k in ('end', 'reported_total', *DEPTH_COUNTS)},
-            'candidate': {k: new[k] for k in ('end', 'reported_total', *DEPTH_COUNTS)}}
+            'baseline': {k: old[k] for k in ('end', 'reported_total', *DEPTH_COUNTS)} | {'product_fields':before_fields},
+            'candidate': {k: new[k] for k in ('end', 'reported_total', *DEPTH_COUNTS)} | {'product_fields':after_fields}}
 
 
 def main():

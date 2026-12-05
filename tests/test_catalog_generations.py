@@ -291,3 +291,31 @@ async def test_old_unversioned_scan_does_not_read_todays_tail(tmp_path):
     result = await scan_snapshot(StoreReader(), CatalogProgress(tmp_path), req, [(STORE,'1')], time.monotonic()+3)
     assert result['stop_reason'] == 'unversioned_continuation_expired'
     assert result['snapshot']['snapshot_decision']['status'] == 'quarantined'
+
+
+@pytest.mark.parametrize(('lost_field','metric'), [
+    ('verified_name','exact_name'),('photo_observation','working_photo'),('nutrition','full_kbju'),
+])
+def test_release_check_rejects_lost_exact_fields_even_with_the_same_catalog_counters(tmp_path,lost_field,metric):
+    snapshots, generations = prepare(tmp_path)
+    product = row('1') | {'availability':'available','known_nutrition':True}
+    baseline = full(snapshots,[product])
+    candidate = full(snapshots,[product],revision='v2',minute=1)
+
+    detail = {'state':'verified','verified_name':product['name'],
+              'nutrition':{'basis':'100g','kcal':100,'protein':5,'fat':3,'carbs':10},
+              'photo_observation':{'state':'working','url':'https://images-foodtech.magnit.ru/test.webp',
+                                   'sha256':'a'*64,'mime':'image/webp','checked_at':stamp()}}
+    snapshots.record_detail(baseline,'1',detail,stamp())
+    altered = {key:value for key,value in detail.items() if key!=lost_field}
+    snapshots.record_detail(candidate,'1',altered,stamp(1))
+    for ident in (baseline,candidate):
+        assert generations.finish_snapshot(ident)['status']=='accepted'
+
+    result = compare_release(snapshots,baseline,snapshots,candidate,['1'])
+    assert result['status']=='blocked'
+    for field in ('unique_skus','reported_total','verified_priced_skus','availability_observed_skus',
+                  'nutrition_observed_skus'):
+        assert result['baseline'][field]==result['candidate'][field]==1
+    assert {issue['field'] for issue in result['issues'] if issue['reason']=='depth_decreased'} >= {
+        metric,'complete_card'}
