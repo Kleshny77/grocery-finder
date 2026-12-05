@@ -20,9 +20,9 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, clean
-from .perekrestok import (API, Perekrestok, parse_product, price_label_texts, product_categories, product_nutrition, product_photo_urls,
-                          product_sku, retail_availability, retail_basis, retail_weight_unit, selected_store,
-                          startup_evidence, verify_selection)
+from .perekrestok import (API, Perekrestok, catalog_failure_evidence, parse_product, price_label_texts, product_categories,
+                          product_nutrition, product_photo_urls, product_sku, retail_availability, retail_basis,
+                          retail_weight_unit, selected_store, verify_selection)
 from .perekrestok_labels import detail_sale_basis_verified, exact_identity, observed_nutrition, timestamp
 from .preferences import sales_scope_allowed, source_policy
 from .product_media import PHOTO_FORMATS, image_url, verify_photo
@@ -1007,16 +1007,8 @@ async def inspect_catalog(transport, store_id, *, budget_seconds=55, max_request
         result = await asyncio.wait_for(reader.with_worker(read,
             ready_timeout=min(45, budget_seconds)), budget_seconds)
         if isinstance(result, SourceResult):
-            failure = result.browser_evidence
-            result = result.model_dump(include={"source", "status", "error_code", "message", "read_method"})
-            if failure.get("failure_scope") in {"source", "branch"}:
-                result["failure_scope"] = failure["failure_scope"]
-            status = failure.get("http_status")
-            if type(status) is int and 100 <= status <= 599:
-                result["http_status"] = status
-            startup = failure.get("startup")
-            if isinstance(startup, dict) and (checked := startup_evidence(startup)):
-                result["startup"] = checked
+            failure = catalog_failure_evidence(result.browser_evidence)
+            result = result.model_dump(include={"source", "status", "error_code", "message", "read_method"}) | failure
             if product_id is not None:
                 result.update(scope="product_detail_read", source_url=API + f"catalog/product/plu{product_id}",
                               requested_sku=str(product_id), nutrition_verified=False)

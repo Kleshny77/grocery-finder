@@ -1,17 +1,21 @@
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
+import sqlite3
 import time
 
 import pytest
 
 from grocery import perekrestok_catalog as catalog
 from grocery import perekrestok_field_audit as audit
+from grocery.background_maintenance import select_field_audit
 from grocery.budget import consume, current_budget
 from grocery.catalog_progress import CatalogProgress
 from grocery.engine import Engine
 from grocery.models import SourceResult
 from grocery.perekrestok_labels import PerekrestokLabels, exact_identity, verified_label
-from grocery.perekrestok_progress import import_category_pass
+from grocery.perekrestok_progress import SCOPE, import_category_pass, refresh_anchor
 from grocery.progress import current_job_id
 from grocery.transport import NetworkBlocked
 from tests.test_magnolia_category import category_api
@@ -80,22 +84,33 @@ async def seed(engine):
 
 
 def stored_pass(runtime):
-    return CatalogProgress(runtime).saved_pass('perekrestok', STORE_ID, 'direct', '', (audit.SCOPE, SAP, CATEGORY))
+    return CatalogProgress(runtime).saved_pass('perekrestok', STORE_ID, 'direct', '', (SCOPE, SAP, CATEGORY))
 
 
 def payload(row):
     return {'queue_id': row['id'], 'expected_last_attempt': row['last_attempt'], 'perekrestok_label_limit': 4,
-            'perekrestok_label_generation': row['state']['perekrestok_category']['generation'], 'max_requests': 8}
+            'perekrestok_label_generation': refresh_anchor(row['state']['perekrestok_category']), 'max_requests': 8}
 
 
 @pytest.mark.asyncio
-async def test_queue_reuses_exact_labels_and_resumes_after_partial_label_outcomes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_queue_reuses_exact_labels_and_resumes_after_partial_label_outcomes(tmp_path, monkeypatch, legacy):
     worker = Worker()
     monkeypatch.setattr(audit, 'Perekrestok', lambda transport: worker)
     engine = Engine(tmp_path)
     try:
         row = await seed(engine)
         original = stored_pass(tmp_path)
+        if legacy:
+            category = original['published_category']
+            category.pop('generation')
+            category.pop('head')
+            row['state']['perekrestok_category'] = category
+            with closing(sqlite3.connect(tmp_path/'catalog-queue.sqlite3')) as db, db:
+                db.execute('UPDATE cursors SET data=? WHERE id=?', (json.dumps(row), row['id']))
+            with closing(sqlite3.connect(tmp_path/'catalog-progress.sqlite3')) as db, db:
+                db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(original), original['key']))
+            assert payload(row)['perekrestok_label_generation'] == category['report_fingerprint']
         existing = detail() | {'sku': SKU[0], 'requested_sku': SKU[0], 'title': TITLE,
                               'source_url': catalog.API + 'catalog/product/plu' + SKU[0]}
         partial = existing | {'selected_store': row['state']['store'], 'detail_branch_verified': True,
@@ -103,7 +118,12 @@ async def test_queue_reuses_exact_labels_and_resumes_after_partial_label_outcome
                               'nutrition': {'basis': '100g', 'protein': 16, 'carbs': 2}}
         assert PerekrestokLabels(tmp_path).publish([existing | {'nutrition': NUTRITION}, partial]) == 2
         assert audit.field_plan(tmp_path, row, now=time.time())['pending'] == 5
+        selected, pending = select_field_audit(CatalogProgress(tmp_path), [row], {}, now=time.time())
+        assert pending and selected['id'] == row['id']
         async with category_api(engine) as api:
+            wrong = await queue_request(api, 'perekrestok-field-wrong-version',
+                                        payload(row) | {'perekrestok_label_generation': 'a' * 64})
+            assert wrong['status'] == 'catalog_generation_changed' and worker.details == []
             result = await queue_request(api, 'perekrestok-field-first', payload(row))
             assert result['status'] == 'labels_audited'
             assert result['request_budget']['used'] == result['request_budget']['limit'] == 8
@@ -161,6 +181,35 @@ async def test_forbidden_final_check_discards_the_group_and_pauses_the_branch(tm
             assert blocked['status'] == 'backoff' and blocked['retry_after'] == failed['retry_after']
         assert worker.details == SKU[:4]
         assert stored_pass(tmp_path) == original
+        assert not PerekrestokLabels(tmp_path).path.exists()
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_label_startup_failure_keeps_safe_diagnostics_and_pauses_source(tmp_path, monkeypatch):
+    worker = Worker()
+
+    async def blocked(operation, *, ready_timeout):
+        return SourceResult(source='perekrestok', status='network_blocked', error_code='catalog_layout_unverified',
+                            browser_evidence={'failure_scope': 'source', 'startup': {
+                                'error': 'bootstrap_incomplete', 'navigation_status': 200, 'bootstrap_status': [],
+                                'trace': {'api_requests': 0, 'script_responses': 4,
+                                          'url': 'https://private-fixture-sentinel'}}})
+
+    monkeypatch.setattr(worker, '_run_worker', blocked)
+    monkeypatch.setattr(audit, 'Perekrestok', lambda transport: worker)
+    engine = Engine(tmp_path)
+    try:
+        row = await seed(engine)
+        async with category_api(engine) as api:
+            failed = await queue_request(api, 'perekrestok-field-startup-closed', payload(row))
+            assert failed['status'] == 'catalog_layout_unverified' and failed['failure_scope'] == 'source'
+            assert failed['startup'] == {'error': 'bootstrap_incomplete', 'navigation_status': 200,
+                                         'bootstrap_status': [], 'trace': {'api_requests': 0, 'script_responses': 4}}
+            assert failed['request_budget']['used'] == 0
+            delayed = await queue_request(api, 'perekrestok-field-startup-retry', payload(row))
+            assert delayed['status'] == 'backoff' and delayed['retry_after'] == failed['retry_after']
         assert not PerekrestokLabels(tmp_path).path.exists()
     finally:
         await engine.transport.close()

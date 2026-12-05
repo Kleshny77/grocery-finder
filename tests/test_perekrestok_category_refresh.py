@@ -238,7 +238,7 @@ async def test_scheduled_refresh_upgrades_completed_pass_older_than_generation_t
 
     from grocery.background_maintenance import prepare_catalog_attempt
     from grocery.catalog_queue import perekrestok_refresh_due
-    from grocery.perekrestok_field_audit import category_target
+    from grocery.perekrestok_progress import completed_category
 
     completed, original = await seed_completed(tmp_path, monkeypatch, clock - timedelta(days=2))
     category = original['published_category']
@@ -251,7 +251,7 @@ async def test_scheduled_refresh_upgrades_completed_pass_older_than_generation_t
     with closing(sqlite3.connect(tmp_path/'catalog-progress.sqlite3')) as db, db:
         db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(original),original['key']))
 
-    assert category_target(tmp_path, completed) is None
+    assert completed_category(tmp_path, completed) == original
     assert perekrestok_refresh_due(completed) == completed['state']['read_at'] + 24 * 3600
     attempt = prepare_catalog_attempt(tmp_path,{})
     assert attempt['request']['queue_id'] == completed['id']
@@ -280,7 +280,7 @@ async def test_scheduled_refresh_upgrades_completed_pass_older_than_generation_t
             progress = CatalogProgress(tmp_path)
             assert progress.archived_perekrestok_pass(
                 STORE_ID,category['selected_sap_id'],CATEGORY_ID,fingerprint) == original
-            assert category_target(tmp_path, only_category(engine.catalog_queue)) is not None
+            assert completed_category(tmp_path, only_category(engine.catalog_queue)) is not None
             assert calls == [6,7]
     finally:
         await engine.transport.close()
