@@ -11,6 +11,7 @@ import asyncio
 import re
 import time
 from email.utils import parsedate_to_datetime
+from math import isfinite
 from urllib.parse import urlencode
 
 import httpx
@@ -113,6 +114,22 @@ def quantity_promotion(value):
     if not match or not 2 <= int(match[1]) <= 100 or price is None or ordinary is None or not 0 < price < ordinary:
         return None
     return QuantityPromotion(price_rub=price, minimum_quantity=int(match[1]), condition=condition)
+
+
+def stock_signal(data):
+    """Keep availability and quantity from one explicit store response."""
+    raw = data.get("stock")
+    if isinstance(raw, str) and not re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?", raw.strip()):
+        raw = None
+    quantity = number(raw) if type(raw) in {int, float, str} else None
+    if quantity is not None and (quantity < 0 or not isfinite(quantity)):
+        quantity = None
+    available = data.get("is_available")
+    if available is False or quantity == 0:
+        return quantity, "unavailable"
+    if available is True or quantity is not None:
+        return quantity, "confirmed"
+    return None, "unknown"
 
 
 def package_title(name, detail):
@@ -340,15 +357,16 @@ class ScopedX5Catalog(X5Read):
             consistent = search_verified and not conflicting_store(value, store.id)
             explicit_store = search_identity or matches_store(value, store.id)
             verified = consistent and (self.id != "pyaterochka" or explicit_store)
-            stock = number(value.get("stock")) if not isinstance(value.get("stock"), (dict, list)) else None
-            available = value.get("is_available")
-            availability = "unavailable" if (stock is not None and stock <= 0) or available is False else "confirmed" if available is True else "unknown"
+            stock, availability = stock_signal(value)
+            stock_observed = verified and availability != "unknown"
             result = Offer(id=product_id, source=self.id, name=clean(value.get("name") or value.get("title")), price_rub=price,
                            catalog_product_id=product_id if self.id == 'pyaterochka' else None,
                            url=pyaterochka_product_url(product_id) if self.id == 'pyaterochka' else None,
                            live_catalog_url=live_pyaterochka_url(product_id, store.id) if self.id == 'pyaterochka' else None,
                            regular_price_rub=single_item_sale(prices)[1] if single_item_sale(prices) else None,
                            store=store, store_context_verified=verified, fulfillment="pickup", stock=stock, availability=availability,
+                           stock_observed_at=search_time if stock_observed else None,
+                           stock_evidence="x5_store_search" if stock_observed else None,
                            evidence_urls=[search_url + "?" + urlencode({"q": request.query, "mode": "store"})],
                            observed_at=search_time)
             result = finalize_offer(result)
@@ -428,14 +446,13 @@ class ScopedX5Catalog(X5Read):
                         # An explicit, unrecognised condition must not inherit a cheap list price.
                         return None
                     result.quantity_promotion = quantity_promotion(detail.get('prices'))
-                    latest_stock = number(detail.get("stock")) if not isinstance(detail.get("stock"), (dict, list)) else None
-                    latest_available = detail.get("is_available")
-                    if latest_stock is not None:
+                    latest_stock, latest_availability = stock_signal(detail)
+                    if (latest_availability != "unknown" and result.store_context_verified
+                            and (self.id != 'pyaterochka' or detail_event is not None)):
                         result.stock = latest_stock
-                    if latest_available is False or (latest_stock is not None and latest_stock <= 0):
-                        result.availability = "unavailable"
-                    elif latest_available is True:
-                        result.availability = "confirmed"
+                        result.availability = latest_availability
+                        result.stock_observed_at = detail_observed_at
+                        result.stock_evidence = "x5_store_detail"
                     result.nutrition = native_nutrition(detail)
                     if isinstance(detail.get('composition'), str):
                         result.ingredients = clean(detail['composition']) or None

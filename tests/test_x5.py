@@ -1,9 +1,11 @@
 from copy import deepcopy
+from datetime import datetime
 
 import httpx
 import pytest
 
 from grocery.models import SearchRequest
+from grocery.offer_state import availability_observation
 from grocery.ranking import rank
 from grocery.transport import NetworkBlocked
 from grocery.x5 import ChizhikScoped, PerekrestokAccess, PyaterochkaScoped, X5_IMPLEMENTATION, ordinary_price, native_nutrition, quantity_promotion
@@ -359,6 +361,49 @@ async def test_zero_stock_wins_over_positive_is_available_flag():
     result = await PyaterochkaScoped(transport).search(SearchRequest(query="творог"))
     assert all(offer.availability == "unavailable" for offer in result.offers)
     assert rank(result.offers, SearchRequest(query="творог"))["winners"]["price"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("listing", "detail", "expected_stock", "expected_status", "stock_source"), [
+    ({"is_available": True, "stock": 3}, {}, 3, "confirmed", "search"),
+    ({"is_available": False}, {"stock": "4"}, 4, "confirmed", "detail"),
+    ({"is_available": True, "stock": 3}, {"is_available": False}, None, "unavailable", "detail"),
+    ({"is_available": True}, {"is_available": True, "stock": 0}, 0, "unavailable", "detail"),
+    ({}, {"is_available": "true", "stock": "до 10", "stock_limit": 99}, None, "unknown", None),
+])
+async def test_pyaterochka_stock_tracks_the_response_that_observed_it(
+    monkeypatch, listing, detail, expected_stock, expected_status, stock_source
+):
+    class StockTransport(NativeX5):
+        async def json(self, url, **kwargs):
+            payload = await super().json(url, **kwargs)
+            if url.endswith("/search"):
+                item, = payload["products"]
+                for field in ("stock", "is_available"):
+                    item.pop(field, None)
+                item.update(listing, uom="шт")
+            elif "/products/" in url:
+                for field in ("stock", "is_available"):
+                    payload.pop(field, None)
+                payload.update(detail, name="Творог 200 г", uom="шт")
+            return payload
+
+    listed_at = "2026-12-01T10:00:00+00:00"
+    detailed_at = "2026-12-01T10:00:40+00:00"
+    check_at = datetime.fromisoformat("2026-12-01T10:05:20+00:00")
+    response_times = iter([listed_at] * 3 + [detailed_at] * 3)
+    monkeypatch.setattr("grocery.x5.now", lambda: next(response_times))
+    result = await PyaterochkaScoped(StockTransport()).search(SearchRequest(query="творог"))
+    assert len(result.offers) == 3
+    for offer in result.offers:
+        assert offer.store_context_verified and offer.price_rub == 80
+        assert offer.observed_at == detailed_at
+        assert (offer.stock, offer.availability) == (expected_stock, expected_status)
+        assert offer.stock_observed_at == {"search": listed_at, "detail": detailed_at}.get(stock_source)
+        assert offer.stock_evidence == (f"x5_store_{stock_source}" if stock_source else None)
+        observed = availability_observation(offer.model_dump(), as_of=check_at)
+        expected = {"confirmed": "available", "unavailable": "unavailable"}[expected_status] if stock_source == "detail" else "unknown"
+        assert observed["state"] == expected
 
 
 @pytest.mark.asyncio

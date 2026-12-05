@@ -1,14 +1,18 @@
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from grocery.catalog_generations import CatalogGenerations
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, listing_variant_fingerprint, ordered_listing_variants
-from grocery.magnit_tree_evidence import CHANNEL, record_menu, tree_progress
+from grocery.magnit_tree_evidence import CHANNEL, batch_checkpoints, record_menu, tree_progress
 
 
 STORE = {'id': '541', 'name': 'Магнит', 'address': 'Москва, Тестовая улица, 9',
          'latitude': 55.8, 'longitude': 37.75}
+PRICE = {'order': 'asc', 'type': 'price'}
+POPULAR = {'order': 'desc', 'type': 'popularity'}
 
 
 def menu():
@@ -40,11 +44,11 @@ def listing(sku, name, store=STORE, *, priced=True):
 
 
 def save_listing(ledger, category, rows, observed_at, *, store=STORE, digest=None, menu_time=None,
-                 menu_first=None, total=None, next_offset=None, verify_variants=True):
+                 menu_first=None, total=None, next_offset=None, verify_variants=True, sort=PRICE):
     total = len(rows) if total is None else total
     category_echo = {key: category[key] for key in ('id', 'title')}
     epoch = {'menu_first_observed_at': menu_first} if menu_first is not None else {}
-    ident = ledger.start('magnit', store, CHANNEL, {'order': 'asc', 'type': 'price'}, max(len(rows), 1),
+    ident = ledger.start('magnit', store, CHANNEL, sort, max(len(rows), 1),
                          scope=CATEGORY_SCOPE, category=category, menu_sha256=digest, menu_observed_at=menu_time,
                          **epoch)
     replay = None
@@ -236,3 +240,94 @@ def test_complete_menu_rows_never_prove_whole_store_or_shelf(history):
     report = tree_progress(ledger, STORE['id'])
     assert report['categories'][0]['snapshot_id'] == latest
     assert report['categories'][0]['state'] == 'partial'
+
+
+def test_batch_checkpoints_resume_actual_pages_without_reading_product_fields(history, monkeypatch):
+    ledger, at, start_at = history
+    _, milk, curd, cheese = nodes = menu()
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    current = {'digest': digest, 'menu_time': at(1), 'menu_first': first}
+    contract = {'menu_sha256': digest, 'menu_observed_at': at(1), 'menu_first_observed_at': first, 'sort': PRICE}
+
+    start_at(3)
+    completed = save_listing(ledger, milk, [listing('1', 'Молоко 100 мл')], at(4), **current)
+    decision = CatalogGenerations(ledger).finish_snapshot(completed)
+    assert decision['status'] == 'unverified'
+
+    # A later-created job can have an earlier actual observation.
+    start_at(6)
+    save_listing(ledger, curd, [listing('2', 'Творог 250 г')], at(7), **current)
+    start_at(5)
+    partial = save_listing(ledger, curd, [listing('3', 'Творог 400 г')], at(8),
+                           total=4, next_offset=1, **current)
+    start_at(9)
+    save_listing(ledger, curd, [listing('4', 'Творог 500 г')], at(10), sort=POPULAR, **current)
+    save_listing(ledger, cheese, [listing('5', 'Сыр 150 г')], at(11), **current)
+    save_listing(ledger, curd, [listing('6', 'Творог 750 г')], at(12), digest=digest, menu_time=at(1))
+    foreign = STORE | {'address': 'Москва, Другая улица, 9'}
+    save_listing(ledger, curd, [listing('7', 'Творог 600 г', foreign)], at(13), store=foreign, **current)
+    expected_listing = ledger.manifest(completed)['category_listing']
+    before = ledger.path.read_bytes()
+
+    def unsupported(*args, **kwargs):
+        pytest.fail('A batch checkpoint must not load a full field manifest')
+
+    monkeypatch.setattr(CatalogSnapshots, 'manifest', unsupported)
+    checkpoints = batch_checkpoints(ledger, STORE, {101: milk, 102: curd}, contract)
+    assert ledger.path.read_bytes() == before
+    assert set(checkpoints) == {101, 102}
+    assert checkpoints[101]['id'] == completed
+    assert checkpoints[101]['snapshot_decision'] == decision
+    assert checkpoints[101]['category_listing'] == expected_listing
+    assert checkpoints[102]['id'] == partial
+    assert checkpoints[102]['start'] == at(5)
+    assert checkpoints[102]['end'] == at(8)
+    assert checkpoints[102]['next_unread_offset'] == 1
+    assert checkpoints[102]['reported_total'] == 4
+    assert checkpoints[102]['menu_first_observed_at'] == first
+    assert checkpoints[102]['snapshot_decision'] is None
+
+
+def test_batch_checkpoints_ignore_old_epoch_after_digest_reappears(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    category = nodes[1]
+    wanted = {category['id']: category}
+    digest, old_epoch = record_menu(ledger, STORE, '1', nodes, at(1))
+    start_at(2)
+    save_listing(ledger, category, [listing('1', 'Молоко 100 мл')], at(3),
+                 digest=digest, menu_time=at(1), menu_first=old_epoch)
+    record_menu(ledger, STORE, '6', nodes, at(4))
+    resumed_digest, new_epoch = record_menu(ledger, STORE, '1', nodes, at(5))
+    assert resumed_digest == digest
+    old_contract = {'menu_sha256': digest, 'menu_first_observed_at': old_epoch}
+    with pytest.raises(ValueError, match='catalog_tree_changed'):
+        batch_checkpoints(ledger, STORE, wanted, old_contract)
+    new_contract = {'menu_sha256': digest, 'menu_first_observed_at': new_epoch}
+    assert batch_checkpoints(ledger, STORE, wanted, new_contract) == {}
+    with pytest.raises(ValueError, match='catalog_tree_changed'):
+        batch_checkpoints(ledger, STORE, wanted, new_contract | {'menu_sha256': 'e'*64})
+    with pytest.raises(ValueError, match='catalog_tree_changed'):
+        batch_checkpoints(ledger, STORE | {'address': 'Москва, Другая улица, 9'}, wanted, new_contract)
+    with pytest.raises(ValueError, match='catalog_tree_changed'):
+        batch_checkpoints(ledger, STORE, wanted, new_contract | {'menu_observed_at': at(4)})
+    with pytest.raises(ValueError, match='catalog_tree_changed'):
+        batch_checkpoints(ledger, STORE, {category['id']: category | {'title': 'Другая категория'}}, new_contract)
+
+
+def test_batch_checkpoint_supports_legacy_storage_without_decisions(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    category = nodes[1]
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    start_at(2)
+    ident = save_listing(ledger, category, [], at(3), digest=digest, menu_time=at(1), menu_first=first)
+    with closing(ledger.connect()) as db, db:
+        db.execute('DROP TABLE deep_snapshot_decisions')
+
+    checkpoint = batch_checkpoints(ledger, STORE, {category['id']: category},
+                                   {'menu_sha256': digest, 'menu_first_observed_at': first})[category['id']]
+    assert checkpoint['id'] == ident
+    assert checkpoint['snapshot_decision'] is None
+    assert checkpoint['category_listing']['declared_count_matched'] is True
+    assert checkpoint['reported_total'] == checkpoint['unique_skus'] == 0

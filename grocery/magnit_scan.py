@@ -35,9 +35,7 @@ MACRO_LABELS = {'белки', 'белок', 'белков', 'жиры', 'жир'
 MACRO_INTERVAL = re.compile(r'(\d+(?:[.,]\d+)?)\s*[-–—]\s*(\d+(?:[.,]\d+)?)(?:\s*(?:г|ккал))?', re.I)
 
 
-async def current_category(reader, store, store_type, category_id, snapshots=None):
-    if type(category_id) is not int or category_id <= 0:
-        raise ValueError('category_context_mismatch')
+async def read_category_menu(reader, store, store_type, snapshots=None):
     data = await reader.t.json('https://magnit.ru/webgate/v3/categories/store/' + store.id,
                                params={'storetype':store_type,'catalogtype':'1'})
     roots = data.get('items') if isinstance(data, dict) else None
@@ -62,6 +60,8 @@ async def current_category(reader, store, store_type, category_id, snapshots=Non
         path = [*path, {'id':ident,'title':title}]
         nodes[ident] = {'id':ident,'title':title,'path':path,'child_ids':[]}
         pending.extend((child, path) for child in children)
+    for node in nodes.values():
+        node['child_ids'].sort()
     menu = {}
     if snapshots is not None and nodes:
         from .magnit_tree_evidence import record_menu
@@ -71,10 +71,17 @@ async def current_category(reader, store, store_type, category_id, snapshots=Non
             snapshots, store.model_dump(), store_type, list(nodes.values()), observed_at)
         menu = {'menu_sha256':digest, 'menu_observed_at':observed_at,
                 'menu_first_observed_at':first_observed_at}
+    return nodes, menu
+
+
+async def current_category(reader, store, store_type, category_id, snapshots=None):
+    if type(category_id) is not int or category_id <= 0:
+        raise ValueError('category_context_mismatch')
+    nodes, menu = await read_category_menu(reader, store, store_type, snapshots)
     selected = nodes.get(category_id)
     if selected is None:
         raise ValueError('category_context_mismatch')
-    return {**selected, 'child_ids':sorted(selected['child_ids']), **menu}
+    return selected | menu
 
 
 def category_echo(data, category):
@@ -466,7 +473,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             'details_attempted':attempted,'stop_reason':stop}
 
 
-async def scan_snapshot(reader, depth, request, candidates, deadline):
+async def scan_snapshot(reader, depth, request, candidates, deadline, *, observed_menu=None):
     if len(candidates) != 1:
         return {'status':'error','stop_reason':'branch_context_unverified','source':'magnit'}
     store, store_type = candidates[0]
@@ -502,9 +509,13 @@ async def scan_snapshot(reader, depth, request, candidates, deadline):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or budget and not budget.remaining():
                 return {'status':'complete','stop_reason':'budget','source':'magnit'}
-            category = await asyncio.wait_for(current_category(reader,store,store_type,category_id,snapshots),remaining)
-            menu = {key:category.pop(key) for key in ('menu_sha256','menu_observed_at','menu_first_observed_at')
-                    if key in category}
+            if observed_menu is None:
+                category = await asyncio.wait_for(current_category(reader,store,store_type,category_id,snapshots),remaining)
+                menu = {key:category.pop(key) for key in ('menu_sha256','menu_observed_at','menu_first_observed_at')
+                        if key in category}
+            else:
+                nodes, menu = observed_menu
+                category = nodes[category_id].copy()
             if context is not None:
                 previous_category = context['category']
                 if (any(previous_category.get(key) != category[key] for key in ('id','title','path'))
@@ -694,6 +705,11 @@ async def scan_magnit(engine,request):
     offers=[];checks=[];stores=[];stop=None;next_store=request.store_offset
     depth = CatalogProgress(engine.transport.runtime)
     async with engine.search_lock:
+        if request.snapshot_category_batch:
+            from .magnit_category_batch import batch_paused, batch_readout, scan_category_batch
+
+            if batch_paused(engine.transport.runtime, request.store_ids[0]):
+                return batch_readout(request,'source_paused')
         raw,locator_partial=await reader.store_payload(request)
         candidates={}
         for r in raw:
@@ -703,6 +719,8 @@ async def scan_magnit(engine,request):
             store=store_model(code,reader.FORMAT_NAMES.get(r.get('storeTypeV2'),'Магнит'),r.get('address'),pos.get('latitude'),pos.get('longitude'),request)
             if store.distance_m is not None and store.distance_m<=request.location.radius_m:candidates[code]=(store,st)
         candidates=sorted(candidates.values(),key=lambda x:(x[0].distance_m,x[0].id))
+        if request.snapshot_category_batch:
+            return await scan_category_batch(reader,depth,request,candidates,deadline)
         if request.record_snapshot:
             return await scan_snapshot(reader,depth,request,candidates,deadline)
         paused_stores = set(request.skip_store_ids)
