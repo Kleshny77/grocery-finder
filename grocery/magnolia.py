@@ -16,7 +16,7 @@ from .magnolia_categories import (CATEGORY_SCOPE, PublishedCategory, category_me
 from .models import Nutrition,Offer,SearchRequest,SourceResult,Store,now
 from .normalize import clean,distance,finalize_offer,number
 from .product_media import attach_photo, image_url
-from .ranking import relevance
+from .ranking import normalized_address, relevance
 
 BASE='https://shop.mgnl.ru'
 SELECTOR='/bitrix/js/ctweb.yandexdelivery.custom/'
@@ -256,19 +256,27 @@ def parse_category_card_fields(text: str, store: Store, region: str | None,
 
 
 def parse_selected_product(text, old, stamp, *, region=None):
-    validate_context(text, old.store, region)
+    state = validate_context(text, old.store, region)
+    returned_address = state['store'].get('address')
+    if returned_address and old.store.address and (not isinstance(returned_address,str)
+            or normalized_address(returned_address)!=normalized_address(old.store.address)):
+        raise ValueError('Returned address differs from the selected branch')
     page = ProductPage()
     page.feed(text)
+    page.close()
     buy = page.buy or {}
-    if buy.get('data-m-product') != old.catalog_product_id or not page.price_visible:
+    if page.headings!=1 or page.buy_sections!=1 or buy.get('data-m-product')!=old.catalog_product_id:
         return None
     name = clean(''.join(page.title))
     basis = {'шт':'package', 'кг':'kg', 'л':'liter'}.get(buy.get('data-measure'))
     price = number(buy.get('data-price'))
     regular = number(''.join(page.old_price))
-    if not name or not basis or price is None or price <= 0:
+    if not name or not basis:
         return None
     unavailable = _pickup_unavailable(buy)
+    priced = page.price_visible and price is not None and isfinite(price) and price>0
+    if not priced and not (unavailable and basis==old.price_basis):
+        return None
     label = nutrition_label(text, old.url)
     metrics = {}
     if label.basis != 'unknown':
@@ -276,16 +284,17 @@ def parse_selected_product(text, old, stamp, *, region=None):
                                             'observed_at': stamp, 'cache_hit': False}
     offer = finalize_offer(old.model_copy(update={
         'name':name, 'price_basis':basis, 'amount':None, 'amount_unit':'unknown',
-        'price_rub':price, 'regular_price_rub':regular if regular and regular > price else None,
-        'requires_loyalty':False, 'quantity_promotion':None, 'applied_min_quantity':None,
-        'price_is_reference_only':False, 'price_audience':'public', 'price_valid_until':None, 'price_condition':None,
+        'price_rub':price if priced else old.price_rub,
+        'regular_price_rub':regular if priced and regular and isfinite(regular) and regular>price else None,
+        'requires_loyalty':False, 'quantity_promotion':None, 'weight_promotion':None, 'applied_min_quantity':None,
+        'price_is_reference_only':not priced, 'price_audience':'public', 'price_valid_until':None, 'price_condition':None,
         'single_price_rub':None, 'single_requires_loyalty':None, 'bank_price_rub':None, 'bank_price_condition':None,
         'store_context_verified':True, 'price_context_method':'magnolia_exact_pickup_card',
         'evidence_urls':list(dict.fromkeys([old.url, *old.evidence_urls])) if old.url else old.evidence_urls,
         'stock':None, 'availability':'unavailable' if unavailable else 'unknown',
         'stock_observed_at':stamp if unavailable else None,
         'stock_evidence':'magnolia_pickup_card_unavailable' if unavailable else None,
-        'observed_at':stamp, 'cache_hit':False, 'metrics':metrics, 'nutrition':label,
+        'observed_at':stamp if priced else old.observed_at, 'cache_hit':False, 'metrics':metrics, 'nutrition':label,
     }))
     attach_photo(offer, old.catalog_product_id, name, matching_photo_urls(page.images, name), stamp)
     return offer
@@ -316,11 +325,22 @@ class Cards(HTMLParser):
 
 
 def product_path(url):
-    parts=urlsplit(urljoin(BASE,url or ''))
+    try:
+        parts = urlsplit(urljoin(BASE,url or ''))
+    except ValueError:
+        return None
     if (parts.scheme=='https' and parts.netloc=='shop.mgnl.ru'
             and re.fullmatch(r'/catalog/[a-zA-Z0-9_-]+/',parts.path)):
         return parts.path
     return None
+
+
+def has_saved_pickup_identity(offer):
+    store = offer.store
+    sku = offer.catalog_product_id or ''
+    return (offer.sales_channel in {'direct','magnolia_online_pickup'} and offer.store_context_verified
+            and store is not None and store.id.isascii() and store.id.isdecimal()
+            and sku.isascii() and sku.isdecimal() and offer.id==store.id+':'+sku and bool(product_path(offer.url)))
 
 
 def selected_product_path(text, store, sku, *, region=None):

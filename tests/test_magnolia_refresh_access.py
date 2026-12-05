@@ -151,3 +151,96 @@ async def test_recovered_magnolia_nutrition_uses_current_canonical_product_url(m
     assert row['current']['nutrition']['evidence']==BASE+'/catalog/canonical_slug/'
     assert row['current']['nutrition']['kcal']==120
     assert item.model_dump()==old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply',['priced','explicit_unavailable','limit_only','rate_limited','missing','fallback_failed'])
+async def test_due_pickup_card_preserves_price_and_choice_independently(tmp_path,monkeypatch,reply):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import FastAPI
+    from grocery.budget import BudgetClient
+    from grocery.engine import Engine
+    from grocery.wishlist import due_wishlist_offers, install, key_of
+
+    clock = datetime.now(timezone.utc)
+    old_stamp = (clock-timedelta(hours=26)).isoformat()
+    saved = offer('100',channel='magnolia_online_pickup').model_copy(update={'observed_at':old_stamp})
+    recent = offer('200',channel='magnolia_online_pickup')
+    raw = saved.model_dump()
+    calls = []
+
+    def handle(request):
+        calls.append((request.method,request.url.path))
+        if request.method=='POST':
+            assert request.url.params['action']==saved.store.id
+            return httpx.Response(200,text="$.cookie('current_region', 10970,")
+        if request.url.path=='/catalog/' and reply in {'missing','fallback_failed'}:
+            assert request.url.params['q'] in {saved.name,saved.catalog_product_id}
+            if reply=='fallback_failed':
+                return httpx.Response(500)
+            return httpx.Response(200,text=context(saved))
+        assert request.url.path=='/catalog/product_100/'
+        if reply in {'missing','fallback_failed'}:
+            return httpx.Response(404)
+        if reply=='rate_limited':
+            return httpx.Response(429,headers={'Retry-After':'1800'})
+        if reply=='priced':
+            return httpx.Response(200,text=detail(saved))
+        no_quote = detail(saved).replace('<span class="m-price__now">79,99 ₽</span>','')
+        attributes = 'data-max="0" class="is-out"' if reply=='explicit_unavailable' else 'data-max="4"'
+        return httpx.Response(200,text=no_quote.replace('data-m-pdp-buy',f'data-m-pdp-buy {attributes}'))
+
+    monkeypatch.setattr(Magnolia,'client',lambda _:BudgetClient(
+        base_url=BASE,transport=httpx.MockTransport(handle),follow_redirects=True))
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    wishlist = app.state.wishlist
+    token = wishlist.register('magnolia-due',[raw,recent.model_dump()],'Проверка')
+    wishlist.import_selection('magnolia-due',token,[key_of(raw),key_of(recent.model_dump())],1)
+    headers = {'Idempotency-Key':'magnolia-due-card'}
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            first = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            done = (await client.get('/api/wishlist/jobs/'+first['job_id'])).raise_for_status().json()
+            same = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            view = (await client.get('/api/wishlist')).raise_for_status().json()
+            if reply=='priced':
+                next_slot = (await client.post('/api/wishlist/refresh-due-prices',headers={
+                    'Idempotency-Key':'magnolia-price-recent'})).raise_for_status().json()
+                assert next_slot['status']=='not_due'
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+    expected = [('POST','/bitrix/js/ctweb.yandexdelivery.custom/regionality.php'),('GET','/catalog/product_100/')]
+    if reply=='missing':
+        expected += [('GET','/catalog/')]*2
+    if reply=='fallback_failed':
+        expected += [('GET','/catalog/')]
+    assert first['job_id']==same['job_id'] and done['request_budget']['used']==len(expected)
+    assert calls==expected
+    assert view['counts']['wishlist']==2
+    row = next(item for item in view['items'] if item['key']==key_of(raw))
+    observation = row['observation']
+    assert done['check_summary']['price_read'] == int(reply=='priced')
+    assert done['check_summary']['availability_read'] == int(reply=='explicit_unavailable')
+    assert observation['availability_observation']['state'] == ('unavailable' if reply=='explicit_unavailable' else 'unknown')
+    assert not observation['physical_stock_guaranteed']
+    if reply=='priced':
+        assert row['current']['price_rub']==79.99 and observation['price_observed_at']>old_stamp
+    else:
+        assert observation['price_observed_at']==old_stamp and not observation['price_observation_fresh']
+    if reply=='rate_limited':
+        assert engine.catalog_queue.source_retry_after('magnolia')>=clock.timestamp()+1800
+    if reply=='missing':
+        assert row['check_status']=='product_page_missing'
+        due, _ = due_wishlist_offers([row],clock+timedelta(hours=2),{})
+        assert not due
+        due, _ = due_wishlist_offers([row],clock+timedelta(hours=25),{})
+        assert len(due)==1
+    if reply=='fallback_failed':
+        assert row['check_status']=='unconfirmed'
+        due, _ = due_wishlist_offers([row],clock+timedelta(hours=2),{})
+        assert len(due)==1

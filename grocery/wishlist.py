@@ -20,9 +20,10 @@ from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .normalize import assorted_product
 from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant, magnit_store_type
-from .offer_state import (STOCK_MAX_AGE_SECONDS, availability_observation, catalog_order_unavailable,
+from .offer_state import (PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS, availability_observation, catalog_order_unavailable,
                           evidence_age, fresh_observation, observation, price_refresh_due_at)
 from .discounts import legacy_globus_weight_price
+from .magnolia import has_saved_pickup_identity
 from .perekrestok import has_saved_retail_identity, perekrestok_access_retry_after
 from .progress import current_progress, save_progress
 
@@ -33,6 +34,8 @@ STOCK_ONLY_BATCH_SIZE = 2
 WISHLIST_RETAIL_STOCK = {
     ('magnit','magnit_in_store'): {'magnit_branch_search','magnit_branch_detail'},
     ('perekrestok','direct'): {'perekrestok_retail_feed_balance_state'},
+    ('magnolia','direct'): {'magnolia_pickup_card_unavailable'},
+    ('magnolia','magnolia_online_pickup'): {'magnolia_pickup_card_unavailable'},
 }
 
 
@@ -65,7 +68,7 @@ def wishlist_retail_pauses(engine, rows):
     runtime = engine.transport.runtime
     current_pauses = read_status(runtime).get('source_paused_until',{})
     pauses = {source:max(engine.catalog_queue.source_retry_after(source),current_pauses.get(source,0))
-              for source,_ in WISHLIST_RETAIL_STOCK}
+              for source in {name for name,_ in WISHLIST_RETAIL_STOCK}}
     pauses['perekrestok'] = max(pauses['perekrestok'],perekrestok_access_retry_after(runtime))
     branches = {str(store['id']) for row in rows if row['original']['source']=='perekrestok'
                 and (store:=row['original'].get('store')) and store.get('id')}
@@ -82,15 +85,17 @@ def due_wishlist_offers(selected, clock, pauses):
             continue
         due = price_refresh_due_at(raw)
         price_tried = evidence_age(row.get('checked_at'), as_of=clock)
-        price_paused = (row.get('check_status') != 'refreshed' and price_tried is not None
-                        and 0 <= price_tried < WISHLIST_RETRY_SECONDS)
+        last_status = row.get('check_status')
+        retry_seconds = (PRICE_MAX_AGE_SECONDS if raw['source']=='magnolia' and last_status=='product_page_missing'
+                         else WISHLIST_RETRY_SECONDS)
+        price_paused = last_status!='refreshed' and price_tried is not None and 0<=price_tried<retry_seconds
         price_due = due is not None and due <= clock.timestamp() and not price_paused
         availability = wishlist_stock(row, raw, as_of=clock)
         last_stock_attempt = row.get('online_stock_check') or {}
         stock_tried = evidence_age(last_stock_attempt.get('checked_at'), as_of=clock)
         stock_paused = (last_stock_attempt.get('outcome') != 'confirmed' and stock_tried is not None
                         and 0 <= stock_tried < WISHLIST_RETRY_SECONDS)
-        stock_due = availability['state'] == 'unknown' and not stock_paused
+        stock_due = raw['source']!='magnolia' and availability['state']=='unknown' and not stock_paused
         if not (price_due or stock_due):
             continue
         try:
@@ -103,7 +108,10 @@ def due_wishlist_offers(selected, clock, pauses):
         if offer.source == 'magnit':
             if not (offer.id.isascii() and offer.id.isdigit() and magnit_store_type(offer)):
                 continue
-        elif not has_saved_retail_identity(offer):
+        elif offer.source=='perekrestok':
+            if not has_saved_retail_identity(offer):
+                continue
+        elif not has_saved_pickup_identity(offer):
             continue
         pause = max(pauses.get(offer.source,0),pauses.get(f'{offer.source}:{offer.store.id}',0))
         if pause>clock.timestamp():
@@ -120,8 +128,8 @@ def due_wishlist_offers(selected, clock, pauses):
     if not ordered:
         return [], min(retry_after, default=None)
     first = ordered[0][2]
-    if first['original']['source'] == 'perekrestok':
-        # One native worker and three calls for this SKU and store selection.
+    if first['original']['source']!='magnit':
+        # An address selection and its exact card share the same request budget.
         return [first], None
     price_rows = [row for _,_,row in ordered_prices if row['original']['source']=='magnit'][:WISHLIST_REQUEST_BUDGET]
     stock_limit = min(WISHLIST_REQUEST_BUDGET-len(price_rows), STOCK_ONLY_BATCH_SIZE)

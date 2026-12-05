@@ -19,7 +19,8 @@ from .product_links import magnit_product_url, pyaterochka_product_url, live_pya
 from .product_media import attach_photo, saved_photo, x5_image_urls
 from .catalog_labels import attach_x5_label_origin
 from .offer_state import catalog_availability_observation, catalog_order_unavailable, observation
-from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
+from .magnolia import (Magnolia, category_http_failure, has_saved_pickup_identity, parse_selected_product,
+                       product_path, select_pickup, selected_product_path)
 from .transport import NetworkBlocked
 
 
@@ -392,25 +393,26 @@ async def _magnolia_access_response(response):
         raise httpx.HTTPStatusError('Magnolia refused catalog access',request=response.request,response=response)
 
 
-async def read_magnolia(transport, pairs, results, *, access_stopped=False):
+async def read_magnolia(transport, pairs, results, *, access_stopped=False, queue=None):
     by_store = {}
     for i, old in pairs:
-        path = product_path(old.url)
-        if (not allowed(old) or old.sales_channel not in {'direct', 'magnolia_online_pickup'}
-                or not old.store or not old.store_context_verified or not old.store.id.isdecimal()
-                or not (old.catalog_product_id or '').isdecimal()
-                or old.id != old.store.id+':'+old.catalog_product_id
-                or not path):
+        if not (allowed(old) and has_saved_pickup_identity(old)):
             results[i] = (None, 'not_supported')
             continue
-        by_store.setdefault(old.store.id, []).append((i, old, path))
+        by_store.setdefault(old.store.id, []).append((i, old, product_path(old.url)))
 
-    def stop_pending():
+    def stop_pending(error=None):
+        if error is not None and queue is not None:
+            from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+
+            _, evidence = category_http_failure(error,'category_detail_unavailable')
+            retry_at = max(time.time()+CURSOR_FAILURE_COOLDOWN,evidence['read_failure'].get('retry_after',0))
+            queue.pause_source('magnolia',retry_at)
         for group in by_store.values():
             for i, _, _ in group:
                 results.setdefault(i,(None,'network_blocked'))
 
-    if access_stopped:
+    if access_stopped or (queue is not None and queue.source_retry_after('magnolia')>time.time()):
         stop_pending()
         return
     reader = Magnolia(transport)
@@ -421,7 +423,7 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
                 region = await select_pickup(client, group[0][1].store)
             except (httpx.HTTPError, ValueError) as error:
                 if _magnolia_access_refused(error):
-                    stop_pending()
+                    stop_pending(error)
                     return
                 for i, _, _ in group:
                     results[i] = (None, 'unconfirmed')
@@ -432,7 +434,6 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
                     response = await client.get(path)
                     if (response.status_code == 404 and response.url.host == 'shop.mgnl.ru'
                             and response.url.path == path):
-                        status = 'product_page_missing'
                         current_path = None
                         for query in (old.name,old.catalog_product_id):
                             listing = await client.get('/catalog/',params={'q':query})
@@ -444,7 +445,7 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
                                 current_path = candidate
                                 break
                         if not current_path or current_path == path:
-                            results[i] = (None,status)
+                            results[i] = (None,'product_page_missing')
                             continue
                         response = await client.get(current_path)
                     response.raise_for_status()
@@ -455,7 +456,7 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
                     results[i] = (offer,status)
                 except (httpx.HTTPError, ValueError) as error:
                     if _magnolia_access_refused(error):
-                        stop_pending()
+                        stop_pending(error)
                         return
                     results[i] = (None,status)
 
@@ -504,7 +505,8 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                         for i, _ in pairs:
                             results.setdefault(i, (None, failure.status))
                 elif source=='magnolia':
-                    await read_magnolia(engine.transport,pairs,results,access_stopped=magnolia_access_stopped)
+                    await read_magnolia(engine.transport,pairs,results,access_stopped=magnolia_access_stopped,
+                                        queue=getattr(engine,'catalog_queue',None))
                 elif source=='globus':
                     if globus_access_stopped:
                         results.update((i, (None, 'network_blocked')) for i, _ in pairs)
