@@ -41,6 +41,16 @@ def test_sweet_potato_aliases_never_rank_other_vegetables(query):
     assert not rank(products, SearchRequest(query=query, min_protein=2))['substitutions']
 
 
+@pytest.mark.parametrize('query', ['пшено', 'пшена', 'пшённая крупа', 'крупа пшенная'])
+def test_millet_query_does_not_rank_wheat_or_semolina(query):
+    products = [local_offer('1000', 'Пшено шлифованное 400 г'), local_offer('1001', 'Крупа пшённая 800 г'),
+                local_offer('1002', 'Крупа пшеничная 5 пакетов по 80 г'),
+                local_offer('1003', 'Манка из твёрдой пшеницы 500 г'),
+                local_offer('1004', 'Пшённая мука 500 г')]
+    result = rank(products, SearchRequest(query=query))
+    assert {offer.id for offer in result['groups']['nearby_catalog']} == {'1000', '1001'}
+
+
 def test_identifier_matches_exact_native_values_and_only_verified_barcodes():
     o = local_offer('store:1000', 'Батат', catalog_product_id='1000',
                     gtin='4600000000001', gtin_verified=True)
