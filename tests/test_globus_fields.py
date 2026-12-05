@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hashlib
 from io import BytesIO
+import re
 import time
 
 import httpx
@@ -415,6 +416,69 @@ async def test_globus_field_audit_resumes_saved_labels_and_photo_budget(tmp_path
 
         repeats = await audit(api, row, requests=1, limit=3)
         assert repeats["status"] == "field_audit_complete" and repeats["request_budget"]["used"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("genuine_mismatch", [False, True])
+async def test_globus_rechecks_only_legacy_package_separator_failure(tmp_path, monkeypatch, genuine_mismatch):
+    class SpacedPackageCatalog(GlobusFieldsTransport):
+        def product_fields(self, page, data):
+            super().product_fields(page, data)
+            data["products"]["items"][0]["name_required"] = "5% , 180 г"
+
+        async def json(self, url, **kwargs):
+            data = await super().json(url, **kwargs)
+            if url.endswith("/catalog/pdp") and kwargs["json"]["id"] == "10000":
+                data["data"]["product"]["name"] = TITLE
+            return data
+
+    async def read_legacy_detail(*args):
+        detail = await globus_nutrition.read_product_label(*args)
+        assert detail["status"] == "identity_unverified"
+        detail.pop("identity_check")
+        return detail
+
+    initial = SpacedPackageCatalog(total=2, wrong_package=True)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(globus_nutrition, "PACKAGE_SEPARATOR", re.compile(r", (?=[0-9][0-9.,-]*\s*(?:кг|г|мл|л|шт)\b)"))
+        legacy.setattr(globus_fields, "read_product_label", read_legacy_detail)
+        async with local_api(tmp_path, initial) as (engine, api):
+            row = await catalogue(api, engine)
+            prices = observed_prices(engine)
+            first = await audit(api, row, requests=7, limit=2)
+            assert initial.pdp_skus == ["10000", "10001"]
+            assert first["status"] == "field_audit_complete"
+            previous = saved_fields(engine, row)
+
+    resumed = GlobusFieldsTransport(total=2, wrong_package=genuine_mismatch)
+    async with local_api(tmp_path, resumed) as (engine, api):
+        saved = CatalogProgress(engine.transport.runtime).saved_globus_category(row["state"])
+        assert globus_fields.pending_field_skus(saved) == ["10000"]
+        short = await audit(api, row, requests=1, limit=2)
+        assert short["stop_reason"] == "request_budget" and short["request_budget"]["used"] == 0
+        assert not resumed.pdp_skus and saved_fields(engine, row) == previous
+
+        retry = await audit(api, row, requests=7, limit=2)
+        assert retry["status"] == "field_audit_complete"
+        assert resumed.pdp_skus == ["10000"]
+        assert resumed.images == ([] if genuine_mismatch else ["10000"])
+        assert retry["request_budget"]["used"] == len(resumed.calls) + len(resumed.images)
+        fields = saved_fields(engine, row)
+        assert fields["10001"] == previous["10001"]
+        if genuine_mismatch:
+            assert fields["10000"]["detail"]["status"] == "identity_unverified"
+            assert fields["10000"]["detail"]["identity_check"] == globus_nutrition.PACKAGE_SEPARATOR_IDENTITY_CHECK
+        else:
+            assert fields["10000"]["detail"]["status"] == "observed"
+            assert fields["10000"]["photo"]["state"] == "working"
+        assert retry["catalog_field_coverage"]["working_photo"]["confirmed"] == int(not genuine_mismatch)
+        assert observed_prices(engine) == prices and engine.catalog_queue.get(row["id"]) == row
+
+    async with local_api(tmp_path, resumed) as (engine, api):
+        repeat = await audit(api, row, requests=1, limit=2)
+        assert repeat["status"] == "field_audit_complete" and repeat["request_budget"]["used"] == 0
+        assert saved_fields(engine, row) == fields
+        assert resumed.pdp_skus == ["10000"]
 
 
 @pytest.mark.asyncio

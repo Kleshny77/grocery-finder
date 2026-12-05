@@ -453,7 +453,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             target_result = {'sku':sku,'position':target.position,'state':evidence['state'],'stored':False}
         if stop:
             break
-    return {'status':'complete','source':'magnit','scope':'published_catalog_detail_evidence',
+    return {'status':'partial' if stop else 'complete','source':'magnit','scope':'published_catalog_detail_evidence',
             'snapshot':snapshots.manifest(ident) | generations.status(ident),
             **({'gallery_photo':target_result} if target_result else {}),
             'details_attempted':attempted,'stop_reason':stop}

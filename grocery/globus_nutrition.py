@@ -28,6 +28,7 @@ DECIMAL = r"[0-9]{1,6}(?:[.,][0-9]{1,6})?"
 AMOUNT = re.compile(rf"({DECIMAL})(?:\s*[-–—]\s*({DECIMAL}))?")
 LABEL_FIELDS = (*ENERGY_FIELDS.values(), "fiber")
 PACKAGE_SEPARATOR = re.compile(r" ?, (?=[0-9][0-9.,-]*\s*(?:кг|г|мл|л|шт)\b)")
+PACKAGE_SEPARATOR_IDENTITY_CHECK = "package_separator_v2"
 
 
 def parse_nutrition(product):
@@ -77,6 +78,10 @@ def label_title(value):
     # Listing and detail titles can space the separator before the package size differently.
     # Decimal commas and the actual quantity or range are part of the variant.
     return PACKAGE_SEPARATOR.sub(" ", clean(value).casefold())
+
+
+def has_spaced_package_separator(value):
+    return any(match[0].startswith(" ") for match in PACKAGE_SEPARATOR.finditer(clean(value).casefold()))
 
 
 def source_candidates(seed, store_id, arguments):
@@ -162,7 +167,8 @@ def product_label_evidence(product, sku, name, path, stamp):
     returned_sku = product.get("id")
     if (not (type(returned_sku) in (str, int) and str(returned_sku) == sku) or returned_path != path
             or not isinstance(product.get("name"), str) or label_title(product["name"]) != label_title(name)):
-        return {"status": "identity_unverified", "observed_at": stamp}
+        return {"status": "identity_unverified", "observed_at": stamp,
+                "identity_check": PACKAGE_SEPARATOR_IDENTITY_CHECK}
     common = {"returned_sku": str(returned_sku), "returned_product_path": returned_path,
               "observed_at": stamp, "returned_name": clean(product["name"])}
     if assorted_product(name):
