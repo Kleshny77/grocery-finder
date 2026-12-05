@@ -2,6 +2,7 @@
 import asyncio
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 import re
@@ -615,9 +616,11 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                                                       request.snapshot_gallery_batch,deadline)
             if request.snapshot_automatic_details:
                 from .magnit_field_jobs import current_field_checkpoint
+                from .magnit_listing_fields import link_automatic_listing_fields
 
                 if not await asyncio.to_thread(current_field_checkpoint,snapshots,selected,category,menu,ident):
                     raise ValueError('field_snapshot_no_longer_current')
+                await asyncio.to_thread(link_automatic_listing_fields,snapshots,ident,datetime.now(timezone.utc))
             if request.snapshot_detail_limit or getattr(request,'snapshot_gallery_photo',None):
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)

@@ -8,6 +8,8 @@ from fastapi import FastAPI
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots
+from grocery.magnit_field_jobs import scheduled_card_candidates
+from grocery.magnit_listing_fields import link_automatic_listing_fields, link_listing_fields
 from grocery.promotion_scan import install
 from tests.test_catalog_category_audit import MILK, OTHER_STORE, PARENT, STORE
 from tests.test_product_media import WEBP
@@ -65,7 +67,7 @@ def saved_snapshots(tmp_path, case):
     }.get(case,[match_url])
     target_store = OTHER_STORE if case=='different-branch' else STORE
     target_name = 'Йогурт натуральный 260 г' if case=='different-variant' else NAME
-    target_gtin = '4600000000015' if case=='different-gtin' else '4600000000008'
+    target_gtin = {'different-gtin':'4600000000015','unknown-target-gtin':None}.get(case,'4600000000008')
     donor = save(PARENT,donor_at,STORE,NAME,219.99,'available','4600000000008')
     target = save(MILK,target_at,target_store,target_name,49.99,'unavailable',target_gtin,urls=target_urls)
     photo = {'url':donor_url,'mime':'image/webp','sha256':sha256(WEBP).hexdigest(),
@@ -77,6 +79,69 @@ def saved_snapshots(tmp_path, case):
         'stock_observation':{'availability':'available','evidence':'magnit_exact_pdp'},
     },detail_at)
     return snapshots,target,donor,photo,detail_at
+
+
+def copy_direct_donor(snapshots, donor, *, gtin=None, nutrition=NUTRITION):
+    context = snapshots.context(donor)
+    copied = snapshots.start('magnit',context['store'],CHANNEL,{},40,scope=CATEGORY_SCOPE,category=context['category'])
+    before = snapshots.pages(donor)[0]
+    row, = before['rows']
+    if gtin:
+        row['offer']['gtin'] = gtin
+    snapshots.record(copied,store=context['store'],channel=CHANNEL,offset=0,total=before['total'],next_offset=None,
+                     rows=[row],observed_at=before['observed_at'],category_echo=before['category_echo'])
+    detail = snapshots.details(donor,SKU)[SKU]
+    snapshots.record_detail(copied,SKU,detail | {'nutrition':nutrition},detail['observed_at'])
+    return copied
+
+
+@pytest.mark.parametrize('case',['matching-object','different-branch','different-variant','different-object',
+                                  'shared-preview','different-gtin','expired'])
+def test_automatic_lookup_skips_only_fresh_exact_proof(tmp_path,case):
+    snapshots,target,donor,_,detail_at = saved_snapshots(tmp_path,case)
+    clock = datetime.now(timezone.utc)
+    original = snapshots.pages(target)
+    assert SKU in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+    assert link_automatic_listing_fields(snapshots,target,clock)==int(case=='matching-object')
+    after = snapshots.manifest(target,clock=clock)
+    assert snapshots.pages(target)==original and snapshots.details(target)=={}
+    if case!='matching-object':
+        assert 'reused_variant_evidence' not in after
+        assert SKU in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+        return
+    evidence = snapshots.trace(target,SKU,clock=clock)['reused_variant_evidence']
+    assert evidence['automatic_donor_snapshot_ids']==[donor]
+    assert evidence['exact_name']['observed_at']==detail_at
+    assert evidence['photo']['donor_snapshot_id']==donor and evidence['nutrition']['donor_snapshot_id']==donor
+    assert SKU not in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+    assert SKU in scheduled_card_candidates(snapshots,target,clock=clock+timedelta(days=2))[0]
+    assert link_listing_fields(snapshots,target,donor)['donor_snapshot_id']==donor
+    assert link_automatic_listing_fields(snapshots,target,clock)==0
+    assert snapshots.manifest(target,clock=clock)['reused_variant_evidence']['donor_snapshot_id']==donor
+
+
+@pytest.mark.parametrize('kind',['nutrition','partial_nutrition','barcode'])
+def test_automatic_lookup_reports_disagreeing_donors_instead_of_skipping_card(tmp_path,kind):
+    snapshots,target,donor,_,_ = saved_snapshots(tmp_path,'unknown-target-gtin')
+    altered = NUTRITION | ({'protein':6.1} if kind!='barcode' else {})
+    if kind=='partial_nutrition':
+        altered.pop('carbs')
+    other = copy_direct_donor(snapshots,donor,gtin='4600000000015' if kind=='barcode' else None,
+                              nutrition=altered)
+    clock = datetime.now(timezone.utc)
+    assert link_automatic_listing_fields(snapshots,target,clock)==2
+    trace = snapshots.trace(target,SKU,clock=clock)
+    assert trace['nutrition_evidence']=={'state':'conflicting','source':'catalog_automatic_snapshots'}
+    assert SKU in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+    evidence = trace['reused_variant_evidence']
+    assert set(evidence['automatic_donor_snapshot_ids'])=={donor,other}
+    assert 'nutrition' not in evidence
+    if kind=='barcode':
+        assert evidence['automatic_identity_conflicts']==1
+        assert 'identity_conflict' in evidence and 'photo' not in evidence and 'exact_name' not in evidence
+    else:
+        assert set(evidence['nutrition_conflict']['donor_snapshot_ids'])=={donor,other}
+        assert 'photo' in evidence and 'exact_name' in evidence
 
 
 @pytest.mark.asyncio

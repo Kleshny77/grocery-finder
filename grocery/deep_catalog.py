@@ -483,8 +483,8 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
         return {'state':'agree','source':'catalog_and_package','values':values,'catalog':catalog,'package':pictured}
     if catalog:
         return {'state':'catalog_only',**catalog}
-    if 'nutrition_conflict' in inherited:
-        return {'state':'conflicting','source':'catalog_parent'}
+    if conflict := inherited.get('nutrition_conflict') or inherited.get('identity_conflict'):
+        return {'state':'conflicting','source':conflict.get('source','catalog_parent')}
     return {'state':'unknown'}
 
 
