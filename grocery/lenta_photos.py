@@ -67,6 +67,13 @@ class PhotoTarget:
         # address-bound card check of this exact variant.
         return [proof for proof in proofs if (card_observed_time(proof['checked_at']) or 0) >= self.listing_time]
 
+    def matching_shared_proofs(self, proofs, card_images=None):
+        # A CDN URL is reusable only when this branch's exact card links it.
+        urls = set(card_images or ())
+        if self.images is not None:
+            urls.intersection_update(self.images)
+        return [proof for proof in proofs if proof['url'] in urls]
+
 
 def offer_target(offer):
     if (offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL or not offer.store_context_verified
@@ -125,6 +132,7 @@ class LentaPhotos:
                 identity TEXT NOT NULL, url TEXT NOT NULL, sku TEXT NOT NULL, digest TEXT NOT NULL,
                 listed REAL NOT NULL, checked REAL NOT NULL, proof TEXT NOT NULL, PRIMARY KEY(identity,url))''')
             db.execute('CREATE INDEX IF NOT EXISTS photo_digests ON photos(digest,checked)')
+            db.execute('CREATE INDEX IF NOT EXISTS photo_skus ON photos(sku,checked)')
             db.execute('''INSERT INTO photos VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity,url) DO UPDATE SET
                 digest=excluded.digest, listed=excluded.listed, checked=excluded.checked, proof=excluded.proof
                 WHERE excluded.checked>photos.checked''',
@@ -143,6 +151,29 @@ class LentaPhotos:
                     for key, photo in self._read_photos(db, f'p.identity IN ({placeholders})', window, read_at):
                         found.setdefault(key,[]).append(photo)
         except (OSError,sqlite3.Error):
+            return {}
+        return found
+
+    def lookup_other_branches(self, keys, read_at):
+        if not keys or not self.path.is_file():
+            return {}
+        variants = {}
+        for key in keys:
+            parts = json.loads(key)
+            variants.setdefault(tuple(parts[2:]),[]).append((parts[0],key))
+        skus = sorted({variant[0] for variant in variants})
+        found = {}
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
+                for start in range(0,len(skus),100):
+                    window = skus[start:start+100]
+                    sql = 'p.sku IN (SELECT value FROM json_each(?))'
+                    for donor, photo in self._read_photos(db,sql,(json.dumps(window),),read_at):
+                        parts = json.loads(donor)
+                        for store_id,key in variants.get(tuple(parts[2:]),()):
+                            if parts[0] != store_id:
+                                found.setdefault(key,[]).append(photo)
+        except (OSError,ValueError,TypeError,sqlite3.Error):
             return {}
         return found
 
@@ -309,6 +340,7 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
     clock = time.time()
     saved = store.lookup(keys,clock)
     cards = store.category_cards(keys,clock) if record_cards else {}
+    shared = store.lookup_other_branches(keys,clock) if record_cards else {}
     item = {}
     try:
         async with asyncio.timeout(30):
@@ -318,6 +350,8 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                 card = cards.get(identity,{})
                 previous = {photo['url']:photo for photo in target.relevant_proofs(saved.get(identity,()),
                                                                                    card_images=card.get('images'))}
+                reusable = shared.get(identity,())
+                borrowed = {photo['url']:photo for photo in target.matching_shared_proofs(reusable,card.get('images'))}
                 card_time = card_observed_time(card.get('observed_at'))
                 need_card = record_cards and (card_time is None or card_time < (target.listing_time or 0))
                 item = {}
@@ -330,10 +364,12 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                         item['state'] = 'reused'
                         continue
                 elif not need_card:
-                    photo = next((previous[url] for url in candidates if url in previous),
-                                 next(iter(previous.values()),None) if target.images is None else None)
-                    if photo:
-                        items[sku] = {'state':'reused','photo':photo}
+                    matches = previous or borrowed
+                    if matches:
+                        photo = next((matches[url] for url in candidates if url in matches),None)
+                        items[sku] = {'state':'reused','photo':photo or next(iter(matches.values()))}
+                        if not previous:
+                            items[sku]['reused_photo_from_other_branch'] = True
                         continue
                 if not identity or not candidates and target.images is not None and not need_card:
                     items[sku] = item | {'state':'photo_url_unverified'}
@@ -375,6 +411,10 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                     if not gallery and not pending:
                         items[sku] = {'state':'reused','photo':previous[urls[0]]}
                     for url in pending:
+                        borrowed = {photo['url']:photo for photo in target.matching_shared_proofs(reusable,detail_urls)}
+                        if not gallery and url in borrowed:
+                            items[sku] = {'state':'reused','photo':borrowed[url],'reused_photo_from_other_branch':True}
+                            continue
                         report['retailer_requests'] += 1
                         photo = await verify_photo(engine.transport.http,'lenta',url)
                         if photo['state'] == 'working' and not store.record_target(target,photo,listed_at,urls):
@@ -410,11 +450,17 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
             item['state'] = 'partial' if item.get('photos') else 'budget_exhausted'
 
     # A shared placeholder cannot prove the identity of either variant.
-    current_proofs = store.lookup(list(dict.fromkeys(key for key in identities if key)),time.time())
+    checked_at = time.time()
+    current_proofs = store.lookup(keys,checked_at)
+    if any(item.get('reused_photo_from_other_branch') for item in items.values()):
+        shared = store.lookup_other_branches(keys,checked_at)
+        cards = store.category_cards(keys,checked_at)
     for target, identity in zip(targets,identities,strict=True):
         if not (item := items.get(target.id)):
             continue
         proofs = current_proofs.get(identity,())
+        if item.get('reused_photo_from_other_branch'):
+            proofs = target.matching_shared_proofs(shared.get(identity,()),cards.get(identity,{}).get('images'))
         if gallery:
             reported = {photo['url']:photo for photo in item['photos'] if photo in proofs}
             urls = target.images or ()

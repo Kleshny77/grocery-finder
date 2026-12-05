@@ -16,6 +16,7 @@ from .magnolia import Magnolia,category_http_failure
 from .models import Location,Offer,SearchRequest,SourceResult
 from .jobs import AttemptKey, SearchJobs
 from .lenta_photos import MAX_AUDIT_ITEMS, MAX_GALLERY_ITEMS, audit_lenta_photos, photo_identity
+from .lenta_category_fields import MAX_CATEGORY_FIELD_ITEMS
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
@@ -146,7 +147,7 @@ class QueueRequest(BaseModel):
     magnolia_batch:list[MagnoliaBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
     globus_categories:GlobusCategoryPlan|None=None
     lenta_category:LentaCategoryPlan|None=None
-    lenta_field_limit:int|None=Field(default=None,ge=1,le=MAX_AUDIT_ITEMS,strict=True)
+    lenta_field_limit:int|None=Field(default=None,ge=1,le=MAX_CATEGORY_FIELD_ITEMS,strict=True)
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False

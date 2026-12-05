@@ -12,12 +12,13 @@ from .deep_catalog import branch_card_freshness
 from .lenta import PICKUP_CHANNEL
 from .lenta_catalog import SCOPE, category_id
 from .lenta_nutrition import LentaNutritionEvidence, nutrition_panel, select_observation
-from .lenta_photos import MAX_AUDIT_ITEMS, LentaPhotos, PhotoTarget, audit_photo_targets
+from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
 from .normalize import amount_from_name
 
 
-REQUEST_LIMIT = 2 * MAX_AUDIT_ITEMS
+MAX_CATEGORY_FIELD_ITEMS = 12
+SCHEDULED_FIELD_ITEMS = 8
 FAILED_CARD_COOLDOWN = 24 * 3600
 
 
@@ -63,12 +64,14 @@ def category_field_coverage(runtime, rows, clock):
     keys = sorted(set().union(*(targets.keys() for targets in by_row.values())))
     store = LentaPhotos(runtime)
     photos = store.lookup(keys,clock)
+    shared = store.lookup_other_branches(keys,clock)
     cards = store.category_cards(keys,clock)
     labels = LentaNutritionEvidence(runtime).lookup(keys,{
         (key,photo['url'],photo['sha256']):photo for key,proofs in photos.items() for photo in proofs})
     result = {}
     for row in rows:
         working, availability, nutrition = set(), {}, {}
+        reused_photos = 0
         published_nutrition = 0
         targets = by_row[row['key']]
         for key,target in targets.items():
@@ -76,6 +79,9 @@ def category_field_coverage(runtime, rows, clock):
                 availability[target.id] = card
             card_images = availability.get(target.id,{}).get('images')
             if not (proofs := target.relevant_proofs(photos.get(key,()),card_images=card_images)):
+                if target.matching_shared_proofs(shared.get(key,()),card_images):
+                    working.add(target.id)
+                    reused_photos += 1
                 continue
             working.add(target.id)
             urls = {proof['url'] for proof in proofs}
@@ -93,6 +99,7 @@ def category_field_coverage(runtime, rows, clock):
             price=row.get('sku_prices',{}),exact_name=(target.id for target in targets.values()),
             working_photo=working,availability=active,nutrition=nutrition),
             'freshness':freshness,'physical_shelf_verified':False,'single_retailer_revision_verified':False,
+            'lenta_photo_reused_from_other_branch':reused_photos,
             'lenta_nutrition_sources':{'package_photo':len(nutrition)-published_nutrition,
                                        'manufacturer_and_retailer':published_nutrition}}
     return result
@@ -106,6 +113,7 @@ def pending_targets(store, row, clock):
     targets = photo_targets(row)
     keys = list(targets)
     proofs = store.lookup(keys,clock)
+    shared = store.lookup_other_branches(keys,clock)
     cards = store.category_cards(keys,clock)
     failures = store.category_failures(keys,clock,FAILED_CARD_COOLDOWN)
     pending = []
@@ -115,7 +123,8 @@ def pending_targets(store, row, clock):
         card = cards.get(key,{})
         current_card = card_stamp(card) >= target.listing_time
         card_images = card.get('images') if current_card else None
-        has_photo = bool(target.relevant_proofs(proofs.get(key,()),card_images=card_images))
+        has_photo = bool(target.relevant_proofs(proofs.get(key,()),card_images=card_images)
+                         or target.matching_shared_proofs(shared.get(key,()),card_images))
         if not has_photo or not current_card:
             pending.append(target)
     return pending

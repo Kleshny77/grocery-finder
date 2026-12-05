@@ -104,7 +104,7 @@ async def test_saved_lenta_category_reads_exact_cards_without_refetching_prices(
         original = saved_category(progress,cursor)
         assert len(original['sku_prices']) == 1
         plan = prepare_catalog_attempt(tmp_path,{})
-        assert plan['source'] == 'lenta' and plan['request']['lenta_field_limit'] == 4
+        assert plan['source'] == 'lenta' and plan['request']['lenta_field_limit'] == 8
         stale = await submit(plan['request'] | {'expected_last_attempt':cursor['last_attempt']-1})
         assert stale['status'] == 'catalog_generation_changed' and not calls
         checked = await submit(plan['request'])
@@ -123,6 +123,48 @@ async def test_saved_lenta_category_reads_exact_cards_without_refetching_prices(
         repeated = await submit(plan['request'])
         assert repeated['retailer_requests'] == 0 and len(calls) == 4
         assert prepare_catalog_attempt(tmp_path,{}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('modified,expected_state,expected_requests', [
+    ({},'reused',1),
+    ({'image':IMAGE.replace('package.png','new-gallery.png')},'photo_set_changed',1),
+    ({'title':TITLE.replace('50%','45%')},'context_unverified',1),
+])
+async def test_lenta_category_reuses_bytes_only_after_exact_second_branch_card(tmp_path, modified, expected_state,
+                                                                         expected_requests):
+    from dataclasses import replace
+    import time
+    from grocery.lenta_photos import LentaPhotos, audit_photo_targets, offer_target
+
+    secondary = STORE.model_copy(update={'id':'327','address':'Москва, Измайловский проезд, 4'})
+    donor = listed_offer()
+    checked_at = datetime.now(timezone.utc).isoformat()
+    decoded = {'state':'working','url':IMAGE,'mime':'image/png','sha256':sha256(png()).hexdigest(),
+               'checked_at':checked_at}
+    store = LentaPhotos(tmp_path)
+    assert store.record(donor,decoded,donor.observed_at)
+    clock = time.time()
+    source_target = replace(offer_target(donor),listing_time=clock-60)
+    store.record_category_card(source_target,exact_card() | {
+        'count':50,'saleLimit':{'maxSaleQuantity':50,'minSaleQuantity':1}},checked_at)
+    target = replace(offer_target(listed_offer(store=secondary)),listing_time=clock-30)
+
+    def upstream(request):
+        assert request.url.host == INTEGRATION and request.url.params['stores'] == secondary.id
+        card = exact_card(store=secondary,**modified)
+        return httpx.Response(200,json=card | {'count':0,'saleLimit':{'maxSaleQuantity':0,'minSaleQuantity':1}})
+
+    async with local_api(tmp_path,upstream) as (engine,_):
+        result = await audit_photo_targets(engine,[target],record_cards=True)
+    assert result['retailer_requests'] == expected_requests
+    assert result['items'][SKU]['state'] == expected_state
+    if not modified:
+        assert result['items'][SKU]['photo'] == decoded
+        assert result['items'][SKU]['reused_photo_from_other_branch']
+    if expected_state!='context_unverified':
+        assert store.category_cards([target.identity()],time.time())[target.identity()]['published_availability']=='unavailable'
+    assert not store.lookup([target.identity()],time.time())
 
 
 @asynccontextmanager
