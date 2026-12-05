@@ -389,6 +389,7 @@ def magnit_brand(data):
 
 class Magnit(Provider):
     id, name = "magnit", "Магнит"
+    browser_fallback = True
     # Magnit's current site maps physical store formats to these OFFLINE types.
     # catalogType=1 is in-store; express/catalogType=3 is online pickup.
     OFFLINE_TYPES = {"MM": "1", "MM_MINI": "13", "GM": "2", "ME": "6",
@@ -407,7 +408,7 @@ class Magnit(Provider):
                 if r["source"] == "magnit" and r["status"] == "unresolved"}
 
     async def post(self, path, body):
-        return await self.t.json("https://magnit.ru" + path, method="POST", json=body, source=self.id, browser_fallback=True,
+        return await self.t.json("https://magnit.ru" + path, method="POST", json=body, source=self.id, browser_fallback=self.browser_fallback,
                                  headers={"Origin": "https://magnit.ru", "Referer": "https://magnit.ru/"})
 
     async def store_payload(self, req):

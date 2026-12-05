@@ -15,11 +15,13 @@ from .market import canonical_text
 from .normalize import assorted_product, clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
+from .catalog_queue import CatalogQueue
 from .catalog_progress import CatalogProgress
 from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
                            detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
                            latest_listing_rows, listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
+from .magnit_backoff import record_publisher_pause
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
 from .offer_state import evidence_age, fresh_observation
 from .product_media import gallery_urls, image_url, verified_photo, verify_photo
@@ -36,8 +38,12 @@ MACRO_INTERVAL = re.compile(r'(\d+(?:[.,]\d+)?)\s*[-–—]\s*(\d+(?:[.,]\d+)?)(
 
 
 async def read_category_menu(reader, store, store_type, snapshots=None):
-    data = await reader.t.json('https://magnit.ru/webgate/v3/categories/store/' + store.id,
-                               params={'storetype':store_type,'catalogtype':'1'})
+    try:
+        data = await reader.t.json('https://magnit.ru/webgate/v3/categories/store/' + store.id,
+                                   params={'storetype':store_type,'catalogtype':'1'})
+    except httpx.HTTPStatusError as error:
+        record_publisher_pause(reader.t.runtime, error)
+        raise
     roots = data.get('items') if isinstance(data, dict) else None
     if not isinstance(roots, list):
         raise ValueError('category_context_mismatch')
@@ -102,7 +108,11 @@ async def native_page(reader, store, store_type, offset, *, sort=SORT, limit=PAG
         body['term'] = ''
     else:
         body['categories'] = [category['id']]
-    data = await reader.post('/webgate/v2/goods/search', body)
+    try:
+        data = await reader.post('/webgate/v2/goods/search', body)
+    except httpx.HTTPStatusError as error:
+        record_publisher_pause(reader.t.runtime, error)
+        raise
     if category is not None:
         category_echo(data, category)
     return data
@@ -494,6 +504,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             else:
                 stop = f'HTTP {status}'
                 if status in {401,403,407,429,451,503} or 'Retry-After' in error.response.headers:
+                    record_publisher_pause(reader.t.runtime,error)
                     break
                 evidence = {'state':'card_read_failed','last_failure_reason':stop}
         except ValueError:
@@ -768,25 +779,33 @@ def active_promotion(row):
 async def scan_magnit(engine,request):
     from .promotion_scan import save_report
     reader=Magnit(engine.transport);deadline=time.monotonic()+request.budget_seconds-3
+    reader.browser_fallback = False
     offers=[];checks=[];stores=[];stop=None;next_store=request.store_offset
-    depth = CatalogProgress(engine.transport.runtime)
+    runtime = engine.transport.runtime
+    depth = CatalogProgress(runtime)
+    queue = CatalogQueue(runtime)
     async with engine.search_lock:
+        retry_after = queue.source_retry_after('magnit')
         category_batch = bool(request.snapshot_category_batch or request.snapshot_next_categories)
         if category_batch or request.snapshot_gallery_batch:
             from .magnit_category_batch import batch_paused, batch_readout, scan_category_batch
 
-            if batch_paused(engine.transport.runtime, request.store_ids[0]):
+            if retry_after > time.time() or batch_paused(runtime, request.store_ids[0]):
                 if request.snapshot_gallery_batch:
                     return gallery_batch_readout([],request.snapshot_gallery_batch,'source_paused')
-                return batch_readout(request,'source_paused')
+                return batch_readout(request,'source_paused') | {'retry_after':retry_after}
+        elif retry_after > time.time():
+            return {'source':'magnit','status':'partial','stop_reason':'source_paused','retry_after':retry_after}
         try:
             raw,locator_partial=await reader.store_payload(request)
         except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError) as error:
+            if isinstance(error,httpx.HTTPStatusError):
+                record_publisher_pause(runtime,error)
             reason = f'HTTP {error.response.status_code}' if isinstance(error,httpx.HTTPStatusError) else type(error).__name__
             if request.snapshot_gallery_batch:
                 return gallery_batch_readout([],request.snapshot_gallery_batch,reason)
             if request.snapshot_next_categories:
-                return batch_readout(request,reason)
+                return batch_readout(request,reason) | {'retry_after':queue.source_retry_after('magnit')}
             raise
         candidates={}
         for r in raw:
@@ -797,7 +816,11 @@ async def scan_magnit(engine,request):
             if store.distance_m is not None and store.distance_m<=request.location.radius_m:candidates[code]=(store,st)
         candidates=sorted(candidates.values(),key=lambda x:(x[0].distance_m,x[0].id))
         if category_batch:
-            return await scan_category_batch(reader,depth,request,candidates,deadline)
+            result = await scan_category_batch(reader,depth,request,candidates,deadline)
+            retry_after = queue.source_retry_after('magnit')
+            if retry_after > time.time():
+                result['retry_after'] = retry_after
+            return result
         if request.record_snapshot:
             result = await scan_snapshot(reader,depth,request,candidates,deadline)
             if request.snapshot_gallery_batch and 'gallery_photos' not in result:
@@ -851,6 +874,12 @@ async def scan_magnit(engine,request):
                                     verified_bundle = Offer.model_validate(detail_offer).quantity_promotion
                             except (TimeoutError, ValueError):
                                 pass
+                            except httpx.HTTPStatusError as exc:
+                                record_publisher_pause(runtime,exc)
+                                if queue.source_retry_after('magnit') > time.time():
+                                    raise
+                                counts['multibuy_detail_failed']+=1
+                                continue
                             except Exception:
                                 counts['multibuy_detail_failed']+=1
                                 continue
@@ -875,6 +904,8 @@ async def scan_magnit(engine,request):
                     offset=nxt
                 except Exception as exc:
                     error=str(exc) if isinstance(exc,ValueError) else type(exc).__name__;break
+            if queue.source_retry_after('magnit') > time.time():
+                stop = 'source_paused'
             pass_state=depth.record('magnit',store.model_dump(),'magnit_in_store','',seen,offset=request.page_offset,next_offset=offset,total=total,complete=completed,error=error,elapsed=time.monotonic()-branch_started,pages_read=pages,page_gaps=gaps)
             scan={'complete':pass_state['complete'],'tail_complete':completed,'next_offset':offset,
                   'start_offset':request.page_offset,'pages_read':pages,'catalog_total_reported':total,
