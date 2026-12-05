@@ -85,6 +85,24 @@ def test_lenta_nutrition_rejects_noncomparable_or_wrong_sku_readings(tmp_path):
     assert not ledger.path.exists()
 
 
+def test_published_lenta_nutrition_requires_separate_matching_manufacturer_evidence(tmp_path):
+    original = listed_offer()
+    proof = store_photo(tmp_path,original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    maker = {'source_url':'https://example.com/products/exact-variant/', 'read_at':datetime.now(timezone.utc).isoformat(),
+             'values':PICTURED}
+    for wrong in (maker | {'values': PICTURED | {'fat':31}}, maker | {'source_url':published(PICTURED)['source_url']}):
+        with pytest.raises(ValueError):
+            ledger.record_published_agreement(STORE.id,SKU,IMAGE,proof['sha256'],PICTURED,[published(PICTURED)],wrong)
+    stored = ledger.record_published_agreement(STORE.id,SKU,IMAGE,proof['sha256'],PICTURED,[published(PICTURED)],maker)
+    assert stored['state'] == 'published_agree' and 'package_photo' not in stored
+    enriched, = LentaNutritionEvidence(tmp_path).apply_offers([original])
+    assert enriched.nutrition == Nutrition(**PICTURED)
+    assert verified_label_origin(enriched)['scope'] == 'lenta_published_product_nutrition'
+    assert enriched.metrics['nutrition_evidence']['catalog_panel']['photo'] == proof
+    assert enriched.price_rub == original.price_rub and enriched.observed_at == original.observed_at
+
+
 def test_lenta_nutrition_surfaces_conflict_without_choosing_values_or_rebinding(tmp_path):
     original = listed_offer()
     proof = store_photo(tmp_path, original)

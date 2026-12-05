@@ -15,7 +15,10 @@ def main():
     parser.add_argument('sku')
     parser.add_argument('photo',type=Path,help='Original bytes of the inspected gallery photo')
     parser.add_argument('reading',type=Path,help='JSON with photo_url, pictured and published readings')
-    parser.add_argument('--agreement',action='store_true',help='Require all four nutrients to agree on the same basis')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--agreement',action='store_true',help='Require all four nutrients to agree on the same basis')
+    modes.add_argument('--published-agreement',action='store_true',
+                       help='Require a gallery panel and matching retailer and manufacturer readings')
     args = parser.parse_args()
     if not (args.runtime/'lenta-photos.sqlite3').is_file():
         parser.error('Хранилище фото «Ленты» не найдено.')
@@ -24,8 +27,12 @@ def main():
         with args.photo.open('rb') as image:
             digest = hashlib.file_digest(image,'sha256').hexdigest()
         evidence = LentaNutritionEvidence(args.runtime)
-        record = evidence.record_agreement if args.agreement else evidence.record
-        result = record(args.store_id,args.sku,reading['photo_url'],digest,reading['pictured'],reading['published'])
+        observation = (args.store_id,args.sku,reading['photo_url'],digest,reading['pictured'],reading['published'])
+        if args.published_agreement:
+            result = evidence.record_published_agreement(*observation,reading['manufacturer'])
+        else:
+            record = evidence.record_agreement if args.agreement else evidence.record
+            result = record(*observation)
     except (OSError,ValueError,TypeError,KeyError,OverflowError,sqlite3.Error) as error:
         parser.error(str(error))
     print(json.dumps({'store_id':args.store_id,'sku':args.sku,**result},ensure_ascii=False))

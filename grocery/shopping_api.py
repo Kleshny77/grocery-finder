@@ -146,6 +146,7 @@ class QueueRequest(BaseModel):
     magnolia_batch:list[MagnoliaBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
     globus_categories:GlobusCategoryPlan|None=None
     lenta_category:LentaCategoryPlan|None=None
+    lenta_field_limit:int|None=Field(default=None,ge=1,le=MAX_AUDIT_ITEMS,strict=True)
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False
@@ -172,7 +173,13 @@ class QueueRequest(BaseModel):
     def validate_category_mode(self):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
-                       self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None)
+                       self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None,
+                       self.lenta_field_limit is not None)
+        if self.lenta_field_limit is not None:
+            if (self.expected_last_attempt is None or not isfinite(self.expected_last_attempt)
+                    or self.expected_last_attempt <= 0 or self.max_pages != 1 or self.max_requests < 1):
+                raise ValueError('Укажите версию прохода и бюджет для проверки полей «Ленты».')
+            self.max_requests = min(self.max_requests,2*self.lenta_field_limit)
         if self.lenta_category is not None:
             if (self.queue_id is not None or self.expected_last_attempt is not None or any(field_modes)
                     or self.magnolia_batch or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -244,6 +251,8 @@ class QueueRequest(BaseModel):
             payload.pop('globus_categories',None)
         if self.lenta_category is None:
             payload.pop('lenta_category',None)
+        if self.lenta_field_limit is None:
+            payload.pop('lenta_field_limit',None)
         if self.perekrestok_category is None:
             payload.pop('perekrestok_category',None)
         if self.perekrestok_menu is None:
@@ -316,7 +325,7 @@ def install(app,engine,jobs):
                                                      'field_audit_limit':'perekrestok_label_limit',
                                                      'field_generation':'perekrestok_label_generation'},
                                       'lenta':{'endpoint':'/api/catalog-queue/continue','request_field':'lenta_category',
-                                               'menu_when_category_id_omitted':True},
+                                               'menu_when_category_id_omitted':True,'field_audit_limit':'lenta_field_limit'},
                                       'amwine':{'endpoint':'/api/catalog-queue/continue',
                                                 'field_audit_limit':'amwine_photo_limit',
                                                 'field_audit_recover':'amwine_photo_recover',
@@ -591,6 +600,13 @@ def install(app,engine,jobs):
         if request.lenta_category:
             from .lenta_catalog import start
             return await start(engine,request.lenta_category,request.budget_seconds)
+        if request.lenta_field_limit is not None:
+            from .lenta_category_fields import audit_fields
+            if lenta_photo_lock.locked():
+                return {'status':'busy','retailer_requests':0}
+            async with lenta_photo_lock:
+                return await audit_fields(engine,request.queue_id,request.lenta_field_limit,
+                                          expected_last_attempt=request.expected_last_attempt)
         if request.magnolia_field_limit is not None:
             from .magnolia_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,

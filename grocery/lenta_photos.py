@@ -1,6 +1,7 @@
 """Independent image checks for exact Lenta pickup variants."""
 import asyncio
 from contextlib import closing
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,7 @@ from .catalog_queue import CURSOR_FAILURE_COOLDOWN
 from .lenta import ACCESS_STOPS, BASE, CHANNEL, PICKUP_CHANNEL, product_images
 from .magnolia import category_http_failure
 from .market import canonical_text
-from .models import now
+from .models import Store, now
 from .normalize import amount_from_name, assorted_product
 from .product_media import image_url, saved_photo, verified_photo, verify_photo
 from .ranking import normalized_address
@@ -28,23 +29,56 @@ MAX_GALLERY_ITEMS = 2
 MAX_GALLERY_PHOTOS = 3
 
 
-def photo_identity(offer):
+@dataclass(frozen=True)
+class PhotoTarget:
+    store: Store
+    id: str
+    name: str
+    price_basis: str
+    amount: float | None
+    amount_unit: str
+    images: tuple[str, ...] | None
+    listing_time: float | None = None
+
+    def identity(self):
+        if (not self.store.id.isascii() or not self.store.id.isdecimal()
+                or not self.id.isascii() or not self.id.isdecimal() or assorted_product(self.name)):
+            return None
+        title = canonical_text(self.name)
+        address = normalized_address(self.store.address)
+        if not title or not address:
+            return None
+        package = (self.amount, self.amount_unit)
+        if self.price_basis == 'kg' and package == (None, 'unknown'):
+            return json.dumps([self.store.id, address, self.id, title, 'kg'])
+        if (self.price_basis == 'package' and self.amount and self.amount_unit in {'g','ml','piece'}
+                and amount_from_name(self.name) == package):
+            return json.dumps([self.store.id, address, self.id, title, 'package', *package])
+        return None
+
+    def relevant_proofs(self, proofs, *, card_images=None):
+        if card_images is not None:
+            proofs = [proof for proof in proofs if proof['url'] in card_images]
+        if self.images is not None:
+            return [proof for proof in proofs if proof['url'] in self.images]
+        if self.listing_time is None:
+            return []
+        # Older category rows didn't store image URLs. Require a later
+        # address-bound card check of this exact variant.
+        return [proof for proof in proofs if (card_observed_time(proof['checked_at']) or 0) >= self.listing_time]
+
+
+def offer_target(offer):
     if (offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL or not offer.store_context_verified
-            or offer.fulfillment != 'pickup' or not offer.store or not offer.store.id.isascii()
-            or not offer.store.id.isdecimal() or not offer.id.isascii() or not offer.id.isdecimal()
-            or offer.catalog_product_id != offer.id or assorted_product(offer.name)):
+            or offer.fulfillment != 'pickup' or not offer.store or offer.catalog_product_id != offer.id):
         return None
-    title = canonical_text(offer.name)
-    address = normalized_address(offer.store.address)
-    package = (offer.amount, offer.amount_unit)
-    if not title or not address:
-        return None
-    if offer.price_basis == 'kg' and package == (None, 'unknown'):
-        return json.dumps([offer.store.id, address, offer.id, title, 'kg'])
-    if (offer.price_basis == 'package' and offer.amount and offer.amount_unit in {'g','ml','piece'}
-            and amount_from_name(offer.name) == package):
-        return json.dumps([offer.store.id, address, offer.id, title, 'package', *package])
-    return None
+    urls = (saved_photo(offer) or {}).get('images',())
+    return PhotoTarget(offer.store, offer.id, offer.name, offer.price_basis, offer.amount, offer.amount_unit, tuple(urls))
+
+
+def photo_identity(offer):
+    target = offer_target(offer)
+    return target.identity() if target else None
 
 
 def exact_photo_url(sku, url):
@@ -71,11 +105,15 @@ class LentaPhotos:
         self.path = Path(runtime) / 'lenta-photos.sqlite3'
 
     def record(self, offer, photo, listed_at):
-        key = photo_identity(offer)
+        target = offer_target(offer)
+        return bool(target and self.record_target(target, photo, listed_at, target.images))
+
+    def record_target(self, target, photo, listed_at, selected_urls):
+        key = target.identity()
         proof = verified_photo('lenta',photo)
-        binding = saved_photo(offer) or {}
-        if (not key or not proof or not exact_photo_url(offer.id,proof['url'])
-                or proof['url'] not in binding.get('images',())):
+        if (not key or not proof or not exact_photo_url(target.id,proof['url'])
+                or proof['url'] not in selected_urls
+                or target.images is not None and proof['url'] not in target.images):
             return False
         checked = card_observed_time(proof['checked_at'])
         listed = card_observed_time(listed_at)
@@ -90,7 +128,7 @@ class LentaPhotos:
             db.execute('''INSERT INTO photos VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity,url) DO UPDATE SET
                 digest=excluded.digest, listed=excluded.listed, checked=excluded.checked, proof=excluded.proof
                 WHERE excluded.checked>photos.checked''',
-                (key,proof['url'],offer.id,proof['sha256'],listed,checked,json.dumps(proof)))
+                (key,proof['url'],target.id,proof['sha256'],listed,checked,json.dumps(proof)))
         return True
 
     def lookup(self, keys, read_at):
@@ -143,6 +181,69 @@ class LentaPhotos:
             return None
         return matches[0] if len(matches)==1 else None
 
+    def record_category_card(self, target, card, observed_at):
+        stamp = card_observed_time(observed_at)
+        identity = target.identity()
+        if (not identity or target.listing_time is None or stamp is None
+                or not target.listing_time <= stamp <= time.time()):
+            return
+        data = pickup_availability(card) | {'observed_at':observed_at,
+            'images':[url for url in product_images(card) if exact_photo_url(target.id,url)]}
+        with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
+            self.path.chmod(0o600)
+            db.execute('''CREATE TABLE IF NOT EXISTS category_cards(
+                identity TEXT PRIMARY KEY, observed REAL NOT NULL, data TEXT NOT NULL)''')
+            db.execute('''INSERT INTO category_cards VALUES(?,?,?) ON CONFLICT(identity) DO UPDATE SET
+                observed=excluded.observed,data=excluded.data WHERE excluded.observed>category_cards.observed''',
+                (identity,stamp,json.dumps(data)))
+
+    def category_cards(self, keys, clock):
+        found = {}
+        if not keys or not self.path.is_file():
+            return found
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_cards'").fetchone()
+                if not exists:
+                    return found
+                for start in range(0,len(keys),100):
+                    window = keys[start:start+100]
+                    sql = "SELECT identity,data FROM category_cards WHERE identity IN (SELECT value FROM json_each(?)) AND observed<=?"
+                    for key,data in db.execute(sql,(json.dumps(window),clock)):
+                        found[key] = json.loads(data)
+        except (OSError,ValueError,sqlite3.Error):
+            return {}
+        return found
+
+    def record_category_failures(self, keys, clock):
+        if not keys:
+            return
+        with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
+            self.path.chmod(0o600)
+            db.execute('''CREATE TABLE IF NOT EXISTS category_photo_failures(
+                identity TEXT PRIMARY KEY, observed REAL NOT NULL)''')
+            db.executemany('''INSERT INTO category_photo_failures VALUES(?,?) ON CONFLICT(identity) DO UPDATE SET
+                observed=excluded.observed WHERE excluded.observed>category_photo_failures.observed''',
+                [(key,clock) for key in keys])
+
+    def category_failures(self, keys, clock, max_age):
+        found = {}
+        if not keys or not self.path.is_file():
+            return found
+        try:
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_photo_failures'").fetchone()
+                if not exists:
+                    return found
+                for start in range(0,len(keys),100):
+                    window = keys[start:start+100]
+                    sql = """SELECT identity,observed FROM category_photo_failures
+                             WHERE identity IN (SELECT value FROM json_each(?)) AND observed BETWEEN ? AND ?"""
+                    found.update(db.execute(sql,(json.dumps(window),clock-max_age,clock)))
+        except (OSError,ValueError,sqlite3.Error):
+            return {}
+        return found
+
     def apply_offers(self, offers):
         keys = [photo_identity(offer) for offer in offers]
         found = self.lookup(list(dict.fromkeys(key for key in keys if key)),time.time())
@@ -168,7 +269,32 @@ class LentaPhotos:
 
 
 async def audit_lenta_photos(engine, offers, *, gallery=False):
-    if gallery and len(offers)>MAX_GALLERY_ITEMS:
+    targets = [offer_target(offer) for offer in offers]
+    if not all(targets):
+        raise ValueError('Выберите точные товары самовывоза «Ленты».')
+    return await audit_photo_targets(engine,targets,gallery=gallery)
+
+
+def pickup_availability(card):
+    def quantity(value):
+        return value if type(value) in (int,float) and 0 <= value <= 1_000_000_000 else None
+
+    features = card.get('features') or {}
+    limits = card.get('saleLimit') if isinstance(card.get('saleLimit'),dict) else {}
+    count = quantity(card.get('count'))
+    minimum, maximum = (quantity(limits.get(key)) for key in ('minSaleQuantity','maxSaleQuantity'))
+    blocked = card.get('isBlockedForSale') is True or features.get('isBlockedForSale') is True
+    status = 'unknown'
+    if blocked or count == maximum == 0:
+        status = 'unavailable'
+    elif all(value is not None for value in (count,minimum,maximum)) and 0 < minimum <= maximum <= count:
+        status = 'available'
+    return {'published_availability':status,'catalog_count':count,'min_sale_quantity':minimum,
+            'max_sale_quantity':maximum,'blocked_for_sale':blocked}
+
+
+async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=False):
+    if gallery and len(targets)>MAX_GALLERY_ITEMS:
         raise ValueError('Для проверки галереи выберите не более двух товаров.')
     store = LentaPhotos(engine.transport.runtime)
     queue = engine.catalog_queue
@@ -178,15 +304,22 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
     if pause > time.time():
         return report | {'status':'backoff','retry_after':pause}
 
-    identities = [photo_identity(offer) for offer in offers]
-    saved = store.lookup(list(dict.fromkeys(key for key in identities if key)),time.time())
+    identities = [target.identity() for target in targets]
+    keys = list(dict.fromkeys(key for key in identities if key))
+    clock = time.time()
+    saved = store.lookup(keys,clock)
+    cards = store.category_cards(keys,clock) if record_cards else {}
     item = {}
     try:
         async with asyncio.timeout(30):
-            for offer, identity in zip(offers,identities,strict=True):
-                sku = offer.id
-                candidates = [url for url in (saved_photo(offer) or {}).get('images',()) if exact_photo_url(sku,url)]
-                previous = {photo['url']:photo for photo in saved.get(identity,())}
+            for target, identity in zip(targets,identities,strict=True):
+                sku = target.id
+                candidates = [url for url in (target.images or ()) if exact_photo_url(sku,url)]
+                card = cards.get(identity,{})
+                previous = {photo['url']:photo for photo in target.relevant_proofs(saved.get(identity,()),
+                                                                                   card_images=card.get('images'))}
+                card_time = card_observed_time(card.get('observed_at'))
+                need_card = record_cards and (card_time is None or card_time < (target.listing_time or 0))
                 item = {}
                 if gallery:
                     candidates = candidates[:MAX_GALLERY_PHOTOS]
@@ -196,16 +329,19 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
                     if candidates and len(item['photos'])==len(candidates):
                         item['state'] = 'reused'
                         continue
-                elif photo := next((previous[url] for url in candidates if url in previous),None):
-                    items[sku] = {'state':'reused','photo':photo}
-                    continue
-                if not candidates:
+                elif not need_card:
+                    photo = next((previous[url] for url in candidates if url in previous),
+                                 next(iter(previous.values()),None) if target.images is None else None)
+                    if photo:
+                        items[sku] = {'state':'reused','photo':photo}
+                        continue
+                if not identity or not candidates and target.images is not None and not need_card:
                     items[sku] = item | {'state':'photo_url_unverified'}
                     continue
                 try:
                     report['retailer_requests'] += 1
                     response = await engine.transport.http.get(f'{BASE}/catalog/v1/items/{sku}',
-                        params={'stores':offer.store.id,'channel':CHANNEL,'retailBrand':'lo'},follow_redirects=False)
+                        params={'stores':target.store.id,'channel':CHANNEL,'retailBrand':'lo'},follow_redirects=False)
                     if 'Retry-After' in response.headers:
                         raise httpx.HTTPStatusError('Lenta requested a pause',request=response.request,response=response)
                     if response.status_code == 404:
@@ -215,27 +351,33 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
                         continue
                     response.raise_for_status()
                     raw = response.json()
-                    if not exact_variant(raw,offer):
+                    if not exact_variant(raw,target):
                         if gallery:
                             item['photos'] = []
                         items[sku] = item | {'state':'context_unverified'}
                         continue
+                    listed_at = now()
+                    if record_cards:
+                        store.record_category_card(target,raw,listed_at)
                     detail_urls = [url for url in product_images(raw) if exact_photo_url(sku,url)]
+                    if target.images is None:
+                        candidates = detail_urls
                     if gallery:
                         urls = [url for url in candidates if url in detail_urls]
                         item['photos'] = [previous[url] for url in urls if url in previous]
                         pending = [url for url in urls if url not in previous]
                     else:
-                        pending = [url for url in detail_urls if url in candidates][:1]
-                        urls = pending
+                        urls = [url for url in detail_urls if url in candidates][:1]
+                        pending = [url for url in urls if url not in previous]
                     if not urls:
                         items[sku] = item | {'state':'photo_set_changed'}
                         continue
-                    listed_at = now()
+                    if not gallery and not pending:
+                        items[sku] = {'state':'reused','photo':previous[urls[0]]}
                     for url in pending:
                         report['retailer_requests'] += 1
                         photo = await verify_photo(engine.transport.http,'lenta',url)
-                        if photo['state'] == 'working' and not store.record(offer,photo,listed_at):
+                        if photo['state'] == 'working' and not store.record_target(target,photo,listed_at,urls):
                             photo = {'state':'proof_unverified'}
                         if gallery:
                             if photo['state']=='working':
@@ -269,16 +411,16 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
 
     # A shared placeholder cannot prove the identity of either variant.
     current_proofs = store.lookup(list(dict.fromkeys(key for key in identities if key)),time.time())
-    for offer, identity in zip(offers,identities,strict=True):
-        if not (item := items.get(offer.id)):
+    for target, identity in zip(targets,identities,strict=True):
+        if not (item := items.get(target.id)):
             continue
         proofs = current_proofs.get(identity,())
         if gallery:
             reported = {photo['url']:photo for photo in item['photos'] if photo in proofs}
-            urls = (saved_photo(offer) or {}).get('images',())
+            urls = target.images or ()
             item['photos'] = [reported[url] for url in urls if url in reported]
             if item['state'] in {'working','reused','partial'} and len(item['photos'])<item['candidate_count']:
                 item['state'] = 'partial' if item['photos'] else 'proof_conflict'
         elif item['state'] in {'working','reused'} and item['photo'] not in proofs:
-            items[offer.id] = {'state':'proof_conflict'}
+            items[target.id] = {'state':'proof_conflict'}
     return report

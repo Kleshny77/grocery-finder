@@ -24,6 +24,9 @@ from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run
 from .globus_catalog import NAVIGATION_REQUESTS as GLOBUS_NAVIGATION_REQUESTS
 from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
 from .globus_queue import cursor_scope as globus_cursor_scope
+from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
+from .lenta_catalog import category_id as lenta_category_id
+from .lenta_category_fields import REQUEST_LIMIT as LENTA_FIELD_REQUESTS
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
@@ -52,12 +55,14 @@ AMWINE_NUTRITION_ATTEMPT = 'amwine_nutrition'
 AMWINE_NUTRITION_CAPABILITY = ('amwine_nutrition_limit','amwine_nutrition_audit_unsupported',
                                'amwine_nutrition_unsupported_until')
 FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit',
-                            'perekrestok_label_limit', 'amwine_photo_limit', 'amwine_nutrition_limit')
+                            'perekrestok_label_limit', 'amwine_photo_limit', 'amwine_nutrition_limit',
+                            'lenta_field_limit')
 FIELD_AUDIT_GENERATION_FIELDS = ('globus_field_generation', 'x5_field_generation', 'perekrestok_label_generation')
 FIELD_AUDIT_CAPABILITIES = {
     'pyaterochka': ('x5_field_limit', 'x5_field_audit_unsupported', 'x5_fields_unsupported_until'),
     'perekrestok': ('perekrestok_label_limit', 'perekrestok_field_audit_unsupported', 'perekrestok_fields_unsupported_until'),
     'amwine': ('amwine_photo_limit', 'amwine_photo_audit_unsupported', 'amwine_photos_unsupported_until'),
+    'lenta': ('lenta_field_limit', 'lenta_fields_unsupported', 'lenta_fields_unsupported_until'),
 }
 FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
@@ -207,6 +212,8 @@ def field_generation(row):
 def select_field_audit(progress, rows, state, *, now, x5_progress=()):
     ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok','amwine')
                      if source_policy(source)['scheduled_discovery'] and sales_scope_allowed(source,'direct')}
+    if source_policy('lenta')['scheduled_discovery'] and sales_scope_allowed('lenta',LENTA_PICKUP_CHANNEL):
+        ready_sources.add('lenta')
     for source, (_, _, unsupported_until) in FIELD_AUDIT_CAPABILITIES.items():
         if source != 'amwine' and state.get(unsupported_until,0) > now:
             ready_sources.discard(source)
@@ -239,10 +246,13 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if cursor.get('scope') not in {'category_then_branch_cards','suggestions_then_branch_cards'}:
                 continue
             category = cursor.get('am_category') or cursor.get('query')
+        elif source == 'lenta':
+            category = lenta_category_id(cursor)
         else:
             category = globus_cursor_scope(cursor) if source == 'globus' else magnolia_cursor_scope(cursor)
         store_id = (cursor.get('store') or {}).get('id')
-        if not (category and store_id and cursor_channel(cursor)=='direct'):
+        channel = LENTA_PICKUP_CHANNEL if source == 'lenta' else 'direct'
+        if not (category and store_id and cursor_channel(cursor)==channel):
             continue
         if source == 'perekrestok':
             _, sap, category_id = category
@@ -251,7 +261,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if previous and perekrestok_cursor_scope(previous['state'])[1] != sap:
                 ambiguous_perekrestok.add(key)
         else:
-            key = source,store_id,category if source in {'globus','amwine'} else category[1]
+            key = source,store_id,category if source in {'globus','amwine','lenta'} else category[1]
             previous = latest.get(key)
         if previous is None or row['last_attempt'] > previous['last_attempt']:
             latest[key] = row
@@ -323,6 +333,12 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
         if source == 'globus':
             target = progress.saved_globus_category(row['state'])
             pending_skus = globus_pending_fields(target) if target else []
+        elif source == 'lenta':
+            from .lenta_category_fields import pending_targets, saved_category
+            from .lenta_photos import LentaPhotos
+
+            target = saved_category(progress,row)
+            pending_skus = pending_targets(LentaPhotos(progress.path.parent),target,now) if target else []
         else:
             if (refresh_due := magnolia_refresh_due(row)) is not None and refresh_due<=now:
                 continue
@@ -581,6 +597,8 @@ def prepare_catalog_attempt(runtime, state):
     elif field and row['source'] == 'perekrestok':
         request.update(perekrestok_label_limit=FIELD_AUDIT_LIMIT,max_requests=PEREKRESTOK_LABEL_REQUESTS,
                        perekrestok_label_generation=field_generation(row))
+    elif field and row['source'] == 'lenta':
+        request.update(lenta_field_limit=FIELD_AUDIT_LIMIT,max_requests=LENTA_FIELD_REQUESTS)
     elif field and row['source'] == 'amwine' and row.get('amwine_nutrition'):
         request.update(amwine_nutrition_limit=FIELD_AUDIT_LIMIT,max_requests=AMWINE_NUTRITION_REQUESTS)
     elif field and row['source'] == 'amwine':

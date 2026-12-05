@@ -10,7 +10,7 @@ import httpx
 
 from .budget import BudgetExceeded
 from .lenta import (ACCESS_STOPS, BASE, PICKUP_CHANNEL, Lenta, addressed_prices, catalog_params,
-                    directory_address_matches, directory_groups, is_weighted, page_error)
+                    directory_address_matches, directory_groups, is_weighted, page_error, product_images)
 from .models import SearchRequest, SourceResult, now
 from .normalize import amount_from_name, assorted_product, clean
 
@@ -138,6 +138,14 @@ async def read_window(reader, store, state, menu=None):
         if head_total != total or checked != head:
             return reader.changed_page(store)
     stamp = now()
+    from .lenta_photos import exact_photo_url
+
+    for row in items:
+        sku = str(row['id'])
+        if sku in anchors:
+            anchors[sku]['observed_at'] = stamp
+            if urls := [url for url in product_images(row) if exact_photo_url(sku,url)]:
+                anchors[sku]['images'] = list(dict.fromkeys(urls))
     prices = addressed_prices(items, store, stamp, None, offset, limit, category=category['category_id'])
     for offer in prices:
         offer.price_context_method = PRICE_CONTEXT

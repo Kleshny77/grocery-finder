@@ -1172,6 +1172,11 @@ class CatalogProgress:
         magnolia_fields = category_field_index(rows,fields,now)
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
         globus_packages = read_package_labels(self.path.parent) if any(r['source']=='globus' for r in rows) else {}
+        lenta_rows = [r for r in rows if r['source']=='lenta' and r.get('scope')=='published_product_category']
+        lenta_fields = {}
+        if lenta_rows:
+            from .lenta_category_fields import category_field_coverage as lenta_field_coverage
+            lenta_fields = lenta_field_coverage(self.path.parent,lenta_rows,now)
         category_rows = [r for r in rows if r['source']=='perekrestok' and r.get('scope')=='selected_store_category_feed']
         perekrestok_fields = {}
         if category_rows:
@@ -1234,13 +1239,9 @@ class CatalogProgress:
                 r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
-            if r['source']=='lenta' and r.get('scope')=='published_product_category':
-                anchors = r.pop('variant_anchors',{})
-                r['catalog_field_coverage'] = catalog_field_coverage(r['ids'],
-                    reported_total=r['total'] if r['starts_at_zero'] and not r.get('total_changed') else None,
-                    price=r.get('sku_prices',{}),exact_name=(sku for sku,anchor in anchors.items() if anchor['exact_name']))
-                r['physical_shelf_verified'] = False
-                r['single_retailer_revision_verified'] = False
+            if r['key'] in lenta_fields:
+                r.update(lenta_fields[r['key']])
+                r.pop('variant_anchors',None)
             if r['source']=='dixy' and (cards := r.pop('sku_card_observations',None)) is not None:
                 buyable = sum(card.get('website_buyable') is True for card in cards.values())
                 not_buyable = sum(card.get('website_buyable') is False for card in cards.values())
