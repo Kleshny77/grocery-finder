@@ -21,6 +21,7 @@ from .coverage import branch_groups
 from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
+from .deep_catalog import PRICE_MAX_AGE_SECONDS
 from .globus_catalog import NAVIGATION_REQUESTS as GLOBUS_NAVIGATION_REQUESTS
 from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
 from .globus_queue import cursor_scope as globus_cursor_scope
@@ -381,6 +382,18 @@ def publish_catalog_batches(queue, batches, ledger, wishlist):
     return events
 
 
+def branch_price_deadline(quote):
+    observed = card_observed_time(quote.get('observed_at'))
+    if observed is None:
+        return None
+    stale_at = observed+PRICE_MAX_AGE_SECONDS
+    valid_until = quote.get('price_valid_until')
+    if valid_until is None:
+        return stale_at
+    expires_at = card_observed_time(valid_until)
+    return min(stale_at,expires_at if expires_at is not None else observed)
+
+
 def oldest_branch(observations, attempted, paused_sources, *, now):
     home = location_for()
     candidates = []
@@ -396,9 +409,9 @@ def oldest_branch(observations, attempted, paused_sources, *, now):
                 or distance(home.latitude, home.longitude, lat, lon) > home.radius_m
                 or now-attempted.get(key, 0) < BRANCH_PROBE_COOLDOWN):
             continue
-        stamp = datetime.fromisoformat(sample['observed_at']).timestamp()
-        if now-stamp >= 86400:
-            candidates.append((stamp, key, observed))
+        deadline = branch_price_deadline(sample)
+        if deadline is not None and deadline<=now:
+            candidates.append((deadline, key, observed))
     return min(candidates, default=(None, None, None))[2]
 
 
@@ -1005,7 +1018,10 @@ def refresh_branch(runtime, client, state, ledger):
         closed = {f"{row['source']}:{row['store_id']}" for row in coverage['mandatory_progress']['closed_exclusions']}
         branches = {key: value for key, value in branches.items() if key not in closed
                     and state.get('branch_paused_until', {}).get(key, 0) <= now}
-        row = unpriced_branch(coverage, state, now=now) or oldest_branch(branches, attempted, paused, now=now)
+        unpriced = unpriced_branch(coverage,state,now=now)
+        stale = oldest_branch(branches,attempted,paused,now=now)
+        last_kind = (state.get('last_branch_refresh') or {}).get('probe_kind')
+        row = (unpriced or stale) if last_kind=='stale_price' else (stale or unpriced)
         if not row:
             state['branch_refresh_at'] = now
             return
@@ -1021,7 +1037,7 @@ def refresh_branch(runtime, client, state, ledger):
         }
         if source == 'pyaterochka' and len(str(store['id'])) == 4 and str(store['id']).isalnum():
             request['pyaterochka_store'] = str(store['id'])
-        active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,
+        active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
         state['active_branch_refresh'] = active
         state['status'] = 'branch_refresh_running'
@@ -1036,6 +1052,7 @@ def refresh_branch(runtime, client, state, ledger):
         return
     match = next((row for row in result.get('sources', []) if row['source'] == active['source']), {})
     prices = []
+    unconfirmed_prices = 0
     if search_id := result.get('search_id'):
         try:
             offers = get(client, f'/api/search/{search_id}/catalog-prices')['offers']
@@ -1043,9 +1060,20 @@ def refresh_branch(runtime, client, state, ledger):
             if error.response.status_code != 404:
                 raise
         else:
-            prices = [offer for offer in offers if offer['source'] == active['source']
-                      and (offer.get('store') or {}).get('id') == active['store_id']
-                      and offer.get('store_context_verified') and not offer.get('price_is_reference_only')]
+            checked_at = time.time()
+            for offer in offers:
+                if (offer['source'] != active['source'] or (offer.get('store') or {}).get('id') != active['store_id']
+                        or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
+                        or offer.get('price_audience') == 'personal'
+                        or not sales_scope_allowed(active['source'],offer.get('sales_channel'))):
+                    continue
+                observed_at = card_observed_time(offer.get('observed_at'))
+                deadline = branch_price_deadline(offer)
+                if (offer.get('cache_hit') or observed_at is None or observed_at<active.get('started_at',0)
+                        or observed_at>checked_at or deadline<=checked_at):
+                    unconfirmed_prices += 1
+                    continue
+                prices.append(offer)
             if prices:
                 ledger.compare(home_prices(prices), get(client, '/api/wishlist?monitor=true&include_items=false'), check_wishes=False)
     clock = time.time()
@@ -1060,7 +1088,8 @@ def refresh_branch(runtime, client, state, ledger):
     state['branch_refresh_attempts'] = {key: stamp for key, stamp in attempts.items() if clock-stamp < BRANCH_PROBE_COOLDOWN}
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
-                                    'price_rows': len(prices), 'reason': match.get('error_code')}
+                                    'price_rows': len(prices), 'unconfirmed_price_rows': unconfirmed_prices,
+                                    'reason': match.get('error_code')}
     state['branch_refresh_at'] = clock
     state.pop('active_branch_refresh')
     state['status'] = 'branch_refresh_checked'
