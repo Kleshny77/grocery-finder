@@ -920,17 +920,18 @@ def scan_magnit_tree_tick(runtime, client, state):
     completed = sum(row.get('state')=='read' for row in categories) if menu_reconfirmed else 0
     resumable = any(type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0
                     for row in categories if row.get('state')=='partial')
+    recoverable_order = menu_reconfirmed and any(row.get('alternate_sort_pending') for row in categories)
     reason = result.get('stop_reason') or result.get('error_code')
     branch = active['store_id']
     deferred = {key:until for key,until in state.get('magnit_tree_deferred',{}).items() if until>clock}
-    if pause<=clock and reason!='source_paused' and not (resumable or completed or interrupted):
+    if pause<=clock and reason!='source_paused' and not (resumable or recoverable_order or completed or interrupted):
         # A saturated or unverified branch must not take every future slot.
         deferred[branch] = clock+(BRANCH_PROBE_COOLDOWN if reason=='category_gaps_require_review'
                                   or result.get('selected_category_ids')==[] else JOB_FAILURE_COOLDOWN)
     state['magnit_tree_deferred'] = deferred
     state['magnit_tree_store'] = branch
-    state['magnit_tree_fields_due'] = menu_reconfirmed and not resumable and not interrupted
-    early = resumable or interrupted or state['magnit_tree_fields_due']
+    state['magnit_tree_fields_due'] = menu_reconfirmed and not (resumable or recoverable_order or interrupted)
+    early = resumable or recoverable_order or interrupted or state['magnit_tree_fields_due']
     state['magnit_tree_next_at'] = max(pause,clock+(INTERVAL_SECONDS if early else MAGNIT_SCAN_INTERVAL))
     state['last_magnit_tree'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,'status':result.get('status'),
                                  'stop_reason':reason,'completed_categories':completed,

@@ -281,6 +281,23 @@ def test_magnit_tree_does_not_discover_or_start_during_durable_retailer_pause(tm
     assert state['magnit_tree_next_at']==until and 'active_magnit_tree' not in state
 
 
+def test_magnit_background_prioritizes_an_alternate_order_without_deferring_branch(tmp_path,monkeypatch):
+    import grocery.background_maintenance as maintenance
+
+    clock = time.time()
+    monkeypatch.setattr(maintenance.time,'time',lambda:clock)
+    state = {'active_magnit_tree':{'store_id':'501','job_id':'saved','request':{}}}
+    def handle(request):
+        assert request.url.path=='/api/promotion-scan-jobs/saved'
+        return httpx.Response(200,json={'status':'partial','menu_reconfirmed':True,'pending_category_ids':[8],
+            'categories':[{'category_id':8,'state':'unresolved','alternate_sort_pending':'popularity'}]})
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        maintenance.scan_magnit_tree_tick(tmp_path,client,state)
+    assert state['magnit_tree_next_at']==clock+maintenance.INTERVAL_SECONDS
+    assert state['magnit_tree_deferred']=={}
+    assert state['magnit_tree_fields_due'] is False
+
+
 def test_magnit_tree_drains_cards_even_after_branch_listing_is_deferred(tmp_path, monkeypatch):
     import grocery.background_maintenance as maintenance
     import grocery.magnit_field_jobs as field_jobs

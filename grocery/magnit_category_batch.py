@@ -17,6 +17,9 @@ from .progress import current_progress, save_progress
 from .transport import NetworkBlocked
 
 
+ORDER_FAILURES = {'snapshot_boundary_changed', 'snapshot_category_head_mismatch'}
+
+
 def batch_paused(runtime, store_id):
     state = read_status(runtime)
     return max(state.get('source_paused_until', {}).get('magnit', 0),
@@ -45,28 +48,58 @@ def terminal_failure(snapshot):
     return None
 
 
-def select_categories(nodes, checkpoints, sort, limit):
-    queues = {state:[] for state in ('resumable','not_read','restartable','unresolved','already_read')}
+def alternate_sort(sort):
+    return 'popularity' if sort=='price' else 'price'
+
+
+def order_failure(checkpoint):
+    decision = (checkpoint or {}).get('snapshot_decision') or {}
+    reason = decision.get('reason')
+    return reason if decision.get('status')=='quarantined' and reason in ORDER_FAILURES else None
+
+
+def category_plan(primary, secondary, requested_sort):
+    other_sort = alternate_sort(requested_sort)
+    if complete_listing(primary):
+        return primary, requested_sort, None
+    if complete_listing(secondary):
+        return secondary, other_sort, None
+    if order_failure(primary) and not terminal_failure(secondary):
+        return secondary, other_sort, primary
+    if order_failure(secondary) and not terminal_failure(primary):
+        return primary, requested_sort, secondary
+    if primary is None and checkpoint_to_resume(secondary,SNAPSHOT_SORTS[other_sort]):
+        return secondary, other_sort, None
+    return primary, requested_sort, None
+
+
+def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
+    queues = {state:[] for state in ('resumable','recoverable','not_read','restartable','unresolved','already_read')}
+    plans = {}
     for category, node in nodes.items():
-        checkpoint = checkpoints.get(category)
+        checkpoint, sort, failed = plans[category] = category_plan(
+            checkpoints.get(category),alternate.get(category),requested_sort)
         if complete_listing(checkpoint):
             state = 'already_read'
         elif terminal_failure(checkpoint):
             state = 'unresolved'
-        elif checkpoint_to_resume(checkpoint,sort):
+        elif checkpoint_to_resume(checkpoint,SNAPSHOT_SORTS[sort]):
             state = 'resumable'
+        elif failed:
+            state = 'recoverable'
         else:
             state = 'restartable' if checkpoint else 'not_read'
-        # After resuming active scans, prefer smaller leaf scopes and older partial work.
+        # Preserve open cursors first, then recover a rejected order before new sections.
         queues[state].append((bool(node['child_ids']), (checkpoint or {}).get('start',''), category))
-    selected = [entry[2] for state in ('resumable','not_read','restartable') for entry in sorted(queues[state])][:limit]
-    return selected, {state:len(queue) for state, queue in queues.items()}
+    selected = [entry[2] for state in ('resumable','recoverable','not_read','restartable')
+                for entry in sorted(queues[state])][:limit]
+    return selected, {state:len(queue) for state, queue in queues.items()}, plans
 
 
 def category_readout(category, status, snapshot=None, previous=None, reason=None):
     result = {'category_id':category, 'state':status, 'stop_reason':reason}
     if snapshot is not None:
-        result.update(snapshot_id=snapshot['id'], next_unread_offset=snapshot['next_unread_offset'],
+        result.update(snapshot_id=snapshot['id'], sort=snapshot['sort']['type'], next_unread_offset=snapshot['next_unread_offset'],
                       source_expected_count=snapshot['reported_total'], observed_unique_skus=snapshot['unique_skus'],
                       first_observed_at=snapshot['first_observed_at'], last_observed_at=snapshot['end'])
     if previous:
@@ -103,16 +136,17 @@ def batch_readout(request, stop_reason=None):
 
 
 def link_completed_categories(snapshots, store, nodes, menu, categories):
-    completed = {row['category_id']:row['snapshot_id'] for row in categories
-                 if row['state'] in {'read','already_read'}}
-    if not completed:
-        return
-    latest = batch_checkpoints(snapshots,store,{key:nodes[key] for key in completed},menu)
     clock = datetime.now(timezone.utc)
-    for category, ident in completed.items():
-        checkpoint = latest.get(category)
-        if complete_listing(checkpoint) and checkpoint['id']==ident:
-            link_automatic_listing_fields(snapshots,ident,clock)
+    for sort, options in SNAPSHOT_SORTS.items():
+        completed = {row['category_id']:row['snapshot_id'] for row in categories
+                     if row['state'] in {'read','already_read'} and row['sort']==sort}
+        if not completed:
+            continue
+        latest = batch_checkpoints(snapshots,store,{key:nodes[key] for key in completed},menu | {'sort':options})
+        for category, ident in completed.items():
+            checkpoint = latest.get(category)
+            if complete_listing(checkpoint) and checkpoint['id']==ident:
+                link_automatic_listing_fields(snapshots,ident,clock)
 
 
 async def scan_category_batch(reader, depth, request, candidates, deadline):
@@ -127,7 +161,9 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
 
     store, store_type = candidates[0]
     snapshots = CatalogSnapshots(depth.path)
-    sort = SNAPSHOT_SORTS[request.snapshot_sort]
+    requested_sort = request.snapshot_sort
+    other_sort = alternate_sort(requested_sort)
+    alternate = {}
     try:
         nodes, menu = observed_menu = await checked_menu(reader, snapshots, store, store_type, deadline)
         result.update(menu)
@@ -135,16 +171,21 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         if missing:
             return result | {'stop_reason':'category_not_in_current_menu', 'missing_category_ids':missing}
         inspected = nodes if automatic else {key:nodes[key] for key in requested}
-        checkpoints = await asyncio.to_thread(batch_checkpoints, snapshots, store.model_dump(), inspected,
-                                             menu | {'sort':sort}, include_failed_heads=bool(automatic))
+        branch = store.model_dump()
+        checkpoints = await asyncio.to_thread(batch_checkpoints, snapshots, branch, inspected,
+                                             menu | {'sort':SNAPSHOT_SORTS[requested_sort]}, include_failed_heads=bool(automatic))
         if automatic:
-            requested, counts = select_categories(nodes,checkpoints,sort,automatic)
+            alternate = await asyncio.to_thread(batch_checkpoints,snapshots,branch,inspected,
+                                                menu | {'sort':SNAPSHOT_SORTS[other_sort]},include_failed_heads=True)
+            requested, counts, plans = select_categories(nodes,checkpoints,alternate,requested_sort,automatic)
             result.update(selected_category_ids=requested, pending_category_ids=list(requested),
                           category_candidates=counts)
+        else:
+            plans = {key:(checkpoints.get(key),requested_sort,None) for key in requested}
         save_batch_progress(result)
 
         for category in requested:
-            checkpoint = checkpoints.get(category)
+            checkpoint, sort, recovering = plans[category]
             if complete_listing(checkpoint):
                 result['categories'].append(category_readout(category, 'already_read', checkpoint))
                 result['pending_category_ids'].remove(category)
@@ -161,9 +202,10 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
             if remaining < 2 or time.monotonic() >= deadline:
                 result['stop_reason'] = 'budget'
                 break
-            previous = checkpoint_to_resume(checkpoint, sort)
+            previous = checkpoint_to_resume(checkpoint, SNAPSHOT_SORTS[sort])
             single = request.model_copy(update={
                 'snapshot_category_batch':[], 'snapshot_next_categories':0, 'snapshot_category_id':category,
+                'snapshot_sort':sort,
                 'snapshot_id':previous['id'] if previous else None,
                 'page_offset':previous['next_unread_offset'] if previous else 0,
             })
@@ -181,13 +223,19 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
             verified = not reason and complete_listing(snapshot)
             unresolved = terminal_failure(snapshot)
             state = 'read' if verified else 'unresolved' if unresolved else 'partial'
-            result['categories'].append(category_readout(category,state,snapshot,previous,reason or unresolved))
+            readout = category_readout(category,state,snapshot,previous,reason or unresolved)
+            if recovering:
+                readout['retry_of_snapshot_id'] = recovering['id']
+            continue_batch = automatic and reason in ORDER_FAILURES and order_failure(snapshot)
+            if continue_batch and not recovering and not terminal_failure(alternate.get(category)):
+                readout['alternate_sort_pending'] = alternate_sort(sort)
+            result['categories'].append(readout)
             if verified:
                 result['pending_category_ids'].remove(category)
-            if reason:
+            if reason and not continue_batch:
                 result['stop_reason'] = 'budget' if reason == 'BudgetExceeded' else reason
             save_batch_progress(result)
-            if reason:
+            if reason and not continue_batch:
                 break
 
         if result['stop_reason'] not in (None, 'budget'):
@@ -200,8 +248,7 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         result['last_menu_observed_at'] = after['menu_observed_at']
         if (after['menu_sha256'], after['menu_first_observed_at']) != (menu['menu_sha256'], menu['menu_first_observed_at']):
             return result | {'stop_reason':'catalog_tree_changed', 'pending_category_ids':requested}
-        await asyncio.to_thread(link_completed_categories,snapshots,store.model_dump(),nodes,
-                                after | {'sort':sort},result['categories'])
+        await asyncio.to_thread(link_completed_categories,snapshots,branch,nodes,after,result['categories'])
         result['menu_reconfirmed'] = True
         if automatic and not requested and counts['unresolved']:
             result['stop_reason'] = 'category_gaps_require_review'
