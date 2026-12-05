@@ -147,6 +147,7 @@ class Offer(BaseModel):
     regular_price_rub: float | None = None
     # A crossed-out reference is not a verified current payable price.
     price_is_reference_only: bool = False
+    price_valid_until: str | None = Field(default=None, exclude_if=lambda value: value is None)
     requires_loyalty: bool = False
     quantity_promotion: QuantityPromotion | None = None
     applied_min_quantity: int | None = Field(default=None, ge=2)
@@ -166,6 +167,8 @@ class Offer(BaseModel):
     fulfillment: Literal["pickup", "delivery", "delivery_candidate", "catalog"] = "catalog"
     stock: float | None = None
     availability: Literal["confirmed", "unavailable", "unknown"] = "unknown"
+    stock_observed_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    stock_evidence: str | None = Field(default=None, exclude_if=lambda value: value is None)
     delivery_address_verified: bool = False
     delivery_verified_address: str | None = None
     delivery_fee_rub: float | None = Field(default=None, ge=0)
