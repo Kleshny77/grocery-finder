@@ -97,7 +97,9 @@ async def retry(api, saved, requests=12):
 @pytest.mark.parametrize('same_variant', [True, False])
 async def test_expired_address_price_enters_the_saved_article_queue(tmp_path, monkeypatch, same_variant):
     import grocery.background_maintenance as maintenance
+    from grocery.models import Location
 
+    monkeypatch.setattr(maintenance,'location_for',lambda: Location.model_validate(LOCATION))
     fixture = DixyIndexFixture(monkeypatch)
     fixture.index_articles = ['100']
     fixture.articles_without_card.clear()

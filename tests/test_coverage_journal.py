@@ -90,11 +90,12 @@ def test_unpriced_scanner_candidates_keep_reason_without_recording_a_price(tmp_p
 
 def test_overlay_uses_home_coordinates_and_exact_branch_ids(tmp_path):
     journal=CoverageJournal(tmp_path);result=sample();journal.record(SearchRequest(query='молоко'),result)
+    home = result.stores[0]
     far=result.model_copy(deep=True);far.stores[0].id='pokra';far.offers[0].store=far.stores[0]
-    far.stores[0].latitude=55.75444;far.stores[0].longitude=37.64861;far.stores[0].distance_m=5
+    far.stores[0].longitude=home.longitude+0.1;far.stores[0].distance_m=5
     journal.record(SearchRequest(query='молоко'),far)
-    data=dict(latitude=55.822,longitude=37.641,radius_m=3000,stores=[
-        dict(source='pyaterochka',id='37',address='А',latitude=55.80835,longitude=37.76008,
+    data=dict(latitude=home.latitude,longitude=home.longitude,radius_m=3000,stores=[
+        dict(source='pyaterochka',id='37',address='А',latitude=home.latitude,longitude=home.longitude,
             distance_m=1,evidence='official_locator',observed_at=None)])
     merge_observations(data,journal.data);merge_observations(data,journal.data)
     assert len(data['stores'])==1

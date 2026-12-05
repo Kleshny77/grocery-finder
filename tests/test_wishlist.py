@@ -1,4 +1,5 @@
 import json
+import pytest
 from grocery.wishlist import Wishlist,key_of
 
 
@@ -69,6 +70,118 @@ def test_failed_check_retains_price_timestamp_without_claiming_it_current(tmp_pa
  assert row['disposition']=='wishlist' and row['check_status']=='unconfirmed'
  assert row['current']['observed_at']=='2026-11-16T07:00:00Z'
  assert row['checked_at']=='2026-11-17T07:00:00Z'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome',['confirmed','rate_limited','missing_title'])
+async def test_due_wishlist_prices_use_exact_cards_and_resume_existing_job(tmp_path,monkeypatch,outcome):
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.models import Offer, Store
+    from grocery.wishlist import install
+
+    clock = datetime.now(timezone.utc)
+    store = Store(id='56123',name='Магнит',address='Москва, Тестовая улица, 9',latitude=55.8,longitude=37.75)
+    def selected(sku, *, expired=True):
+        return Offer(source='magnit',id=str(sku),name=f'Сыр контрольный {sku} 200 г',
+                     sales_channel='magnit_in_store',store=store,store_context_verified=True,
+                     fulfillment='pickup',amount=200,amount_unit='g',price_rub=90,regular_price_rub=120,
+                     observed_at=(clock-timedelta(hours=2)).isoformat(),
+                     price_valid_until=(clock+timedelta(minutes=-5 if expired else 20)).isoformat(),
+                     stock_observed_at=(clock-timedelta(hours=2)).isoformat(),
+                     evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{sku}/stores/{store.id}?storetype=1&catalogtype=1']
+                     ).model_dump()
+
+    rows = [selected(sku) for sku in range(1010,1017)]
+    rows[0].update(price_valid_until=None,quantity_promotion={
+        'price_rub':85,'minimum_quantity':2,'condition':'От 2 шт.',
+        'requires_loyalty':False,'valid_until':(clock-timedelta(minutes=6)).isoformat()})
+    rows += [selected(1017,expired=False),selected(1018) | {'store_context_verified':False},selected(1019)]
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    state = app.state.wishlist
+    token = state.register('due-price-check',rows,'Проверка')
+    state.import_selection('due-price-check',token,[key_of(row) for row in rows[:-1]],1)
+    calls = []
+
+    async def exact_card(url, *, params):
+        import re
+
+        match = re.fullmatch(r'https://magnit.ru/webgate/v2/goods/([0-9]+)/stores/56123',url)
+        assert match and params=={'storetype':'1','catalogtype':'1'}
+        sku = match[1]
+        calls.append(sku)
+        if outcome=='rate_limited':
+            request = httpx.Request('GET',url)
+            response = httpx.Response(429,headers={'Retry-After':'1800'},request=request)
+            response.raise_for_status()
+        card = {'storeCode':store.id,'id':sku,'price':10900,'quantity':4}
+        if outcome=='confirmed':
+            card['name'] = f'Сыр контрольный {sku} 200 г'
+        return card
+
+    monkeypatch.setattr(engine.transport,'json',exact_card)
+    headers = {'Idempotency-Key':'magnit-expired-wishlist-fixture'}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as client:
+            start = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            terminal = (await client.get('/api/wishlist/jobs/'+start['job_id'])).raise_for_status().json()
+            same = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            view = (await client.get('/api/wishlist')).raise_for_status().json()
+            if outcome=='rate_limited':
+                paused = (await client.post('/api/wishlist/refresh-due-prices',headers={
+                    'Idempotency-Key':'next-magnit-expired-wishlist'})).raise_for_status().json()
+                assert paused['status']=='backoff' and paused['retry_after']>=clock.timestamp()+1800
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+    assert same['job_id']==start['job_id']
+    assert calls==(['1010'] if outcome=='rate_limited' else [str(sku) for sku in range(1010,1016)])
+    assert terminal['check_summary']['read']==(6 if outcome=='confirmed' else 0)
+    assert terminal['check_summary']['selected_at_start']==6
+    assert view['counts']=={'wishlist':9,'archive':1,'pending':0}
+    first = next(row for row in view['items'] if row['key']==key_of(rows[0]))
+    assert first['original']['observed_at']==rows[0]['observed_at']
+    assert first['observation']['price_fresh'] is (outcome=='confirmed')
+    assert (first['current'] or first['original'])['price_rub']==(109 if outcome=='confirmed' else 90)
+
+
+@pytest.mark.asyncio
+async def test_due_wishlist_resume_keeps_result_committed_before_job_checkpoint(tmp_path,monkeypatch):
+    from grocery import wishlist
+    from grocery.models import now
+    from grocery.progress import current_progress
+
+    state = Wishlist(tmp_path)
+    first, second = [offer | {'store':offer['store'] | {'name':'Магнит'}} for offer in offers()]
+    token = state.register('resume', [first,second], 'Проверка')
+    keys = [key_of(first),key_of(second)]
+    state.import_selection('resume', token, keys, 1)
+    selected = state.selected()
+    versions = {row['key']:row['version'] for row in selected}
+    started = now()
+    stamp = now()
+    state.update_check(keys[0],{**first,'observed_at':stamp},'refreshed',stamp,versions[keys[0]])
+    calls = []
+
+    async def read_only_second(_engine,items,_request,**_options):
+        calls.extend(offer.id for offer in items)
+        return {'items':[{'status':'unconfirmed','checked_at':now()}]}
+
+    monkeypatch.setattr(wishlist,'refresh',read_only_second)
+    checkpoint = {'started_at':started,'versions':versions,'attempted':{},'retried':{}}
+    saved = current_progress.set({'wishlist_checkpoint':checkpoint,'resumed':True})
+    try:
+        reply = await state.check(None,preserve_choices=True,compact=True,due_prices=True)
+    finally:
+        current_progress.reset(saved)
+    assert calls==['12'] and reply['resumed']
+    assert checkpoint['attempted']=={keys[0]:'refreshed',keys[1]:'unconfirmed'}
 
 
 def test_large_report_materializes_only_explicit_choices(tmp_path):

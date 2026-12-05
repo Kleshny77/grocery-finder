@@ -1,6 +1,7 @@
 """Refresh selected identities only; never fall back to an all-store search."""
 import asyncio
 import re
+import time
 from urllib.parse import urlsplit,parse_qs,urlencode
 
 import httpx
@@ -150,13 +151,17 @@ def magnit_store_type(old):
     return st if st in set(Magnit.OFFLINE_TYPES.values()) else None
 
 
-async def read_magnit(t,old):
+async def read_magnit(t,old,*,require_title=False):
     if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis not in {'package','kg','liter'} or not old.id.isdigit():return None
     if not (st:=magnit_store_type(old)):return None
     endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
     params = {'storetype':st,'catalogtype':'1'}
     data=await t.json(endpoint,params=params)
     if str(data.get('storeCode'))!=old.store.id or str(data.get('id'))!=old.id:return None
+    name = clean(data.get('name'))
+    if not name and require_title:
+        return None
+    name = name or old.name
     if data.get('pageUrl'):
         q=parse_qs(urlsplit(data['pageUrl']).query)
         if any(q.get(k) not in (None,[v]) for k,v in {'shopCode':old.store.id,'shopType':st,'catalogType':'1'}.items()):return None
@@ -187,7 +192,7 @@ async def read_magnit(t,old):
                 for attr in entry.get('parameters',[]) if clean(attr.get('name')).casefold()=='вкус/добавка'),None)
     categories=[str(code) for code in data.get('categories',[]) if str(code).isdigit()]
     stamp=now()
-    offer=finalize_offer(old.model_copy(update={'name':clean(data.get('name') or old.name),'amount':None,'amount_unit':'unknown',
+    offer=finalize_offer(old.model_copy(update={'name':name,'amount':None,'amount_unit':'unknown',
         'brand':magnit_brand(data) or old.brand,
         'url':magnit_product_url(old.id,old.store.id,st,data),
         'price_rub':bundle[0] if bundle else price or old.price_rub,'regular_price_rub':regular,
@@ -453,7 +458,7 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False):
 
 
 async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
-                         magnolia_access_stopped=False, globus_access_stopped=False):
+                         magnolia_access_stopped=False, globus_access_stopped=False, require_magnit_title=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -572,12 +577,23 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                                 if results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
                                     results[i] = (None, rows.status)
                 else:
+                    from .magnit_backoff import record_publisher_pause
+
+                    queue = getattr(engine,'catalog_queue',None)
+                    if queue and queue.source_retry_after('magnit')>time.time():
+                        results.update((i,(None,'network_blocked')) for i,_ in pairs)
+                        return
+                    title_check = {'require_title':True} if require_magnit_title else {}
                     for i, o in pairs:
                         try:
-                            results[i] = (await read_magnit(engine.transport, o) if allowed(o) else None, 'unconfirmed')
+                            results[i] = (await read_magnit(engine.transport,o,**title_check) if allowed(o) else None, 'unconfirmed')
                         except httpx.HTTPStatusError as error:
-                            if error.response.status_code in {401, 403, 429}:
-                                raise
+                            if error.response.status_code in {401,403,407,429,451,503} or error.response.headers.get('Retry-After'):
+                                if (runtime := getattr(engine.transport,'runtime',None)) is not None:
+                                    record_publisher_pause(runtime,error)
+                                for index,_ in pairs:
+                                    results.setdefault(index,(None,'network_blocked'))
+                                break
                             results[i] = (None, 'unconfirmed' if error.response.status_code == 404 else 'error')
                         except (ValueError, httpx.TransportError):
                             results[i] = (None, 'error')
@@ -614,7 +630,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
-async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None):
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,require_magnit_title=False):
     """One bounded refresh, yielding completed batches for durable partial results."""
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
@@ -627,13 +643,14 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
         else:
             options = {f'{source}_access_stopped': True for source in stopped}
-            rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,**options))['items']
+            rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,
+                                       require_magnit_title=require_magnit_title,**options))['items']
         stopped.update(r['old']['source'] for r in rows
                        if r['old']['source'] in {'globus', 'magnolia'} and r['status'] == 'network_blocked')
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)
-        good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and r['status']=='refreshed']
+        good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and r['observation']['price_fresh']]
         for source in {o.source for o in good}:
             result=SourceResult(source=source,status='partial',offers=[o for o in good if o.source==source],message='Точечная проверка выбранного товара')
             if hasattr(engine,'price_history'):engine.price_history.record(request,result)

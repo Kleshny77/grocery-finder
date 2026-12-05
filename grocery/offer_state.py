@@ -5,6 +5,30 @@ from .discounts import checkout_prices
 from .globus_availability import EVIDENCE, ORDER_UNAVAILABLE, SCOPE, matching_storefront_status
 
 
+PRICE_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def price_refresh_due_at(offer):
+    def timestamp(value):
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.timestamp() if parsed.tzinfo is not None else None
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    observed = timestamp(offer.get('observed_at'))
+    if observed is None:
+        return None
+    deadlines = [observed+PRICE_MAX_AGE_SECONDS]
+    promotion = offer.get('quantity_promotion')
+    promotion_validity = promotion.get('valid_until') if isinstance(promotion,dict) else None
+    for validity in (offer.get('price_valid_until'),promotion_validity):
+        if validity is not None:
+            expiry = timestamp(validity)
+            deadlines.append(expiry if expiry is not None else observed)
+    return min(deadlines)
+
+
 def evidence_age(stamp, *, as_of=None):
     try:
         measured = datetime.fromisoformat(stamp.replace('Z','+00:00'))

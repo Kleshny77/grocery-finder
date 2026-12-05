@@ -35,19 +35,26 @@ async def test_magnit_reads_next_store_page_and_uses_requested_radius():
             self.calls.append(body)
             offset=body['pagination']['offset']
             return {'items':[{'id':i} for i in range(offset,min(offset+100,101))],'pagination':{'totalCount':101}}
-    p=Reader(None);rows,limited=await p.store_payload(SearchRequest(query='кола'))
+    req = SearchRequest(query='кола')
+    p=Reader(None);rows,limited=await p.store_payload(req)
     assert len(rows)==101 and not limited
     assert [c['pagination']['offset'] for c in p.calls]==[0,100]
-    assert p.calls[0]['filters']['geo']['leftTopPoint']['longitude']<37.641-.04
+    assert p.calls[0]['filters']['geo']['leftTopPoint']['longitude']<req.location.longitude-.04
 
 @pytest.mark.asyncio
 async def test_vkusvill_locator_excludes_darkstores_and_not_yet_open():
     import json
+
+    req = SearchRequest(query='творог')
+    locations = [(1,'Контрольная улица, 1',False),(2,'Даркстор Контрольная улица, 2',False),
+                 (3,'Контрольная улица, 5',True)]
     class Response:
-        text='shopListItems='+json.dumps({str(i):dict(ID=str(i),LAT='55.80835',LON='37.76008',CITY='Москва',ADDRESS=address,WILL_OPEN=future) for i,address,future in [(1,'Амурская 1А к3',False),(2,'Даркстор Амурская 2',False),(3,'Амурская 5',True)]})+';'
+        text='shopListItems='+json.dumps({str(i):dict(ID=str(i),LAT=str(req.location.latitude),
+            LON=str(req.location.longitude),CITY='Москва',ADDRESS=address,WILL_OPEN=future)
+            for i,address,future in locations})+';'
         def raise_for_status(self):pass
     class HTTP:
         async def get(self,url):return Response()
     class Transport:http=HTTP()
-    stores=await Vkusvill(Transport()).local_stores(SearchRequest(query='творог'))
+    stores=await Vkusvill(Transport()).local_stores(req)
     assert [s.id for s in stores]==['1']

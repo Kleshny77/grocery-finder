@@ -116,15 +116,15 @@ def test_unshown_is_distinct_from_missing_price_and_exclusions_keep_reviewed_his
 
 def test_coverage_map_keeps_native_banner_scope_and_later_failed_attempt_without_reviewed_products():
     from grocery.coverage import merge_observations
-    row = dict(source='magnit', id='431066', address='Амурская, 1 к1',
-               latitude=55.806171, longitude=37.75007, evidence='queried', observed_at=None)
+    row = dict(source='magnit',id='431066',address='Москва, Контрольная улица, 9',
+               latitude=55.822,longitude=37.641,distance_m=0,evidence='queried',observed_at=None)
     attempt = {'state':'unavailable', 'observed_at':'2026-11-16T04:00:00Z', 'query':'молоко'}
     journal = {'branches':{'magnit:431066':dict(source='magnit', store_id='431066',
         store={**row, 'name':'Заряд от Магнита'}, last_attempt=attempt,
         last_price_example=dict(id='sku', name='Вода', price_rub=50,
             price_is_reference_only=False, sales_channel='magnit_in_store',
             observed_at='2026-11-16T00:00:00Z'))}}
-    inventory = dict(stores=[row], latitude=55.822, longitude=37.641, radius_m=3000,
+    inventory = dict(stores=[row],latitude=row['latitude'],longitude=row['longitude'],radius_m=3000,
                      chains=[{'source':'magnit','name':'Магнит'}], mandatory_progress={})
     merge_observations(inventory, journal)
     row['has_dated_price_example'] = True

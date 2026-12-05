@@ -43,6 +43,35 @@ def test_scheduled_catchup_waits_then_skips_a_completed_moscow_day():
                              after_grace.replace(minute=31))
 
 
+def test_due_wishlist_tick_reuses_attempt_after_lost_start_response(tmp_path):
+    from grocery.background_maintenance import refresh_due_wishlist_prices
+
+    calls = []
+
+    def handle(request):
+        calls.append((request.method,request.url.path,request.headers.get('Idempotency-Key')))
+        if len(calls)==1:
+            raise httpx.ReadTimeout('response lost after starting',request=request)
+        if request.method=='POST':
+            return httpx.Response(200,json={'status':'running','job_id':'saved-due-prices'})
+        return httpx.Response(200,json={'status':'complete','check_summary':{
+            'selected_at_start':3,'read':2,'unverified':1}})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            refresh_due_wishlist_prices(tmp_path,client,{})
+        before = read_status(tmp_path)
+        assert before['active_wishlist_price_refresh']['attempt_key']==calls[0][2]
+        refresh_due_wishlist_prices(tmp_path,client,before)
+
+    assert calls[:2]==[('POST','/api/wishlist/refresh-due-prices',calls[0][2])]*2
+    assert calls[2:]==[('GET','/api/wishlist/jobs/saved-due-prices',None)]
+    state = read_status(tmp_path)
+    assert 'active_wishlist_price_refresh' not in state
+    assert state['last_wishlist_price_refresh']['job_id']=='saved-due-prices'
+    assert state['last_wishlist_price_refresh']['unverified']==1
+
+
 def cursor(source, key, *, retry_after=0):
     return {'source': source, 'id': key, 'status': 'pending', 'retry_after': retry_after,
             'last_attempt': time.time(), 'state': {'store': {'id': key, 'distance_m': 200}}}
@@ -68,13 +97,16 @@ def test_pokra_cursor_cannot_report_a_deal_as_near_home():
 
 
 def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts():
+    from grocery.zones import location_for
+
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
-    home = {'latitude': 55.8083, 'longitude': 37.7600, 'address': 'Амурская, 1'}
+    location = location_for()
+    home = {'latitude':location.latitude,'longitude':location.longitude,'address':'Контрольная улица, 1'}
     stale = {'source': 'magnit', 'store': home, 'last_price_example': {
         'name': 'Молоко 1 л', 'observed_at': '2026-11-25T10:00:00+00:00'}}
     branches = {'old': stale, 'nearer': {**stale, 'last_price_example': {
         **stale['last_price_example'], 'observed_at': '2026-11-27T10:00:00+00:00'}},
-        'outside': {**stale, 'store': {**home, 'longitude': 37.6486}},
+        'outside': {**stale, 'store': {**home, 'longitude':location.longitude+0.1}},
         'deferred': {**stale, 'source': 'ermolino'}}
     assert oldest_branch(branches, {}, set(), now=now) == stale
     assert oldest_branch(branches, {'old': now-20}, set(), now=now) == branches['nearer']
@@ -201,6 +233,10 @@ def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
 
 
 def test_existing_job_is_recovered_without_another_start(tmp_path):
+    from grocery.zones import location_for
+
+    location = location_for()
+
     class Ledger:
         def compare(self, offers, wishes, *, check_wishes):
             assert [o['id'] for o in offers] == ['sku']
@@ -214,7 +250,7 @@ def test_existing_job_is_recovered_without_another_start(tmp_path):
         if request.url.path == '/api/search/result/catalog-prices':
             return httpx.Response(200, json={'offers': [
                 {'id': 'sku', 'source': 'dixy', 'store_context_verified': True,
-                 'store': {'id': 'branch', 'latitude': 55.8083, 'longitude': 37.7600}},
+                 'store': {'id':'branch','latitude':location.latitude,'longitude':location.longitude}},
                 {'id': 'other-branch', 'source': 'dixy', 'store': {'id': 'other'}, 'store_context_verified': True},
             ]})
         assert request.url.path == '/api/wishlist'

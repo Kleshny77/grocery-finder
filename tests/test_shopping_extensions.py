@@ -94,7 +94,9 @@ def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offse
     live = ids[1:] if mutation == 'delete' else ids.copy()
     if mutation == 'reorder':
         live[0], live[1] = live[1], live[0]
-    request = SearchRequest(query='кола',sources=['pyaterochka'],pyaterochka_store='T001',per_source_limit=10)
+    request = SearchRequest(query='кола',sources=['pyaterochka'],pyaterochka_store='T001',per_source_limit=10,
+                            location={'address':old.store.address,'latitude':old.store.latitude,
+                                      'longitude':old.store.longitude,'radius_m':1000})
     state = {'source':'pyaterochka','store':old.store.model_dump(),'query':request.query,
              'offset':0,'next_offset':10,'limit':10,'product_ids':ids[:10],
              'processed_product_ids':ids[:10]}

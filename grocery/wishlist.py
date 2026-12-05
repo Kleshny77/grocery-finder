@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -17,10 +18,40 @@ from pydantic import BaseModel, Field, ValidationError
 from .jobs import AttemptKey, SearchJobs
 from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
-from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant
-from .offer_state import catalog_order_unavailable, observation
+from .normalize import assorted_product
+from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant, magnit_store_type
+from .offer_state import catalog_order_unavailable, evidence_age, observation, price_refresh_due_at
 from .discounts import legacy_globus_weight_price
 from .progress import current_progress, save_progress
+
+
+MAGNIT_PRICE_BATCH_SIZE = 6
+MAGNIT_PRICE_RETRY_SECONDS = 3600
+
+
+def due_magnit_prices(selected, clock):
+    candidates = []
+    for row in selected:
+        raw = row['current'] or row['original']
+        if (not isinstance(raw,dict) or raw.get('source')!='magnit' or raw.get('sales_channel')!='magnit_in_store'
+                or not raw.get('store_context_verified')):
+            continue
+        due = price_refresh_due_at(raw)
+        if due is None or due>clock.timestamp():
+            continue
+        tried = evidence_age(row.get('checked_at'), as_of=clock)
+        if row.get('check_status')!='refreshed' and tried is not None and 0<=tried<MAGNIT_PRICE_RETRY_SECONDS:
+            continue
+        try:
+            offer = Offer.model_validate(raw)
+        except ValidationError:
+            continue
+        if (not offer.id.isascii() or not offer.id.isdigit() or not offer.store or not offer.store.address
+                or None in (offer.store.latitude,offer.store.longitude) or assorted_product(offer.name)
+                or offer.price_basis=='package' and offer.amount is None or not magnit_store_type(offer)):
+            continue
+        candidates.append((due,row['key'],row))
+    return [row for _,_,row in sorted(candidates)[:MAGNIT_PRICE_BATCH_SIZE]]
 
 
 def key_of(o):
@@ -324,21 +355,31 @@ class Wishlist:
             db.execute('UPDATE products SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
             return ('archived_unavailable' if unavailable else 'archived_terms_changed') if archived else status
 
-    async def check(self, engine, *, preserve_choices=False, keys=None, compact=False):
+    async def check(self, engine, *, preserve_choices=False, keys=None, compact=False, due_prices=False):
         selected = [row for row in self.selected() if keys is None or row['key'] in keys]
         progress=current_progress.get()
+        if due_prices and 'wishlist_checkpoint' not in (progress or {}):
+            selected = due_magnit_prices(selected,datetime.now(timezone.utc))
         checkpoint=(progress if progress is not None else {}).setdefault('wishlist_checkpoint',{
             'versions':{row['key']:row['version'] for row in selected},'attempted':{},'retried':{}})
         versions=checkpoint['versions']
         attempted=checkpoint['attempted']
         recovered=checkpoint['retried']
+        if due_prices:
+            started = datetime.fromisoformat(checkpoint.setdefault('started_at',now()))
+            for row in selected:
+                checked_age = evidence_age(row.get('checked_at'), as_of=started)
+                if row['version']==versions.get(row['key']) and checked_age is not None and checked_age<=0:
+                    # The row can commit immediately before the job checkpoint is persisted.
+                    attempted.setdefault(row['key'],row['check_status'])
         deadline=time.monotonic()+min(280,(progress or {}).get('deadline',time.time()+300)-time.time()-2)
         if progress is not None:
             progress['phase']='wishlist_check'
         if save:=save_progress.get():
             save()
         await self._check_rows(engine,[row for row in selected if row['version']==versions.get(row['key'])
-                                       and row['key'] not in attempted],deadline,preserve_choices,attempted=attempted)
+                                       and row['key'] not in attempted],deadline,preserve_choices,
+                               attempted=attempted,due_prices=due_prices)
         recovery_rows = []
         for row in self.selected():
             status = attempted.get(row['key'])
@@ -352,7 +393,7 @@ class Wishlist:
         # Retry exact saved identities once, while preserving the original job budget.
         recovery_deadline = min(deadline, time.monotonic() + 55)
         pending_retry=[row for row in recovery_rows if row['key'] not in recovered]
-        if pending_retry and recovery_deadline - time.monotonic() > 3:
+        if not due_prices and pending_retry and recovery_deadline - time.monotonic() > 3:
             await self._check_rows(engine,pending_retry,recovery_deadline,preserve_choices,
                                    mark_skipped=False,attempted=recovered)
         view = self.view(keys=versions if compact else None)
@@ -384,7 +425,8 @@ class Wishlist:
         return {'status':'complete','resumed':bool((progress or {}).get('resumed')),
                 'recovery':recovery,'check_summary':summary,**view}
 
-    async def _check_rows(self, engine, selected, deadline, preserve_choices, *, mark_skipped=True,attempted=None):
+    async def _check_rows(self, engine, selected, deadline, preserve_choices, *, mark_skipped=True,
+                          attempted=None,due_prices=False):
         groups={}
         if attempted is None:
             attempted={}
@@ -395,8 +437,9 @@ class Wishlist:
         for r in selected:groups.setdefault(r['original']['source'],[]).append(r)
         for source,rows in groups.items():
             access_stopped = False
-            for offset in range(0,len(rows),20):
-                chunk=rows[offset:offset+20]
+            batch_size = 1 if due_prices else 20
+            for offset in range(0,len(rows),batch_size):
+                chunk=rows[offset:offset+batch_size]
                 remaining=deadline-time.monotonic()
                 if remaining<=3:
                     if mark_skipped:
@@ -423,17 +466,21 @@ class Wishlist:
                     if not valid:
                         continue
                     try:
-                        result=await refresh(engine,[offer for _,offer in valid],request,budget_seconds=min(remaining,110))
+                        options = {'require_magnit_title':True} if due_prices else {}
+                        result=await refresh(engine,[offer for _,offer in valid],request,
+                                             budget_seconds=min(remaining,110),**options)
                         items=result['items']
                     except (httpx.HTTPError,TimeoutError,ValueError,RuntimeError,OSError):
                         items=[]
-                    if source == 'globus' and any(item['status'] == 'network_blocked' for item in items):
+                    if (source=='globus' or due_prices) and any(item['status']=='network_blocked' for item in items):
                         access_stopped = True
                     for index,(row,_) in enumerate(valid):
                         item=items[index] if index<len(items) else {'status':'error','checked_at':now()}
                         current=item.get('current');status=item['status']
                         # Missing/error responses do not establish absence or expiry.
                         if status=='unavailable' and current is None:status='unconfirmed'
+                        if due_prices and status=='refreshed' and not observation(current,status)['price_fresh']:
+                            current,status=None,'unconfirmed'
                         saved=self.update_check(row['key'],current,status,item['checked_at'],row['version'],
                                                 preserve_choices=preserve_choices)
                         remember(row['key'],saved or 'selection_changed')
@@ -461,6 +508,7 @@ class WishlistRefreshRequest(SearchRequest):
     preserve_choices: bool = False
     keys: tuple[str, ...] | None = None
     compact: bool = Field(default=False,exclude_if=lambda value: not value)
+    due_prices: bool = Field(default=False,exclude_if=lambda value: not value)
 
 
 class WishlistRefreshScope(BaseModel):
@@ -470,7 +518,7 @@ class WishlistRefreshScope(BaseModel):
 def install(app,engine):
     state=Wishlist(engine.transport.runtime)
     jobs=SearchJobs(lambda request:state.check(engine, preserve_choices=request.preserve_choices,
-                                               keys=request.keys, compact=request.compact),
+                                               keys=request.keys, compact=request.compact,due_prices=request.due_prices),
                     capacity=1,ttl_seconds=900,storage_path=engine.transport.runtime/'wishlist-jobs.sqlite3',
                     resume_model=WishlistRefreshRequest,diagnostics_path=engine.transport.runtime/'wishlist-job-errors.json')
     app.state.wishlist=state
@@ -537,6 +585,22 @@ def install(app,engine):
                                          preserve_choices=preserve_choices, keys=tuple(sorted(scope.keys)) if scope else None,
                                          compact=compact)
         return await jobs.start_http(request, attempt_key=attempt_key)
+
+    @app.post('/api/wishlist/refresh-due-prices')
+    async def start_due_prices(attempt_key:AttemptKey=None):
+        request = WishlistRefreshRequest(query='Желаемое',budget_seconds=45,max_requests=MAGNIT_PRICE_BATCH_SIZE,
+                                         preserve_choices=True,compact=True,due_prices=True)
+        try:
+            existing = jobs.attempt_job(request,attempt_key)
+        except ValueError as error:
+            raise HTTPException(409,str(error)) from error
+        if not existing:
+            retry_after = engine.catalog_queue.source_retry_after('magnit')
+            if retry_after>time.time():
+                return {'status':'backoff','retry_after':retry_after}
+            if not due_magnit_prices(state.selected(),datetime.now(timezone.utc)):
+                return {'status':'not_due'}
+        return await jobs.start_http(request,attempt_key=attempt_key)
 
     @app.get('/api/wishlist/jobs/{job_id}')
     async def poll(job_id:str):return await jobs.poll(job_id,wait_seconds=5)

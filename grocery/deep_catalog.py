@@ -15,7 +15,7 @@ from .models import Offer, SearchRequest, now
 from .discounts import price_is_current
 from .market import canonical_text
 from .normalize import amount_from_name, assorted_product, clean, distance
-from .offer_state import evidence_age
+from .offer_state import PRICE_MAX_AGE_SECONDS, evidence_age
 from .product_media import verified_photo
 from .ranking import normalized_address, relevance
 
@@ -125,7 +125,6 @@ def snapshot_listing_manifest(context, pages):
     }, rows, ids)
 
 
-PRICE_MAX_AGE_SECONDS = 24 * 60 * 60
 STOCK_MAX_AGE_SECONDS = 5 * 60
 
 
