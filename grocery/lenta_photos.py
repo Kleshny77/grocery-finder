@@ -53,6 +53,8 @@ class PhotoTarget:
             return json.dumps([self.store.id, address, self.id, title, 'kg'])
         if (self.price_basis == 'package' and self.amount and self.amount_unit in {'g','ml','piece'}
                 and amount_from_name(self.name) == package):
+            if self.amount_unit == 'piece':
+                package = (int(self.amount), self.amount_unit)
             return json.dumps([self.store.id, address, self.id, title, 'package', *package])
         return None
 
@@ -86,6 +88,18 @@ def offer_target(offer):
 def photo_identity(offer):
     target = offer_target(offer)
     return target.identity() if target else None
+
+
+def stored_photo_identities(keys):
+    """Include older keys generated from Offer.amount, which is always a float."""
+    stored = {}
+    for key in keys:
+        stored.setdefault(key, []).append(key)
+        parts = json.loads(key)
+        if parts[-1] == 'piece':
+            parts[-2] = float(parts[-2]) if isinstance(parts[-2], int) else int(parts[-2])
+            stored.setdefault(json.dumps(parts), []).append(key)
+    return stored
 
 
 def exact_photo_url(sku, url):
@@ -141,15 +155,20 @@ class LentaPhotos:
 
     def lookup(self, keys, read_at):
         found = {}
+        seen = set()
         if not keys or not self.path.is_file():
             return found
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
                 for start in range(0,len(keys),100):
-                    window = keys[start:start+100]
-                    placeholders = ','.join('?' for _ in window)
-                    for key, photo in self._read_photos(db, f'p.identity IN ({placeholders})', window, read_at):
-                        found.setdefault(key,[]).append(photo)
+                    window = stored_photo_identities(keys[start:start+100])
+                    for stored, photo in self._read_photos(
+                            db,'p.identity IN (SELECT value FROM json_each(?))',(json.dumps(list(window)),),read_at):
+                        for key in window[stored]:
+                            anchor = (key, photo['url'])
+                            if anchor not in seen:
+                                seen.add(anchor)
+                                found.setdefault(key,[]).append(photo)
         except (OSError,sqlite3.Error):
             return {}
         return found
@@ -182,9 +201,16 @@ class LentaPhotos:
         cutoff = read_at - PHOTO_MAX_AGE
         rows = db.execute(f'''SELECT p.identity,p.sku,p.url,p.digest,p.checked,p.proof FROM photos p
             WHERE {predicate} AND p.checked BETWEEN ? AND ? AND p.listed<=p.checked
+            AND NOT EXISTS(SELECT 1 FROM photos newer
+              WHERE newer.sku=p.sku AND newer.url=p.url AND newer.identity!=p.identity
+              AND newer.checked BETWEEN p.checked AND ?
+              AND json_extract(p.identity,'$[6]')='piece'
+              AND json_extract(newer.identity,'$[5]')=json_extract(p.identity,'$[5]')
+              AND json_remove(newer.identity,'$[5]')=json_remove(p.identity,'$[5]')
+              AND (newer.checked>p.checked OR newer.digest!=p.digest))
             AND NOT EXISTS(SELECT 1 FROM photos q WHERE q.digest=p.digest AND q.sku!=p.sku
               AND q.checked BETWEEN ? AND ?) ORDER BY p.checked DESC,p.url''',
-            (*parameters,cutoff,read_at,cutoff,read_at))
+            (*parameters,cutoff,read_at,read_at,cutoff,read_at))
         for key,sku,url,digest,checked,payload in rows:
             try:
                 photo = verified_photo('lenta',json.loads(payload))
@@ -197,19 +223,19 @@ class LentaPhotos:
     def label_photo(self, store_id, sku, photo_url, sha256):
         if not exact_photo_url(sku, photo_url) or not self.path.is_file():
             return None
-        matches = []
+        latest = {}
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=0.1)) as db:
-                for key, photo in self._read_photos(db, 'p.sku=? AND p.url=? AND p.digest=?',
-                                                    (sku,photo_url,sha256), time.time()):
+                for key, photo in self._read_photos(db, 'p.sku=? AND p.url=?', (sku,photo_url), time.time()):
                     try:
                         identity = json.loads(key)
                     except (TypeError,ValueError):
                         continue
                     if isinstance(identity,list) and len(identity)>=5 and identity[0]==store_id and identity[2]==sku:
-                        matches.append((key,photo))
+                        latest.setdefault(tuple(identity),(key,photo))
         except (OSError,sqlite3.Error):
             return None
+        matches = [(key,photo) for key,photo in latest.values() if photo['sha256']==sha256]
         return matches[0] if len(matches)==1 else None
 
     def record_category_card(self, target, card, observed_at):
@@ -238,10 +264,14 @@ class LentaPhotos:
                 if not exists:
                     return found
                 for start in range(0,len(keys),100):
-                    window = keys[start:start+100]
-                    sql = "SELECT identity,data FROM category_cards WHERE identity IN (SELECT value FROM json_each(?)) AND observed<=?"
-                    for key,data in db.execute(sql,(json.dumps(window),clock)):
-                        found[key] = json.loads(data)
+                    window = stored_photo_identities(keys[start:start+100])
+                    sql = """SELECT identity,data FROM category_cards
+                             WHERE identity IN (SELECT value FROM json_each(?)) AND observed<=?
+                             ORDER BY observed DESC"""
+                    for stored,data in db.execute(sql,(json.dumps(list(window)),clock)):
+                        card = json.loads(data)
+                        for key in window[stored]:
+                            found.setdefault(key,card)
         except (OSError,ValueError,sqlite3.Error):
             return {}
         return found
@@ -267,10 +297,13 @@ class LentaPhotos:
                 if not exists:
                     return found
                 for start in range(0,len(keys),100):
-                    window = keys[start:start+100]
+                    window = stored_photo_identities(keys[start:start+100])
                     sql = """SELECT identity,observed FROM category_photo_failures
-                             WHERE identity IN (SELECT value FROM json_each(?)) AND observed BETWEEN ? AND ?"""
-                    found.update(db.execute(sql,(json.dumps(window),clock-max_age,clock)))
+                             WHERE identity IN (SELECT value FROM json_each(?)) AND observed BETWEEN ? AND ?
+                             ORDER BY observed DESC"""
+                    for stored,stamp in db.execute(sql,(json.dumps(list(window)),clock-max_age,clock)):
+                        for key in window[stored]:
+                            found.setdefault(key,stamp)
         except (OSError,ValueError,sqlite3.Error):
             return {}
         return found

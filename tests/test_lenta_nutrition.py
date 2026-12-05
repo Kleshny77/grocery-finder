@@ -1,6 +1,9 @@
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import json
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -15,6 +18,7 @@ from grocery.lenta_nutrition import LentaNutritionEvidence, PUBLIC_CARD_SCOPE
 from grocery.lenta_photos import LentaPhotos, offer_target
 from grocery.list_workflow import nutrition_summary, verified_nutrition
 from grocery.models import Nutrition, SearchRequest
+from grocery.product_media import attach_photo
 from grocery.ranking import rank
 from tests.test_globus_label_routes import install_search_product_route
 from tests.test_lenta_photos import IMAGE, SKU, STORE, TITLE, listed_offer, save_search
@@ -37,6 +41,36 @@ def store_photo(runtime, offer, *, image=IMAGE, content=None):
              "checked_at": datetime.now(timezone.utc).isoformat()}
     assert LentaPhotos(runtime).record(offer, proof, offer.observed_at)
     return proof
+
+
+def test_lenta_piece_counts_reuse_legacy_photo_and_nutrition(tmp_path):
+    offer = listed_offer().model_copy(update={
+        'name':'Яйцо куриное, 10 шт.', 'price_basis':'package', 'amount':10.0, 'amount_unit':'piece',
+    })
+    attach_photo(offer,offer.id,offer.name,[IMAGE],offer.observed_at)
+    target = offer_target(offer)
+    key = target.identity()
+    assert key == replace(target,amount=10).identity()
+    legacy = json.loads(key)
+    legacy[-2] = 10.0
+    store = LentaPhotos(tmp_path)
+    proof = store_photo(tmp_path,offer)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute('UPDATE photos SET identity=? WHERE identity=?',(json.dumps(legacy),key))
+
+    enriched, = store.apply_offers([offer])
+    assert enriched.metrics['product_photo']['verification'] == proof
+    ledger = LentaNutritionEvidence(tmp_path)
+    assert ledger.record_agreement(STORE.id,SKU,IMAGE,proof['sha256'],PICTURED,[published(PICTURED)])['inserted']
+    matched, = ledger.apply_offers([enriched])
+    assert matched.nutrition == Nutrition(**PICTURED)
+
+    newer = store_photo(tmp_path,offer,content=png(b'\x00\x00\x00\x00'))
+    assert store.label_photo(STORE.id,SKU,IMAGE,proof['sha256']) is None
+    latest, = store.apply_offers([enriched])
+    assert latest.metrics['product_photo']['verification'] == newer
+    tested, = ledger.apply_offers([latest])
+    assert tested.nutrition == Nutrition()
 
 
 def test_lenta_nutrition_record_requires_current_photo_proof_bound_to_branch_and_sku(tmp_path):
@@ -382,7 +416,7 @@ def test_public_card_can_complete_exact_pack_without_counting_a_package_photo(tm
         'name':title,'amount':10,'amount_unit':'piece','price_basis':'package','metrics':{}})
     target = replace(offer_target(original),amount=10)
     original = original.model_copy(update={'amount':10.0})
-    assert target.identity() != offer_target(original).identity()
+    assert target.identity() == offer_target(original).identity()
     reference = published(PICTURED) | {'published_name':title}
     ledger = LentaNutritionEvidence(tmp_path)
     assert ledger.record_public_card(target,reference)['inserted']
