@@ -651,6 +651,47 @@ def x5_window_prices(state, result, detail_rows):
     return exact_branch_price_evidence(verified)
 
 
+def x5_window_stock(state, detail_rows, observed_at):
+    """Keep addressed listing or exact product stock without requiring a price."""
+    from .x5 import x5_detail_identity
+
+    observations = state.get('x5_stock_observations')
+    if not isinstance(observations,dict):
+        return {}
+    cards = {}
+    for sku,_,listed,anchor,_,detail in detail_rows:
+        events = observations.get(sku)
+        if not isinstance(events,dict) or detail and detail['state']=='context_unverified':
+            continue
+        identity = list(x5_detail_identity(anchor))
+        for scope in ('search','detail'):
+            event = events.get(scope)
+            if not isinstance(event,dict) or event.get('identity') != identity:
+                continue
+            stamp = card_observed_time(event.get('observed_at'))
+            if stamp is None or stamp < listed or not 0 <= observed_at-stamp <= 300:
+                continue
+            if scope == 'search':
+                if event['observed_at'] != anchor['listed_at'] or event.get('source_url') != anchor['listing_url']:
+                    continue
+            elif (not detail or detail['state'] != 'verified' or event['observed_at'] != detail['observed_at']
+                  or event.get('source_url') != detail['source_url']):
+                continue
+            if not {'catalog_quantity','reported_available'}.intersection(event):
+                continue
+            quantity, available = event.get('catalog_quantity'), event.get('reported_available')
+            valid_quantity = type(quantity) in (int,float) and 0 <= quantity < math.inf
+            if ('catalog_quantity' in event and not valid_quantity
+                    or 'reported_available' in event and type(available) is not bool):
+                continue
+            cards[sku] = {key:event[key] for key in ('identity','observed_at','source_url','catalog_quantity','reported_available')
+                          if key in event} | {
+                'stock_evidence':f'x5_store_{scope}',
+                'published_availability':'out_of_stock' if quantity == 0 or available is False else 'in_stock',
+            }
+    return cards
+
+
 def amwine_manifest_articles(rows):
     from .amwine import card_path
 
@@ -2081,9 +2122,10 @@ class CatalogQueue:
         error=error or state.get('stop_reason')
         x5_rows = x5_window_details(state,observation[1] if observation else catalog_result,stamp)
         branch_prices = None
+        branch_cards = None
         if state['source']=='pyaterochka' and cursor_channel(state)=='direct' and pages_read:
             branch_prices = x5_window_prices(state,observation[1] if observation else catalog_result,x5_rows)
-        branch_cards = None
+            branch_cards = x5_window_stock(state,x5_rows,observed_at)
         ozon_delivery = (state['source']=='ozon_fresh' and cursor_channel(state)=='delivery_catalog'
                          and not state.get('store') and bool(state.get('selected_address')))
         listing_batch = None
@@ -2334,7 +2376,7 @@ class CatalogQueue:
                     pages_read=pages_read,observed_at=observed_at,scope=scope)
                 if state['source'] == 'amwine':
                     depth.update(total=None,pass_context=state.get('am_internal_id'),sku_card_observations=branch_cards)
-                if state['source'] == 'winelab' and branch_cards is not None:
+                if state['source'] in {'pyaterochka','winelab'} and branch_cards is not None:
                     depth['sku_card_observations'] = branch_cards
                 if ozon_delivery:
                     depth['sku_card_observations'] = branch_cards
@@ -2428,7 +2470,7 @@ class CatalogQueue:
                'unresolved_product_ids':[],'sku_categories':{},
                'total_index_hits':total,'read_at':time.time(),'stop_reason':None}
         if state['source']=='pyaterochka':
-            for field in ('processed_product_ids','x5_detail_anchors','x5_detail_observations'):
+            for field in ('processed_product_ids','x5_detail_anchors','x5_detail_observations','x5_stock_observations'):
                 state.pop(field,None)
         if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)

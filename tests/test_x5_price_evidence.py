@@ -3,12 +3,16 @@ import ast
 from copy import deepcopy
 from pathlib import Path
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
 from grocery.engine import Engine
+from grocery.catalog_progress import CatalogProgress
+from grocery.catalog_queue import x5_window_details, x5_window_stock
 from grocery.jobs import SearchJobs
 from grocery.models import SearchRequest
 from grocery.price_history import key as price_key
@@ -39,6 +43,28 @@ class Prices(NativeDetails):
                 elif self.fault == 'invalid_price': row['prices'] = {'regular':'not-a-price'}
                 elif self.fault == 'unit': row['uom'] = 'кг'
                 elif self.fault == 'item_branch': row['store_id'] = 'T002'
+        return data
+
+
+class Stock(Prices):
+    async def get(self,url,*,params):
+        data = await super().get(url,params=params)
+        if url.endswith('/search'):
+            for row in data['products']:
+                sku = row['plu']
+                if sku in self.ids[:2]:
+                    row.update(stock=5,is_available=True)
+                elif sku == self.off_query:
+                    row.update(stock=0,is_available=True)
+                elif sku == self.ids[-1]:
+                    row['is_available'] = True
+                else:
+                    row['stock_limit'] = 99
+        elif '/products/' in url:
+            data.pop('stock',None)
+            data.pop('is_available',None)
+            if url.endswith('/'+self.ids[1]):
+                data['is_available'] = False
         return data
 
 
@@ -152,4 +178,121 @@ async def test_normal_api_persists_exact_window_prices_while_visible_search_stay
         await app.state.cursor_jobs.close()
         await app.state.shopping_refresh_jobs.close()
         await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_x5_stock_survives_restart_without_a_price_or_product_match(tmp_path, monkeypatch):
+    native = Stock()
+    engine = Engine(tmp_path)
+    engine.transport.x5_json = native.get
+    observed = []
+
+    async def fetch(source,req):
+        assert source == 'pyaterochka'
+        result = await PyaterochkaScoped(engine.transport).search(req)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(engine,'_fetch_source',fetch)
+    app = FastAPI()
+    jobs = SearchJobs(engine.search)
+    install(app,engine,jobs)
+    install_server_reads(app,engine,jobs)
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as api:
+            (await api.post('/api/search',json=request().model_dump(mode='json'))).raise_for_status()
+        result, = observed
+        page, = result.browser_evidence['pagination']
+        store = page['store']
+        saved = CatalogProgress(tmp_path).saved_pass('pyaterochka',store['id'],'direct',page['query'])
+        known = saved['sku_card_observations']
+        first, second = native.ids[:2]
+        assert set(known) == {first,second,native.off_query,native.ids[-1]}
+        assert known[first]['observed_at'] == page['x5_detail_anchors'][first]['listed_at']
+        assert known[first]['stock_evidence'] == 'x5_store_search' and known[first]['catalog_quantity'] == 5
+        assert known[second]['observed_at'] == page['x5_detail_observations'][second]['observed_at']
+        assert known[second]['stock_evidence'] == 'x5_store_detail' and known[second]['reported_available'] is False
+        assert 'catalog_quantity' not in known[second]
+        assert known[native.off_query]['catalog_quantity'] == 0
+        assert known[native.off_query]['published_availability'] == 'out_of_stock'
+        assert known[native.ids[-1]]['reported_available'] is True and native.ids[-1] not in saved['sku_prices']
+        assert len(saved['sku_prices']) == 12 and len(saved['ids']) == 13
+        assert len([url for url,_ in native.calls if '/products/' in url])==11
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+    reopened = Engine(tmp_path)
+    fresh_app = FastAPI()
+    fresh_jobs = SearchJobs(reopened.search)
+    install(fresh_app,reopened,fresh_jobs)
+
+    async def no_external_reads(*args,**kwargs):
+        raise AssertionError('stock readback must not query the retailer')
+
+    reopened.transport.x5_json = no_external_reads
+    progress_path = '/api/catalog-progress?pyaterochka_store_id=T001'
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=fresh_app)) as api:
+            progress = (await api.get(progress_path)).raise_for_status().json()
+            reported, = progress['passes']
+            assert reported['card_observations'] == {
+                'checked_for_availability':4, 'seller_in_stock':2, 'seller_out_of_stock':2, 'seller_limited':0,
+                'seller_unknown':9, 'nutrition_not_read':0, 'physical_stock_verified':False,
+                'with_catalog_quantity':2, 'zero_catalog_quantity':1, 'with_availability_flag':4,
+            }
+            assert reported['freshness']['catalog_availability'] == {'available':2,'unavailable':2,'limited':0,'unknown':9}
+            assert not reported['physical_shelf_verified'] and not reported['full_assortment_verified']
+            assert reported['sku_price_observations']['with_saved_price_evidence']==12
+            future = time.time() + 301
+            monkeypatch.setattr('grocery.catalog_progress.time',SimpleNamespace(time=lambda:future))
+            expired = (await api.get(progress_path)).raise_for_status().json()['passes'][0]
+            assert expired['freshness']['stock']['stale']==4
+            assert expired['freshness']['catalog_availability']['unknown']==13
+            assert expired['freshness']['price']['fresh']==12
+            assert expired['card_observations']==reported['card_observations']
+    finally:
+        await fresh_app.state.cursor_jobs.close()
+        await fresh_app.state.shopping_refresh_jobs.close()
+        await fresh_jobs.close()
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("violation", [
+    "listing_branch","detail_sku","detail_variant","detail_clock","detail_context","invalid_quantity",
+])
+async def test_x5_stock_rejects_mismatched_address_variant_and_time(tmp_path,violation):
+    native = Stock()
+    engine = Engine(tmp_path)
+    engine.transport.x5_json = native.get
+    try:
+        result = await PyaterochkaScoped(engine.transport).search(request())
+        page, = result.browser_evidence['pagination']
+        first, second = native.ids[:2]
+        stock = page['x5_stock_observations']
+        if violation == 'listing_branch':
+            stock[first]['search']['source_url'] = stock[first]['search']['source_url'].replace('/T001/','/T002/')
+        elif violation == 'detail_sku':
+            stock[second]['detail']['source_url'] = stock[second]['detail']['source_url'].replace(second,first)
+        elif violation == 'detail_variant':
+            stock[second]['detail']['identity'][2] = 300
+        elif violation == 'detail_clock':
+            stock[second]['detail']['observed_at'] = stock[second]['search']['observed_at']
+        elif violation == 'detail_context':
+            page['x5_detail_observations'][second]['state'] = 'context_unverified'
+        else:
+            stock[first]['search']['catalog_quantity'] = False
+        clock = time.time()
+        cards = x5_window_stock(page,x5_window_details(page,result,clock),clock)
+        if violation in {'listing_branch','invalid_quantity'}:
+            assert first not in cards and cards[second]['stock_evidence']=='x5_store_detail'
+        elif violation == 'detail_context':
+            assert second not in cards and cards[first]['stock_evidence']=='x5_store_search'
+        else:
+            assert cards[second]['stock_evidence']=='x5_store_search' and cards[second]['catalog_quantity']==5
+    finally:
         await engine.transport.close()

@@ -18,7 +18,7 @@ from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
 from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
                            detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
-                           listing_variant_fingerprint, ordered_listing_variants)
+                           listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
 from .offer_state import evidence_age, fresh_observation
@@ -314,26 +314,28 @@ async def read_gallery_photo(transport, urls, deadline, *, reuse=False, not_befo
     cache = getattr(transport, 'magnit_photo_cache', None)
     budget = current_budget.get()
     photo = {'state':'unverified','checked_at':now()}
-    for url in urls:
+    for index, url in enumerate(urls):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return photo, 'budget'
+            return gallery_budget_checkpoint(urls[index:]), 'budget'
         if reuse and cache is not None and (saved := cache.lookup(url, not_before=not_before)):
             return saved, None
         if budget and not budget.remaining():
-            return photo, 'budget'
+            return gallery_budget_checkpoint(urls[index:]), 'budget'
         try:
             photo = await asyncio.wait_for(verify_photo(transport.http,'magnit',url),remaining)
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             photo = {'state':'not_found' if status in {404,410} else 'unverified','checked_at':now()}
-            if status in {401,403,429} or 'Retry-After' in error.response.headers:
+            if status in {401,403,407,429,451,503} or 'Retry-After' in error.response.headers:
                 if cache is not None:
                     cache.discard(url)
                 reason = 'Retry-After' if 'Retry-After' in error.response.headers else f'HTTP {status}'
                 return photo, reason
-        except (NetworkBlocked, BudgetExceeded, httpx.TimeoutException, asyncio.TimeoutError) as error:
-            if cache is not None and not isinstance(error, BudgetExceeded):
+        except BudgetExceeded:
+            return gallery_budget_checkpoint(urls[index:]), 'BudgetExceeded'
+        except (NetworkBlocked, httpx.TimeoutException, asyncio.TimeoutError) as error:
+            if cache is not None:
                 cache.discard(url)
             return {'state':'unverified','checked_at':now()}, type(error).__name__
         except httpx.TransportError:
@@ -345,6 +347,11 @@ async def read_gallery_photo(transport, urls, deadline, *, reuse=False, not_befo
         if cache is not None:
             cache.discard(url)
     return photo, None
+
+
+def gallery_budget_checkpoint(remaining_urls):
+    return {'state':'unverified','checked_at':now(),'resume_reason':'local_budget',
+            'remaining_gallery_urls':list(remaining_urls)}
 
 
 async def verify_snapshot_gallery_position(reader, snapshots, ident, target, gallery, deadline):
@@ -409,7 +416,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
                     reader,snapshots,ident,target,gallery,deadline)
                 break
             if gallery and not target:
-                photo, stop = await read_gallery_photo(reader.t,gallery['urls'][:2],deadline,
+                urls = pending_gallery_urls(detail) or gallery['urls'][:2]
+                photo, stop = await read_gallery_photo(reader.t,urls,deadline,
                                                      reuse=reuse_photo,not_before=matched_at)
                 snapshots.record_gallery_photo(ident,sku,gallery,photo)
                 attempted += 1

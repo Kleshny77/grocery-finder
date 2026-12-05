@@ -445,6 +445,21 @@ def update_detail_photo(detail, photo):
         detail.pop('photo_last_attempt',None)
 
 
+def pending_gallery_urls(detail):
+    photo = detail.get('photo_observation')
+    gallery = detail.get('photo_gallery')
+    if not isinstance(photo, dict) or not isinstance(gallery, dict):
+        return []
+    urls = gallery.get('urls')
+    pending = photo.get('remaining_gallery_urls')
+    if (photo.get('state') != 'unverified' or photo.get('resume_reason') != 'local_budget'
+            or not isinstance(urls, list) or not isinstance(pending, list) or not pending
+            or urls[:2][-len(pending):] != pending
+            or not detail_field_matches_variant(detail,gallery.get('observed_at'))):
+        return []
+    return pending
+
+
 class CatalogSnapshots:
     def __init__(self, path, *, read_only=False):
         self.path = path
@@ -674,9 +689,14 @@ class CatalogSnapshots:
         quantity_pending = {sku for sku in quantity_to_check if sku in checked
                             and checked[sku].get('last_attempt_state', checked[sku]['state']) == 'verified'}
         if not retry:
-            return {sku:name for sku,name in observed.items()
-                    if sku not in checked or (not detail_excluded_adult(checked[sku])
-                        and (sku in quantity_pending or verify_photos and 'photo_observation' not in checked[sku]))}
+            pending_photos = {sku:name for sku,name in observed.items()
+                              if source == 'magnit' and verify_photos and sku in checked
+                              and not detail_excluded_adult(checked[sku])
+                              and pending_gallery_urls(checked[sku])}
+            return pending_photos | {
+                sku:name for sku,name in observed.items()
+                if sku not in checked or (not detail_excluded_adult(checked[sku])
+                    and (sku in quantity_pending or verify_photos and 'photo_observation' not in checked[sku]))}
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and not detail_excluded_adult(detail)
                       and (sku in quantity_skus or detail_needs_card_retry(detail)

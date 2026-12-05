@@ -1179,6 +1179,7 @@ class CatalogProgress:
             perekrestok_fields = category_field_coverage(self.path.parent,category_rows,now)
         for r in rows:
             branch_cards = r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards')
+            x5_stock = r['source']=='pyaterochka' and r['channel']=='direct'
             if addressed_pass(r) and (previous := previous_dixy.get(r['key'])):
                 address, summary = previous
                 if address == normalized_address(r['store'].get('address')):
@@ -1205,9 +1206,11 @@ class CatalogProgress:
             if branch_cards:
                 r['catalog_field_coverage'] = amwine_card_fields(r)
                 r['physical_shelf_verified'] = False
-            if branch_cards or r['key'] in perekrestok_fields:
+            if branch_cards or r['key'] in perekrestok_fields or x5_stock:
                 r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),
                     r.get('sku_card_observations',{}),clock)
+            if x5_stock:
+                r['physical_shelf_verified'] = False
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 if (pending := pending_magnolia.get(r['key'])) and pending['from_started_at']==r['started_at']:
                     r['refresh_pending'] = pending
@@ -1292,10 +1295,15 @@ class CatalogProgress:
                     r['card_observations'].update(nutrition_partial=nutrition_states['partial'],
                                                   nutrition_unconfirmed=nutrition_states['unconfirmed'])
                 fixprice_category = r['source']=='fixprice' and r['scope']=='published_product_category'
-                if fixprice_category or r['source']=='winelab':
+                if fixprice_category or r['source']=='winelab' or x5_stock:
                     r['card_observations'].update(
                         with_catalog_quantity=sum(card.get('catalog_quantity') is not None for card in saved_cards.values()),
                         zero_catalog_quantity=sum(card.get('catalog_quantity')==0 for card in saved_cards.values()),
+                    )
+                if x5_stock:
+                    r['card_observations'].update(
+                        seller_unknown=r['unique_products_read']-len(saved_cards),
+                        with_availability_flag=sum('reported_available' in card for card in saved_cards.values()),
                     )
                 if fixprice_category:
                     r['card_observations'].update(
