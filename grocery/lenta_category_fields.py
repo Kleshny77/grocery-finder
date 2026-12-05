@@ -73,6 +73,7 @@ def category_field_coverage(runtime, rows, clock):
         working, availability, nutrition = set(), {}, {}
         reused_photos = 0
         published_nutrition = 0
+        nutrition_conflicts = 0
         targets = by_row[row['key']]
         for key,target in targets.items():
             if (card := cards.get(key)) and card_stamp(card) >= target.listing_time:
@@ -87,7 +88,9 @@ def category_field_coverage(runtime, rows, clock):
             urls = {proof['url'] for proof in proofs}
             label = select_observation([observation for observation in labels.get(key,())
                                         if nutrition_panel(observation)['photo']['url'] in urls])
-            if label and label['state'] in {'agree','published_agree'}:
+            if label and label['state']=='conflicting':
+                nutrition_conflicts += 1
+            elif label:
                 nutrition[target.id] = nutrition_panel(label)['values']['basis']
                 published_nutrition += label['state']=='published_agree'
         freshness = branch_card_freshness(row['ids'],row.get('sku_prices',{}),availability,
@@ -100,7 +103,7 @@ def category_field_coverage(runtime, rows, clock):
             working_photo=working,availability=active,nutrition=nutrition),
             'freshness':freshness,'physical_shelf_verified':False,'single_retailer_revision_verified':False,
             'lenta_photo_reused_from_other_branch':reused_photos,
-            'lenta_nutrition_sources':{'package_photo':len(nutrition)-published_nutrition,
+            'lenta_nutrition_sources':{'package_photo':len(nutrition)-published_nutrition,'conflicts':nutrition_conflicts,
                                        'manufacturer_and_retailer':published_nutrition}}
     return result
 

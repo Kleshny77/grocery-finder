@@ -1,4 +1,4 @@
-"""Compare published nutrition with an exact photographed Lenta label."""
+"""Compare published nutrition with an exact Lenta label or gallery panel."""
 from contextlib import closing
 import json
 from math import isfinite
@@ -88,9 +88,15 @@ class LentaNutritionEvidence:
 
     def record_published_agreement(self, store_id, sku, photo_url, photo_sha256, pictured, published, manufacturer):
         """Store an operator-verified product panel with independent manufacturer corroboration."""
-        return self._record('published_agree',store_id,sku,photo_url,photo_sha256,pictured,published,manufacturer)
+        return self._record('published_agree',store_id,sku,photo_url,photo_sha256,pictured,published,
+                            catalog_panel=True,manufacturer=manufacturer)
 
-    def _record(self, state, store_id, sku, photo_url, photo_sha256, pictured, published, manufacturer=None):
+    def record_published_conflict(self, store_id, sku, photo_url, photo_sha256, pictured, published, manufacturer):
+        return self._record('conflicting',store_id,sku,photo_url,photo_sha256,pictured,published,
+                            catalog_panel=True,manufacturer=manufacturer)
+
+    def _record(self, state, store_id, sku, photo_url, photo_sha256, pictured, published, *,
+                catalog_panel=False, manufacturer=None):
         proof = LentaPhotos(self.path.parent).label_photo(store_id,sku,photo_url,photo_sha256)
         if not proof:
             raise ValueError('Нет действующего доказательства для этой фотографии и филиала.')
@@ -99,7 +105,7 @@ class LentaNutritionEvidence:
         if not isinstance(published,list) or not 1<=len(published)<=8:
             raise ValueError('Нужно от одного до восьми наблюдений публичной карточки.')
         records = [published_reading(sku,item,time.time()) for item in published]
-        if state=='published_agree':
+        if catalog_panel:
             records.append(manufacturer_reading(manufacturer,time.time()))
         fields = disputed_fields(values,records)
         if state=='conflicting' and not fields:
@@ -107,7 +113,7 @@ class LentaNutritionEvidence:
         if state in {'agree','published_agree'} and not readings_agree(values,records):
             raise ValueError('Для подтверждения должны совпасть все четыре значения КБЖУ на одной основе.')
         stamp = now()
-        panel_key = 'catalog_panel' if state=='published_agree' else 'package_photo'
+        panel_key = 'catalog_panel' if catalog_panel else 'package_photo'
         label = {'source':panel_key,'photo':photo,'read_at':stamp,'values':values}
         table = OBSERVATION_TABLES[state]
         with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
@@ -172,10 +178,13 @@ def read_observation(row, state, photo, read_at):
         values = reading(json.loads(pictured))
         sku = json.loads(key)[2]
         raw_cards = json.loads(published)
-        if state == 'published_agree':
-            if (not isinstance(raw_cards,list) or len(raw_cards)<2 or not isinstance(raw_cards[-1],dict)
-                    or raw_cards[-1].get('source') != 'manufacturer_catalog'):
-                return None
+        if not isinstance(raw_cards,list) or not raw_cards:
+            return None
+        catalog_panel = (len(raw_cards)>1 and isinstance(raw_cards[-1],dict)
+                         and raw_cards[-1].get('source')=='manufacturer_catalog')
+        if (state=='published_agree' and not catalog_panel) or (state=='agree' and catalog_panel):
+            return None
+        if catalog_panel:
             cards = [published_reading(sku,card,dated) for card in raw_cards[:-1]]
             cards.append(manufacturer_reading(raw_cards[-1],dated))
         else:
@@ -184,7 +193,7 @@ def read_observation(row, state, photo, read_at):
         return None
     fields = disputed_fields(values,cards)
     if (state=='conflicting' and fields) or (state in {'agree','published_agree'} and readings_agree(values,cards)):
-        panel_key = 'catalog_panel' if state=='published_agree' else 'package_photo'
+        panel_key = 'catalog_panel' if catalog_panel else 'package_photo'
         return {'state':state,'different_fields':fields,
                 panel_key:{'source':panel_key,'photo':photo,'read_at':stamp,'values':values},
                 'published_cards':cards}
