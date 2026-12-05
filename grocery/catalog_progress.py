@@ -1069,6 +1069,10 @@ class CatalogProgress:
                 r.pop('variant_anchors',None)
                 r.pop('sku_fields',None)
                 cards = r.pop('sku_card_observations',{})
+                exact = {sku:card for sku,card in cards.items() if card.get('exact_variant') is True}
+                statuses = ('available','temporarily_unavailable','unavailable')
+                r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),exact,clock,
+                                                       stock_statuses={status:status for status in statuses})
                 r['catalog_availability_counts'] = dict(Counter(card['published_availability'] for card in cards.values()))
                 r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
                 r['physical_shelf_verified'] = False

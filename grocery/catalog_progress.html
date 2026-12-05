@@ -231,9 +231,11 @@ function globusMenu(menu){
 }
 function globusFields(x){
  if(x.source!=='globus')return '';
- const counts=x.catalog_availability_counts,fields=x.catalog_field_coverage;
+ const current=x.freshness?.catalog_availability;
+ const counts=current??x.catalog_availability_counts,fields=x.catalog_field_coverage;
  let result='';
- if(counts)result+='<small>Онлайн-витрина: доступно '+esc(counts.available??0)
+ if(counts)result+='<small>'+(current?'Текущая онлайн-витрина: ':'Онлайн-витрина при чтении: ')
+  +'доступно '+esc(counts.available??0)
   +' · временно недоступно '+esc(counts.temporarily_unavailable??0)+' · недоступно '+esc(counts.unavailable??0)
   +' · статус неизвестен '+esc(counts.unknown??0)+'. Наличие на полке не проверено.</small>';
  if(fields){
