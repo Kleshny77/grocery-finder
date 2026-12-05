@@ -122,7 +122,8 @@ def test_stale_branch_probe_uses_direct_history_even_if_latest_promotion_is_newe
     assert oldest_branch({'promo':promo_only,'hours':verified}, {}, set(), now=now) is verified
 
 
-def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(tmp_path, home_area):
+@pytest.mark.parametrize('price_readback', ['legacy_snapshot', 'saved_job', 'expired_snapshot'])
+def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(tmp_path, home_area, price_readback):
     from grocery.background_maintenance import refresh_branch
 
     now = time.time()
@@ -131,6 +132,12 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
     offer = {'id': 'fresh', 'source': 'magnit', 'sales_channel': 'magnit_in_store', 'fulfillment':'pickup',
              'store_context_verified': True, 'store': store, 'observed_at': observed, 'price_rub': 100}
     attempts = []
+    observations = [offer, {**offer,'id':'cached','cache_hit':True},
+                    {**offer,'id':'expired','price_valid_until':observed},
+                    {**offer,'id':'other_channel','sales_channel':'direct'},
+                    {**offer,'id':'other_branch','store':{'id':'456'}},
+                    {**offer,'id':'same_id_wrong_address','store':{**store,'longitude':home_area.longitude+1}},
+                    {**offer,'id':'pre_probe','observed_at':datetime.fromtimestamp(now - 30, timezone.utc).isoformat()}]
 
     class Ledger:
         def compare(self, offers, _wishes, *, check_wishes):
@@ -140,14 +147,15 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
     def handle(request):
         assert request.method == 'GET'
         if request.url.path == '/api/search-jobs/saved':
-            return httpx.Response(200, json={'search_id': 'result', 'sources': [{'source': 'magnit', 'status': 'ok'}]})
+            result = {'search_id': 'result', 'sources': [{'source': 'magnit', 'status': 'ok'}]}
+            if price_readback == 'saved_job':
+                result['branch_price_observations'] = observations
+            return httpx.Response(200, json=result)
         if request.url.path == '/api/search/result/catalog-prices':
-            return httpx.Response(200, json={'offers': [offer, {**offer,'id':'cached','cache_hit':True},
-                {**offer,'id':'expired','price_valid_until':observed},
-                {**offer,'id':'other_channel','sales_channel':'direct'},
-                {**offer,'id':'other_branch','store':{'id':'456'}},
-                {**offer,'id':'same_id_wrong_address','store':{**store,'longitude':home_area.longitude+1}},
-                {**offer,'id':'pre_probe','observed_at':datetime.fromtimestamp(now - 30, timezone.utc).isoformat()}]})
+            assert price_readback != 'saved_job'
+            if price_readback == 'expired_snapshot':
+                return httpx.Response(404)
+            return httpx.Response(200, json={'offers': observations})
         assert request.url.path == '/api/wishlist'
         return httpx.Response(200, json={'items': []})
 
@@ -155,9 +163,15 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
               'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store','request':{'location':store}}}
     with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
         refresh_branch(tmp_path,client,state,Ledger())
-    assert attempts == ['fresh']
-    assert state['last_branch_refresh']['price_rows'] == 1
-    assert state['last_branch_refresh']['unconfirmed_price_rows'] == 5
+    result = state['last_branch_refresh']
+    if price_readback == 'expired_snapshot':
+        assert not attempts
+        assert result['price_rows'] == 0
+        assert result['reason'] == 'catalog_snapshot_expired'
+    else:
+        assert attempts == ['fresh']
+        assert result['price_rows'] == 1
+        assert result['unconfirmed_price_rows'] == 5
 
 
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():

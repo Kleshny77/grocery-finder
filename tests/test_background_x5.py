@@ -92,3 +92,41 @@ async def test_direct_and_mixed_branch_queries_keep_separate_cache_entries(tmp_p
     assert native_cached.cache_hit and mixed_cached.cache_hit
     assert {offer.sales_channel for offer in native_cached.offers} == {"dixy_web_store"}
     assert {offer.sales_channel for offer in mixed_cached.offers} == {"dixy_web_store", "edadeal"}
+
+
+@pytest.mark.asyncio
+async def test_branch_price_job_retains_direct_price_after_restart(tmp_path):
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+
+    store = Store(id='123', name='Дикси', address='Тестовая улица, 1', latitude=55.8, longitude=37.6)
+    offer = Offer(id='1010', source='dixy', name='Творог 200 г', price_rub=90, store=store,
+                  store_context_verified=True, fulfillment='pickup', sales_channel='dixy_web_store')
+    promo = offer.model_copy(update={'id': 'promo-1010', 'sales_channel': 'edadeal'})
+    direct = Channel(SourceResult(source='dixy', status='ok', offers=[offer, promo]))
+    request = SearchRequest(query='творог', sources=['dixy'], dixy_store_id='123', branch_price_only=True,
+                            location={'address': store.address, 'latitude': store.latitude,
+                                      'longitude': store.longitude, 'radius_m': 100})
+    engine = Engine(tmp_path)
+    engine.providers['dixy'] = direct
+    storage = tmp_path / 'branch-jobs.sqlite3'
+    jobs = SearchJobs(engine.search, storage_path=storage, resume_model=SearchRequest)
+    key = 'branch-restart-test-1010'
+    try:
+        started = await jobs.start(request, wait_seconds=0, attempt_key=key)
+        completed = await jobs.poll(started['job_id'])
+        assert 'branch_price_observations' in completed, completed
+        assert [row['id'] for row in completed['branch_price_observations']] == ['1010']
+        engine.search_snapshots.clear()
+        with pytest.raises(ValueError):
+            engine.get_search_catalog_prices(completed['search_id'])
+        recovered_jobs = SearchJobs(engine.search, storage_path=storage, resume_model=SearchRequest)
+        try:
+            recovered = await recovered_jobs.start(request, attempt_key=key)
+            assert recovered['branch_price_observations'] == completed['branch_price_observations']
+        finally:
+            await recovered_jobs.close()
+        assert direct.requests == [request]
+    finally:
+        await jobs.close()
+        await engine.transport.close()
