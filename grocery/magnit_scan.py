@@ -623,6 +623,10 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                 await asyncio.to_thread(link_automatic_listing_fields,snapshots,ident,datetime.now(timezone.utc))
             if request.snapshot_detail_limit or getattr(request,'snapshot_gallery_photo',None):
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
+            if category is not None and context.get('menu_sha256') and any(
+                context.get(key) != menu.get(key) for key in ('menu_sha256', 'menu_first_observed_at')
+            ):
+                raise ValueError('snapshot_menu_epoch_changed')
             manifest = snapshots.manifest(ident)
             publication = generations.status(ident)
             decision = publication['snapshot_decision']

@@ -73,7 +73,7 @@ def record_menu(snapshots, store, store_type, nodes, observed_at):
             menu TEXT NOT NULL, menu_sha256 TEXT NOT NULL,
             first_observed_at TEXT NOT NULL, last_observed_at TEXT NOT NULL,
             PRIMARY KEY(store_id, channel))''')
-        previous = db.execute('''SELECT store,menu_sha256,first_observed_at,last_observed_at
+        previous = db.execute('''SELECT store,menu_sha256,first_observed_at,last_observed_at,menu
             FROM deep_magnit_menus WHERE store_id=? AND channel=?''', identity).fetchone()
         is_same_menu = previous and digest == previous[1] and branch_matches(branch, json.loads(previous[0]))
         if previous is not None and observed <= stamp(previous[3]):
@@ -90,6 +90,13 @@ def record_menu(snapshots, store, store_type, nodes, observed_at):
             db.execute('''UPDATE deep_magnit_menus SET store=?,last_observed_at=?
                 WHERE store_id=? AND channel=?''', (encoded(branch), observation_time, *identity))
             return digest, previous[2]
+        if previous is not None:
+            db.execute('''CREATE TABLE IF NOT EXISTS deep_magnit_previous_menus(
+                store_id TEXT NOT NULL, channel TEXT NOT NULL, store TEXT NOT NULL,
+                menu_sha256 TEXT NOT NULL, first_observed_at TEXT NOT NULL,
+                last_observed_at TEXT NOT NULL, menu TEXT NOT NULL, PRIMARY KEY(store_id, channel))''')
+            db.execute('INSERT OR REPLACE INTO deep_magnit_previous_menus VALUES(?,?,?,?,?,?,?)',
+                       (*identity, *previous))
         db.execute('''INSERT INTO deep_magnit_menus VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(store_id,channel) DO UPDATE SET store=excluded.store,menu=excluded.menu,
             menu_sha256=excluded.menu_sha256,first_observed_at=excluded.first_observed_at,
@@ -120,7 +127,7 @@ class _ReportSnapshots(CatalogSnapshots):
 
 
 def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=None, strict_epoch=False,
-                        include_failed_heads=False):
+                        include_failed_heads=False, before=None):
     # A rejected first window is useful for scheduling only. It adds no rows to coverage.
     page_proof = '''(p.snapshot_id IS NOT NULL OR EXISTS (SELECT 1 FROM deep_snapshot_decisions d
         WHERE d.snapshot_id=s.id AND json_extract(d.data,'$.status')='quarantined'))''' if include_failed_heads else 'p.snapshot_id IS NOT NULL'
@@ -154,6 +161,8 @@ def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=Non
         if any(value is None or value < start for value in page_times):
             continue
         observed = max(page_times, default=start), start, ident
+        if before is not None and observed[0] >= before:
+            continue
         if category_id not in selected or observed > selected[category_id]:
             selected[category_id] = observed
     return {category: observation[2] for category, observation in selected.items()}
@@ -325,3 +334,40 @@ def batch_checkpoints(snapshots, store, categories, menu, *, include_failed_head
                                          (ident,)).fetchone() if decisions else None)
             checkpoints[category_id] = _checkpoint(reader, ident, json.loads(saved_decision[0]) if saved_decision else None)
         return checkpoints
+
+
+def previous_category_checkpoints(snapshots, store, categories, menu):
+    """Hint which unchanged sections to reread. Historical windows cannot be resumed."""
+    if not categories:
+        return {}
+    path = Path(snapshots.path)
+    ledger = CatalogSnapshots(path, read_only=True)
+    with closing(ledger.connect()) as db, db:
+        db.execute('BEGIN')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_magnit_previous_menus'").fetchone():
+            return {}
+        current = stored_menu(db, store['id'])
+        if current is None or (current[2], current[3]) != (menu['menu_sha256'], menu['menu_first_observed_at']):
+            raise ValueError('catalog_tree_changed')
+        previous = db.execute('''SELECT store,menu_sha256,first_observed_at,last_observed_at,menu
+            FROM deep_magnit_previous_menus WHERE store_id=? AND channel=?''', (str(store['id']), CHANNEL)).fetchone()
+        if previous is None:
+            return {}
+        raw_branch, digest, first, last, raw_tree = previous
+        tree = json.loads(raw_tree)
+        epoch = stamp(current[3])
+        if (stamp(last) >= epoch or tree['store_type'] != current[1]['store_type']
+                or not branch_matches(store, json.loads(raw_branch))):
+            return {}
+        unchanged = {node['id']:node for node in tree['nodes'] if categories.get(node['id']) == node}
+        if not unchanged:
+            return {}
+        selected = latest_observations(db, store, digest, stamp(first), unchanged, strict_epoch=True, before=epoch)
+        reader = _ReportSnapshots(path, db)
+        completed = {}
+        for category_id, ident in selected.items():
+            decision = db.execute('SELECT data FROM deep_snapshot_decisions WHERE snapshot_id=?', (ident,)).fetchone()
+            checkpoint = _checkpoint(reader, ident, json.loads(decision[0]) if decision else None)
+            if complete_listing(checkpoint):
+                completed[category_id] = ident
+        return completed
