@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from .catalog_progress import CatalogProgress, observation_day, queue_priority
+from .catalog_progress import CatalogProgress, card_observed_time, observation_day, queue_priority
 from .catalog_queue import (CatalogQueue, CURSOR_FAILURE_COOLDOWN, can_retry_prices,
                             catalog_cooldown, cursor_channel, magnolia_cursor_scope, magnolia_refresh_due, magnolia_refresh_work,
                             perekrestok_cursor_eligible, scheduled_at)
@@ -835,10 +835,9 @@ def magnit_tree_branch(coverage, state, *, clock, for_fields=False):
     deferred = state.get('magnit_tree_deferred', {})
     paused = state.get('branch_paused_until', {})
     candidates = []
+    previous_rank = None
     for (source, store_id), group in branch_groups(coverage['stores']).items():
-        if (source != 'magnit' or not re.fullmatch(r'[0-9]{1,14}',store_id) or store_id in closed
-                or paused.get('magnit:'+store_id,0)>clock
-                or deferred.get(store_id,0)>clock and not (for_fields and store_id==preferred)):
+        if source != 'magnit' or not re.fullmatch(r'[0-9]{1,14}',store_id) or store_id in closed:
             continue
         row = next(item for item in group if str(item['id'])==store_id)
         if (row.get('identity_status') != 'source_record' or row.get('identity_conflict') or row.get('canonical_store_id')
@@ -846,8 +845,38 @@ def magnit_tree_branch(coverage, state, *, clock, for_fields=False):
                 or None in (row.get('latitude'),row.get('longitude'))):
             continue
         metres = row.get('distance_m')
-        candidates.append(((store_id!=preferred, metres is None, metres or 0, store_id),row))
-    return min(candidates,key=lambda item:item[0],default=(None,None))[1]
+        rank = (metres is None, metres or 0, store_id)
+        if store_id == preferred:
+            previous_rank = rank
+        if (paused.get('magnit:'+store_id,0)>clock
+                or deferred.get(store_id,0)>clock and not (for_fields and store_id==preferred)):
+            continue
+        candidates.append((rank,row))
+    last_batch = state.get('last_magnit_tree',{})
+    continue_before = last_batch.get('continue_before')
+    if continue_before is None:
+        # A journal from before this field may still have an open pass.
+        legacy_pending = last_batch.get('status')=='partial' and last_batch.get('pending_categories',0)>0
+        interrupted = last_batch.get('stop_reason')=='process_interrupted'
+        continue_before = last_batch.get('finished_at',0)+2*INTERVAL_SECONDS if legacy_pending or interrupted else 0
+    if for_fields or continue_before>clock:
+        return min(candidates,key=lambda item:(item[0]!=previous_rank,item[0]),default=(None,None))[1]
+    return min(candidates,key=lambda item:(previous_rank is not None and item[0]<=previous_rank,item[0]),
+               default=(None,None))[1]
+
+
+def magnit_tree_continuation_deadline(partial_categories, *, clock, recoverable_order, interrupted):
+    from .magnit_scan import UNVERSIONED_RESUME_SECONDS
+
+    next_ticks = clock + 2 * INTERVAL_SECONDS
+    deadlines = [next_ticks] if recoverable_order or interrupted else []
+    for row in partial_categories:
+        observed = card_observed_time(row.get('first_observed_at'))
+        if observed is None or observed>clock:
+            deadlines.append(next_ticks)
+        else:
+            deadlines.append(observed+UNVERSIONED_RESUME_SECONDS)
+    return max(deadlines,default=0)
 
 
 def finish_magnit_fields(state, active, result, *, clock, pause):
@@ -937,8 +966,8 @@ def scan_magnit_tree_tick(runtime, client, state):
     categories = (progress or {}).get('categories',[])
     menu_reconfirmed = result.get('menu_reconfirmed') is True
     completed = sum(row.get('state')=='read' for row in categories) if menu_reconfirmed else 0
-    resumable = any(type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0
-                    for row in categories if row.get('state')=='partial')
+    resumable = [row for row in categories if row.get('state')=='partial'
+                 and type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0]
     recoverable_order = menu_reconfirmed and any(row.get('alternate_sort_pending') for row in categories)
     reason = result.get('stop_reason') or result.get('error_code')
     branch = active['store_id']
@@ -955,7 +984,9 @@ def scan_magnit_tree_tick(runtime, client, state):
     state['last_magnit_tree'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,'status':result.get('status'),
                                  'stop_reason':reason,'completed_categories':completed,
                                  'pending_categories':len((progress or {}).get('pending_category_ids',[])),
-                                 'menu_reconfirmed':menu_reconfirmed}
+                                 'menu_reconfirmed':menu_reconfirmed,
+                                 'continue_before':magnit_tree_continuation_deadline(
+                                     resumable,clock=clock,recoverable_order=recoverable_order,interrupted=interrupted)}
     if pause>clock:
         state['last_magnit_tree']['retry_after'] = pause
     state.pop('active_magnit_tree')
