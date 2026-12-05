@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from grocery.budget import consume
 from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
+from grocery.coverage_journal import CoverageJournal
 from grocery.deep_catalog import CatalogSnapshots
 from grocery.magnit_photo_cache import MagnitPhotoCache
 from grocery.magnit_scan import SORT, native_nutrition_observation
@@ -134,6 +135,55 @@ async def submit_snapshot(client, body):
         return result
 
     return await asyncio.wait_for(submit(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('has_ordinary_quote', [True, False])
+async def test_magnit_snapshot_journal_only_uses_new_ordinary_listing_quotes(tmp_path, has_ordinary_quote):
+    class Publisher(MagnitCategoryAPI):
+        async def read(self, url, *, json=None, **options):
+            data = await super().read(url, json=json, **options)
+            if urlsplit(url).path == '/webgate/v2/goods/search' and json['pagination']['offset'] == 0:
+                card, bundle, unidentified, promotion, ordinary, *other = data['items']
+                card.update(price=6900, badges=[{'text': 'Цена по карте'}])
+                bundle.update(price=4900, badges=[{'text': 'Цена от 2 шт'}])
+                unidentified.update(price=3900, name=unidentified['name'] + ' в ассортименте')
+                promotion.update(price=2900, promotion={'isPromotion': True})
+                ordinary['isMissing'] = not has_ordinary_quote
+                if not self.resumed:
+                    ordinary['price'] = 12345
+                for row in other:
+                    row['isMissing'] = True
+            return data
+
+    upstream = Publisher()
+    journal = CoverageJournal(tmp_path)
+    key = f'magnit:{STORE.id}'
+    ledger = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    async with scan_client(tmp_path, upstream) as client:
+        initial = (await submit_snapshot(client, BODY))['snapshot']
+        assert initial['next_unread_offset'] == 40
+        assert not initial['category_listing']['declared_count_matched']
+        sample = journal.data['branches'].get(key, {}).get('last_price_example')
+        if has_ordinary_quote:
+            assert sample is not None
+            assert sample['id'] == '1005' and sample['price_rub'] == 123.45
+            assert sample['sales_channel'] == 'magnit_in_store' and sample['price_scope'] == 'branch_catalog'
+            assert sample['price_context_method'] == 'native_store_listing'
+            accepted, _ = ledger.latest_listing(initial['id'], sample['id'])
+            assert sample['observed_at'] == accepted['observed_at']
+        else:
+            assert sample is None
+
+        upstream.resumed = True
+        resume = {**BODY, 'snapshot_id':initial['id'], 'page_offset':40}
+        await submit_snapshot(client, resume)
+        assert upstream.pages == [0, 0, 40, 0]
+        assert journal.data['branches'].get(key, {}).get('last_price_example') == sample
+
+        await submit_snapshot(client, resume)
+        assert upstream.pages == [0, 0, 40, 0]
+        assert journal.data['branches'].get(key, {}).get('last_price_example') == sample
 
 
 @pytest.mark.asyncio

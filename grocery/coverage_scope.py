@@ -24,7 +24,8 @@ PICKUP_CHANNELS = {'lenta_online_pickup', 'dobryninsky_online_pickup', 'palych_p
 
 
 def price_scope(source, channel=None, method=None, declared_scope=None):
-    if channel in PROMOTION_CHANNELS or method in PROMOTION_METHODS or declared_scope in PROMOTION_SCOPES:
+    if (channel in PROMOTION_CHANNELS or method in PROMOTION_METHODS or declared_scope in PROMOTION_SCOPES
+            or source == 'magnit' and declared_scope == 'native_catalog_pages'):
         return 'promotions'
     if (method == 'retailer_uniform_price_policy_and_product_store_stock'
             or channel == 'vkusvill_base_basket' or declared_scope == 'uniform_price_policy_subset'):

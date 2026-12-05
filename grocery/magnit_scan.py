@@ -6,13 +6,14 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 import re
+import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from .models import SourceResult,Offer,now
 from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_regular_price, magnit_stock,
                         magnit_various_manufacturers, store_model)
-from .discounts import checkout_prices
+from .discounts import checkout_prices, price_is_current
 from .live_product import parse_branch
 from .market import canonical_text
 from .normalize import assorted_product, clean
@@ -20,9 +21,11 @@ from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_queue import CatalogQueue
 from .catalog_progress import CatalogProgress
+from .coverage_journal import CoverageJournal
 from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
                            detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
-                           latest_listing_rows, listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls)
+                           latest_listing_rows, listing_variant_fingerprint, ordered_listing_variants, pending_gallery_urls,
+                           price_matches_snapshot)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_backoff import record_publisher_pause
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
@@ -236,6 +239,26 @@ def snapshot_row(raw, store, store_type, observed_at=None):
                 any(nutrition.get(k) is not None for k in ('kcal','protein','fat','carbs','fiber')),
             'category_ids':[str(category)] if isinstance(category,(int,str)) and str(category) else [],
             **({'published_quantity_price':quantity_price} if quantity_price else {})}
+
+
+def ordinary_price_sample(raw_rows, snapshot_rows, selected, stamp):
+    context = {'source':'magnit','channel':CHANNEL,'store':selected}
+    for raw, row in zip(raw_rows,snapshot_rows,strict=True):
+        if (not price_matches_snapshot(row,context) or row.get('manufacturer_varies')
+                or assorted_product(row.get('name') or '') or (raw.get('promotion') or {}).get('isPromotion')):
+            continue
+        quote = row['offer']
+        if (quote.get('price_audience') != 'public' or quote.get('cache_hit')
+                or any(quote.get(key) for key in ('requires_loyalty','regular_price_rub','quantity_promotion',
+                                                 'weight_promotion','price_condition','applied_min_quantity',
+                                                 'bank_price_rub'))
+                or not price_is_current(quote.get('price_valid_until'))):
+            continue
+        return Offer.model_validate(quote | {
+            'observed_at':stamp, 'price_context_method':'native_store_listing',
+            'evidence_urls':['https://magnit.ru/webgate/v2/goods/search'],
+        })
+    return None
 
 
 def native_nutrition_observation(details):
@@ -681,6 +704,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
     probed = False
     checked_prefix_transition = False
     prior_page = previous
+    witness = None
     for _ in range(request.max_pages):
         if error:
             break
@@ -742,10 +766,12 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                     head_rows = saved_head['rows'] if saved_head else snapshot_rows
                     category_options['category_head_replay'] = await asyncio.wait_for(
                         check_category_head(reader,store,store_type,category,head_rows,total,sort),remaining)
-            snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
-                             next_offset=following,rows=snapshot_rows,observed_at=stamp,
-                             empty_prefix_probe=probe,resume_boundary=resume_boundary,prefix_transition=transition,
-                             **category_options)
+            accepted = snapshots.record(ident,store=selected,channel=CHANNEL,offset=offset,total=total,
+                                        next_offset=following,rows=snapshot_rows,observed_at=stamp,
+                                        empty_prefix_probe=probe,resume_boundary=resume_boundary,
+                                        prefix_transition=transition,**category_options)
+            if accepted and not error and (sample := ordinary_price_sample(rows,snapshot_rows,selected,stamp)):
+                witness = sample
             prior_page = {'offset':offset,'next_offset':following,'rows':snapshot_rows,'empty_prefix_probe':probe}
             resume_boundary = None
             seen.update(str(row['id']) for row in rows)
@@ -758,6 +784,18 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
     manifest = snapshots.manifest(ident)
     if manifest['reached_tail'] or error in STRUCTURAL_FAILURES:
         generations.finish_snapshot(ident, error)
+    if witness:
+        scope = CATEGORY_SCOPE if category is not None else 'published_catalog'
+        query = category['title'] if category is not None else 'Адресный каталог Магнита'
+        result = SourceResult(source='magnit',status='partial',observed_at=witness.observed_at,
+                              stores=[store],offers=[witness],truncated=True,
+                              browser_evidence={'catalog_channel':CHANNEL,'scope':scope})
+        try:
+            CoverageJournal(depth.path.parent).record(request.model_copy(update={'query':query}),result)
+        except (OSError, sqlite3.Error):
+            # The verified window stays available with its original price timestamp.
+            if error is None:
+                error = 'price_projection_failed'
     return {'status':'complete','source':'magnit',
             'scope':'published_product_category_evidence' if category is not None else 'published_catalog_evidence',
             'snapshot':manifest | generations.status(ident),'stop_reason':error}

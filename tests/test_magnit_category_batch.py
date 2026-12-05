@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from grocery.budget import consume
+from grocery.coverage_journal import CoverageJournal
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots
 from grocery.magnit_field_jobs import next_magnit_field_job, scheduled_card_candidates
 from grocery.magnit_scan import SORT
@@ -193,6 +194,8 @@ def test_batch_categories_are_omitted_only_from_ordinary_request_fingerprints():
 
 @pytest.mark.asyncio
 async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    key = f'magnit:{STORE.id}'
     initial_upstream = MagnitBatchAPI()
     async with scan_client(tmp_path, initial_upstream) as client:
         initial = await submit_snapshot(client, automatic_body(1))
@@ -202,6 +205,10 @@ async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(
     assert partial['next_unread_offset'] == 40
     saved = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3', read_only=True)
     original_page = saved.page(partial['snapshot_id'], 0)
+    initial_price = journal.data['branches'][key]['last_price_example']
+    assert initial_price['id'] in {row['sku'] for row in original_page['rows']}
+    accepted_initial, _ = saved.latest_listing(partial['snapshot_id'], initial_price['id'])
+    assert initial_price['observed_at'] == accepted_initial['observed_at']
 
     resumed_upstream = MagnitBatchAPI()
     async with scan_client(tmp_path, resumed_upstream) as client:
@@ -214,6 +221,11 @@ async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(
     assert resumed['categories'][0]['snapshot_id'] == partial['snapshot_id']
     assert resumed['categories'][0]['resumed_from_offset'] == 40
     assert saved.page(partial['snapshot_id'], 0) == original_page
+    updated = journal.data['branches'][key]['last_price_example']
+    assert updated['id'] in {'2001', '2002'} and updated['price_rub'] == 85.0
+    accepted_milk, _ = saved.latest_listing(resumed['categories'][1]['snapshot_id'], updated['id'])
+    assert updated['observed_at'] == accepted_milk['observed_at']
+    assert updated['price_context_method'] == 'native_store_listing'
     assert not resumed['full_assortment_verified'] and not resumed['physical_shelf_verified']
 
 

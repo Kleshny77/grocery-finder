@@ -658,7 +658,8 @@ class Magnit(Provider):
         return SourceResult(source=self.id, status="partial" if errors or unsupported or price_conflicts or store_search_truncated else "ok", offers=offers,
                             price_conflicts=price_conflicts,
                             browser_evidence={'branches': [{'store_id': s.id, 'state': branch_states.get(s.id, 'unavailable'),
-                                'store_type': store_types.get(s.id), 'address': s.address} for s in local]},
+                                'sales_channel':'magnit_in_store','store_type': store_types.get(s.id),
+                                'address': s.address} for s in local]},
                             stores=local, truncated=store_search_truncated or product_search_truncated, message=" ".join(messages))
 
 
@@ -688,7 +689,7 @@ class Magnit(Provider):
                 except Exception:
                     state = 'request_failed'
             branches.append({'store_id':store.id, 'address':store.address, 'state':state,
-                             'channel':'magnit_in_store'})
+                             'sales_channel':'magnit_in_store'})
         incomplete = any(row['state'] not in {'offers', 'catalog_reports_unavailable'} for row in branches)
         return SourceResult(source=self.id, status='partial' if incomplete or map_truncated else 'ok',
             stores=stores, offers=offers, truncated=map_truncated, browser_evidence={'branches':branches},

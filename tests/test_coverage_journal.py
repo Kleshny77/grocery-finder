@@ -299,6 +299,28 @@ def test_direct_catalog_and_direct_promotions_preserve_separate_price_scopes(tmp
     assert replay['last_promotion_read'] == branch['last_promotion_read']
 
 
+def test_native_magnit_promotion_walk_does_not_replace_the_ordinary_price_sample(tmp_path):
+    journal = CoverageJournal(tmp_path)
+    req = SearchRequest(query='молоко')
+    ordinary = sample()
+    ordinary.source = ordinary.offers[0].source = 'magnit'
+    ordinary.offers[0].sales_channel = 'magnit_in_store'
+    ordinary.offers[0].price_context_method = 'native_store_listing'
+    ordinary.browser_evidence = {'catalog_channel':'magnit_in_store','scope':'published_product_category'}
+    journal.record(req,ordinary)
+
+    discounts = ordinary.model_copy(deep=True)
+    discounts.observed_at = discounts.offers[0].observed_at = '2026-11-15T11:00:00Z'
+    discounts.offers[0].price_rub = 65
+    discounts.browser_evidence['scope'] = 'native_catalog_pages'
+    journal.record(req,discounts)
+    branch = journal.data['branches']['magnit:37']
+    assert branch['last_catalog_read']['observed_at'] == STAMP
+    assert branch['last_promotion_read']['observed_at'] == discounts.observed_at
+    assert branch['last_prices_by_scope']['branch_catalog']['price_rub'] == 80
+    assert branch['last_prices_by_scope']['promotions']['price_rub'] == 65
+
+
 def test_mixed_aggregate_promotion_scope_is_not_assigned_to_a_native_direct_offer(tmp_path):
     journal = CoverageJournal(tmp_path)
     ordinary = sample()
