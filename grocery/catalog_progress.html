@@ -209,12 +209,18 @@ function globusObservedTime(value){
 }
 function globusHierarchy(comparisons){
  const rows=comparisons.flatMap(parent=>
-  [['Дочерние разделы',parent.direct_sections],['Конечные разделы',parent.terminal_sections]]
-   .filter(([,scope])=>scope).map(([label,scope])=>
-    '<tr><td>'+esc(parent.parent_title)+'<small>'+label+' · '+esc(scope.category_ids.length)+'</small></td>'
-    +'<td>'+esc(parent.parent_unique_exact_variants)+'</td><td>'+esc(scope.unique_exact_variants)+'</td>'
+  [['Дочерние разделы','direct_sections'],['Конечные разделы','terminal_sections']]
+   .map(([label,key])=>{
+    const exact=parent[key],scope=exact??parent.published_sku_reconciliation?.[key];
+    if(!scope)return '';
+    const basis=exact?'Точные варианты':'Артикулы · вариант не подтверждён: '
+      +esc(scope.parent_unresolved_variant_count)+' в разделе, '+esc(scope.children_unresolved_variant_count)+' в подразделах';
+    return '<tr><td>'+esc(parent.parent_title)+'<small>'+label+' · '+esc(scope.category_ids.length)+'</small><small>'+basis+'</small></td>'
+    +'<td>'+esc(exact?parent.parent_unique_exact_variants:parent.parent_unique_published_skus)+'</td>'
+    +'<td>'+esc(exact?scope.unique_exact_variants:scope.unique_skus)+'</td>'
     +'<td>'+esc(scope.parent_only_count)+'</td><td>'+esc(scope.children_only_count)+'</td>'
-    +'<td>'+esc(time(scope.last_pass_completed_at))+'</td></tr>')).join('');
+    +'<td>'+esc(time(scope.last_pass_completed_at))+'</td></tr>';
+   })).join('');
  if(!rows)return '';
  return '<h3>Сверка товаров в разделах</h3>'
   +'<p>Сравниваются завершённые проходы одного филиала. Единая версия витрины неизвестна.</p>'

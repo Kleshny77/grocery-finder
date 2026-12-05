@@ -472,7 +472,7 @@ async def test_globus_menu_passes_require_current_branch_generation_and_prefix(t
 
 
 def test_globus_hierarchy_compares_direct_and_terminal_sections_without_substituting_a_sku_variant():
-    from grocery.globus_hierarchy import hierarchy_progress
+    from grocery.globus_hierarchy import SectionObservation, hierarchy_progress
 
     def section(id, ancestors, children, scope='category_path'):
         return {'id': id, 'title': str(id), 'parent_ids': ancestors, 'child_rows': children, 'read_scope': scope}
@@ -483,8 +483,11 @@ def test_globus_hierarchy_compares_direct_and_terminal_sections_without_substitu
     double = ('100_C00', 'пирог 2×90 г', '/products/pie-100_C00/')
     different = ('100_ST', 'пирог 100 г', '/products/pie-100_ST/')
     baguette = ('200_ST', 'багет 140 г', '/products/baguette-200_ST/')
-    evidence = {1:({single, double, baguette}, 1), 2:({single, double}, 2), 3:({baguette}, 3),
-                4:({single}, 4), 5:({different}, 5), 20:({single, double}, 6)}
+    by_section = {1:{single, double, baguette}, 2:{single, double}, 3:{baguette},
+                  4:{single}, 5:{different}, 20:{single, double}}
+    evidence = {section_id: SectionObservation(frozenset(item[0] for item in variants),
+                                               frozenset(variants), section_id)
+                for section_id,variants in by_section.items()}
 
     root, inner = hierarchy_progress(entries,evidence)
     assert root['direct_sections']['category_ids'] == [2,3]
@@ -494,9 +497,24 @@ def test_globus_hierarchy_compares_direct_and_terminal_sections_without_substitu
     assert root['terminal_sections']['parent_only_sku_sample'] == ['100_C00']
     assert root['terminal_sections']['children_only_sku_sample'] == ['100_ST']
     assert root['terminal_sections']['last_pass_completed_at'] == 5
+    root_skus = root['published_sku_reconciliation']['terminal_sections']
+    assert root_skus['parent_only_sku_sample'] == ['100_C00']
+    assert root_skus['children_only_count'] == 0
+    assert root_skus['overlapping_memberships'] == 1
     assert inner['parent_id'] == 2 and not root['single_retailer_revision_verified']
 
     only_direct, = hierarchy_progress(entries, {key:value for key,value in evidence.items() if key != 5})
     assert 'direct_sections' in only_direct and 'terminal_sections' not in only_direct
     incomplete_root, = hierarchy_progress(entries[:-2], evidence)
     assert 'terminal_sections' not in incomplete_root
+
+    evidence[2] = SectionObservation(evidence[2].ids, frozenset({single}), 2)
+    root, inner = hierarchy_progress(entries, evidence)
+    assert 'direct_sections' not in root and 'terminal_sections' in root
+    direct_skus = root['published_sku_reconciliation']['direct_sections']
+    assert direct_skus['unique_skus'] == 3
+    assert direct_skus['parent_only_count'] == direct_skus['children_only_count'] == 0
+    assert direct_skus['parent_unresolved_variant_count'] == 0
+    assert direct_skus['children_unresolved_variant_count'] == 1
+    assert 'terminal_sections' not in inner
+    assert inner['published_sku_reconciliation']['terminal_sections']['parent_unresolved_variant_count'] == 1
