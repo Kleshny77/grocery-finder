@@ -284,7 +284,7 @@ def native_exact_photo(source, row, detail):
     return None
 
 
-def snapshot_photo_fields(source, rows, details, reused, variant_conflicts=None):
+def snapshot_photo_fields(source, rows, details, reused, variant_conflicts=None, *, witnesses=None):
     """Keep fetch results intact while withholding photos with contradictory evidence."""
     from .magnit_listing_fields import image_asset
 
@@ -314,6 +314,11 @@ def snapshot_photo_fields(source, rows, details, reused, variant_conflicts=None)
             for key in keys(photo):
                 owners[key].add(sku)
 
+    if witnesses is not None:
+        for key, skus in owners.items():
+            for sku in skus:
+                witnesses.setdefault(sku, {'observed': set()})['observed'].add(key)
+
     projected = {}
     for sku, (photo, origin) in choices.items():
         matches = sorted(key[0] for key in chosen_keys[sku] if len(owners[key]) > 1)
@@ -324,6 +329,8 @@ def snapshot_photo_fields(source, rows, details, reused, variant_conflicts=None)
             projected[sku] = {'state':'cross_sku_shared_photo','matched_by':matches}
         else:
             projected[sku] = {'state':'confirmed','source':origin}
+            if witnesses is not None:
+                witnesses[sku]['verified'] = chosen_keys[sku]
             continue
         if sku in reused:
             # The inherited fields are a projection, never the saved source observations.
@@ -947,7 +954,7 @@ class CatalogSnapshots:
         return True
 
     def manifest(self, ident, *, clock=None, price_max_age_seconds=PRICE_MAX_AGE_SECONDS,
-                 stock_max_age_seconds=STOCK_MAX_AGE_SECONDS):
+                 stock_max_age_seconds=STOCK_MAX_AGE_SECONDS, variant_witnesses=None):
         from .catalog_category_fields import reuse_summary, snapshot_field_evidence
 
         context = self.context(ident)
@@ -998,7 +1005,9 @@ class CatalogSnapshots:
         package_identities = 0
         package_identity_conflicts = 0
         provenance, reused = snapshot_field_evidence(self, ident, context, rows, details, clock)
-        photo_fields = snapshot_photo_fields(context['source'],rows,details,reused,variant_conflicts)
+        photo_witnesses = {} if variant_witnesses is not None else None
+        photo_fields = snapshot_photo_fields(context['source'], rows, details, reused, variant_conflicts,
+                                             witnesses=photo_witnesses)
         photo_states = Counter(evidence['state'] for evidence in photo_fields.values())
         photos = {sku for sku, evidence in photo_fields.items() if evidence['state']=='confirmed'}
         for sku, (page, row) in newest.items():
@@ -1007,7 +1016,8 @@ class CatalogSnapshots:
             if row.get('availability') in {'available','unavailable'}:
                 stock.add(sku)
             detail = details.get(sku) or {}
-            if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
+            quote = snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds)
+            if quote:
                 prices = quantity_prices_unknown_loyalty if quote['requires_loyalty'] is None else conditional_prices
                 prices[quote['freshness']['state']] += 1
             fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
@@ -1015,6 +1025,8 @@ class CatalogSnapshots:
                 fresh[field][fields[field]['state']] += 1
             catalog_availability[fields['stock']['availability']] += 1
             if sku in assorted_skus:
+                if variant_witnesses is not None:
+                    variant_witnesses[sku] = {'row': row, 'photos': {}, 'identity_conflict': True}
                 continue
             if context['source'] == 'magnit' and row.get('name') and row.get('price_state') != 'excluded_adult':
                 native_nutrition_checks[native_nutrition_check(row, detail)['state']] += 1
@@ -1039,6 +1051,19 @@ class CatalogSnapshots:
             nutrition_states[resolved['state']] += 1
             if 'values' in resolved:
                 resolved_nutrition[sku] = resolved['values']['basis']
+            if variant_witnesses is not None:
+                direct = (detail.get('nutrition') if exact_detail_name(row, detail)
+                          and detail_field_matches_variant(detail, detail.get('nutrition_observed_at')) else None)
+                package_identity = package.get('pictured_package_identity') or {}
+                gtins = {code.zfill(14) for code in (listing_gtin(row), package_identity.get('gtin')) if code}
+                variant_witnesses[sku] = {
+                    'row': row, 'observed_at': page['observed_at'], 'price': fields['price'],
+                    'quantity_price': quote, 'stock': fields['stock'], 'nutrition': resolved,
+                    'nutrition_checks': (direct, (row.get('offer') or {}).get('nutrition')),
+                    'exact_name': sku in exact_names, 'photos': photo_witnesses.get(sku, {}),
+                    'gtins': gtins,
+                    'identity_conflict': sku in identity_conflicts or 'conflicting_package_identities' in package,
+                }
         resolved_bases = Counter(resolved_nutrition.values())
         freshness = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         freshness.update({field: {state: counts[state] for state in ('fresh', 'stale', 'expired', 'unknown')}

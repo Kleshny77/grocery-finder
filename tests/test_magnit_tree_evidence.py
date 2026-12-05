@@ -165,6 +165,12 @@ def test_progress_selects_latest_actual_window_and_separates_fields_and_union(hi
         'scope': 'category_observations', 'observed_rows': 5,
         'missing': {'price': 1, 'availability': 1, 'exact_name': 5, 'working_photo': 5, 'nutrition': 5},
     }
+    variants = report['variant_coverage']
+    assert variants['field_coverage']['assortment'] == {'confirmed': 3, 'total': None, 'total_basis': 'unknown'}
+    assert variants['field_coverage']['price'] == {'confirmed': 3, 'total': 3}
+    assert variants['field_coverage']['availability'] == {'confirmed': 3, 'total': 3}
+    assert variants['freshness']['stock']['stale'] == 3
+    assert variants['freshness']['complete_cards'] == {'confirmed': 0, 'total': 3}
     assert report['independent_assortment_total'] is None
     assert report['full_assortment_verified'] is False
     assert report['physical_shelf_verified'] is False
@@ -229,6 +235,76 @@ def test_menu_reports_fresh_quantity_terms_separately_from_comparable_prices(his
         'scope': 'category_observations',
         'fresh_comparable_prices': 1, 'fresh_quantity_quotes': 1, 'without_fresh_price': 3,
     }
+    assert report['variant_coverage']['price_options'] == {
+        'fresh_comparable_prices': 1, 'fresh_quantity_quotes': 1,
+        'fresh_quantity_quotes_unknown_loyalty': 0, 'without_fresh_quote': 2,
+    }
+
+
+def test_variant_fields_withhold_tied_conflicts_and_shared_photos(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    menu_context = {'digest': digest, 'menu_time': first}
+    start_at(11)
+    milk = listing('1', 'Молоко 100 мл')
+    different = milk | {'offer': milk['offer'] | {'price_rub': 130.0}, 'availability': 'unavailable'}
+    curd = listing('2', 'Творог 250 г')
+    before = save_listing(ledger, nodes[0], [milk], at(12), **menu_context)
+    conflict = save_listing(ledger, nodes[1], [different], at(12), **menu_context)
+    other = save_listing(ledger, nodes[2], [curd], at(12), **menu_context)
+    unknown = listing('3', 'Сыр 150 г', priced=False)
+    save_listing(ledger, nodes[3], [unknown], at(12), **menu_context)
+    photo = {'url':'https://images-foodtech.magnit.ru/test.webp', 'mime':'image/webp',
+             'sha256':'a'*64, 'checked_at':at(13), 'state':'working'}
+    nutrition = {'basis':'100g','kcal':60,'protein':3,'fat':3,'carbs':5}
+    for ident, row in ((before, milk), (other, curd)):
+        ledger.record_detail(ident, row['sku'], {'state':'verified', 'verified_name':row['name'],
+                                                'nutrition':nutrition, 'photo_observation':photo}, at(13))
+    ledger.record_detail(conflict, milk['sku'], {'state':'verified','verified_name':milk['name'],
+                                                'nutrition':{'basis':'100g','kcal':80}}, at(13))
+
+    report = tree_progress(ledger, STORE['id'])
+    variants = report['variant_coverage']
+    fields = variants['field_coverage']
+    assert variants['conflicting_fields'] == {
+        'identity': 0, 'price': 1, 'availability': 1, 'shared_photo': 2, 'nutrition': 1,
+    }
+    assert {field: fields[field]['confirmed'] for field in ('price','availability','exact_name','working_photo',
+                                                            'nutrition','complete_card')} == {
+        'price':1, 'availability':1, 'exact_name':2, 'working_photo':0, 'nutrition':1, 'complete_card':0,
+    }
+    assert fields['nutrition']['bases'] == {'100g':1, '100ml':0}
+
+    # A later listing with no comparable price does not keep an older price fresh.
+    start_at(20)
+    latest = milk | {'price_state':'quantity_required','offer':None}
+    fresh = save_listing(ledger, nodes[1], [latest], at(21), **menu_context)
+    ledger.record_detail(fresh, '1', {'state':'verified','verified_name':milk['name'],
+        'conditional_price_observation':{'condition':'Скидка от 2 шт','minimum_quantity':2,
+            'requires_loyalty':None,'advertised_price_rub':80.0,'minimum_total_rub':160.0,'valid_until':at(7200)}},at(22))
+    variants = tree_progress(ledger, STORE['id'])['variant_coverage']
+    assert variants['conflicting_fields']['price'] == 0
+    assert variants['field_coverage']['price'] == {'confirmed':1,'total':3}
+    assert variants['price_options'] == {
+        'fresh_comparable_prices':1,'fresh_quantity_quotes':0,
+        'fresh_quantity_quotes_unknown_loyalty':1,'without_fresh_quote':1,
+    }
+
+
+def test_variant_fields_do_not_combine_conflicting_verified_barcodes(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    start_at(11)
+    item = listing('1', 'Молоко 100 мл')
+    for node, code in zip(nodes, ('4600000000008', '4600000000015')):
+        row = item | {'offer': item['offer'] | {'gtin':code, 'gtin_verified':True}}
+        save_listing(ledger, node, [row], at(12), digest=digest, menu_time=first)
+    report = tree_progress(ledger, STORE['id'])
+    assert report['observed_unique_variants'] == 1
+    assert report['variant_coverage']['conflicting_fields']['identity'] == 1
+    assert report['variant_coverage']['field_coverage']['price'] == {'confirmed':0, 'total':1}
 
 
 def test_late_different_tree_breaks_continuity_without_replacing_current_menu(history):
