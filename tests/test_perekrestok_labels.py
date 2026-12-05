@@ -107,3 +107,42 @@ def test_native_label_applies_to_the_exact_pack_count(tmp_path):
     assert labels.apply(package).nutrition.protein == 16
     changed = package.model_copy(update={"name":"Киви, 2шт","amount":2})
     assert labels.apply(changed) is changed
+
+
+def test_partial_evidence_reuses_only_an_agreeing_whole_label_and_preserves_its_time(tmp_path):
+    labels = PerekrestokLabels(tmp_path)
+    full = detail(minutes=29*24*60+30,selected=True)
+    full['nutrition'] |= {'kcal':90, 'fat':3}
+    later = detail(minutes=10, selected=True)
+    assert labels.publish([full,later]) == 2
+
+    live_partial = offer(nutrition=Nutrition(basis='100g',protein=16))
+    result = labels.apply(live_partial)
+    assert result.nutrition.kcal == 90
+    assert result.metrics['nutrition_observation']['observed_at'] == full['observed_at']
+    assert result.model_dump(exclude={'nutrition','metrics'}) == live_partial.model_dump(exclude={'nutrition','metrics'})
+    wrong_basis = offer(nutrition=Nutrition(basis='100ml',protein=16))
+    conflicted = offer(nutrition=Nutrition(basis='100g',protein=17))
+    assert labels.apply_offers([wrong_basis,conflicted]) == [wrong_basis,conflicted]
+
+    identity = exact_identity(SKU,TITLE)
+    context = branch_key('410',ADDRESS)
+    future = datetime.now(timezone.utc)+timedelta(days=1)
+    saved = labels.lookup([identity],future)
+    observed, proof = verified_label(saved,identity,context,future)
+    assert observed.kcal is None and observed.protein == 16
+    assert proof['observed_at'] == later['observed_at']
+
+
+def test_conflicting_partial_label_invalidates_only_older_fallback(tmp_path):
+    labels = PerekrestokLabels(tmp_path)
+    full = detail(minutes=60,selected=True)
+    full['nutrition'] |= {'kcal':90, 'fat':3}
+    agree = detail(minutes=30,selected=True)
+    conflict = detail(minutes=20,selected=True,protein=18)
+    later = detail(minutes=10,selected=True)
+    assert labels.publish([full,agree,conflict,later]) == 4
+    assert labels.publish([full]) == 0
+    result = labels.apply(offer())
+    assert result.nutrition.protein == 16 and result.nutrition.kcal is None
+    assert result.metrics['nutrition_observation']['observed_at'] == later['observed_at']
