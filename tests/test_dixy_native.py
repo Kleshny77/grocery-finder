@@ -5,10 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 import httpx
 import pytest
+from tests.dixy_requests import dixy_search_request
 from grocery.budget import Budget, consume, current_budget
 from grocery.dixy import Dixy
 from grocery.dixy_native import DixyNative, article_failure, product_rows
-from grocery.models import SearchRequest, SourceResult, now
+from grocery.models import SourceResult, now
 from grocery.transport import NetworkBlocked
 
 RAW = json.loads((Path(__file__).parent / 'fixtures/dixy-native-product.json').read_text())
@@ -33,7 +34,7 @@ async def test_native_directory_and_response_address_are_independent(monkeypatch
             return {'selection_sent':True}
         return {'products':[deepcopy(RAW)]}
     monkeypatch.setattr(reader, 'read', read)
-    request = SearchRequest(query='молоко', per_source_limit=10)
+    request = dixy_search_request(query='молоко', per_source_limit=10)
     result = await reader.read_catalog(request)
     assert len(result.offers) == 1 and result.offers[0].price_rub == 119.99
     offer = result.offers[0]
@@ -113,7 +114,7 @@ async def test_exact_native_start_saves_cards_for_requested_store_before_continu
 
     monkeypatch.setattr(Dixy, '_index', index)
     monkeypatch.setattr(reader, 'read', read)
-    request = SearchRequest(query='молоко', sources=['dixy'], dixy_store_id='1523', location={
+    request = dixy_search_request(query='молоко', sources=['dixy'], dixy_store_id='1523', location={
         'latitude':55.797912, 'longitude':37.728153, 'radius_m':100,
     })
     result = await reader.read_catalog(request)
@@ -142,7 +143,7 @@ async def test_exact_native_start_saves_cards_for_requested_store_before_continu
 @pytest.mark.asyncio
 async def test_native_ambiguous_store_stops_before_reading_prices(monkeypatch):
     reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
-    req = SearchRequest(query='молоко', location={'latitude':55.797912,'longitude':37.728153,'radius_m':100})
+    req = dixy_search_request(query='молоко', location={'latitude':55.797912,'longitude':37.728153,'radius_m':100})
 
     async def read(command):
         assert command == {'action':'stores'}
@@ -176,7 +177,7 @@ def test_dixy_retry_diagnostics_keep_missing_article_hidden_price_and_wrong_stor
 @pytest.mark.parametrize('failure', [None, 'price_hidden', 'store_context_unverified'])
 async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog(monkeypatch, failure):
     reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
-    req = SearchRequest(query='молоко', per_source_limit=10)
+    req = dixy_search_request(query='молоко', per_source_limit=10)
     store = dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
                  properties={'balloonContentBody':ADDRESS})
     reader.continuation_state = {'store':Dixy._store(store, req).model_dump(), 'next_offset':20, 'limit':10}
@@ -238,7 +239,7 @@ async def test_exact_price_retry_skips_priced_articles_without_advancing_catalog
 ])
 async def test_native_failure_preserves_stage_http_and_cursor(monkeypatch, retry, failure_action, status, code, limit):
     reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
-    req = SearchRequest(query='молоко')
+    req = dixy_search_request(query='молоко')
     store = dict(id='1523', geometry={'coordinates':[55.797912,37.728153]},
                  properties={'balloonContentBody':ADDRESS})
     reader.continuation_state = {'store': Dixy._store(store, req).model_dump(), 'next_offset': 20, 'limit': 10}
@@ -308,7 +309,7 @@ async def test_native_index_denial_stops_before_selecting_store(monkeypatch):
 
     monkeypatch.setattr(reader, 'read', read)
     monkeypatch.setattr(Dixy, '_index', denied_index)
-    result = await reader.read_catalog(SearchRequest(query='молоко'))
+    result = await reader.read_catalog(dixy_search_request(query='молоко'))
     assert result.error_code == 'rate_limited'
     assert result.browser_evidence == {'failure_scope': 'source',
         'read_failure': {'stage': 'index', 'code': 'rate_limited', 'http_status': 429}}
@@ -349,7 +350,7 @@ async def test_worker_startup_diagnostic_has_only_actual_http_status(tmp_path, m
 @pytest.mark.parametrize('native_available', [True, False])
 async def test_selected_dixy_missing_detail_uses_the_same_branch_catalog(monkeypatch, native_available):
     from grocery.selected_refresh import DixySelected, refresh
-    req = SearchRequest(query=RAW['title'])
+    req = dixy_search_request(query=RAW['title'])
     store = Dixy._store({'id':'1523','geometry':{'coordinates':[55.797912,37.728153]},
                          'properties':{'balloonContentBody':ADDRESS}}, req)
     parsed, _, _ = Dixy.parse_offers(store, req, [{**RAW,'_observed_at':now(),'_evidence':'https://dixy.ru/'}])
@@ -386,6 +387,6 @@ async def test_failure_keeps_unread_branches_visible(monkeypatch):
                                   properties={'balloonContentBody':str(i)}) for i in [1,2]]}
         raise NetworkBlocked('blocked')
     monkeypatch.setattr(reader,'read',read)
-    result=await reader.read_catalog(SearchRequest(query='молоко'))
+    result=await reader.read_catalog(dixy_search_request(query='молоко'))
     assert not result.offers and result.truncated
     assert [b['state'] for b in result.browser_evidence['branches']] == ['unavailable','not_read']
