@@ -1563,7 +1563,7 @@ class CatalogQueue:
         row['state'].setdefault('read_at',row['last_attempt'])
         return row
 
-    def seed_lenta_category(self, rows, maintenance, *, clock):
+    def seed_lenta_category(self, rows, maintenance, *, clock, alongside=None):
         """Register one addressed section without treating registration as a read."""
         from .models import SearchRequest
 
@@ -1574,12 +1574,17 @@ class CatalogQueue:
         lenta_rows = [row for row in rows if row['source']=='lenta' and lenta_category_id(row['state']) is not None]
         with closing(sqlite3.connect(self.path)) as db, db:
             menus = [json.loads(data) for data, in db.execute('SELECT data FROM lenta_menus WHERE observed<=?',(clock,))]
+            if alongside is not None:
+                from .deep_catalog import branch_matches
+
+                menus = [menu for menu in menus if branch_matches(menu['store'],alongside)]
             target = next_unread_category(menus,lenta_rows,maintenance.get('branch_paused_until',{}),clock)
             if target is None:
                 return None
             menu, category, previous = target
-            if previous is None and any(row['status']!='complete' and (due:=scheduled_at(row,maintenance)) is not None
-                                        and due<=clock for row in lenta_rows):
+            if (previous is None and alongside is None
+                    and any(row['status']!='complete' and (due:=scheduled_at(row,maintenance)) is not None
+                            and due<=clock for row in lenta_rows)):
                 return None
             store = menu['store']
             query = f"раздел {category['category_id']}"

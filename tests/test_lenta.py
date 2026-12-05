@@ -893,3 +893,97 @@ async def test_lenta_verified_menu_reopens_an_existing_section_without_mixing_ge
             assert sum(row['id']==key for row in q.rows())==1
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('fault','expected_status','requests','saved_count'),[
+    (None,'lenta_batch_complete',6,3),
+    ('budget','request_budget',5,2),
+    ('denied','rate_limited',5,1),
+    ('mixed_store','lenta_batch_scope_mismatch',0,0),
+])
+async def test_lenta_batches_first_windows_under_one_verified_store_menu(tmp_path,fault,expected_status,requests,saved_count):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from grocery.background_maintenance import plan_lenta_batch, prepare_catalog_attempt
+    from grocery.budget import BudgetClient
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.engine import Engine
+    from grocery.lenta import PICKUP_CHANNEL
+    from tests.test_magnolia_category import category_api
+
+    calls = []
+    engine = Engine(tmp_path)
+    categories = [dict(id=cid,parentId=0,level=1,name=title)
+                  for cid,title in [(28,'Гречка'),(29,'Рис'),(30,'Перловка')]]
+
+    def upstream(request):
+        path = request.url.path
+        if path=='/v1/stores':
+            calls.append('directory')
+            return httpx.Response(200,json={'stores':[DIRECTORY]})
+        if path=='/v1/stores/nearest/hub':
+            calls.append('hub')
+            return httpx.Response(200,json={'hubs':[HUB]})
+        assert request.url.params['stores']=='1515' and request.url.params['channel']=='locc'
+        if path.endswith('/categories'):
+            calls.append('menu')
+            return httpx.Response(200,json={'categories':categories})
+        assert path.endswith('/items') and request.url.params['offset']=='0'
+        cid=int(request.url.params['categoryId']); calls.append(cid)
+        if fault=='denied' and cid==29:
+            return httpx.Response(429,headers={'Retry-After':'3600'})
+        return httpx.Response(200,json={'total':1,'items':[{'id':100+cid,'storeId':1515,'categoryId':cid,
+            'name':f'Крупа {cid} 200 г','isWeight':False,'prices':{'price':100*cid}}]})
+
+    await engine.transport.http.aclose()
+    engine.transport.http=BudgetClient(transport=httpx.MockTransport(upstream))
+    try:
+        async with category_api(engine) as api:
+            async def submit(body,key):
+                result=(await api.post('/api/catalog-queue/continue',json=body,
+                                       headers={'Idempotency-Key':'lenta-batch-fixture-'+key})).raise_for_status().json()
+                while result.get('status')=='running':
+                    result=(await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+                return result
+
+            location=REQ.location.model_dump() | {'address':DIRECTORY['address']}
+            await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3},'menu')
+            engine.transport.cache.clear()
+            calls.clear()
+            state={}
+            initial=prepare_catalog_attempt(tmp_path,state)
+            capability=(await api.get('/api/shopping-capabilities')).raise_for_status()
+            plan_lenta_batch(tmp_path,SimpleNamespace(get=lambda _:capability),state,initial)
+            entries=initial['request']['lenta_batch']
+            assert len(entries)==3 and initial['request']['max_requests']==6
+            assert not calls
+            queue=engine.catalog_queue
+            if fault=='mixed_store':
+                with closing(sqlite3.connect(queue.path)) as db,db:
+                    key=entries[1]['queue_id']
+                    row=queue.get(key); row['state']['store']['id']='1516'
+                    db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(row),key))
+            request=initial['request'] | {'max_requests':5 if fault=='budget' else 6}
+            outcome=await submit(request,'workers')
+            assert outcome['status']==expected_status and outcome['pages_read']==saved_count
+            assert outcome['request_budget']['used']==requests
+            assert calls==(['directory','hub','menu',28,29,30][:requests])
+            progress=CatalogProgress(tmp_path)
+            for i,cid in enumerate([28,29,30]):
+                saved=progress.saved_pass('lenta','1515',PICKUP_CHANNEL,f'раздел {cid}',str(cid))
+                if i<saved_count:
+                    assert saved['complete'] and saved['ids']==[str(cid+100)]
+                    assert saved['sku_prices'][str(cid+100)]['price_rub']==cid
+                else:
+                    assert saved is None
+            if fault is None:
+                duplicate=await submit(request,'retry-with-stale-positions')
+                assert duplicate['request_budget']['used']==0
+                assert [row['status'] for row in duplicate['category_results']]==['cursor_already_advanced']*3
+            if fault=='denied':
+                assert queue.source_retry_after('lenta')==outcome['retry_after']
+    finally:
+        await engine.transport.close()

@@ -27,6 +27,7 @@ PAGE_SIZE = 40
 UNVERIFIED_WINDOW_SIZE = 1000
 PRICE_CONTEXT = 'lenta_category_store_readback'
 SCHEDULED_PAGE_REQUESTS = 6
+MAX_BATCH_CATEGORIES = 3
 SECTION_MAX_AGE = 24 * 3600
 UNREADABLE_CATEGORY_STOPS = {'lenta_category_not_in_menu','lenta_category_changed','lenta_category_window_unverified'}
 
@@ -35,6 +36,13 @@ def category_id(state):
     if state.get('source') == 'lenta' and state.get('scope') == SCOPE:
         return state['lenta_category']['category_id']
     return None
+
+
+def unopened_section(row):
+    state = row['state']
+    return (category_id(state) is not None and state.get('sales_channel')==PICKUP_CHANNEL
+            and row['status']=='pending' and row['pages_read']==0 and state.get('next_offset')==0
+            and not state.get('product_ids'))
 
 
 def same_section(first, second):
@@ -315,6 +323,19 @@ async def read_window(reader, store, state, menu, menu_digest):
                         observed_at=stamp, browser_evidence={'pagination':[cursor], 'lenta_variant_anchors':anchors})
 
 
+async def store_context(reader, req, store_id):
+    directory = await reader.directory()
+    groups = [group for group in directory_groups(directory, req)
+              if any(directory_address_matches(row, req.location.address) for row in group)]
+    if len(groups) != 1:
+        raise ValueError('lenta_store_not_verified')
+    store, store_format = await reader.resolve_group(groups[0], req)
+    if store is None or store.id != store_id:
+        raise ValueError('lenta_store_not_verified')
+    menu, menu_digest, observed_at = await store_menu(reader, store, store_format)
+    return store, store_format, menu, menu_digest, observed_at
+
+
 async def start(engine, plan, budget_seconds):
     from .preferences import sales_scope_allowed
 
@@ -329,15 +350,7 @@ async def start(engine, plan, budget_seconds):
         reader = Lenta(engine.transport)
         try:
             async with asyncio.timeout(budget_seconds):
-                directory = await reader.directory()
-                groups = [group for group in directory_groups(directory, req)
-                          if any(directory_address_matches(row, req.location.address) for row in group)]
-                if len(groups) != 1:
-                    return {'status':'lenta_store_not_verified'}
-                store, store_format = await reader.resolve_group(groups[0], req)
-                if store is None or store.id != plan.store_id:
-                    return {'status':'lenta_store_not_verified'}
-                menu, menu_digest, observed_at = await store_menu(reader, store, store_format)
+                store, store_format, menu, menu_digest, observed_at = await store_context(reader,req,plan.store_id)
                 base = {'source': 'lenta', 'sales_channel': PICKUP_CHANNEL,
                         'store_id':store.id, 'store_format':store_format, 'menu_observed_at':observed_at,
                         'menu_sha256':menu_digest,

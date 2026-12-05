@@ -15,6 +15,7 @@ from .budget import BudgetExceeded
 from .magnolia import Magnolia,category_http_failure
 from .models import Location,Offer,SearchRequest,SourceResult
 from .jobs import AttemptKey, SearchJobs
+from .lenta_catalog import MAX_BATCH_CATEGORIES as LENTA_BATCH_SIZE, SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS
 from .lenta_photos import MAX_AUDIT_ITEMS, MAX_GALLERY_ITEMS, audit_lenta_photos, photo_identity
 from .lenta_category_fields import MAX_CATEGORY_FIELD_ITEMS
 from .purchase_mode import PurchaseMode,purchase_mode_issue
@@ -135,7 +136,7 @@ class PerekrestokCategoryStart(PerekrestokMenuRead):
         return result
 
 
-class MagnoliaBatchCursor(BaseModel):
+class CategoryBatchCursor(BaseModel):
     model_config=ConfigDict(extra='forbid')
     queue_id:str=Field(pattern=r'^[a-f0-9]{24}$')
     expected_last_attempt:float=Field(gt=0,allow_inf_nan=False)
@@ -144,9 +145,10 @@ class MagnoliaBatchCursor(BaseModel):
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
-    magnolia_batch:list[MagnoliaBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
+    magnolia_batch:list[CategoryBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
     globus_categories:GlobusCategoryPlan|None=None
     lenta_category:LentaCategoryPlan|None=None
+    lenta_batch:list[CategoryBatchCursor]|None=Field(default=None,min_length=2,max_length=LENTA_BATCH_SIZE)
     lenta_field_limit:int|None=Field(default=None,ge=1,le=MAX_CATEGORY_FIELD_ITEMS,strict=True)
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
@@ -196,6 +198,14 @@ class QueueRequest(BaseModel):
                     or len({entry.queue_id for entry in self.magnolia_batch})!=len(self.magnolia_batch)):
                 raise ValueError('Укажите разные позиции «Магнолии» и бюджет одного пакета.')
             self.max_requests = min(self.max_requests,10)
+        if self.lenta_batch is not None:
+            if (self.queue_id is not None or self.expected_last_attempt is not None or self.lenta_category
+                    or self.magnolia_batch or self.magnolia_categories or self.globus_categories or self.globus_discovery
+                    or self.perekrestok_category or self.perekrestok_menu or any(field_modes)
+                    or self.retry_prices or self.repair_price_evidence or self.max_pages!=1 or self.max_requests<1
+                    or len({entry.queue_id for entry in self.lenta_batch})!=len(self.lenta_batch)):
+                raise ValueError('Укажите разные разделы «Ленты» и бюджет одного задания.')
+            self.max_requests = min(self.max_requests,LENTA_PAGE_REQUESTS)
         if (self.perekrestok_category or self.perekrestok_menu) and (
                 self.perekrestok_category and self.perekrestok_menu
                 or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -252,6 +262,8 @@ class QueueRequest(BaseModel):
             payload.pop('globus_categories',None)
         if self.lenta_category is None:
             payload.pop('lenta_category',None)
+        if self.lenta_batch is None:
+            payload.pop('lenta_batch',None)
         if self.lenta_field_limit is None:
             payload.pop('lenta_field_limit',None)
         if self.perekrestok_category is None:
@@ -326,7 +338,8 @@ def install(app,engine,jobs):
                                                      'field_audit_limit':'perekrestok_label_limit',
                                                      'field_generation':'perekrestok_label_generation'},
                                       'lenta':{'endpoint':'/api/catalog-queue/continue','request_field':'lenta_category',
-                                               'menu_when_category_id_omitted':True,'field_audit_limit':'lenta_field_limit'},
+                                               'menu_when_category_id_omitted':True,'field_audit_limit':'lenta_field_limit',
+                                               'category_batch':'lenta_batch','max_batch_categories':LENTA_BATCH_SIZE},
                                       'amwine':{'endpoint':'/api/catalog-queue/continue',
                                                 'field_audit_limit':'amwine_photo_limit',
                                                 'field_audit_recover':'amwine_photo_recover',
@@ -601,6 +614,9 @@ def install(app,engine,jobs):
         if request.lenta_category:
             from .lenta_catalog import start
             return await start(engine,request.lenta_category,request.budget_seconds)
+        if request.lenta_batch:
+            from .lenta_batch import read_category_batch
+            return await read_category_batch(engine,request.lenta_batch,request.budget_seconds)
         if request.lenta_field_limit is not None:
             from .lenta_category_fields import audit_fields
             if lenta_photo_lock.locked():

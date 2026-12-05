@@ -25,7 +25,8 @@ from .globus_catalog import NAVIGATION_REQUESTS as GLOBUS_NAVIGATION_REQUESTS
 from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
 from .globus_queue import cursor_scope as globus_cursor_scope
 from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
-from .lenta_catalog import SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS, category_id as lenta_category_id
+from .lenta_catalog import (MAX_BATCH_CATEGORIES as LENTA_BATCH_SIZE, SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS,
+                            category_id as lenta_category_id, unopened_section as lenta_unopened_section)
 from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
@@ -451,13 +452,14 @@ def finish_catalog_job(runtime, client, state, ledger):
         state.pop('active_job')
         return finish_globus_discovery(runtime, state, result)
     field_audit = any(active.get(name) for name in FIELD_AUDIT_LIMIT_FIELDS)
-    magnolia_batch = active.get('magnolia_batch', [])
+    category_batch = active.get('magnolia_batch') or active.get('lenta_batch',[])
     page = {} if field_audit else result.get('continuation') or {}
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
     scope = page.get('failure_scope') or result.get('failure_scope')
     lenta_branch_failure = (not field_audit and active['source']=='lenta' and scope!='source'
-                            and reason in {'context_unverified','lenta_empty_catalog_unverified','lenta_menu_unverified'})
+                            and reason in {'context_unverified','lenta_empty_catalog_unverified','lenta_menu_unverified',
+                                           'lenta_store_not_verified'})
     if lenta_branch_failure:
         scope = 'branch'
     clock = time.time()
@@ -477,7 +479,7 @@ def finish_catalog_job(runtime, client, state, ledger):
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
         cursor_pauses = state.setdefault('cursor_paused_until', {})
         cursor_id = active['queue_id']
-        if (stopped := result.get('stop_queue_id')) in {entry['queue_id'] for entry in magnolia_batch}:
+        if (stopped := result.get('stop_queue_id')) in {entry['queue_id'] for entry in category_batch}:
             cursor_id = stopped
         cursor_pauses[cursor_id] = max(cursor_pauses.get(cursor_id,0),clock+JOB_FAILURE_COOLDOWN,retry_after)
         if scope == 'branch' and active.get('store_id') and (reason in RETAILER_BLOCKS or lenta_branch_failure):
@@ -514,7 +516,7 @@ def finish_catalog_job(runtime, client, state, ledger):
                                           if batches else page.get('pages_read', 0)), 'price_rows': price_rows,
                            'new_deal_event_ids': discoveries, 'journal_status': journal_status,
                            'failure_scope':scope,'timing':result.get('timing')}
-    if magnolia_batch:
+    if category_batch:
         state['last_batch']['category_results'] = result.get('category_results', [])
         if not batches:
             state['last_batch']['pages_read'] = result.get('pages_read', 0)
@@ -668,6 +670,43 @@ def supports_magnolia_batch(client, size):
     return capability.get('category_batch') == 'magnolia_batch' and type(limit) is int and size <= limit
 
 
+def plan_lenta_batch(runtime, client, state, attempt):
+    from .deep_catalog import branch_matches
+
+    request = attempt['request']
+    if attempt['source']!='lenta' or request.get('retry_prices') or request.get('lenta_field_limit'):
+        return
+    queue = CatalogQueue(runtime)
+    try:
+        primary = queue.get(request['queue_id'])
+    except ValueError:
+        return
+    if primary['last_attempt']!=request['expected_last_attempt'] or not lenta_unopened_section(primary):
+        return
+    capability = catalog_source_capability(client,'lenta')
+    max_categories = capability.get('max_batch_categories')
+    if capability.get('category_batch')!='lenta_batch' or type(max_categories) is not int or max_categories<2:
+        return
+    limit = min(LENTA_BATCH_SIZE,max_categories)
+    store = primary['state']['store']
+    clock = time.time()
+    rows = queue.rows()
+    members = [primary] + [row for row in rows if row['id']!=primary['id'] and lenta_unopened_section(row)
+                           and branch_matches(row['state']['store'],store)
+                           and (due := scheduled_at(row,state)) is not None and due<=clock]
+    while len(members)<limit:
+        sibling = queue.seed_lenta_category(rows,state,clock=clock,alongside=store)
+        if sibling is None or any(row['id']==sibling['id'] for row in members):
+            break
+        rows = [row for row in rows if row['id']!=sibling['id']] + [sibling]
+        members.append(sibling)
+    if len(members)>1:
+        batch_request = {key:value for key,value in request.items() if key not in {'queue_id','expected_last_attempt'}}
+        batch_request['lenta_batch'] = [{'queue_id':row['id'],'expected_last_attempt':row['last_attempt']}
+                                      for row in members[:limit]]
+        attempt.update(queue_id=primary['id'],request=batch_request)
+
+
 def supports_field_audit(client, source, request_field, *, recovery=False):
     capability = catalog_source_capability(client, source)
     capability_field = 'nutrition_audit_limit' if request_field == AMWINE_NUTRITION_CAPABILITY[0] else 'field_audit_limit'
@@ -715,6 +754,8 @@ def catalog_tick(runtime, client, state, ledger):
             if not supports_magnolia_batch(client, len(batch)):
                 attempt['request'] = single
                 attempt.pop('queue_id')
+        else:
+            plan_lenta_batch(runtime,client,state,attempt)
         state['pending_start'] = attempt
         state['status'] = 'starting'
         save_status(runtime, state)
@@ -749,8 +790,9 @@ def catalog_tick(runtime, client, state, ledger):
                            'source': attempt['source'], 'store_id': attempt['store_id'],
                            'retry_prices': attempt['request']['retry_prices'],
                            'started_at': attempt['created_at']}
-    if batch := attempt['request'].get('magnolia_batch'):
-        state['active_job']['magnolia_batch'] = batch
+    for mode in ('magnolia_batch','lenta_batch'):
+        if batch := attempt['request'].get(mode):
+            state['active_job'][mode] = batch
     field_params = {name:attempt['request'][name] for name in FIELD_AUDIT_LIMIT_FIELDS
                     if name in attempt['request']}
     if field_params:
