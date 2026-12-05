@@ -19,6 +19,11 @@ REQUEST_INTERVAL = 1
 NUTRITION_FIELDS = ('kcal', 'protein', 'fat', 'carbs')
 
 
+def missing_nutrition_fields(label):
+    ranges = label.get('ranges') or {}
+    return [name for name in NUTRITION_FIELDS if label.get(name) is None and name not in ranges]
+
+
 def _anchor(sku, name, path, measure, photos=()):
     if (isinstance(sku,str) and sku.isascii() and sku.isdecimal() and isinstance(name,str) and name.strip()
             and isinstance(path,str) and re.fullmatch(r'/catalog/[A-Za-z0-9_-]+/',path)
@@ -63,8 +68,7 @@ def field_summary(row):
         basis = label.get('basis')
         if basis not in ('100g', '100ml'):
             continue
-        ranges = label.get('ranges') or {}
-        missing = [name for name in NUTRITION_FIELDS if label.get(name) is None and name not in ranges]
+        missing = missing_nutrition_fields(label)
         if not missing:
             nutrition[sku] = basis
         elif len(missing) < len(NUTRITION_FIELDS):
@@ -72,8 +76,11 @@ def field_summary(row):
     photos = {sku for sku,entry in checked.items() if entry['photo']['state']=='working'}
     related_labels = {sku:entry['nutrition']['basis'] for sku,entry in reused.items()
                       if 'nutrition' in entry and sku not in nutrition}
+    related_partial = {sku:entry['partial_nutrition']['missing_fields'] for sku,entry in reused.items()
+                       if 'partial_nutrition' in entry and sku not in checked}
     complete_labels = nutrition | related_labels
-    partial_labels = {sku:missing for sku,missing in partial_labels.items() if sku not in complete_labels}
+    partial_labels = {sku:missing for sku,missing in (partial_labels | related_partial).items()
+                      if sku not in complete_labels}
     missing_fields = Counter(name for missing in partial_labels.values() for name in missing)
     related_photos = {sku for sku,entry in reused.items() if 'photo' in entry and sku not in photos}
     total = row.get('total') if (row['starts_at_zero'] and not row.get('total_changed')
@@ -86,6 +93,7 @@ def field_summary(row):
             'eligible':len(anchors), 'without_variant_anchor':len(row['ids'])-len(anchors),
             'details_verified':len(checked), 'pending':len(pending_field_skus(row)),
             'reused_nutrition':len(related_labels), 'reused_photos':len(related_photos),
+            'reused_partial_nutrition':len(related_partial),
             'nutrition_labels':{
                 'partial':len(partial_labels),
                 'no_usable_label':len(checked.keys() - (complete_labels.keys() | partial_labels.keys())),
@@ -104,8 +112,10 @@ def _pending(fields):
 def pending_field_skus(row):
     fields = row.get('sku_fields',{})
     reused = row.get('reused_fields',{})
+    reusable = {sku for sku, proof in reused.items()
+                if 'photo' in proof and ('nutrition' in proof or 'partial_nutrition' in proof)}
     pending = (sku for sku in field_anchors(row) if _pending(fields.get(sku))
-               and not {'nutrition','photo'} <= reused.get(sku,{}).keys())
+               and sku not in reusable)
     return sorted(pending,key=lambda sku: fields.get(sku,{}).get('retry_attempt_at',''))
 
 

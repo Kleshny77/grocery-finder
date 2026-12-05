@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from .catalog_progress import card_observed_time
 from .magnolia import BASE, _variant_name, product_path
-from .magnolia_fields import MEASURE_BY_BASIS, _anchor
+from .magnolia_fields import MEASURE_BY_BASIS, NUTRITION_FIELDS, _anchor, missing_nutrition_fields
 from .models import Nutrition, Store
 from .normalize import amount_from_name, assorted_product
 from .product_media import photo_binding, saved_photo, verified_photo
@@ -39,10 +39,10 @@ def _offer_key(offer):
     return sku,_variant_name(offer.name),path,measure
 
 
-def _label(raw, url):
+def _label(raw, url, *, allow_partial=False):
     if not isinstance(raw,dict) or raw.get('basis') not in {'100g','100ml'}:
         return None
-    names = ('kcal','protein','fat','carbs','fiber')
+    names = (*NUTRITION_FIELDS, 'fiber')
     values = {key:raw[key] for key in names if raw.get(key) is not None}
     ranges = raw.get('ranges') or {}
     if (not isinstance(ranges,dict) or any(type(value) not in (int,float) or not isfinite(value) or value<0
@@ -53,13 +53,14 @@ def _label(raw, url):
                 or any(type(value) not in (int,float) or not isfinite(value) for value in bounds)
                 or not 0 <= bounds[0] < bounds[1]):
             return None
-    if not all(key in values or key in ranges for key in names[:4]):
+    missing = missing_nutrition_fields(values | {'ranges':ranges})
+    if len(missing)==len(NUTRITION_FIELDS) or (missing and not allow_partial):
         return None
     return Nutrition(basis=raw['basis'],evidence=url,ranges=ranges,
                      mass_scope=raw.get('mass_scope','unknown'),**values)
 
 
-def _proof(row, sku, fields, read_at):
+def _proof(row, sku, fields, read_at, *, allow_partial_label=False):
     anchor = (row.get('variant_anchors') or {}).get(sku)
     if not isinstance(anchor,dict) or not isinstance(fields,dict) or sku not in row.get('ids',[]):
         return None
@@ -77,7 +78,8 @@ def _proof(row, sku, fields, read_at):
     if (fields.get('detail_status') != 'verified' or not isinstance(fields.get('exact_name'),str)
             or _variant_name(fields['exact_name']) != _variant_name(anchor['name'])):
         return None
-    label = _label(fields.get('nutrition'),fields['source_url']) if _current(fields['observed_at'],read_at) else None
+    label = (_label(fields.get('nutrition'),fields['source_url'],allow_partial=allow_partial_label)
+             if _current(fields['observed_at'],read_at) else None)
     photo = verified_photo('magnolia',fields.get('photo'))
     if (photo is not None and (not _current(photo['checked_at'],read_at)
             or card_observed_time(photo['checked_at']) < observed
@@ -136,7 +138,7 @@ def category_field_index(rows, fields, read_at):
         proofs = {}
         for sku, entry in observations.items():
             try:
-                proof = _proof(row,sku,entry,read_at)
+                proof = _proof(row,sku,entry,read_at,allow_partial_label=True)
             except (KeyError,TypeError,ValueError,OverflowError):
                 continue
             if proof and _current(entry['observed_at'],read_at):
@@ -182,14 +184,20 @@ def reusable_category_fields(target, index, read_at):
             observed = card_observed_time(donor.observation['observed_at'])
             if observed <= conflict_at:
                 continue
-            if donor.label:
-                labels.append((observed,donor.label))
+            labels.append((observed,donor.label))
             if donor.photo and previews and (donor.photo['url'] in previews or previews==donor.previews):
                 photos.append(donor.photo)
         result = {}
-        if labels:
+        local = target.get('sku_fields',{}).get(sku,{})
+        if labels and local.get('detail_status') != 'verified':
             stamp,label = max(labels,key=lambda pair:pair[0])
-            result['nutrition'] = {'basis':label.basis,'observed_at':stamp}
+            if label and all(other==label for seen,other in labels if seen==stamp):
+                missing = missing_nutrition_fields(label.model_dump())
+                evidence = {'basis':label.basis,'observed_at':stamp}
+                if missing:
+                    result['partial_nutrition'] = {**evidence,'missing_fields':missing}
+                else:
+                    result['nutrition'] = evidence
         if photos:
             newest = max(photos,key=lambda proof:card_observed_time(proof['checked_at']))
             revoked_at = max((card_observed_time(photo['checked_at']) or 0
