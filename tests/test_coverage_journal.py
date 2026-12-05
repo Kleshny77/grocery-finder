@@ -74,6 +74,22 @@ def test_direct_price_survives_newer_promotion_in_same_response_and_later(tmp_pa
     assert row['last_direct_price_example']==direct
 
 
+def test_magnit_promotions_keep_the_ordinary_address_price_and_original_date(tmp_path):
+    from grocery.coverage_scope import direct_price_sample
+
+    base = sample()
+    ordinary = base.offers[0].model_copy(update={'source':'magnit','sales_channel':'magnit_in_store'})
+    journal = CoverageJournal(tmp_path)
+    query = SearchRequest(query='молоко')
+    journal.record(query,base.model_copy(update={'source':'magnit','offers':[ordinary]}))
+    promo = ordinary.model_copy(update={'id':'sale','price_rub':65,'observed_at':'2026-11-15T11:00:00Z'})
+    journal.record(query,base.model_copy(update={'source':'magnit','offers':[promo], 'observed_at':promo.observed_at,
+                   'browser_evidence':{'scope':'native_catalog_pages'}}))
+    branch = journal.data['branches']['magnit:37']
+    assert branch['last_price_example']['price_rub'] == 65
+    assert direct_price_sample(branch,now=1796510000)['observed_at'] == STAMP
+
+
 def test_unscoped_excluded_and_stock_only_do_not_create_price_evidence(tmp_path):
     journal=CoverageJournal(tmp_path);req=SearchRequest(query='молоко')
     for field,value in [('store_context_verified',False),('fulfillment','delivery_candidate'),('sales_channel','yandex_eda')]:

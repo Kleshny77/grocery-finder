@@ -94,7 +94,8 @@ def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
     def priority(row):
         store = row['state'].get('store') or {}
         branch = observations.get(f"{row['source']}:{store.get('id')}", {})
-        deadline = price_refresh_due_at(direct_price_sample(branch,now=now) or {})
+        sample = direct_price_sample(branch, now=now) or branch.get('last_price_example') or {}
+        deadline = price_refresh_due_at(sample)
         stale = deadline is None or deadline <= now
         return (-(source_last_attempts or {}).get(row['source'], 0),
                 queue_priority(row) + (4 if store and stale else 0))
@@ -141,16 +142,24 @@ def publish_catalog_batches(queue, batches, ledger, wishlist):
     return events
 
 
+def branch_refresh_sample(branch, *, now):
+    if not str(branch.get('store_id') or '').startswith(('osm:', 'edadeal:')):
+        sample = direct_price_sample(branch, now=now)
+        if sample and (deadline := price_refresh_due_at(sample)) is not None and deadline <= now:
+            return sample, True
+    return branch.get('last_price_example') or {}, False
+
+
 def oldest_branch(observations, attempted, paused_sources, *, now):
     home = location_for()
     candidates = []
     for key, observed in observations.items():
         source = observed['source']
         store = observed.get('store') or {}
-        sample = direct_price_sample(observed,now=now)
+        sample, _ = branch_refresh_sample(observed, now=now)
         lat, lon = store.get('latitude'), store.get('longitude')
-        if (sample is None or not store.get('address') or not observed.get('store_id')
-                or str(observed['store_id']).startswith(('osm:','edadeal:'))
+        if (not sample.get('observed_at') or not sample.get('name') or not store.get('address')
+                or not observed.get('store_id')
                 or lat is None or lon is None or source in paused_sources
                 or source == 'dobryninsky' or not source_policy(source)['scheduled_discovery']
                 or distance(home.latitude, home.longitude, lat, lon) > home.radius_m
@@ -394,11 +403,6 @@ def branch_price_observations(client, result):
 
 def refresh_branch(runtime, client, state, ledger):
     active = state.get('active_branch_refresh')
-    if active and not active.get('job_id') and (str(active.get('store_id','')).startswith(('edadeal:','osm:'))
-            or price_scope(active['source'],active.get('sales_channel'))=='promotions'):
-        state.pop('active_branch_refresh')
-        state['status'] = 'branch_refresh_skipped_nondirect'
-        return
     if not active:
         now = time.time()
         attempted = state.setdefault('branch_refresh_attempts', {})
@@ -417,17 +421,21 @@ def refresh_branch(runtime, client, state, ledger):
             return
         store = row['store']
         source = row['source']
-        sample = direct_price_sample(row,now=now)
+        sample, direct = branch_refresh_sample(row, now=now)
+        if row.get('probe_kind') == 'first_address_price':
+            sample, direct = {}, True
         request = {
             'sources': [source], 'query': sample['name'][:150] if sample else 'хлеб',
             'location': {'latitude': store['latitude'], 'longitude': store['longitude'],
                          'address': store['address'], 'radius_m': 100},
-            'catalog_only': True, 'branch_price_only': True, 'refresh': True, 'verified_only': True, 'allow_loyalty': True,
+            'catalog_only': True, 'refresh': True, 'verified_only': True, 'allow_loyalty': True,
             'per_source_limit': 10, 'budget_seconds': 65, 'max_requests': 45,
         }
         if source == 'pyaterochka' and len(str(store['id'])) == 4 and str(store['id']).isalnum():
             request['pyaterochka_store'] = str(store['id'])
-        if source == 'dixy' and str(store['id']).isascii() and str(store['id']).isdecimal():
+        if direct:
+            request['branch_price_only'] = True
+        if direct and source == 'dixy' and str(store['id']).isascii() and str(store['id']).isdecimal():
             request['dixy_store_id'] = str(store['id'])
         active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
@@ -449,16 +457,21 @@ def refresh_branch(runtime, client, state, ledger):
     unconfirmed_prices = 0
     offers = branch_price_observations(client,result)
     checked_at = time.time()
-    expected = (active.get('request') or {}).get('location')
+    request = active.get('request') or {}
+    direct = request.get('branch_price_only') is True
+    expected = request.get('location') or {}
     for offer in offers or []:
         store = offer.get('store') or {}
         if (offer['source'] != active['source'] or store.get('id') != active['store_id']
-                or offer.get('fulfillment')!='pickup' or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
+                or direct and offer.get('fulfillment') != 'pickup'
+                or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
                 or offer.get('price_audience') == 'personal'):
             continue
-        if expected and (normalized_address(store.get('address'))!=normalized_address(expected['address'])
-                or None in (store.get('latitude'),store.get('longitude'))
-                or distance(store['latitude'],store['longitude'],expected['latitude'],expected['longitude'])>30):
+        if direct and (not (address := normalized_address(expected.get('address')))
+                or normalized_address(store.get('address')) != address
+                or None in (store.get('latitude'), store.get('longitude'),
+                            expected.get('latitude'), expected.get('longitude'))
+                or distance(store['latitude'], store['longitude'], expected['latitude'], expected['longitude']) > 30):
             unconfirmed_prices += 1
             continue
         channel = offer.get('sales_channel')
@@ -467,7 +480,7 @@ def refresh_branch(runtime, client, state, ledger):
         deadline = price_refresh_due_at(offer)
         if ((active.get('sales_channel') and channel != active['sales_channel'])
                 or channel in EXCLUDED_SALES_CHANNELS or offer.get('cache_hit')
-                or price_scope(active['source'],channel,offer.get('price_context_method'))!='branch_catalog'
+                or direct and price_scope(active['source'], channel, offer.get('price_context_method')) != 'branch_catalog'
                 or type(price) not in {int,float} or not isfinite(price) or price <= 0
                 or observed_at is None or not active.get('started_at', 0) <= observed_at <= checked_at
                 or deadline is None or deadline <= checked_at):
@@ -488,7 +501,8 @@ def refresh_branch(runtime, client, state, ledger):
     state['branch_refresh_attempts'] = {key: stamp for key, stamp in attempts.items() if clock-stamp < BRANCH_PROBE_COOLDOWN}
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
-                                    'price_rows': len(prices), 'unconfirmed_price_rows': unconfirmed_prices,
+                                    'price_rows': len(prices), 'direct_price_rows': len(prices) if direct else 0,
+                                    'unconfirmed_price_rows': unconfirmed_prices,
                                     'reason': match.get('error_code') or ('catalog_snapshot_expired' if offers is None else None)}
     state['branch_refresh_at'] = clock
     state.pop('active_branch_refresh')

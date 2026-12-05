@@ -118,8 +118,12 @@ def test_stale_branch_probe_uses_direct_history_even_if_latest_promotion_is_newe
                'catalog_scope':'published_offers'}}
     verified = {**promo_only,'store_id':'1778','last_direct_price_example':direct,
                 'last_price_example':{**promotion,'observed_at':'2026-12-02T10:00:00+00:00'}}
-    assert oldest_branch({'promo':promo_only,'unknown':unknown}, {}, set(), now=now) is None
-    assert oldest_branch({'promo':promo_only,'hours':verified}, {}, set(), now=now) is verified
+    from grocery.background_maintenance import branch_refresh_sample
+
+    assert branch_refresh_sample(promo_only, now=now) == (promotion, False)
+    assert branch_refresh_sample(unknown, now=now) == (unknown['last_price_example'], False)
+    assert branch_refresh_sample(verified, now=now) == (direct, True)
+    assert oldest_branch({'hours':verified}, {}, set(), now=now) is verified
 
 
 @pytest.mark.parametrize('price_readback', ['legacy_snapshot', 'saved_job', 'expired_snapshot'])
@@ -160,7 +164,8 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
         return httpx.Response(200, json={'items': []})
 
     state = {'active_branch_refresh': {'job_id': 'saved', 'started_at': now - 10,
-              'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store','request':{'location':store}}}
+              'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store',
+              'request': {'location': store, 'branch_price_only': True}}}
     with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
         refresh_branch(tmp_path,client,state,Ledger())
     result = state['last_branch_refresh']
@@ -170,8 +175,41 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
         assert result['reason'] == 'catalog_snapshot_expired'
     else:
         assert attempts == ['fresh']
-        assert result['price_rows'] == 1
+        assert result['price_rows'] == result['direct_price_rows'] == 1
         assert result['unconfirmed_price_rows'] == 5
+
+
+def test_existing_pickup_branch_refresh_keeps_its_channel(tmp_path, home_area):
+    from grocery.background_maintenance import branch_refresh_sample, refresh_branch
+
+    now = time.time()
+    stamp = datetime.fromtimestamp(now - 3, timezone.utc).isoformat()
+    store = {'id': '123', 'address': home_area.address, 'latitude': home_area.latitude, 'longitude': home_area.longitude}
+    channel = 'lenta_online_pickup'
+    history = price_example('2026-11-25T10:00:00+00:00', channel)
+    assert branch_refresh_sample({'source': 'lenta', 'store_id': store['id'], 'last_price_example': history},
+                                 now=now) == (history, False)
+    quote = {**price_example(stamp, channel), 'source': 'lenta', 'store': store,
+             'fulfillment': 'pickup', 'store_context_verified': True}
+    replies = {
+        '/api/search-jobs/saved': {'search_id': 'result', 'sources': [{'source': 'lenta', 'status': 'ok'}]},
+        '/api/search/result/catalog-prices': {'offers': [quote]},
+        '/api/wishlist': {'items': []},
+    }
+
+    class Ledger:
+        def compare(self, offers, _wishes, *, check_wishes):
+            assert not check_wishes
+            assert [item['sales_channel'] for item in offers] == [channel]
+
+    active = {'job_id': 'saved', 'started_at': now - 10, 'source': 'lenta', 'store_id': store['id'],
+              'sales_channel': channel, 'request': {'location': store}}
+    state = {'active_branch_refresh': active}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=replies[request.url.path]))
+    with httpx.Client(base_url='http://testserver', transport=transport) as client:
+        refresh_branch(tmp_path, client, state, Ledger())
+    assert state['last_branch_refresh']['price_rows'] == 1
+    assert state['last_branch_refresh']['direct_price_rows'] == 0
 
 
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():

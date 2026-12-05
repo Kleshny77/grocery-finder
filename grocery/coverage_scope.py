@@ -20,7 +20,8 @@ PICKUP_CHANNELS = {'lenta_online_pickup', 'dobryninsky_online_pickup', 'palych_p
 def price_scope(source, channel=None, method=None, declared_scope=None):
     channel, method, declared_scope = (item if isinstance(item,str) else None
                                        for item in (channel,method,declared_scope))
-    if channel in PROMOTION_CHANNELS or method in PROMOTION_METHODS or declared_scope in PROMOTION_SCOPES:
+    if (channel in PROMOTION_CHANNELS or method in PROMOTION_METHODS or declared_scope in PROMOTION_SCOPES
+            or source == 'magnit' and declared_scope == 'native_catalog_pages'):
         return 'promotions'
     if (method == 'retailer_uniform_price_policy_and_product_store_stock'
             or channel == 'vkusvill_base_basket' or declared_scope == 'uniform_price_policy_subset'):
@@ -52,6 +53,7 @@ def direct_price_sample(entry, *, now):
                 or type(price) not in (int,float) or not 0 < price < float('inf')
                 or not value.get('id') or not isinstance(name,str) or not name.strip() or stamp is None or stamp > now):
             continue
-        if price_scope(entry.get('source'),channel,value.get('price_context_method'),value.get('catalog_scope'))=='branch_catalog':
+        if price_scope(entry.get('source'),channel,value.get('price_context_method'),
+                       value.get('scope') or value.get('catalog_scope'))=='branch_catalog':
             candidates.append((stamp,value))
     return max(candidates,key=lambda item:item[0],default=(None,None))[1]
