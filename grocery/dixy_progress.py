@@ -10,7 +10,7 @@ from .catalog_progress import card_observed_time
 from .deep_catalog import kbju_complete
 from .dixy import BASE, article_code, card_category, category_name, dixy_article_anchor, linked_article, same_address
 from .dixy_detail_fields import dixy_photo_urls, preferred_nutrition
-from .dixy_field_store import DixyProductFields, current_field, explicit_label, product_key
+from .dixy_field_store import DixyProductFields, current_field, explicit_label, photo_matches_candidates, product_key
 from .market import canonical_text
 from .normalize import amount_from_name
 from .ranking import normalized_address
@@ -133,7 +133,7 @@ def pass_field_coverage(runtime, rows, read_at):
             label, _ = exact_nutrition(anchor,saved_label,read_at)
             if kbju_complete(label):
                 labels[key] = label['basis']
-            if photo:
+            if photo_matches_candidates(photo,anchor.get('address_photo_candidates')):
                 photos[key] = photo
 
         summaries[run] = catalog_field_coverage(verified,price=priced,exact_name=verified,nutrition=labels,
@@ -199,7 +199,8 @@ def branch_field_coverage(runtime, rows, read_at):
                 label, _ = exact_nutrition(anchor,saved_label,read_at)
                 if kbju_complete(label):
                     labels[key] = label['basis']
-            if photo:
+            if photo and all(photo_matches_candidates(photo, anchor.get('address_photo_candidates'))
+                             for anchor in anchors if card_observed_time(anchor.get('address_observed_at')) == latest):
                 photos[key] = photo
 
         latest_pass = max(passes,key=lambda row:row.get('last_observed_at',row['started_at']))
