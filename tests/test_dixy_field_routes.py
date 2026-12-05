@@ -78,6 +78,81 @@ def source_fixture(monkeypatch, engine, *rows):
     return fetches
 
 
+def store_card(can_buy, *, address=STORE.address):
+    return {'id':PRODUCT_ID, 'url':URL, 'title':TITLE, 'priceSimple':'199.99',
+            'canBuy':can_buy, 'store':{'storeAddress':address}, '_network_article':ARTICLE,
+            '_observed_at':stamp(0), '_evidence':'https://dixy.ru/ajax/json.php'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('can_buy','state'),[(True,'buyable'),(False,'not_buyable')])
+async def test_dixy_site_purchase_is_displayed_separately_from_shelf_stock(tmp_path, monkeypatch, can_buy, state):
+    from grocery.dixy import Dixy
+
+    engine = Engine(tmp_path)
+    request = SearchRequest(query='творог', sources=['dixy'],location={
+        'address':STORE.address,'latitude':STORE.latitude,'longitude':STORE.longitude,'radius_m':100})
+    offers, _, _ = Dixy.parse_offers(STORE, request, [store_card(can_buy)])
+    original, = offers
+    original.sales_channel = 'dixy_web_store'
+    fetches = source_fixture(monkeypatch, engine, original)
+    app = FastAPI()
+    jobs = wishlist.install(app, engine)
+    install_search_product_route(app, engine)
+    try:
+        comparison = await engine.search(request)
+        ranked, = [item for group in comparison['groups'].values() for item in group if item['id']==PRODUCT_ID]
+        signal = ranked['metrics']['catalog_availability']
+        assert signal['state'] == state and signal['fresh']
+        assert signal['observed_at'] == original.observed_at and signal['physical_stock_verified'] is False
+        assert ranked['availability'] == 'unknown' and ranked['stock'] is None
+        report_id = 'dixy-purchase-proof'
+        wishes = app.state.wishlist
+        token = wishes.register(report_id, [original.model_dump()], 'Творог')
+        key = wishlist.key_of(original.model_dump())
+        wishes.import_selection(report_id, token, [key], 1)
+        async with httpx.AsyncClient(base_url='http://local', transport=httpx.ASGITransport(app=app)) as api:
+            url = f"/api/search/{comparison['search_id']}/product"
+            read = (await api.get(url, params={'source':'dixy','offer_id':PRODUCT_ID})).raise_for_status().json()
+            assert read['catalog_availability'] == signal
+            picked, = (await api.get('/api/wishlist')).raise_for_status().json()['items']
+            assert picked['disposition'] == 'wishlist'
+            assert picked['observation']['catalog_availability']['state'] == state
+            assert picked['observation']['availability_observation']['state'] == 'unknown'
+        assert fetches == ['dixy']
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+
+def test_dixy_site_purchase_keeps_its_own_time_and_exact_store_identity():
+    from grocery.dixy import Dixy
+    from grocery.offer_state import catalog_availability_observation, catalog_order_unavailable
+
+    offers, _, _ = Dixy.parse_offers(STORE,SearchRequest(query='творог'),[store_card(False)])
+    offer, = offers
+    original = offer.model_dump()
+    assert catalog_order_unavailable(catalog_availability_observation(original)) is False
+    after = datetime.fromisoformat(offer.observed_at) + timedelta(seconds=301)
+    changed_price = original | {'price_rub':100, 'observed_at':after.isoformat()}
+    stale = catalog_availability_observation(changed_price,as_of=after)
+    assert stale['fresh'] is False and stale['observed_at'] == offer.observed_at
+    assert not catalog_availability_observation(original | {'cache_hit':True})['fresh']
+    assert not catalog_availability_observation(original,check_status='network_blocked')['fresh']
+    wrong_address = original | {'store':{**original['store'],'address':'Москва, Контрольная улица, 4'}}
+    wrong_article = original | {'url':URL.replace(ARTICLE,'2000001002')}
+    for rejected in (wrong_address, wrong_article, original | {'sales_channel':'edadeal'},
+                     original | {'fulfillment':'delivery_candidate'}, original | {'store_context_verified':False}):
+        assert catalog_availability_observation(rejected) is None
+
+    saved = original_offer('dixy_web_store', metrics={'catalog_read':{'website_buyable':True}})
+    legacy = catalog_availability_observation(saved.model_dump())
+    assert legacy['state'] == 'buyable' and not legacy['fresh']
+    for invalid_flag in ('true', 1, None):
+        offers, _, _ = Dixy.parse_offers(STORE,SearchRequest(query='творог'),[store_card(invalid_flag)])
+        assert catalog_availability_observation(offers[0].model_dump()) is None
+
+
 def assert_fields(offer, label_stamp, proof):
     assert offer.nutrition == NUTRITION
     observation = offer.metrics["nutrition_observation"]

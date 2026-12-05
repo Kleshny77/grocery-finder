@@ -16,6 +16,7 @@ from .market import canonical_text
 
 from .models import Nutrition, Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
+from .offer_state import DIXY_SITE_PURCHASE_EVIDENCE, DIXY_SITE_PURCHASE_SCOPE
 from .ranking import normalized_address, relevance
 from .store_hours import dixy_hours
 
@@ -566,6 +567,10 @@ class Dixy:
                 warnings.append("Масса нетто не указана в названии; техническое поле weight не используется для цены за кг.")
             badges = " ".join(clean(b.get("title")) for b in raw.get("badges", []) if isinstance(b, dict)).lower()
             metrics = {'catalog_read': evidence} if evidence else {}
+            if verified and not delivery and type(can_buy) is bool and (article := linked_article(raw)):
+                metrics['catalog_availability'] = {'scope':DIXY_SITE_PURCHASE_SCOPE, 'evidence':DIXY_SITE_PURCHASE_EVIDENCE,
+                    'can_buy':can_buy, 'sku':str(product_id), 'article':article, 'store_id':store.id,
+                    'store_address':selected_address, 'observed_at':raw['_observed_at'], 'physical_stock_verified':False}
             label = card_nutrition(raw)
             if label is not None:
                 label_url = urlsplit(urljoin(BASE, raw['url']))._replace(query='', fragment='').geturl()

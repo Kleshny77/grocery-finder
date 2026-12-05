@@ -592,7 +592,8 @@ class Wishlist:
                 evidence = row['observation']
                 price_age = evidence_age(evidence['price_observed_at'], as_of=started)
                 summary['price_read'] += bool(evidence['price_observation_fresh'] and price_age is not None and price_age<=0)
-                if catalog := evidence.get('catalog_availability'):
+                if (catalog := evidence.get('catalog_availability')) and catalog['state'] in {
+                        'available','unavailable','temporarily_unavailable'}:
                     stock_age = evidence_age(catalog['observed_at'], as_of=started)
                     summary['availability_read'] += bool(catalog['fresh'] and stock_age is not None and stock_age<=0)
                     continue
