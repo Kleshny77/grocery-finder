@@ -1,4 +1,6 @@
 from urllib.parse import urlsplit
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -27,12 +29,13 @@ MENU = ('menu',)
 
 
 class MagnitBatchAPI(MagnitCategoryAPI):
-    def __init__(self, *, replace_menu=False, refused_status=None, short_tail=False, bad_first_eggs=False):
+    def __init__(self, *, replace_menu=False, refused_status=None, short_tail=False, bad_first_eggs=False, retry_after=None):
         super().__init__(short_suffix='reordered' if short_tail else None)
         self.calls = []
         self.replace_menu = replace_menu
         self.refused_status = refused_status
         self.bad_first_eggs = bad_first_eggs
+        self.retry_after = retry_after
 
     async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
         path = urlsplit(url).path
@@ -63,7 +66,8 @@ class MagnitBatchAPI(MagnitCategoryAPI):
             if category == EGGS_ID and self.refused_status is not None:
                 consume()
                 request = httpx.Request(method, url)
-                response = httpx.Response(self.refused_status, request=request)
+                headers = {'Retry-After':self.retry_after} if self.retry_after else {}
+                response = httpx.Response(self.refused_status, request=request, headers=headers)
                 response.raise_for_status()
             assert category == EGGS_ID, 'later category should not reach the publisher'
         return await super().read(url, method=method, params=params, json=json, **kwargs)
@@ -78,6 +82,30 @@ def automatic_body(limit):
     request = batch_body()
     request.pop('snapshot_category_batch')
     return request | {'snapshot_next_categories':limit}
+
+
+@pytest.mark.parametrize('header_kind',['delay','http_date'])
+@pytest.mark.asyncio
+async def test_publisher_backoff_survives_reopen_and_blocks_new_catalog_requests(tmp_path, header_kind):
+    from grocery.catalog_queue import CatalogQueue
+
+    now = datetime.now(timezone.utc)
+    expiry = now+timedelta(hours=2)
+    header = '7200' if header_kind=='delay' else format_datetime(expiry,usegmt=True)
+    upstream = MagnitBatchAPI(refused_status=429,retry_after=header)
+    async with scan_client(tmp_path,upstream) as client:
+        refused = await submit_snapshot(client,automatic_body(2))
+    assert refused['retry_after'] >= expiry.timestamp()-1
+    assert refused['retry_after'] == CatalogQueue(tmp_path).source_retry_after('magnit')
+    assert upstream.calls == [LOCATOR,MENU,category_call(EGGS_ID)]
+
+    reopened = MagnitBatchAPI()
+    async with scan_client(tmp_path,reopened) as client:
+        paused = await submit_snapshot(client,automatic_body(2))
+        regular_catalog = await submit_snapshot(client,{'source':'magnit'})
+    assert reopened.calls == []
+    assert paused['stop_reason']==regular_catalog['stop_reason']=='source_paused'
+    assert paused['retry_after']==regular_catalog['retry_after']==refused['retry_after']
 
 
 def snapshot_url(ident):

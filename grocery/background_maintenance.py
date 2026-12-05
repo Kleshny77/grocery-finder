@@ -63,6 +63,8 @@ FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
 MAGNIT_SCAN_INTERVAL = 15 * 60
+MAGNIT_TREE_BATCH_SIZE = 4
+MAGNIT_SCAN_JOBS = '/api/promotion-scan-jobs/'
 GLOBUS_DISCOVERY_INTERVAL = 24 * 3600
 RETAILER_BLOCKS = {'access_check', 'captcha', 'http_forbidden', 'rate_limited', 'network_blocked', 'needs_login',
                    'disabled', 'cooldown', 'catalog_layout_unverified', 'needs_setup'}
@@ -770,8 +772,19 @@ def poll_fresh_access(runtime, client, state):
     state['status'] = 'fresh_access_checked'
 
 
+def start_magnit_job(runtime, client, state, active, running_status):
+    if job_id := active.get('job_id'):
+        return get(client,MAGNIT_SCAN_JOBS+job_id)
+    start = client.post(MAGNIT_SCAN_JOBS+'start',json=active['request'],
+                        headers={'Idempotency-Key':active['attempt_key']}).raise_for_status().json()
+    if job_id := start.get('job_id'):
+        active['job_id'] = job_id
+        state['status'] = running_status
+        save_status(runtime,state)
+    return start
+
+
 def scan_magnit_tick(runtime, client, state, ledger):
-    prefix = '/api/promotion-scan-jobs/'
     active = state.get('active_magnit_scan')
     if not active:
         request = promotion_request(ledger,'magnit')
@@ -779,27 +792,103 @@ def scan_magnit_tick(runtime, client, state, ledger):
         active = {'attempt_key':'magnit-catalog-'+uuid.uuid4().hex,'request':request}
         state['active_magnit_scan'] = active
         save_status(runtime,state)
-    if job_id := active.get('job_id'):
-        start = get(client,prefix+job_id)
-    else:
-        start = client.post(prefix+'start',json=active['request'],
-            headers={'Idempotency-Key':active['attempt_key']}).raise_for_status().json()
-        if job_id := start.get('job_id'):
-            active['job_id'] = job_id
-            state['status'] = 'magnit_catalog_running'
-            save_status(runtime,state)
-    result = wait_job(client,start,prefix,75)
+    start = start_magnit_job(runtime,client,state,active,'magnit_catalog_running')
+    if start.get('status') == 'busy':
+        return
+    result = wait_job(client,start,MAGNIT_SCAN_JOBS,75)
     events = []
     if result.get('status')=='complete':
         if prices := list(home_prices(result.get('offers',[]))):
             events = ledger.compare(prices,get(client,'/api/wishlist?monitor=true&include_items=false'),check_wishes=False)['new_deals']
         advance_promotion(ledger,active['request'],result)
     state['last_magnit_scan_at'] = time.time()
-    state['last_magnit_scan'] = {'job_id':job_id,'status':result.get('status'),'stop_reason':result.get('stop_reason'),
+    state['last_magnit_scan'] = {'job_id':active.get('job_id'),'status':result.get('status'),'stop_reason':result.get('stop_reason'),
         'priced_promotions':result.get('payable_offers',0),'new_deal_event_ids':[x['event_id'] for x in events],
         'branches':[{k:b.get(k) for k in ('store_id','address','scan')} for b in result.get('branches',[])]}
     state.pop('active_magnit_scan')
     state['status'] = 'magnit_catalog_checked'
+
+
+def magnit_tree_branch(coverage, state, *, clock):
+    closed = {str(row['store_id']) for row in coverage['mandatory_progress']['closed_exclusions'] if row['source']=='magnit'}
+    preferred = state.get('magnit_tree_store')
+    deferred = state.get('magnit_tree_deferred', {})
+    paused = state.get('branch_paused_until', {})
+    candidates = []
+    for (source, store_id), group in branch_groups(coverage['stores']).items():
+        if (source != 'magnit' or not re.fullmatch(r'[0-9]{1,14}',store_id) or store_id in closed
+                or max(deferred.get(store_id,0),paused.get('magnit:'+store_id,0)) > clock):
+            continue
+        row = next(item for item in group if str(item['id'])==store_id)
+        if (row.get('identity_status') != 'source_record' or row.get('identity_conflict') or row.get('canonical_store_id')
+                or not row.get('policy',{}).get('connection_required') or not row.get('address')
+                or None in (row.get('latitude'),row.get('longitude'))):
+            continue
+        metres = row.get('distance_m')
+        candidates.append(((store_id!=preferred, metres is None, metres or 0, store_id),row))
+    return min(candidates,key=lambda item:item[0],default=(None,None))[1]
+
+
+def scan_magnit_tree_tick(runtime, client, state):
+    active = state.get('active_magnit_tree')
+    if not active:
+        clock = time.time()
+        pause = max(CatalogQueue(runtime).source_retry_after('magnit'),state.get('source_paused_until',{}).get('magnit',0))
+        if pause>clock:
+            state['magnit_tree_next_at'] = pause
+            return
+        state['magnit_tree_next_at'] = clock+MAGNIT_SCAN_INTERVAL
+        capability = catalog_source_capability(client,'magnit')
+        if (capability.get('request_field') != 'snapshot_next_categories' or capability.get('endpoint') != MAGNIT_SCAN_JOBS+'start'
+                or type(capability.get('max_batch_categories')) is not int or capability['max_batch_categories'] < MAGNIT_TREE_BATCH_SIZE):
+            state['status'] = 'magnit_tree_unsupported'
+            return
+        branch = magnit_tree_branch(get(client,'/api/coverage'),state,clock=clock)
+        if not branch:
+            state['status'] = 'magnit_tree_no_branch'
+            return
+        active = {'store_id':str(branch['id']),'attempt_key':'magnit-tree-'+uuid.uuid4().hex,
+                  'request':{'source':'magnit','store_ids':[str(branch['id'])],'record_snapshot':True,
+                             'snapshot_next_categories':MAGNIT_TREE_BATCH_SIZE,'max_pages':4,
+                             'budget_seconds':60,'max_requests':36,
+                             'location':{'latitude':branch['latitude'],'longitude':branch['longitude'],
+                                         'address':branch['address'],'radius_m':100}}}
+        state['active_magnit_tree'] = active
+        state['status'] = 'magnit_tree_running'
+        save_status(runtime,state)
+    start = start_magnit_job(runtime,client,state,active,'magnit_tree_running')
+    if start.get('status') == 'busy':
+        return
+    result = wait_job(client,start,MAGNIT_SCAN_JOBS,75)
+    interrupted = result.get('stop_reason')=='process_interrupted'
+    progress = result.get('partial') if interrupted else result
+    categories = (progress or {}).get('categories',[])
+    clock = time.time()
+    completed = sum(row.get('state')=='read' for row in categories)
+    resumable = any(type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0
+                    for row in categories if row.get('state')=='partial')
+    reason = result.get('stop_reason') or result.get('error_code')
+    branch = active['store_id']
+    pause = CatalogQueue(runtime).source_retry_after('magnit')
+    deferred = {key:until for key,until in state.get('magnit_tree_deferred',{}).items() if until>clock}
+    if pause<=clock and reason!='source_paused' and not (resumable or completed or interrupted):
+        # A saturated or unverified branch must not take every future slot.
+        deferred[branch] = clock+(BRANCH_PROBE_COOLDOWN if reason=='category_gaps_require_review'
+                                  or result.get('selected_category_ids')==[] else JOB_FAILURE_COOLDOWN)
+    state['magnit_tree_deferred'] = deferred
+    state['magnit_tree_store'] = branch
+    state['magnit_tree_next_at'] = max(pause,clock+(INTERVAL_SECONDS if resumable or interrupted else MAGNIT_SCAN_INTERVAL))
+    state['last_magnit_tree'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,'status':result.get('status'),
+                                 'stop_reason':reason,'completed_categories':completed,
+                                 'pending_categories':len((progress or {}).get('pending_category_ids',[])),
+                                 'menu_reconfirmed':result.get('menu_reconfirmed') is True}
+    if pause>clock:
+        state['last_magnit_tree']['retry_after'] = pause
+        paused = state.setdefault('source_paused_until',{})
+        paused['magnit'] = max(paused.get('magnit',0),pause)
+    state.pop('active_magnit_tree')
+    state['status'] = 'magnit_tree_checked'
+    save_status(runtime,state)
 
 
 def refresh_branch(runtime, client, state, ledger):
@@ -912,18 +1001,35 @@ def tick(runtime):
                                time.time()-state.get('branch_refresh_at', 0) >= BRANCH_REFRESH_INTERVAL)
                 fresh_due = (state.get('last_batch') and
                              time.time()-probe.get('finished_at', 0) >= FRESH_ACCESS_PROBE_INTERVAL)
-                magnit_due = time.time()-state.get('last_magnit_scan_at', 0) >= MAGNIT_SCAN_INTERVAL
-                can_probe = (not (state.get('active_job') or state.get('pending_start')) and (refresh_due or fresh_due or magnit_due)
+                clock = time.time()
+                magnit_ready = max(queue.source_retry_after('magnit'),state.get('source_paused_until',{}).get('magnit',0)) <= clock
+                magnit_due = magnit_ready and clock-state.get('last_magnit_scan_at',0) >= MAGNIT_SCAN_INTERVAL
+                magnit_tree_due = magnit_ready and clock >= state.get('magnit_tree_next_at',0)
+                magnit_active = state.get('active_magnit_tree') or state.get('active_magnit_scan')
+                can_probe = (not (state.get('active_job') or state.get('pending_start') or magnit_active)
+                             and (refresh_due or fresh_due or magnit_due or magnit_tree_due)
                              and not any(get(client, '/api/background-status')['running_jobs'].values()))
-                if state.get('active_branch_refresh') or (can_probe and refresh_due and not fresh_due):
+                if state.get('active_magnit_tree'):
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            scan_magnit_tree_tick(runtime,client,state)
+                elif state.get('active_magnit_scan'):
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            scan_magnit_tick(runtime,client,state,ledger)
+                elif state.get('active_branch_refresh') or (can_probe and refresh_due and not fresh_due):
                     refresh_branch(runtime, client, state, ledger)
                 elif probe.get('job_id') or probe.get('request') or (can_probe and fresh_due):
                     state['status'] = 'fresh_access_probe'
                     poll_fresh_access(runtime, client, state)
-                elif state.get('active_magnit_scan') or (can_probe and magnit_due):
+                elif can_probe and magnit_due:
                     with watch_lock(runtime) as acquired:
                         if acquired:
                             scan_magnit_tick(runtime,client,state,ledger)
+                elif can_probe and magnit_tree_due:
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            scan_magnit_tree_tick(runtime,client,state)
                 else:
                     catalog_tick(runtime, client, state, ledger)
         except (CatalogStartupError, OSError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError) as error:

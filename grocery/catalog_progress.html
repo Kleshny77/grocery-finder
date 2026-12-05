@@ -60,6 +60,9 @@ const backgroundStates={running:'Читает следующие страниц�
  no_nearby_stores:'В заданных зонах нет филиалов «Глобуса»',zones_not_configured:'Для «Глобуса» нужны настроенные зоны',
  globus_discovery_unsupported:'Фоновая регистрация «Глобуса» ещё недоступна на сервере',
  magnit_catalog_running:'Читает каталог «Магнита»',magnit_catalog_checked:'Сохранил проход «Магнита»',
+ magnit_tree_running:'Читает разделы филиала «Магнита»',magnit_tree_checked:'Сохранил проверку разделов «Магнита»',
+ magnit_tree_unsupported:'Фоновое чтение разделов «Магнита» ещё недоступно на сервере',
+ magnit_tree_no_branch:'Ждёт доступного филиала «Магнита»',
  retry_next_tick:'Повторит после ошибки',daily_check_running:'Ждёт ежедневной проверки',
  daily_catchup_running:'Догоняет пропущенную ежедневную проверку',daily_catchup_finished:'Выполнил пропущенную ежедневную проверку'};
 const startupErrors={catalog_startup_timeout:'Локальный сервер не успел запуститься',startup_lock_timeout:'Другой процесс ещё запускает локальный сервер',
@@ -334,7 +337,7 @@ async function load(){
     (data.maintenance_overdue?' · фоновая очередь давно не отчитывалась':'')+
     (last?.reason&&stops[last.reason]?' · '+stops[last.reason]:'');
    const fresh=background.fresh_access_probe,branch=background.last_branch_refresh,globus=background.globus_discovery,
-    scan=background.last_magnit_scan?.branches?.[0];
+    scan=background.last_magnit_scan?.branches?.[0], tree=background.last_magnit_tree;
    $('last-checks').textContent=[
     fresh?.finished_at?'Ozon Fresh · '+time(fresh.finished_at)+' · '+(stops[fresh.reason]||fresh.address_prices+' адресных цен'):'',
     branch?'Филиал · '+(names[branch.source]||branch.source)+' №'+branch.store_id+' · '+
@@ -342,7 +345,9 @@ async function load(){
     globus?.finished_at?'Глобус'+(globus.store_id?' №'+globus.store_id:'')+' · '+time(globus.finished_at)+' · '+(
      globus.status==='categories_queued'?globus.categories_queued+' разделов в плане чтения':
      backgroundStates[globus.status]||stops[globus.status]||'проверка меню не завершилась'):'',
-    scan?.scan?'Магнит · '+scan.address+' · прочитано '+scan.scan.unique_rows_read+' за последнюю попытку':''
+    scan?.scan?'Магнит · '+scan.address+' · прочитано '+scan.scan.unique_rows_read+' за последнюю попытку':'',
+    tree?'Магнит №'+tree.store_id+' · разделов дочитано за проход '+tree.completed_categories+
+     (tree.retry_after>Date.now()/1000?' · пауза до '+time(tree.retry_after):''):''
    ].filter(Boolean).join(' • ');
   }
   $('sources').innerHTML=data.sources.map(x=>'<tr><td>'+esc(names[x.source]||x.source)+'</td><td>'+x.pages_read+'</td><td>'

@@ -217,6 +217,69 @@ def test_magnit_background_resume_uses_the_same_scan_request_and_limits(tmp_path
     assert ledger.scan_position('magnit')['pages']==[{'id':'1','offset':39}]
 
 
+def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_expires(tmp_path, monkeypatch):
+    import grocery.background_maintenance as maintenance
+
+    clock = time.time()
+    monkeypatch.setattr(maintenance.time,'time',lambda:clock)
+    branch = {'source':'magnit','id':'501','address':'Филиал 501','latitude':55.8,'longitude':37.7,
+              'distance_m':200,'identity_status':'source_record','policy':{'connection_required':True}}
+    registry = [dict(branch,id='502',distance_m=40,canonical_store_id='501'),dict(branch,id='503',distance_m=50),
+                dict(branch,id='504',distance_m=60,identity_status='map_candidate'),branch]
+    observed = []
+    polls = []
+
+    def handle(request):
+        path = request.url.path
+        if path=='/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'magnit':{
+                'endpoint':'/api/promotion-scan-jobs/start','request_field':'snapshot_next_categories','max_batch_categories':8}}})
+        if path=='/api/coverage':
+            return httpx.Response(200,json={'stores':registry,'mandatory_progress':{'closed_exclusions':[{'source':'magnit','store_id':'503'}]}})
+        if request.method=='POST':
+            observed.append((request.headers['Idempotency-Key'],json.loads(request.content)))
+            if len(observed)==1:
+                raise httpx.ReadTimeout('response lost',request=request)
+            return httpx.Response(200,json={'status':'running','job_id':'saved-magnit-tree'})
+        assert path=='/api/promotion-scan-jobs/saved-magnit-tree'
+        polls.append(path)
+        if len(polls)==1:
+            return httpx.Response(403)
+        return httpx.Response(200,json={'status':'partial','store_id':'501','stop_reason':'budget',
+            'categories':[{'category_id':7,'state':'read'},{'category_id':8,'state':'partial','next_unread_offset':40}],
+            'pending_category_ids':[8,9],'menu_reconfirmed':True})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            maintenance.scan_magnit_tree_tick(tmp_path,client,{})
+        with pytest.raises(httpx.HTTPStatusError):
+            maintenance.scan_magnit_tree_tick(tmp_path,client,read_status(tmp_path))
+        state = read_status(tmp_path)
+        assert state['active_magnit_tree']['job_id']=='saved-magnit-tree'
+        maintenance.scan_magnit_tree_tick(tmp_path,client,state)
+    assert len(observed)==2 and observed[0]==observed[1]
+    assert observed[0][1]['store_ids']==['501'] and observed[0][1]['snapshot_next_categories']==4
+    assert len(polls)==2 and state['last_magnit_tree']['completed_categories']==1
+    assert state['last_magnit_tree']['pending_categories']==2
+    assert state['magnit_tree_next_at']==clock+maintenance.INTERVAL_SECONDS
+    assert 'active_magnit_tree' not in state and 'last_magnit_scan' not in state
+
+
+def test_magnit_tree_does_not_discover_or_start_during_durable_retailer_pause(tmp_path):
+    from grocery.background_maintenance import scan_magnit_tree_tick
+    from grocery.catalog_queue import CatalogQueue
+
+    def no_call(request):
+        pytest.fail(f'Retailer pause should prevent API admission: {request.url.path}')
+
+    until=time.time()+1800
+    CatalogQueue(tmp_path).pause_source('magnit',until)
+    state={}
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(no_call)) as client:
+        scan_magnit_tree_tick(tmp_path,client,state)
+    assert state['magnit_tree_next_at']==until and 'active_magnit_tree' not in state
+
+
 def test_empty_publisher_result_keeps_retail_failure():
     import asyncio
     from grocery.eda import MultiCatalog
