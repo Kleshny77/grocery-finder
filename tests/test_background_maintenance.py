@@ -3,9 +3,20 @@ import json
 import time
 
 import httpx
+import pytest
 
+from grocery import background_maintenance
 from grocery.background_maintenance import catalog_tick, home_prices, oldest_branch, poll_fresh_access, read_status, scan_magnit_tick, select_cursor, unpriced_branch
 from grocery.deal_watch import Ledger, scheduled_run_due
+from grocery.models import Location
+
+
+@pytest.fixture
+def home_area(monkeypatch):
+    location = Location(address='Тестовая зона', latitude=10.0, longitude=20.0,
+                        radius_m=2000, source='fixture')
+    monkeypatch.setattr(background_maintenance, 'location_for', lambda: location)
+    return location
 
 
 def test_job_storage_samples_once_per_moscow_day_and_ignores_non_job_databases(tmp_path):
@@ -55,24 +66,23 @@ def test_selection_favors_stale_branch_and_skips_blocked_source():
     assert select_cursor(rows, {'perekrestok': now+100}, journal, now=now, cursor_cooldowns={'4': now+100})['id'] == '2'
 
 
-def test_pokra_cursor_cannot_report_a_deal_as_near_home():
-    from grocery.zones import location_for
-
-    pokra = {'id': 'center', 'store': {'latitude': 55.7544, 'longitude': 37.6486, 'distance_m': 20}}
-    location = location_for()
-    home = {'id': 'home', 'store': {'latitude': location.latitude, 'longitude': location.longitude, 'distance_m': 9000}}
+def test_pokra_cursor_cannot_report_a_deal_as_near_home(home_area):
+    pokra = {'id': 'center', 'store': {'latitude': home_area.latitude,
+                                       'longitude': home_area.longitude + 1, 'distance_m': 20}}
+    home = {'id': 'home', 'store': {'latitude': home_area.latitude,
+                                     'longitude': home_area.longitude, 'distance_m': 9000}}
     match, = home_prices([pokra, home])
     assert match['id'] == 'home' and match['store']['distance_m'] < 20
 
 
-def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts():
+def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts(home_area):
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
-    home = {'latitude': 55.8083, 'longitude': 37.7600, 'address': 'Амурская, 1'}
+    home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
     stale = {'source': 'magnit', 'store': home, 'last_price_example': {
         'name': 'Молоко 1 л', 'observed_at': '2026-11-25T10:00:00+00:00'}}
     branches = {'old': stale, 'nearer': {**stale, 'last_price_example': {
         **stale['last_price_example'], 'observed_at': '2026-11-27T10:00:00+00:00'}},
-        'outside': {**stale, 'store': {**home, 'longitude': 37.6486}},
+        'outside': {**stale, 'store': {**home, 'longitude': home_area.longitude + 1}},
         'deferred': {**stale, 'source': 'ermolino'}}
     assert oldest_branch(branches, {}, set(), now=now) == stale
     assert oldest_branch(branches, {'old': now-20}, set(), now=now) == branches['nearer']
@@ -97,7 +107,7 @@ def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     assert unpriced_branch(raw, retry, now=now) is None
 
 
-def test_existing_job_is_recovered_without_another_start(tmp_path):
+def test_existing_job_is_recovered_without_another_start(tmp_path, home_area):
     class Ledger:
         def compare(self, offers, wishes, *, check_wishes):
             assert [o['id'] for o in offers] == ['sku']
@@ -111,7 +121,7 @@ def test_existing_job_is_recovered_without_another_start(tmp_path):
         if request.url.path == '/api/search/result/catalog-prices':
             return httpx.Response(200, json={'offers': [
                 {'id': 'sku', 'source': 'dixy', 'store_context_verified': True,
-                 'store': {'id': 'branch', 'latitude': 55.8083, 'longitude': 37.7600}},
+                 'store': {'id': 'branch', 'latitude': home_area.latitude, 'longitude': home_area.longitude}},
                 {'id': 'other-branch', 'source': 'dixy', 'store': {'id': 'other'}, 'store_context_verified': True},
             ]})
         assert request.url.path == '/api/wishlist'

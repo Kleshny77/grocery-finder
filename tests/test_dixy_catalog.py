@@ -6,7 +6,7 @@ import httpx
 import pytest
 from grocery.dixy import Dixy,index_page,matches_article
 from grocery.dixy_native import DixyNative
-from grocery.models import SearchRequest,SourceResult,Store
+from grocery.models import Location, SearchRequest, SourceResult, Store
 from grocery.engine import Engine
 from grocery.continuation import ContinueRequest,more
 from grocery.eda import MultiCatalog
@@ -14,6 +14,9 @@ from grocery.budget import Budget,BudgetExceeded,current_budget
 from grocery.transport import NetworkBlocked
 
 ADDRESS='Москва, Тестовая, д. 1'
+TEST_LOCATION = Location(address=ADDRESS, latitude=10.0, longitude=20.0, radius_m=1000, source='fixture')
+
+
 def candidates(start=0):
     return [{'id':str(i),'name':f'Творог марка {i} 200г','price':'0.0','available':True} for i in range(100+start,110+start)]
 
@@ -33,7 +36,7 @@ def connect(monkeypatch,mode=None):
         if req.method=='POST':
             q=parse_qs(req.content.decode())
             if q['action']==['getSelfPoints']:
-                return httpx.Response(200,json=[{'id':'1','geometry':{'coordinates':[55.8084,37.7601]},
+                return httpx.Response(200,json=[{'id':'1','geometry':{'coordinates':[TEST_LOCATION.latitude, TEST_LOCATION.longitude]},
                     'properties':{'balloonContentBody':ADDRESS}}])
             assert q['action']==['saveStore'] and q['store_id']==['1']
             assert 'cookie' not in req.headers
@@ -56,7 +59,7 @@ def connect(monkeypatch,mode=None):
 @pytest.mark.asyncio
 async def test_all_index_articles_are_read_with_real_prices_and_pagination(monkeypatch):
     calls=connect(monkeypatch)
-    r=await Dixy(None).search(SearchRequest(query='творог',per_source_limit=10))
+    r=await Dixy(None).search(SearchRequest(query='творог', per_source_limit=10, location=TEST_LOCATION))
     assert len(r.offers)==10 and all(o.price_rub==79.99 and o.store_context_verified for o in r.offers)
     p=r.browser_evidence['pagination'][0]
     assert p['next_offset']==10 and p['total_index_hits']==30 and p['unresolved_product_ids']==[]
@@ -67,7 +70,7 @@ async def test_all_index_articles_are_read_with_real_prices_and_pagination(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices'])
 async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,mode):
-    connect(monkeypatch,mode);r=await Dixy(None).search(SearchRequest(query='творог',per_source_limit=10))
+    connect(monkeypatch,mode);r=await Dixy(None).search(SearchRequest(query='творог', per_source_limit=10, location=TEST_LOCATION))
     p=r.browser_evidence['pagination'][0]
     if mode=='wrong_article':assert r.offers==[] and len(p['unresolved_product_ids'])==10
     if mode=='wrong_store':
@@ -80,7 +83,7 @@ async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,
 
 @pytest.mark.asyncio
 async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tmp_path,monkeypatch):
-    connect(monkeypatch);e=Engine(tmp_path);req=SearchRequest(query='творог',per_source_limit=10)
+    connect(monkeypatch);e=Engine(tmp_path);req=SearchRequest(query='творог', per_source_limit=10, location=TEST_LOCATION)
     try:
         first=await Dixy(e.transport).search(req);sid=e._save_snapshot(req,[first]);stamp=first.offers[0].observed_at
         result=await more(e,sid,ContinueRequest(source='dixy',store_id='1'))
@@ -125,8 +128,9 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
 @pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter'])
 async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp_path, monkeypatch, scenario):
     e=Engine(tmp_path)
-    req=SearchRequest(query='творог')
-    store=Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
+    req = SearchRequest(query='творог', location=TEST_LOCATION)
+    store = Store(id='1', name='Дикси', address=ADDRESS,
+                  latitude=TEST_LOCATION.latitude, longitude=TEST_LOCATION.longitude)
     state={'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_web_store','query':req.query,
            'offset':0,'next_offset':0,'limit':10,'total_index_hits':3,'product_ids':[],'pages_read':0}
     starts=[]
