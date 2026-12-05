@@ -10,7 +10,7 @@ from .catalog_category_audit import reconcile_category
 from .coverage_signals import stamp
 from .deep_catalog import (DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, detail_field_matches_variant,
                            encoded, kbju_complete, listing_gtin, pictured_package_evidence,
-                           snapshot_nutrition_evidence, unresolved_detail_conflicts)
+                           snapshot_nutrition_evidence, unresolved_assortment_variant, unresolved_detail_conflicts)
 from .normalize import amount_from_name, assorted_product, clean, legacy_multipack_total
 from .product_media import verified_photo
 
@@ -67,7 +67,7 @@ def linked_windows(snapshots, child):
 
 def listing_variant(row):
     title = clean(row.get('name'))
-    if not title or assorted_product(title) or row.get('price_state') == 'excluded_adult':
+    if not title or assorted_product(title) or row.get('manufacturer_varies') is True or row.get('price_state') == 'excluded_adult':
         return None
     offer = row.get('offer') or {}
     if offer.get('catalog_product_id') not in (None, '', row['sku']):
@@ -118,6 +118,8 @@ def nutrition_agrees(candidate, other):
 
 
 def product_evidence(start_row, donor_page, donor_row, target_row, donor, local, store_id, clock, donor_labels):
+    if unresolved_assortment_variant('magnit', donor_row, donor) or unresolved_assortment_variant('magnit', target_row, local):
+        return {}
     variant = listing_variant(target_row)
     if variant is None or any(listing_variant(row) != variant for row in (start_row, donor_row)):
         return {}

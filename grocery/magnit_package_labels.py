@@ -9,7 +9,7 @@ import sqlite3
 
 from .catalog_category_fields import exact_detail_url, listing_variant, nutrition_agrees
 from .deep_catalog import (CatalogSnapshots, NUTRITION_FIELDS, branch_matches, kbju_complete,
-                           pictured_package_evidence, snapshot_nutrition_evidence)
+                           manufacturer_unspecified, pictured_package_evidence, snapshot_nutrition_evidence)
 from .magnit_scan import PHOTO_GALLERY_MAX_AGE_SECONDS
 from .models import Nutrition
 from .normalize import clean
@@ -35,7 +35,7 @@ def _restore(offer):
 def _identity(offer, clock):
     if (offer.source != 'magnit' or offer.sales_channel != 'magnit_in_store'
             or not offer.store_context_verified or not offer.store or offer.fulfillment != 'pickup'
-            or offer.price_basis != 'package' or not offer.amount):
+            or offer.price_basis != 'package' or not offer.amount or offer.metrics.get('manufacturer_varies')):
         return None
     sku = offer.catalog_product_id or offer.id
     if sku != offer.id or not sku.isascii() or not sku.isdecimal():
@@ -77,6 +77,8 @@ def _label_for_offer(offer, identity, photo, snapshots, clock):
     for store, page, row, detail, labels in snapshots:
         if not branch_matches(store, offer.store.model_dump()) or listing_variant(row) != identity:
             continue
+        if manufacturer_unspecified(row, detail):
+            return None
         current = {digest: label for digest, label in labels.items()
                    if label['photo']['url'] in photo['images']
                    and (proof.get('url') != label['photo']['url'] or proof['sha256'] == digest)

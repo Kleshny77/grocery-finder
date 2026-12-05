@@ -387,6 +387,37 @@ def magnit_brand(data):
     return None
 
 
+def magnit_various_manufacturers(data):
+    details = data.get('details')
+    if not isinstance(details, list):
+        return False
+    for section in details:
+        if not isinstance(section, dict):
+            continue
+        if (section.get('type') == 'stringType'
+                and clean(section.get('name')).casefold() == 'дополнительная информация'
+                and 'поставляют разные производители' in clean(section.get('value')).casefold()):
+            return True
+        parameters = section.get('parameters')
+        if section.get('type') == 'tableType' and isinstance(parameters, list):
+            if any(isinstance(p, dict) and clean(p.get('name')).casefold() == 'бренд'
+                   and clean(p.get('value')).casefold() == 'различные бренды' for p in parameters):
+                return True
+    return False
+
+
+def set_magnit_nutrition(offer, data, *, manufacturer_varies=None):
+    if manufacturer_varies is None:
+        manufacturer_varies = magnit_various_manufacturers(data)
+    if manufacturer_varies or offer.metrics.get('manufacturer_varies') is True:
+        offer.nutrition = Nutrition()
+        if not offer.metrics.get('manufacturer_varies'):
+            offer.warnings.append('У товара могут быть разные производители. КБЖУ зависит от упаковки.')
+        offer.metrics['manufacturer_varies'] = True
+    else:
+        offer.nutrition = extract_nutrition(data)
+
+
 class Magnit(Provider):
     id, name = "magnit", "Магнит"
     browser_fallback = True
@@ -546,14 +577,15 @@ class Magnit(Provider):
                         o.stock_observed_at = stamp
                         o.stock_evidence = "magnit_branch_detail"
                     o.brand = magnit_brand(detail)
-                    o.nutrition = extract_nutrition(detail)
+                    set_magnit_nutrition(o, detail, manufacturer_varies=(magnit_various_manufacturers(detail)
+                        or search_context_verified and magnit_various_manufacturers(p)))
                     o.url = magnit_product_url(product_id, store.id, store_type, detail)
                     o.observed_at = stamp
                     attach_photo(o,detail.get('id'),clean(detail.get('name')),gallery_urls(detail),o.observed_at)
             except Exception:
                 if listing_bundle:
                     return None
-                o.nutrition = extract_nutrition(p)
+                set_magnit_nutrition(o, p)
                 o.warnings.append("Подробную карточку получить не удалось; использованы цена и остаток из текущего поиска.")
             if listing_bundle and not o.quantity_promotion:
                 return None

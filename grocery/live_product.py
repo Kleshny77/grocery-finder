@@ -9,11 +9,12 @@ from fastapi import HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .jobs import SearchJobs
-from .models import Offer, SearchRequest, now
+from .models import Nutrition, Offer, SearchRequest, now
 from .normalize import clean, finalize_offer, number
 from .product_links import magnit_product_url
 from .progress import current_progress
-from .providers import Magnit, extract_nutrition, store_model, magnit_regular_price, magnit_multibuy_badge, magnit_weighted_price, magnit_stock, magnit_price_expiry
+from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_price_expiry, magnit_regular_price,
+                        magnit_stock, magnit_various_manufacturers, magnit_weighted_price, set_magnit_nutrition, store_model)
 from .discounts import price_is_current
 from .magnit_promotions import magnit_bundle
 from .zones import location_for
@@ -36,9 +37,12 @@ def product_content(data, product_id):
                 {'name': clean(p.get('name')), 'value': clean(p.get('value'))}
                 for p in item.get('parameters', []) if p.get('name') and p.get('value') is not None]})
     ratings = data.get('ratings') or {}
+    manufacturer_varies = magnit_various_manufacturers(data)
+    nutrition = Nutrition() if manufacturer_varies else extract_nutrition(data)
     return {'id': product_id, 'name': clean(data['name']), 'images': images[:20],
             'sections': sections, 'rating': number(ratings.get('rating')),
-            'ratings_count': number(ratings.get('scoresCount')), 'nutrition':extract_nutrition(data).model_dump(), 'observed_at': now()}
+            'ratings_count': number(ratings.get('scoresCount')), 'nutrition':nutrition.model_dump(),
+            **({'manufacturer_varies':True} if manufacturer_varies else {}), 'observed_at': now()}
 
 
 def x5_product_content(data, product_id):
@@ -99,6 +103,9 @@ def parse_branch(data, product_id, store, store_type, *, verified_bundle=None, o
     name = clean(data.get('name'))
     if name:
         row['product_name'] = name
+    manufacturer_varies = magnit_various_manufacturers(data)
+    if manufacturer_varies:
+        row['manufacturer_varies'] = True
     stock, availability = magnit_stock(data)
     row['availability'] = 'available' if availability == 'confirmed' else availability
     if availability != 'unknown':
@@ -126,7 +133,7 @@ def parse_branch(data, product_id, store, store_type, *, verified_bundle=None, o
     if not price_is_current(expires):
         row['status'] = 'expired_price'
         return row
-    offer = finalize_offer(Offer(id=product_id, source='magnit', sales_channel='magnit_in_store',
+    offer = Offer(id=product_id, source='magnit', sales_channel='magnit_in_store',
         name=name, price_basis=price_basis, price_rub=bundle[0] if bundle else price,
         regular_price_rub=regular,
         price_valid_until=expires,
@@ -135,9 +142,11 @@ def parse_branch(data, product_id, store, store_type, *, verified_bundle=None, o
         stock_observed_at=row.get('stock_observed_at'), stock_evidence=row.get('stock_evidence'),
         availability=availability,
         requires_loyalty=not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges', [])),
-        nutrition=extract_nutrition(data), observed_at=row['observed_at'],
+        observed_at=row['observed_at'],
         url=magnit_product_url(product_id, store.id, store_type, data),
-        evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}?storetype={store_type}&catalogtype=1']))
+        evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{product_id}/stores/{store.id}?storetype={store_type}&catalogtype=1'])
+    set_magnit_nutrition(offer, data, manufacturer_varies=manufacturer_varies)
+    finalize_offer(offer)
     attach_photo(offer,product_id,name,gallery_urls(data),row['observed_at'])
     row.update(status='priced', offer=offer.model_dump())
     return row

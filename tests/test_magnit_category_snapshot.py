@@ -399,6 +399,59 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
 
 
 @pytest.mark.asyncio
+async def test_magnit_manufacturer_notice_withholds_exact_fields_but_keeps_price(tmp_path):
+    detail_path = f'/webgate/v2/goods/{FIRST_SKU}/stores/{STORE.id}'
+    title = f'Яйца {FIRST_SKU} 10 шт'
+    photo_url = 'https://images-foodtech.magnit.ru/fixture/original.webp'
+
+    class Upstream(MagnitCategoryAPI):
+        async def read(self, url, **kwargs):
+            data = await super().read(url, **kwargs)
+            path = urlsplit(url).path
+            if path == '/webgate/v2/goods/search':
+                data['items'] = data['items'][:1]
+                data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
+            if path == detail_path:
+                data.update(quantity=4, gallery=[{'type':'IMAGE','url':photo_url}], details=[
+                    {'type':'stringType','name':'Дополнительная информация',
+                     'value':'Характеристики могут отличаться — его поставляют разные производители.'},
+                ])
+            return data
+
+    async with scan_client(tmp_path, Upstream()) as client:
+        first = (await submit_snapshot(client, BODY))['snapshot']
+        sid = first['id']
+        ledger = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+        observed_at = now()
+        photo = {'url':photo_url,'mime':'image/webp','state':'working','sha256':'a'*64,
+                 'checked_at':observed_at}
+        ledger.record_detail(sid, FIRST_SKU, {'state':'verified','verified_name':title,
+            'photo_gallery':{'urls':[photo_url],'observed_at':observed_at},'photo_observation':photo}, observed_at)
+        label = {'basis':'100g','kcal':130,'protein':10,'fat':9,'carbs':1}
+        assert ledger.record_package_label(sid, FIRST_SKU, photo['sha256'], name=title,
+                                           package_amount=10, package_unit='piece', gtin='4600000000008', nutrition=label)
+        original = ledger.pages(sid)
+        assert ledger.manifest(sid)['nutrition_evidence']['confirmed'] == 1
+        result = await submit_snapshot(client, {**BODY, 'snapshot_id':sid,'snapshot_detail_limit':1,
+                                                 'snapshot_retry_details':True})
+        assert result['details_attempted'] == 1
+        trace = (await client.get('/api/catalog-snapshots/'+sid,params={'sku':FIRST_SKU})).raise_for_status().json()
+        assert trace['variant_state'] == 'manufacturer_unspecified' and trace['state'] == 'comparable_price'
+        assert trace['exact_photo_evidence']['state'] == trace['nutrition_evidence']['state'] == 'unknown'
+        assert 'pictured_package_nutrition' not in trace
+        assert trace['detail_observation']['manufacturer_variation_observed_at']
+        assert ledger.package_labels(sid, FIRST_SKU)[FIRST_SKU]
+        assert ledger.pages(sid) == original
+        report = (await client.get('/api/catalog-tree-coverage/magnit/'+STORE.id)).raise_for_status().json()
+        assert report['observed_unique_skus'] == report['unknown_variant_skus'] == 1
+        assert report['observed_unique_variants'] == 0
+        category = next(row for row in report['categories'] if row['id']==EGGS['id'])
+        assert category['manufacturer_unspecified_skus'] == 1
+        assert category['field_coverage']['price']['confirmed'] == 1
+        assert category['field_coverage']['working_photo']['confirmed'] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('condition, unit_minor, total_price, assorted, requires_loyalty', [
     ('1 + 1 по карте', 501, 10.01, False, True),
     ('от 2 шт по карте', 3999, 79.98, False, True),
