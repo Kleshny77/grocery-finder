@@ -139,27 +139,41 @@ class LentaNutritionEvidence:
         self.path = Path(runtime)/'lenta-nutrition.sqlite3'
 
     def record_public_card(self, target, card):
-        identity = target.identity()
-        if not identity or not isinstance(card, dict) or target.price_basis != 'package':
-            raise ValueError('Нужен точный фасованный товар из адресного раздела «Ленты».')
-        name = card.get('published_name')
-        if (not isinstance(name, str) or canonical_text(name) != canonical_text(target.name)
-                or amount_from_name(name) != (target.amount, target.amount_unit)):
-            raise ValueError('Название или размер упаковки не совпадает с публичной карточкой «Ленты».')
+        return self.record_public_cards([(target,card)])[0]
+
+    def record_public_cards(self, cards):
         clock = time.time()
-        observation = published_reading(target.id, card, clock)
-        if any(field not in observation['values'] for field in NUTRIENTS):
-            raise ValueError('В публичной карточке нужны все четыре значения КБЖУ.')
-        key = catalog_variant(identity)
-        observed = card_observed_time(observation['read_at'])
-        saved = json.dumps(observation, ensure_ascii=False, sort_keys=True)
+        prepared = []
+        for target,card in cards:
+            try:
+                identity = target.identity()
+                if not identity or not isinstance(card,dict) or target.price_basis != 'package':
+                    raise ValueError('Нужен точный фасованный товар из адресного раздела «Ленты».')
+                name = card.get('published_name')
+                if (not isinstance(name,str) or canonical_text(name) != canonical_text(target.name)
+                        or amount_from_name(name) != (target.amount,target.amount_unit)):
+                    raise ValueError('Название или размер упаковки не совпадает с публичной карточкой «Ленты».')
+                observation = published_reading(target.id,card,clock)
+                if any(field not in observation['values'] for field in NUTRIENTS):
+                    raise ValueError('В публичной карточке нужны все четыре значения КБЖУ.')
+                prepared.append((catalog_variant(identity),target.id,observation))
+            except ValueError as error:
+                raise ValueError(f'Артикул {target.id}. {error}') from error
+        if not prepared:
+            return []
+
+        results = []
         with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
             self.path.chmod(0o600)
             db.execute('''CREATE TABLE IF NOT EXISTS public_cards(
                 variant TEXT NOT NULL, observed REAL NOT NULL, evidence TEXT NOT NULL,
                 PRIMARY KEY(variant,observed,evidence))''')
-            changed = db.execute('INSERT OR IGNORE INTO public_cards VALUES(?,?,?)',(key,observed,saved)).rowcount
-        return {'inserted':bool(changed),'sku':target.id,**observation}
+            for key,sku,observation in prepared:
+                observed = card_observed_time(observation['read_at'])
+                saved = json.dumps(observation,ensure_ascii=False,sort_keys=True)
+                changed = db.execute('INSERT OR IGNORE INTO public_cards VALUES(?,?,?)',(key,observed,saved)).rowcount
+                results.append({'inserted':bool(changed),'sku':sku,**observation})
+        return results
 
     def record_manufacturer_card(self, target, card):
         identity = target.identity()

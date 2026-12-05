@@ -456,6 +456,29 @@ def test_public_card_conflict_removes_previously_projected_label(tmp_path):
     assert verified_label_origin(conflict) is None
 
 
+def test_public_card_batch_validation_leaves_no_partial_import(tmp_path):
+    title = 'Яйцо куриное С1 ЛЕНТА FRESH, 10шт'
+    first = listed_offer().model_copy(update={
+        'name':title,'amount':10,'amount_unit':'piece','price_basis':'package','metrics':{}})
+    second_sku = '516649'
+    second_title = 'Яйцо куриное С0 ЛЕНТА FRESH, 10шт'
+    second = first.model_copy(update={'id':second_sku,'catalog_product_id':second_sku,'name':second_title})
+    first_target, second_target = offer_target(first), offer_target(second)
+    first_reading = published(PICTURED) | {'published_name':title}
+    second_reading = published(PICTURED | {'kcal':355},sku=second_sku) | {'published_name':second_title}
+    ledger = LentaNutritionEvidence(tmp_path)
+
+    with pytest.raises(ValueError,match=second_sku):
+        ledger.record_public_cards([(first_target,first_reading),
+                                    (second_target,second_reading | {'published_name':title})])
+    assert not ledger.path.exists()
+
+    batch = [(first_target,first_reading),(second_target,second_reading)]
+    assert [row['inserted'] for row in ledger.record_public_cards(batch)] == [True,True]
+    assert [row['inserted'] for row in ledger.record_public_cards(batch)] == [False,False]
+    assert [item.nutrition.kcal for item in ledger.apply_offers([first,second])] == [350,355]
+
+
 def test_manufacturer_nutrition_requires_current_variant_photo_and_exposes_retailer_conflict(tmp_path):
     from grocery.lenta_category_fields import category_field_coverage
     from grocery.lenta_nutrition import MANUFACTURER_CARD_SCOPE
