@@ -9,7 +9,9 @@ import pytest
 from PIL import Image
 
 from grocery.bristol import Bristol, category_listing_card, native_product_photo
+from grocery.bristol_photos import BristolPhotos, audit, category_targets
 from grocery.budget import Budget, BudgetClient, BudgetExceeded, current_budget
+from grocery.catalog_progress import CatalogProgress
 from grocery.models import SearchRequest, now
 from grocery.product_media import image_url, saved_photo, verify_photo
 
@@ -127,6 +129,54 @@ def test_category_card_retains_candidate_without_price_stock_or_working_photo():
     assert card['published_availability'] == 'unknown'
     assert 'price_rub' not in card and 'working_photo' not in card and 'nutrition' not in card
     assert 'photo_candidate' not in category_listing_card(product(main_photo='https://example.org/photo.png'), stamp)
+
+
+@pytest.mark.asyncio
+async def test_category_audit_counts_matching_distinct_images_after_reopening(tmp_path, monkeypatch):
+    from grocery import bristol_photos
+
+    second_url = PHOTO.replace('000000000001.png', '000000000002.png')
+    listing = [product(), product(id=8173, name=NAME.replace('205Г', '400Г'), main_photo=second_url)]
+    published = {'category_id':135, 'title':'Молочные продукты', 'slug':'milk', 'head_verified':False}
+    store = {'id':'661', 'address':'Тестовая улица, 9'}
+    progress = CatalogProgress(tmp_path)
+
+    def save_pass():
+        stamp = now()
+        cards = {str(item['id']): category_listing_card(item, stamp) for item in listing}
+        return progress.record('bristol', store, 'direct', 'категория 135', cards,
+                               scope='published_product_category', sku_card_observations=cards,
+                               published_category=published)
+
+    row = save_pass()
+    targets = category_targets(row)
+    calls = []
+
+    async def verify(http, source, url):
+        assert source == 'bristol'
+        calls.append(url)
+        return {'state':'working', 'url':url, 'mime':'image/png', 'sha256':'a' * 64, 'checked_at':now()}
+
+    monkeypatch.setattr(bristol_photos, 'verify_photo', verify)
+    assert (await audit(tmp_path, row['key'], 1))['confirmed_working'] == 1
+    fields = CatalogProgress(tmp_path).rows()[0]['catalog_field_coverage']
+    assert calls == [PHOTO]
+    assert fields['working_photo'] == {'confirmed':1,'total':2}
+    assert fields['availability'] == {'confirmed':0,'total':2}
+    assert fields['assortment']['total'] is None
+
+    assert (await audit(tmp_path, row['key'], 1))['confirmed_working'] == 0
+    assert calls == [PHOTO, second_url]
+    assert CatalogProgress(tmp_path).rows()[0]['catalog_field_coverage']['working_photo']['confirmed'] == 0
+
+    # A new package with the same URL cannot reuse the original proof.
+    listing[0]['name'] = NAME.replace('205Г', '250Г')
+    save_pass()
+    assert CatalogProgress(tmp_path).rows()[0]['catalog_field_coverage']['working_photo']['confirmed'] == 1
+
+    photos = BristolPhotos(tmp_path)
+    assert photos.save(targets['8173'], {'state':'not_found', 'checked_at':now()})
+    assert CatalogProgress(tmp_path).rows()[0]['catalog_field_coverage']['working_photo']['confirmed'] == 0
 
 
 @pytest.mark.asyncio
