@@ -1,12 +1,13 @@
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from hashlib import sha256
 
 import httpx
 import pytest
 
 from grocery.budget import consume
-from grocery.deep_catalog import CatalogSnapshots
+from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots
 from grocery.magnit_field_jobs import next_magnit_field_job, scheduled_card_candidates
 from grocery.magnit_scan import SORT
 from grocery.promotion_scan import PromotionScanRequest
@@ -21,7 +22,7 @@ from tests.test_magnit_category_snapshot import (
     scan_client,
     submit_snapshot,
 )
-from tests.test_product_media import png
+from tests.test_product_media import WEBP, png
 
 
 EGGS_ID = EGGS['id']
@@ -214,6 +215,63 @@ async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(
     assert resumed['categories'][0]['resumed_from_offset'] == 40
     assert saved.page(partial['snapshot_id'], 0) == original_page
     assert not resumed['full_assortment_verified'] and not resumed['physical_shelf_verified']
+
+
+@pytest.mark.parametrize('changed_menu',[False,True])
+@pytest.mark.asyncio
+async def test_batch_uses_saved_card_only_after_the_menu_is_reconfirmed(tmp_path, changed_menu):
+    source = 'magnit'
+    channel = 'magnit_in_store'
+    sku = '2001'
+    name = f'Молоко {sku} 500 мл'
+    image_path = f'/plain/s3://img-dostavka/catalog/pim/goods/{sku}/image/'+('c'*32)+'.jpeg@webp'
+    cdn = 'https://images-foodtech.magnit.ru/'
+    image_url = cdn+('A'*43)+'/rs:fit:1600:1600'+image_path
+    small_url = cdn+('B'*43)+'/rs:fit:400:400'+image_path
+    store = STORE.model_dump()
+
+    class Publisher(MagnitBatchAPI):
+        async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
+            page = await super().read(url,method=method,params=params,json=json,**kwargs)
+            if json and json.get('categories')==[MILK_ID]:
+                page['items'][0]['gallery'] = [{'type':'IMAGE','url':small_url}]
+            return page
+
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    donor = snapshots.start(source,store,channel,SORT,40,scope=CATEGORY_SCOPE,
+                            category={**DAIRY,'path':[DAIRY],'child_ids':[EGGS_ID,MILK_ID]})
+    clock = datetime.now(timezone.utc)-timedelta(minutes=1)
+    observed_at = clock.isoformat()
+    detail_at = (clock+timedelta(seconds=1)).isoformat()
+    snapshots.record(donor,store=store,channel=channel,offset=0,total=1,next_offset=None,
+                     rows=[{'sku':sku,'name':name,'price_state':'unpriced','availability':'unknown',
+                            'offer':None}],observed_at=observed_at,category_echo=DAIRY)
+    snapshots.record_detail(donor,sku,{
+        'state':'verified','verified_name':name,
+        'source_url':f'https://magnit.ru/webgate/v2/goods/{sku}/stores/{STORE.id}?storetype=1&catalogtype=1',
+        'nutrition':{'basis':'100ml','kcal':50,'protein':3,'fat':2,'carbs':5},
+        'photo_gallery':{'urls':[image_url],'observed_at':detail_at},
+        'photo_observation':{'url':image_url,'mime':'image/webp','state':'working',
+                             'checked_at':detail_at,'sha256':sha256(WEBP).hexdigest()},
+    },detail_at)
+    publisher = Publisher(replace_menu=changed_menu)
+    async with scan_client(tmp_path,publisher) as client:
+        batch = await submit_snapshot(client,automatic_body(2)|{'max_pages':2})
+        milk = next(row for row in batch['categories'] if row['category_id']==MILK_ID)
+        sid = milk['snapshot_id']
+        manifest = (await client.get(snapshot_url(sid))).raise_for_status().json()
+        trace = (await client.get(snapshot_url(sid),params={'sku':sku})).raise_for_status().json()
+    assert batch['menu_reconfirmed'] is not changed_menu
+    assert publisher.calls[-1]==MENU
+    assert snapshots.details(sid)=={}
+    assert manifest['field_coverage']['price']['confirmed']==2
+    assert manifest['field_coverage']['complete_card']['confirmed']==int(not changed_menu)
+    if changed_menu:
+        assert 'reused_variant_evidence' not in trace
+    else:
+        inherited = trace['reused_variant_evidence']
+        assert inherited['automatic_donor_snapshot_ids']==[donor]
+        assert inherited['photo']['checked_at']==inherited['nutrition']['observed_at']==detail_at
 
 
 @pytest.mark.asyncio
