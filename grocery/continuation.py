@@ -128,7 +128,8 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
         saved = []
         if not repair_evidence:
             anchors, due, next_saved = saved_dixy_retry_selection(row,candidates,time.time())
-            legacy = candidates - anchors.keys()
+            allow_index_retry = completed_dixy_price_cursor(row)
+            legacy = candidates - anchors.keys() if allow_index_retry else set()
             reasons = row.get('unresolved_reasons') or {}
             expired_quote_due = any(reasons.get(sku)=='price_expired' for sku in due)
             if due and (expired_quote_due or not legacy or last_retry.get('retry_kind') != 'saved_articles'):
@@ -136,8 +137,10 @@ async def retry_prices(engine, queue_id, budget_seconds, *, repair_evidence=Fals
                 candidates = {anchor['id'] for anchor in saved}
             elif legacy:
                 candidates = legacy
-            else:
+            elif next_saved:
                 return {'status':'backoff','retry_after':next_saved}
+            else:
+                return {'status':'price_retry_not_available'}
         if progress is not None and previous is None:
             progress[origin_key]=origin
             if save:=save_progress.get():

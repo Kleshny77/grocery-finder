@@ -1022,7 +1022,16 @@ def unresolved_reasons(row, days):
 
 
 def can_retry_prices(row):
-    return completed_dixy_price_cursor(row) and bool(row['unresolved_ids'])
+    if row['source']!='dixy' or not row.get('unresolved_ids'):
+        return False
+    if completed_dixy_price_cursor(row):
+        return True
+    state = row['state']
+    following = state.get('next_offset')
+    return (row['status']=='pending' and cursor_channel(state) in DIXY_STORE_CHANNELS
+            and state.get('scope')=='network_index_then_store_article_prices'
+            and type(following) is int and following>0 and bool(row.get('dixy_retry_anchors'))
+            and row.get('read_day')==observation_day(time.time()))
 
 
 def completed_dixy_price_cursor(row):
@@ -1102,14 +1111,21 @@ def saved_dixy_retry_selection(row, candidates, clock):
     from .dixy import dixy_article_anchor
 
     anchors = {}
+    checked = row.get('dixy_saved_retry_times',{})
+    next_attempt = {}
+    incomplete = row['status']!='complete'
+    day = observation_day(clock) if incomplete else None
+    if incomplete and row.get('read_day') != day:
+        return {},[],0
     recheck = set(row.get('dixy_retry_recheck',()))
     for sku, raw in row.get('dixy_retry_anchors',{}).items():
         if (sku in candidates and sku not in recheck
                 and (anchor := dixy_article_anchor(raw)) and anchor['id'] == sku
-                and card_observed_time(raw.get('index_observed_at')) is not None):
+                and (indexed := card_observed_time(raw.get('index_observed_at'))) is not None
+                and (not incomplete or indexed<=clock and observation_day(indexed)==day)):
             anchors[sku] = anchor
-    checked = row.get('dixy_saved_retry_times',{})
-    next_attempt = {sku:checked.get(sku,0) + DIXY_EMPTY_SWEEP_FIRST_DELAY for sku in anchors}
+            wait = checked.get(sku,0) + DIXY_EMPTY_SWEEP_FIRST_DELAY
+            next_attempt[sku] = max(wait,indexed+CURSOR_FAILURE_COOLDOWN) if incomplete else wait
     reasons = row.get('unresolved_reasons') or {}
     due = sorted((sku for sku,stamp in next_attempt.items() if stamp <= clock),
                  key=lambda sku:(reasons.get(sku)!='price_expired',next_attempt[sku],sku))
@@ -1195,7 +1211,9 @@ def scheduled_at(row, state, *, retry_prices=False):
         if row.get('dixy_retry_anchors'):
             candidates = set(row['unresolved_ids'])
             anchors, _, next_attempt = saved_dixy_retry_selection(row,candidates,time.time())
-            if candidates <= anchors.keys():
+            if row['status']!='complete' and not anchors:
+                return None
+            if row['status']!='complete' or candidates <= anchors.keys():
                 next_exact = next_attempt
         return max(pause, price_retry_backoff(retry), checked+CURSOR_FAILURE_COOLDOWN if checked else 0, next_exact)
     if row['status'] != 'complete':

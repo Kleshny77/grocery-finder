@@ -94,6 +94,37 @@ async def retry(api, saved, requests=12):
 
 
 @pytest.mark.asyncio
+async def test_partial_dixy_pass_rechecks_exact_article_without_advancing_the_index(tmp_path, monkeypatch):
+    from grocery import catalog_queue
+
+    fixture = DixyIndexFixture(monkeypatch)
+    fixture.index_articles = [str(sku) for sku in range(100,111)]
+    async with local_dixy(tmp_path) as (engine, api):
+        await engine.search(dixy_search())
+        saved, = engine.catalog_queue.rows()
+        assert saved['status']=='pending' and saved['state']['next_offset']==10
+        assert saved['unresolved_ids']==['100']
+        due = catalog_queue.scheduled_at(saved,{},retry_prices=True)
+        assert due > time.time()
+        fixture.index_reads.clear()
+        fixture.article_reads.clear()
+        delayed = await retry(api,saved)
+        assert delayed['status']=='backoff' and not fixture.index_reads and not fixture.article_reads
+
+        monkeypatch.setattr(catalog_queue,'CURSOR_FAILURE_COOLDOWN',0)
+        fixture.articles_without_card.clear()
+        recovered = await retry(api,saved)
+        assert recovered['retry_kind']=='saved_articles' and recovered['confirmed']==1
+        assert fixture.article_reads==['100'] and not fixture.index_reads
+        current = engine.catalog_queue.get(saved['id'])
+        assert current['state']==saved['state'] and current['last_attempt']==saved['last_attempt']
+        assert current['status']=='pending' and not current['unresolved_ids']
+        observed, = CatalogProgress(tmp_path).rows()
+        assert observed['unique_products_read']==10 and observed['next_offset']==10
+        assert observed['catalog_field_coverage']['price']['confirmed']==10
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('same_variant', [True, False])
 async def test_expired_address_price_enters_the_saved_article_queue(tmp_path, monkeypatch, same_variant):
     import grocery.background_maintenance as maintenance
