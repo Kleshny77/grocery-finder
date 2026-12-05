@@ -222,7 +222,7 @@ class Dixy:
             if not verified:
                 mismatches += 1
                 warnings.append("Сайт не подтвердил запрошенный магазин в карточке; цена и наличие требуют проверки.")
-            if delivery and not req.branch_price_only:
+            if delivery:
                 warnings.append("Адрес магазина подтверждается отдельно от покрытия доставкой: адрес получателя, стоимость и минимум доставки не подтверждены.")
             field_amount, field_unit = amount_from_name(clean(raw.get("weight")))
             if amount and field_amount and (field_amount != amount or field_unit != unit):
