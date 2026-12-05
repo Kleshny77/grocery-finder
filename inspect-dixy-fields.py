@@ -116,8 +116,8 @@ def reusable_fields(runtime, anchors, observed, read_at):
 
 
 def checkpoint(path, report, anchors):
-    items = report['observations']
-    reused = report.get('reused_fields',{})
+    items = {sku:fields for sku,fields in report['observations'].items() if sku in anchors}
+    reused = {sku:fields for sku,fields in report.get('reused_fields',{}).items() if sku in anchors}
     labels = {}
     for sku, anchor in anchors.items():
         row = items.get(sku,{})
@@ -133,6 +133,7 @@ def checkpoint(path, report, anchors):
         working_photo=distinct_photo_keys(photos),
     )
     report['public_detail_status'] = dict(Counter(row['status'] for row in items.values()))
+    report['unresolved_variant_articles'] = len(report['anchors'])-len(anchors)
     report['public_details_pending'] = (len(anchors) - len(items) - len(reused)
                                         + sum(row.get('pending', False) for row in items.values()))
     report['updated_at'] = now()
@@ -230,6 +231,8 @@ async def inspect(http, path, report, anchors, max_cards, seconds):
 
 async def run(args):
     context, anchors = load_sample(args.runtime, args.store, args.query, getattr(args,'channel',CHANNEL))
+    exact = {sku:anchor for sku,anchor in anchors.items()
+             if product_key(sku,anchor['product_id'],anchor['title'],anchor['url'])}
     path = args.report
     destination = getattr(args,'publish_to',None)
     if path.is_relative_to(args.runtime):
@@ -254,14 +257,14 @@ async def run(args):
             report = {'scope': REPORT_SCOPE, 'context': context, 'anchors': anchors, 'observations': {},
                       'price_is_archived': True, 'branch_catalog_total_known': False, 'shelf_reference': 'missing'}
         if getattr(args,'reuse_verified',False) or 'reused_fields' in report:
-            report['reused_fields'] = reusable_fields(args.runtime,anchors,report['observations'],time.time())
+            report['reused_fields'] = reusable_fields(args.runtime,exact,report['observations'],time.time())
         transport = Transport(args.runtime)
         try:
-            await inspect(transport.http, path, report, anchors, args.max_cards, args.seconds)
+            await inspect(transport.http, path, report, exact, args.max_cards, args.seconds)
         finally:
             await transport.close()
     result = {key: report[key] for key in ('context', 'catalog_fields', 'public_detail_status',
-                                          'public_details_pending', 'last_run')}
+                                          'public_details_pending', 'last_run','unresolved_variant_articles')}
     if 'reused_fields' in report:
         result['reused_fields'] = len(report['reused_fields'])
     return result
