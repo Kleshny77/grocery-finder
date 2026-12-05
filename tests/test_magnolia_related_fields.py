@@ -151,7 +151,9 @@ async def test_magnolia_new_missing_card_revokes_borrowed_label(tmp_path, monkey
             assert before['field_audit']['reused_photos'] == 0
 
             source.detail_missing = True
-            await submit_fields(api, target['id'])
+            current = await submit_fields(api, target['id'])
+            assert current['field_audit']['reused_nutrition'] == 0
+            assert current['field_coverage']['nutrition']['confirmed'] == 0
             after = await pass_for(api, CATEGORY)
             assert after['field_audit']['reused_nutrition'] == 0
             assert after['field_audit']['detail_failures'] == {'not_found': 1}
