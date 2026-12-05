@@ -684,3 +684,103 @@ async def test_lenta_background_catalog_resumes_a_section_from_the_saved_menu(tm
             assert len(engine.catalog_queue.rows())==3
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('denied',[False,True])
+async def test_lenta_background_refresh_preserves_complete_pass_until_valid_terminal_page(tmp_path,monkeypatch,denied):
+    import sqlite3
+    import time
+    from contextlib import closing
+    from datetime import datetime, timezone
+
+    from grocery.background_maintenance import prepare_catalog_attempt, select_cursor
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.catalog_queue import CatalogQueue, lenta_refresh_due
+    from grocery.engine import Engine
+    from grocery.lenta import PICKUP_CHANNEL
+    from tests.test_magnolia_category import category_api
+
+    engine = Engine(tmp_path)
+    calls = []
+    refresh = False
+    old_stamp = time.time() - 25*3600
+    menu = [{'id':28,'name':'Гречка','parentId':0,'level':1}]
+
+    async def cached_json(url, **kwargs):
+        return {'hubs':[HUB]} if url.endswith('/hub') else {'stores':[DIRECTORY]}
+
+    async def read_json(url,params):
+        if url.endswith('/categories'):
+            return {'categories':menu}
+        assert params['stores']=='1515' and params['channel']=='locc' and params['categoryId']==28
+        offset=params['offset']
+        calls.append(offset)
+        if refresh and denied and offset:
+            request=httpx.Request('GET',url)
+            raise httpx.HTTPStatusError('Rate limited',request=request,
+                response=httpx.Response(429,request=request,headers={'Retry-After':'3600'}))
+        ids = list(range(2,43)) if refresh else [1,2]
+        return {'total':len(ids),'items':[{'id':i,'storeId':1515,'categoryId':28,'isWeight':False,
+                'name':f'Гречка {i} 200 г','prices':{'price':12900 if refresh else 9900}}
+                for i in ids[offset:offset+40]]}
+
+    monkeypatch.setattr(engine.transport,'cached_json',cached_json)
+    monkeypatch.setattr(engine.transport,'json',read_json)
+    progress = CatalogProgress(tmp_path)
+    def saved():
+        return progress.saved_pass('lenta','1515',PICKUP_CHANNEL,'раздел 28','28')
+
+    try:
+        async with category_api(engine) as api:
+            async def submit(body,key):
+                result=(await api.post('/api/catalog-queue/continue',json=body,
+                                        headers={'Idempotency-Key':'lenta-freshness-'+key})).raise_for_status().json()
+                while result.get('status')=='running':
+                    result=(await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+                return result
+
+            with monkeypatch.context() as earlier:
+                earlier.setattr('grocery.catalog_queue.time',SimpleNamespace(time=lambda:old_stamp))
+                earlier.setattr('grocery.lenta_catalog.now',lambda:datetime.fromtimestamp(old_stamp,timezone.utc).isoformat())
+                response=await submit({'lenta_category':{'store_id':'1515','category_id':28,
+                    'location':REQ.location.model_dump() | {'address':DIRECTORY['address']}}},'old')
+            existing=engine.catalog_queue.get(response['queue_id'])
+            assert existing['status']=='complete' and lenta_refresh_due(existing)==old_stamp+86400
+            unread=existing | {'id':'unread','status':'pending','last_attempt':time.time(),
+                               'state':existing['state'] | {'next_offset':0,'lenta_head_verified':False}}
+            assert select_cursor([existing,unread],{},{},now=time.time())['id']=='unread'
+            assert select_cursor([existing,unread],{},{},now=time.time(),refresh_slot=True)['id']==existing['id']
+            original=saved()
+            assert original['ids']==['1','2'] and original['sku_prices']['2']['price_rub']==99
+
+            refresh = True
+            first=prepare_catalog_attempt(tmp_path,{})
+            assert first['request']['queue_id']==existing['id'] and first['request']['max_requests']==6
+            await submit(first['request'],first['attempt_key'])
+            assert saved()==original and calls==[0,0]
+            await submit(first['request'],first['attempt_key'])
+            assert calls==[0,0]
+            engine.search_snapshots.clear()
+            reopened=CatalogQueue(tmp_path).get(existing['id'])
+            assert reopened['state']['next_offset']==40
+            report=(await api.get('/api/catalog-progress?lenta_store_id=1515')).raise_for_status().json()['passes'][0]
+            assert report['unique_products_read']==2 and report['refresh_pending']['observed_skus']==40
+            tail=prepare_catalog_attempt(tmp_path,{'batches_started':1})
+            result=await submit(tail['request'],tail['attempt_key'])
+            if denied:
+                assert result['status']=='rate_limited' and saved()==original
+                assert calls==[0,0,0,40]
+                assert prepare_catalog_attempt(tmp_path,{}) is None
+            else:
+                assert calls==[0,0,0,40,0]
+                published=saved()
+                assert published['complete'] and set(published['ids'])=={str(i) for i in range(2,43)}
+                assert published['sku_prices']['2']['price_rub']==129
+                assert '1' not in published['sku_prices']
+                with closing(sqlite3.connect(progress.path)) as db:
+                    assert db.execute('SELECT started_at FROM lenta_category_archives WHERE pass_key=?',
+                                      (original['key'],)).fetchall()==[(original['started_at'],)]
+                    assert not db.execute('SELECT 1 FROM lenta_category_refreshes').fetchone()
+    finally:
+        await engine.transport.close()

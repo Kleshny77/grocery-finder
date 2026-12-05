@@ -1141,6 +1141,18 @@ def perekrestok_refresh_due(row):
     return None
 
 
+def lenta_refresh_due(row):
+    from .lenta_catalog import SECTION_MAX_AGE
+
+    state = row['state']
+    stamp = state.get('read_at')
+    if (lenta_category_id(state) is not None and row['status']=='complete'
+            and state.get('lenta_head_verified') is True
+            and state.get('next_offset') is None and type(stamp) in (float,int) and math.isfinite(stamp) and stamp>0):
+        return stamp + SECTION_MAX_AGE
+    return None
+
+
 def magnolia_refresh_due(row):
     state = row['state']
     read_at = state.get('read_at')
@@ -1190,7 +1202,7 @@ def scheduled_at(row, state, *, retry_prices=False):
         return max(pause, row.get('retry_after', 0))
     if (refresh := perekrestok_refresh_due(row)) is not None:
         return max(pause, refresh)
-    if (refresh := magnolia_refresh_due(row)) is not None:
+    if (refresh := magnolia_refresh_due(row) or lenta_refresh_due(row)) is not None:
         return max(pause, row.get('retry_after',0), refresh)
     return None
 
@@ -1560,7 +1572,8 @@ class CatalogQueue:
                 or max(self.source_retry_after('lenta'),maintenance.get('source_paused_until',{}).get('lenta',0))>clock):
             return None
         lenta_rows = [row for row in rows if row['source']=='lenta' and lenta_category_id(row['state']) is not None]
-        if any((due:=scheduled_at(row,maintenance)) is not None and due<=clock for row in lenta_rows):
+        if any(row['status']!='complete' and (due:=scheduled_at(row,maintenance)) is not None and due<=clock
+               for row in lenta_rows):
             return None
         with closing(sqlite3.connect(self.path)) as db, db:
             menus = [json.loads(data) for data, in db.execute('SELECT data FROM lenta_menus WHERE observed<=?',(clock,))]
@@ -2518,6 +2531,8 @@ class CatalogQueue:
                     variants = (result.browser_evidence.get('lenta_variant_anchors') or {}) if result else {}
                     depth.update(pass_context=str(lenta_category), published_category=published_category,
                                  variant_anchors={sku:variants[sku] for sku in processed if sku in variants})
+                    if refresh := state.get('lenta_refresh'):
+                        depth['lenta_refresh'] = refresh
                 if pages_read and 'sku_categories' in state and 'sku_categories' not in depth:
                     depth['sku_categories'] = state['sku_categories']
                 if branch_prices is not None:
@@ -2584,6 +2599,8 @@ class CatalogQueue:
             state.update(unresolved_reasons={},lenta_head_verified=False)
             state.pop('lenta_head',None)
             state.pop('lenta_boundary',None)
+            if refresh := state.get('lenta_refresh'):
+                state['lenta_refresh'] = refresh | {'generation':uuid4().hex}
         if state['source'] in {'bristol','winelab','amwine','fixprice'}:
             state.update(boundary_ids=[],unresolved_reasons={},pages_read=0)
             for key in ('initial_processed_ids','processed_product_ids'):

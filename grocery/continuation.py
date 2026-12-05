@@ -10,7 +10,7 @@ from .background_ozon import BackgroundOzon
 from .dixy import Dixy, read_failure_details
 from .dixy_native import DixyNative
 from .lenta import Lenta
-from .lenta_catalog import category_id as lenta_category_id
+from .lenta_catalog import category_id as lenta_category_id, refresh_context as lenta_refresh_context
 from .magnolia import Magnolia
 from .bristol import Bristol
 from .winelab import WinelabNative
@@ -46,11 +46,12 @@ class ContinueRequest(BaseModel):
     yield_at_page_boundary:bool=False
 
 
-def options(snapshot, *, refresh_magnolia=False):
+def options(snapshot, *, refresh_magnolia=False, refresh_lenta=False):
     return [row for r in snapshot.results if not r.cache_hit for row in r.browser_evidence.get('pagination',[])
             if sales_scope_allowed(row['source'], cursor_channel(row))
             and (cursor_position(row,following=True) is not None
-                 or refresh_magnolia and magnolia_cursor_scope(row))]
+                 or refresh_magnolia and magnolia_cursor_scope(row)
+                 or refresh_lenta and lenta_category_id(row) is not None)]
 
 
 def same_cursor(a,b):
@@ -262,12 +263,14 @@ async def more_globus(engine, snapshot, search_id, request, state):
     return response
 
 
-async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_magnolia=False,magnolia_reader=None):
+async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_magnolia=False,refresh_lenta=False,
+               magnolia_reader=None):
     async with engine.search_lock:
         snapshot=engine._get_snapshot(search_id)
         if request.source not in SUPPORTED_SOURCES:return {'status':'not_supported','source':request.source,
             'message':'Продолжение страниц этого источника не подтверждено. Поисковые подсказки не выдаются за полный каталог.'}
-        states=[p for p in options(snapshot,refresh_magnolia=refresh_magnolia) if p['source']==request.source
+        states=[p for p in options(snapshot,refresh_magnolia=refresh_magnolia,refresh_lenta=refresh_lenta)
+                if p['source']==request.source
                 and (p.get('store') or {}).get('id')==request.store_id
                 and (not request.query or p['query']==request.query)]
         if not states:return {'status':'no_next_page','message':'Нет подтверждённого продолжения этого каталога.'}
@@ -313,7 +316,22 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
             if saved.get('retry_after',0)>time.time():
                 return {'status':'backoff','retry_after':saved['retry_after'],'pages_read':0,'search_id':search_id}
             state=saved['state']
-            if cursor_position(state,following=True) is None:
+            if cursor_position(state,following=True) is None and refresh_lenta:
+                from .background_maintenance import read_status
+                from .catalog_queue import lenta_refresh_due
+
+                runtime = engine.transport.runtime
+                due = lenta_refresh_due(saved)
+                if due is None or due>time.time():
+                    return {'status':'no_next_page','pages_read':0,'search_id':search_id}
+                if (pause := catalog_cooldown(saved,read_status(runtime)))>time.time():
+                    return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
+                refresh = lenta_refresh_context(runtime,state)
+                if not refresh:
+                    return {'status':'lenta_category_pass_required','pages_read':0,'search_id':search_id}
+                state = engine.catalog_queue.restart_offset_index(snapshot.request,state | {'lenta_refresh':refresh})
+                previous_day = observation_day(state['read_at'])
+            elif cursor_position(state,following=True) is None:
                 if not refresh_magnolia or (due := magnolia_refresh_due(saved)) is None or due>time.time():
                     return {'status':'no_next_page','pages_read':0,'search_id':search_id}
                 from .background_maintenance import read_status

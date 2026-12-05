@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import sqlite3
 import time
+from uuid import uuid4
 
 import httpx
 
@@ -26,12 +27,30 @@ PAGE_SIZE = 40
 UNVERIFIED_WINDOW_SIZE = 1000
 PRICE_CONTEXT = 'lenta_category_store_readback'
 SCHEDULED_PAGE_REQUESTS = 6
+SECTION_MAX_AGE = 24 * 3600
 UNREADABLE_CATEGORY_STOPS = {'lenta_category_not_in_menu','lenta_category_changed','lenta_category_window_unverified'}
 
 
 def category_id(state):
     if state.get('source') == 'lenta' and state.get('scope') == SCOPE:
         return state['lenta_category']['category_id']
+    return None
+
+
+def same_section(first, second):
+    observations = {'head_verified','menu_sha256'}
+    return ({key:value for key,value in first.items() if key not in observations}
+            == {key:value for key,value in second.items() if key not in observations})
+
+
+def refresh_context(runtime, state):
+    from .catalog_progress import CatalogProgress
+
+    store = state['store']
+    current = CatalogProgress(runtime).saved_pass('lenta',store['id'],PICKUP_CHANNEL,state['query'],str(category_id(state)))
+    if (current and current['complete'] and branch_matches(current['store'],store)
+            and same_section(current.get('published_category',{}),state['lenta_category'])):
+        return {'generation':uuid4().hex,'from_started_at':current['started_at']}
     return None
 
 
@@ -269,6 +288,8 @@ async def read_window(reader, store, state, menu, menu_digest):
     # fingerprint that was never captured for their first page.
     if not offset or prior_menu:
         cursor['lenta_menu_sha256'] = menu_digest
+    if refresh := state.get('lenta_refresh'):
+        cursor['lenta_refresh'] = refresh
     return SourceResult(source='lenta', status='partial', stores=[store], offers=prices,
                         catalog_price_evidence=prices, truncated=cursor['next_offset'] is not None,
                         observed_at=stamp, browser_evidence={'pagination':[cursor], 'lenta_variant_anchors':anchors})
@@ -313,6 +334,8 @@ async def start(engine, plan, budget_seconds):
                     if same_store and (previous['status'] != 'complete' or completed_recently):
                         return base | {'status':'lenta_category_already_registered', 'queue_id':previous['id'],
                                        'next_position':previous['state']['next_offset']}
+                if refresh := refresh_context(engine.transport.runtime,state):
+                    state['lenta_refresh'] = refresh
                 result = await read_window(reader, store, state, menu, menu_digest)
                 if result.error_code:
                     return base | {'status':result.error_code, **result.browser_evidence}

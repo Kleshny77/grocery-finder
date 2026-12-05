@@ -235,6 +235,11 @@ class CatalogProgress:
             db.execute('''CREATE TABLE IF NOT EXISTS magnolia_category_archives (
                 pass_key TEXT NOT NULL, started_at REAL NOT NULL, replaced_at REAL NOT NULL,
                 snapshot TEXT NOT NULL, PRIMARY KEY(pass_key,started_at))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS lenta_category_refreshes (
+                pass_key TEXT PRIMARY KEY, generation TEXT NOT NULL, snapshot TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS lenta_category_archives (
+                pass_key TEXT NOT NULL, started_at REAL NOT NULL, replaced_at REAL NOT NULL,
+                snapshot TEXT NOT NULL, PRIMARY KEY(pass_key,started_at))''')
             db.execute('''CREATE TABLE IF NOT EXISTS amwine_photo_audit_receipts (
                 job_id TEXT PRIMARY KEY, result TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
@@ -387,7 +392,7 @@ class CatalogProgress:
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
                sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None,
                amwine_listing_slots=None,amwine_card_slots=None,amwine_unidentified_manifest_rows=None,
-               magnolia_refresh=None):
+               magnolia_refresh=None,lenta_refresh=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -399,6 +404,17 @@ class CatalogProgress:
         ozon_delivery = source=='ozon_fresh' and channel=='delivery_catalog' and scope=='delivery_search'
         if ozon_delivery:
             total = None
+        if lenta_refresh is not None:
+            prior_start = lenta_refresh.get('from_started_at') if isinstance(lenta_refresh,dict) else None
+            generation = lenta_refresh.get('generation') if isinstance(lenta_refresh,dict) else None
+            try:
+                valid_generation = isinstance(generation,str) and UUID(hex=generation).version==4 and UUID(hex=generation).hex==generation
+            except ValueError:
+                valid_generation = False
+            if (not valid_generation or type(prior_start) not in (int,float) or not math.isfinite(prior_start)
+                    or prior_start<=0 or magnolia_refresh is not None or perekrestok_refresh_from is not None
+                    or type(pages_read) is not int or pages_read<1):
+                raise ValueError('lenta_category_refresh_unverified')
         if magnolia_refresh is not None:
             try:
                 generation = magnolia_refresh['generation']
@@ -447,6 +463,33 @@ class CatalogProgress:
                 return old
             previous_live = None
             previous_magnolia = None
+            previous_lenta = None
+            if lenta_refresh is not None:
+                from .deep_catalog import branch_matches
+                from .lenta import PICKUP_CHANNEL
+                from .lenta_catalog import SCOPE, same_section
+
+                previous_lenta = old
+                generation = lenta_refresh['generation']
+                if (source!='lenta' or channel!=PICKUP_CHANNEL or scope!=SCOPE or not old.get('complete')
+                        or old['started_at'] != lenta_refresh['from_started_at']
+                        or not branch_matches(old['store'],store) or stamp <= old['last_attempt_at']
+                        or not same_section(old.get('published_category',{}),published_category or {})):
+                    return old
+                pending = db.execute('SELECT generation,snapshot FROM lenta_category_refreshes WHERE pass_key=?',
+                                     (k,)).fetchone()
+                old = {}
+                if pending:
+                    staged = json.loads(pending[1])
+                    if stamp <= staged['last_attempt_at']:
+                        return previous_lenta
+                    if pending[0]==generation:
+                        if starts_at_zero:
+                            return previous_lenta
+                        old = staged
+                if not starts_at_zero and (not old or old['next_offset']!=offset or old['day']!=day
+                        or old['published_category'].get('menu_sha256')!=(published_category or {}).get('menu_sha256')):
+                    return previous_lenta
             if magnolia_refresh is not None:
                 from .deep_catalog import branch_matches
 
@@ -607,7 +650,18 @@ class CatalogProgress:
                 and not r.get('duplicate_or_invalid_ids') and not capped and not unidentified_slots and r['total']==len(r['ids']))
             if previous_magnolia is not None:
                 r['complete'] = bool(r['complete'] and not r.get('page_gaps') and r['pages'] > 0)
+            if previous_lenta is not None:
+                r['complete'] = bool(r['complete'] and r['published_category'].get('head_verified') is True
+                                     and not r.get('page_gaps'))
             if r['complete']:r['last_complete_at']=stamp
+            if previous_lenta is not None:
+                if not r['complete']:
+                    db.execute('INSERT OR REPLACE INTO lenta_category_refreshes VALUES(?,?,?)',
+                               (k,generation,json.dumps(r,ensure_ascii=False)))
+                    return r
+                db.execute('INSERT OR IGNORE INTO lenta_category_archives VALUES(?,?,?,?)',
+                           (k,previous_lenta['started_at'],stamp,json.dumps(previous_lenta,ensure_ascii=False)))
+                db.execute('DELETE FROM lenta_category_refreshes WHERE pass_key=?',(k,))
             if previous_magnolia is not None:
                 db.execute('''UPDATE magnolia_category_refreshes SET state='superseded',snapshot=NULL
                     WHERE pass_key=? AND state='pending' AND generation<>?''',(k,generation))
@@ -1153,6 +1207,11 @@ class CatalogProgress:
                     'observed_at':pending.get('last_observed_at'),'observed_skus':len(pending['ids']),
                     'next_offset':pending.get('next_offset'),
                 }
+            pending_lenta = {}
+            for key, generation, raw in db.execute('SELECT pass_key,generation,snapshot FROM lenta_category_refreshes'):
+                pending = json.loads(raw)
+                pending_lenta[key] = {'generation':generation,'observed_at':pending['last_observed_at'],
+                                      'observed_skus':len(pending['ids']),'next_offset':pending['next_offset']}
             previous_perekrestok = {}
             for key, anchor, replaced_at, raw in db.execute('''
                 SELECT a.pass_key, a.generation, a.replaced_at, a.snapshot
@@ -1217,6 +1276,8 @@ class CatalogProgress:
                 r['catalog_field_coverage'] = bristol_category_fields(r, bristol_photos)
                 r.pop('sku_card_observations',None)
                 r['physical_shelf_verified'] = False
+            if r['source']=='lenta' and (pending := pending_lenta.get(r['key'])):
+                r['refresh_pending'] = pending
             if r['source']=='ozon_fresh' and r['channel']=='delivery_catalog' and r.get('scope')=='delivery_search':
                 r.update(ozon_delivery_fields(r))
                 r.pop('sku_card_observations',None)

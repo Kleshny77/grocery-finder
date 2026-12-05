@@ -71,7 +71,7 @@ async def test_magnolia_overdue_refresh_keeps_old_snapshot_until_last_page(tmp_p
             assert magnolia_refresh_due(completed) == old_start + 24*3600
             rows = engine.catalog_queue.rows()
             assert select_cursor(rows,{}, {},now=time.time())['id'] == ids[OTHER_CATEGORY]
-            assert select_cursor(rows,{}, {},now=time.time(),magnolia_refresh_slot=True)['id'] == completed['id']
+            assert select_cursor(rows,{}, {},now=time.time(),refresh_slot=True)['id'] == completed['id']
             plan = prepare_catalog_attempt(tmp_path,{})
             assert plan['request']['queue_id'] == completed['id']
             assert plan['request']['max_pages'] == 1 and plan['request']['max_requests'] == 6

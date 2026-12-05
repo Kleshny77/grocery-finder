@@ -41,7 +41,7 @@ PROBE_COOLDOWN = 45 * 60
 JOB_FAILURE_COOLDOWN = CURSOR_FAILURE_COOLDOWN
 PRICE_RETRY_INTERVAL = 4
 FIELD_AUDIT_SLOT = 2
-MAGNOLIA_REFRESH_INTERVAL = 16
+CATEGORY_REFRESH_INTERVAL = 16
 MAGNOLIA_BATCH_SIZE = 3
 MAGNOLIA_BATCH_REQUESTS = 10
 FIELD_AUDIT_LIMIT = 4
@@ -130,7 +130,9 @@ def branch_key(row):
 
 
 def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
-                  branch_cooldowns=None, source_last_attempts=None, magnolia_refresh_slot=False):
+                  branch_cooldowns=None, source_last_attempts=None, refresh_slot=False):
+    from .catalog_queue import lenta_refresh_due
+
     def priority(row):
         store = row['state'].get('store') or {}
         branch = observations.get(f"{row['source']}:{store.get('id')}", {})
@@ -142,7 +144,8 @@ def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
     state={'source_paused_until':cooldowns,'cursor_paused_until':cursor_cooldowns or {},
            'branch_paused_until':branch_cooldowns or {}}
     ready = [row for row in rows if (due:=scheduled_at(row,state)) is not None and due<=now]
-    preferred = [row for row in ready if magnolia_refresh_work(row)==magnolia_refresh_slot]
+    preferred = [row for row in ready
+                 if (magnolia_refresh_work(row) or lenta_refresh_due(row) is not None)==refresh_slot]
     return max(preferred or ready, key=priority, default=None)
 
 
@@ -586,7 +589,7 @@ def prepare_catalog_attempt(runtime, state):
                         now=clock, cursor_cooldowns=state['cursor_paused_until'],
                         branch_cooldowns=state['branch_paused_until'],
                         source_last_attempts=state.get('source_last_attempts'),
-                        magnolia_refresh_slot=next_batch % MAGNOLIA_REFRESH_INTERVAL == 1)
+                        refresh_slot=next_batch % CATEGORY_REFRESH_INTERVAL == 1)
     retry = None
     if row is None or next_batch % PRICE_RETRY_INTERVAL == 0:
         retry = select_price_retry(rows, state['source_paused_until'],

@@ -653,7 +653,7 @@ def install(app,engine,jobs):
                                       repair_evidence=request.repair_price_evidence,
                                       expected_last_attempt=request.expected_last_attempt)
         from .wishlist import Wishlist
-        from .catalog_queue import (cursor_in_sales_scope, cursor_position, magnolia_refresh_due,
+        from .catalog_queue import (cursor_in_sales_scope, cursor_position, lenta_refresh_due, magnolia_refresh_due,
                                     magnolia_refresh_work, perekrestok_cursor_eligible, perekrestok_refresh_due)
         from .perekrestok_progress import menu_candidate_cursor_scope, refresh_completed_cursor, start_menu_candidate
         from .background_maintenance import read_status
@@ -708,6 +708,8 @@ def install(app,engine,jobs):
         continuation_options = {'expected_last_attempt':row['last_attempt']}
         if magnolia_due is not None and magnolia_due<=time.time():
             continuation_options['refresh_magnolia'] = True
+        if (lenta_due := lenta_refresh_due(row)) is not None and lenta_due<=time.time():
+            continuation_options['refresh_lenta'] = True
         sid=engine._save_snapshot(req,[SourceResult(source=row['source'],status='partial',browser_evidence={'pagination':[state]})])
         return await more(engine,sid,ContinueRequest(source=row['source'],store_id=(state.get('store') or {}).get('id'),query=state['query'],
             max_pages=1 if magnolia_refresh_work(row) else request.max_pages,
@@ -736,6 +738,7 @@ def install(app,engine,jobs):
                                     cursor_position, perekrestok_cursor_eligible, price_retry_backoff, queue_by_source,
                                     queue_status as count_queue, scheduled_at)
         from .deep_catalog import branch_matches
+        from .lenta_catalog import category_id as lenta_category_id
         from .perekrestok_progress import category_cursor_scope, menu_candidate_cursor_scope, refresh_anchor
         from .preferences import sales_scope_allowed
         saved_rows=engine.catalog_queue.rows()
@@ -745,12 +748,15 @@ def install(app,engine,jobs):
         branches = load_journal(runtime / 'coverage-observations.json')['branches']
         pending=[]
         perekrestok_refreshes={}
-        magnolia_refreshes={}
+        protected_refreshes={}
         for row in rows:
             saved=row['state']
             if cursor_channel(saved)=='direct' and saved.get('magnolia_refresh'):
                 path = saved['magnolia_category']['path']
-                magnolia_refreshes[pass_key(row['source'],saved['store']['id'],'direct',saved['query'],path)] = row
+                protected_refreshes[pass_key(row['source'],saved['store']['id'],'direct',saved['query'],path)] = row
+            if saved.get('lenta_refresh') and (category := lenta_category_id(saved)) is not None:
+                key = pass_key('lenta',saved['store']['id'],cursor_channel(saved),saved['query'],str(category))
+                protected_refreshes[key] = row
             finished = (row['status']=='complete' and not row.get('unresolved_ids')
                         and not saved.get('am_article_resolution_failures'))
             if saved.get('globus_in_menu') is False or not perekrestok_cursor_eligible(saved) or finished:
@@ -798,10 +804,10 @@ def install(app,engine,jobs):
         for observed in passes:
             if (refresh_pending := observed.get('refresh_pending')) is None:
                 continue
-            if observed['source']=='magnolia':
-                cursor = magnolia_refreshes.get(observed['key'])
+            if observed['source'] in {'magnolia','lenta'}:
+                cursor = protected_refreshes.get(observed['key'])
                 saved = cursor['state'] if cursor else {}
-                refresh = saved.get('magnolia_refresh') or {}
+                refresh = saved.get(f"{observed['source']}_refresh") or {}
                 if (not cursor or refresh['from_started_at']!=observed['started_at']
                         or refresh['generation']!=refresh_pending['generation']
                         or cursor_position(saved,following=True)!=refresh_pending['next_offset']
