@@ -771,7 +771,8 @@ async def scan_magnit(engine,request):
     offers=[];checks=[];stores=[];stop=None;next_store=request.store_offset
     depth = CatalogProgress(engine.transport.runtime)
     async with engine.search_lock:
-        if request.snapshot_category_batch or request.snapshot_gallery_batch:
+        category_batch = bool(request.snapshot_category_batch or request.snapshot_next_categories)
+        if category_batch or request.snapshot_gallery_batch:
             from .magnit_category_batch import batch_paused, batch_readout, scan_category_batch
 
             if batch_paused(engine.transport.runtime, request.store_ids[0]):
@@ -781,10 +782,12 @@ async def scan_magnit(engine,request):
         try:
             raw,locator_partial=await reader.store_payload(request)
         except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError) as error:
-            if not request.snapshot_gallery_batch:
-                raise
             reason = f'HTTP {error.response.status_code}' if isinstance(error,httpx.HTTPStatusError) else type(error).__name__
-            return gallery_batch_readout([],request.snapshot_gallery_batch,reason)
+            if request.snapshot_gallery_batch:
+                return gallery_batch_readout([],request.snapshot_gallery_batch,reason)
+            if request.snapshot_next_categories:
+                return batch_readout(request,reason)
+            raise
         candidates={}
         for r in raw:
             code=str((r.get('externalId') or {}).get('storeCode') or '');st=reader.OFFLINE_TYPES.get(r.get('storeTypeV2'))
@@ -793,7 +796,7 @@ async def scan_magnit(engine,request):
             store=store_model(code,reader.FORMAT_NAMES.get(r.get('storeTypeV2'),'Магнит'),r.get('address'),pos.get('latitude'),pos.get('longitude'),request)
             if store.distance_m is not None and store.distance_m<=request.location.radius_m:candidates[code]=(store,st)
         candidates=sorted(candidates.values(),key=lambda x:(x[0].distance_m,x[0].id))
-        if request.snapshot_category_batch:
+        if category_batch:
             return await scan_category_batch(reader,depth,request,candidates,deadline)
         if request.record_snapshot:
             result = await scan_snapshot(reader,depth,request,candidates,deadline)

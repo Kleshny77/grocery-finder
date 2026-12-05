@@ -51,6 +51,24 @@ def terminal_failure(snapshot):
     return None
 
 
+def select_categories(nodes, checkpoints, sort, limit):
+    queues = {state:[] for state in ('resumable','not_read','restartable','unresolved','already_read')}
+    for category, node in nodes.items():
+        checkpoint = checkpoints.get(category)
+        if complete_listing(checkpoint):
+            state = 'already_read'
+        elif terminal_failure(checkpoint):
+            state = 'unresolved'
+        elif checkpoint_to_resume(checkpoint,sort):
+            state = 'resumable'
+        else:
+            state = 'restartable' if checkpoint else 'not_read'
+        # After resuming active scans, prefer smaller leaf scopes and older partial work.
+        queues[state].append((bool(node['child_ids']), (checkpoint or {}).get('start',''), category))
+    selected = [entry[2] for state in ('resumable','not_read','restartable') for entry in sorted(queues[state])][:limit]
+    return selected, {state:len(queue) for state, queue in queues.items()}
+
+
 def category_readout(category, status, snapshot=None, previous=None, reason=None):
     result = {'category_id':category, 'state':status, 'stop_reason':reason}
     if snapshot is not None:
@@ -85,12 +103,14 @@ def batch_readout(request, stop_reason=None):
     return {'source':'magnit', 'sales_channel':'magnit_in_store', 'scope':'published_product_category_batch',
             'status':'partial', 'store_id':request.store_ids[0], 'categories':[],
             'pending_category_ids':list(request.snapshot_category_batch),
+            **({'selection_limit':request.snapshot_next_categories} if request.snapshot_next_categories else {}),
             'stop_reason':stop_reason, 'menu_reconfirmed':False,
             'full_assortment_verified':False, 'physical_shelf_verified':False}
 
 
 async def scan_category_batch(reader, depth, request, candidates, deadline):
     requested = request.snapshot_category_batch
+    automatic = request.snapshot_next_categories
     result = batch_readout(request)
     budget = current_budget.get()
     if len(candidates) != 1:
@@ -107,8 +127,13 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         missing = [category for category in requested if category not in nodes]
         if missing:
             return result | {'stop_reason':'category_not_in_current_menu', 'missing_category_ids':missing}
-        checkpoints = batch_checkpoints(snapshots, store.model_dump(),
-                                        {key:nodes[key] for key in requested}, menu | {'sort':sort})
+        inspected = nodes if automatic else {key:nodes[key] for key in requested}
+        checkpoints = await asyncio.to_thread(batch_checkpoints, snapshots, store.model_dump(), inspected,
+                                             menu | {'sort':sort}, include_failed_heads=bool(automatic))
+        if automatic:
+            requested, counts = select_categories(nodes,checkpoints,sort,automatic)
+            result.update(selected_category_ids=requested, pending_category_ids=list(requested),
+                          category_candidates=counts)
         save_batch_progress(result)
 
         for category in requested:
@@ -131,7 +156,7 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
                 break
             previous = checkpoint_to_resume(checkpoint, sort)
             single = request.model_copy(update={
-                'snapshot_category_batch':[], 'snapshot_category_id':category,
+                'snapshot_category_batch':[], 'snapshot_next_categories':0, 'snapshot_category_id':category,
                 'snapshot_id':previous['id'] if previous else None,
                 'page_offset':previous['next_unread_offset'] if previous else 0,
             })
@@ -169,7 +194,9 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
         if (after['menu_sha256'], after['menu_first_observed_at']) != (menu['menu_sha256'], menu['menu_first_observed_at']):
             return result | {'stop_reason':'catalog_tree_changed', 'pending_category_ids':requested}
         result['menu_reconfirmed'] = True
-        if not result['pending_category_ids']:
+        if automatic and not requested and counts['unresolved']:
+            result['stop_reason'] = 'category_gaps_require_review'
+        elif not result['pending_category_ids']:
             result['status'] = 'complete'
         return result
     except (httpx.HTTPError, BudgetExceeded, NetworkBlocked, asyncio.TimeoutError, ValueError) as error:

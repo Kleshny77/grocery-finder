@@ -111,15 +111,21 @@ class _ReportSnapshots(CatalogSnapshots):
         return self._connection
 
 
-def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=None, strict_epoch=False):
-    candidates = db.execute('''SELECT s.id,s.context,s.started_at,json_group_array(p.recorded_at)
-        FROM deep_snapshots s JOIN deep_pages p ON p.snapshot_id=s.id
+def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=None, strict_epoch=False,
+                        include_failed_heads=False):
+    # A rejected first window is useful for scheduling only. It adds no rows to coverage.
+    page_proof = '''(p.snapshot_id IS NOT NULL OR EXISTS (SELECT 1 FROM deep_snapshot_decisions d
+        WHERE d.snapshot_id=s.id AND json_extract(d.data,'$.status')='quarantined'))''' if include_failed_heads else 'p.snapshot_id IS NOT NULL'
+    candidates = db.execute(f'''SELECT s.id,s.context,s.started_at,
+        json_group_array(p.recorded_at) FILTER (WHERE p.snapshot_id IS NOT NULL)
+        FROM deep_snapshots s LEFT JOIN deep_pages p ON p.snapshot_id=s.id
         WHERE json_extract(s.context,'$.source')=?
         AND json_extract(s.context,'$.channel')=?
         AND json_extract(s.context,'$.scope')=?
         AND CAST(json_extract(s.context,'$.store.id') AS TEXT)=?
         AND json_extract(s.context,'$.menu_sha256')=?
         AND json_extract(s.context,'$.category.id') IN (SELECT value FROM json_each(?))
+        AND {page_proof}
         GROUP BY s.id''', (SOURCE, CHANNEL, CATEGORY_SCOPE, str(store['id']), digest, encoded(list(nodes))))
     selected = {}
     for ident, raw_context, started_at, times in candidates:
@@ -137,9 +143,9 @@ def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=Non
         if (strict_epoch or menu_first is not None) and stamp(menu_first) != first_observed_at:
             continue
         page_times = [stamp(value) for value in json.loads(times)]
-        if not page_times or any(value is None or value < start for value in page_times):
+        if any(value is None or value < start for value in page_times):
             continue
-        observed = max(page_times), start, ident
+        observed = max(page_times, default=start), start, ident
         if category_id not in selected or observed > selected[category_id]:
             selected[category_id] = observed
     return {category: observation[2] for category, observation in selected.items()}
@@ -272,7 +278,8 @@ def _checkpoint(reader, ident, decision):
     return {
         'id': ident, 'start': context['started_at'], 'sort': context['sort'],
         'source_revision': context['source_revision'],
-        'first_observed_at': min(observed_times, key=stamp), 'end': max(observed_times, key=stamp),
+        'first_observed_at': min(observed_times, key=stamp, default=None),
+        'end': max(observed_times, key=stamp, default=None),
         'snapshot_decision': decision,
         **{key:listing[key] for key in ('reported_total','unique_skus','reached_tail','next_unread_offset',
                                         'source_limited','category_listing')},
@@ -281,7 +288,7 @@ def _checkpoint(reader, ident, decision):
     }
 
 
-def batch_checkpoints(snapshots, store, categories, menu):
+def batch_checkpoints(snapshots, store, categories, menu, *, include_failed_heads=False):
     """Find checkpoint cursors for the exact menu epoch without reading product fields."""
     path = Path(snapshots.path)
     if not path.is_file():
@@ -300,8 +307,9 @@ def batch_checkpoints(snapshots, store, categories, menu):
                 or not epoch <= observation <= stamp(last)
                 or any(nodes.get(key) != node for key, node in categories.items())):
             raise ValueError('catalog_tree_changed')
-        selected = latest_observations(db, branch, digest, epoch, categories, sort=menu.get('sort'), strict_epoch=True)
         decisions = db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_snapshot_decisions'").fetchone()
+        selected = latest_observations(db, branch, digest, epoch, categories, sort=menu.get('sort'), strict_epoch=True,
+                                       include_failed_heads=include_failed_heads and bool(decisions))
         reader = _ReportSnapshots(path, db)
         checkpoints = {}
         for category_id, ident in selected.items():
