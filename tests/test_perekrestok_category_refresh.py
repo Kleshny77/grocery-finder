@@ -228,3 +228,59 @@ async def test_background_queue_refreshes_completed_category_after_age_limit(tmp
             assert calls == [6]
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_upgrades_completed_pass_older_than_generation_tracking(tmp_path, monkeypatch, clock):
+    from contextlib import closing
+    import json
+    import sqlite3
+
+    from grocery.background_maintenance import prepare_catalog_attempt
+    from grocery.catalog_queue import perekrestok_refresh_due
+    from grocery.perekrestok_field_audit import category_target
+
+    completed, original = await seed_completed(tmp_path, monkeypatch, clock - timedelta(days=2))
+    category = original['published_category']
+    category.pop('generation')
+    category.pop('head')
+    fingerprint = category['report_fingerprint']
+    completed['state']['perekrestok_category'] = category
+    with closing(sqlite3.connect(tmp_path/'catalog-queue.sqlite3')) as db, db:
+        db.execute('UPDATE cursors SET data=? WHERE id=?', (json.dumps(completed),completed['id']))
+    with closing(sqlite3.connect(tmp_path/'catalog-progress.sqlite3')) as db, db:
+        db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(original),original['key']))
+
+    assert category_target(tmp_path, completed) is None
+    assert perekrestok_refresh_due(completed) == completed['state']['read_at'] + 24 * 3600
+    attempt = prepare_catalog_attempt(tmp_path,{})
+    assert attempt['request']['queue_id'] == completed['id']
+    assert attempt['request']['max_requests'] == 6
+
+    opening, tail = fresh_windows(await category_report(monkeypatch, clock))
+    calls = mock_windows(monkeypatch, opening, tail)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            result = await queue_request(api,'legacy-category-refresh',attempt['request'])
+            assert result['status'] == 'refreshed' and result['publication_pending']
+            assert result['queue_id'] == completed['id']
+            assert raw_category(tmp_path) == original
+            assert 'generation' not in (await public_pass(api))['published_category']
+
+            pending = only_category(engine.catalog_queue)
+            assert pending['state']['perekrestok_refresh_from'] == fingerprint
+            tail_result = await continue_category(api,pending)
+            assert tail_result['status'] == 'continued' and not tail_result['publication_pending']
+            current = await public_pass(api)
+            assert current['end_reached'] and current['unique_products_read'] == 51
+            assert current['published_category']['generation'] == opening['category_head']['generation']
+            assert current['previous_pass']['generation'] is None
+            assert current['previous_pass']['report_fingerprint'] == fingerprint
+            progress = CatalogProgress(tmp_path)
+            assert progress.archived_perekrestok_pass(
+                STORE_ID,category['selected_sap_id'],CATEGORY_ID,fingerprint) == original
+            assert category_target(tmp_path, only_category(engine.catalog_queue)) is not None
+            assert calls == [6,7]
+    finally:
+        await engine.transport.close()

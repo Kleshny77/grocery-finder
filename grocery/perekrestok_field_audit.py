@@ -7,7 +7,6 @@ import time
 
 from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_progress import CatalogProgress
-from .catalog_queue import perekrestok_cursor_eligible
 from .continuation import same_branch
 from .deep_catalog import kbju_complete
 from .models import SourceResult, Store
@@ -16,7 +15,7 @@ from .perekrestok_catalog import (LABEL_CHECKPOINT_SIZE, LABEL_SELECTION_REQUEST
                                   select_catalog_store, source_enabled)
 from .perekrestok_labels import PerekrestokLabels, branch_key, label_record, timestamp, verified_label
 from .perekrestok_progress import (SCOPE, SOURCE, catalog_read_failure, category_access_pause,
-                                    category_field_coverage, category_variant_identity)
+                                    category_field_coverage, category_variant_identity, completed_category)
 from .progress import current_job_id
 from .worker_limit import catalog_slot
 
@@ -26,21 +25,9 @@ CONTEXT_REQUESTS = LABEL_SELECTION_REQUESTS + 1
 
 
 def category_target(runtime, row):
-    state = row['state']
-    if (row['status'] != 'complete' or state.get('source') != SOURCE or state.get('scope') != SCOPE
-            or state.get('sales_channel') != 'direct' or not perekrestok_cursor_eligible(state)):
+    if not (row['state'].get('perekrestok_category') or {}).get('generation'):
         return None
-    category = state['perekrestok_category']
-    if not category.get('generation'):
-        return None
-    store = state['store']
-    target = CatalogProgress(runtime).saved_pass(SOURCE, store['id'], 'direct', '',
-        (SCOPE, category['selected_sap_id'], category['category_id']))
-    if (target is None or not target['end_reached'] or not target['starts_at_zero']
-            or target.get('duplicate_or_invalid_ids') or target.get('published_category') != category
-            or not same_branch(Store.model_validate(target['store']), Store.model_validate(store))):
-        return None
-    return target
+    return completed_category(runtime, row)
 
 
 def pending_labels(labels, target, now):
