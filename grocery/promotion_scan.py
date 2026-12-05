@@ -52,6 +52,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
     snapshot_retry_details: bool = False
     snapshot_verify_photos: bool = False
+    snapshot_quantity_prices_only: bool = False
     snapshot_gallery_photo: SnapshotGalleryPhoto | None = None
     max_stores: int = Field(default=100, ge=1, le=100)
     budget_seconds: int = Field(default=180, ge=20, le=300)
@@ -62,6 +63,8 @@ class PromotionScanRequest(SearchRequest):
         data = handler(self)
         if not self.snapshot_category_batch:
             data.pop('snapshot_category_batch', None)
+        if not self.snapshot_quantity_prices_only:
+            data.pop('snapshot_quantity_prices_only', None)
         return data
 
     @model_validator(mode='after')
@@ -86,6 +89,8 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Для повтора карточек укажи их лимит')
         if self.snapshot_verify_photos and not self.snapshot_detail_limit:
             raise ValueError('Для проверки фотографий укажи лимит карточек')
+        if self.snapshot_quantity_prices_only and not self.snapshot_detail_limit:
+            raise ValueError('Для проверки цен от количества укажи лимит карточек сохранённого снимка')
         if self.snapshot_gallery_photo and (not self.snapshot_id or self.page_offset or self.snapshot_detail_limit):
             raise ValueError('Для проверки ракурса укажи сохранённый снимок без смещения и пакетного чтения')
         if self.page_offset and len(self.store_ids) != 1:

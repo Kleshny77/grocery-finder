@@ -386,6 +386,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
                          if row['price_state'] == 'quantity_required'}
         candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
                                                  verify_photos=verify_photos, quantity_skus=quantity_skus)
+        if request.snapshot_quantity_prices_only:
+            candidates = {sku:name for sku,name in candidates.items() if sku in quantity_skus}
         saved_details = snapshots.details(ident) if verify_photos else {}
         if not request.snapshot_retry_details:
             from .magnit_listing_fields import prioritize_listing_details
