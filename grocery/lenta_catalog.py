@@ -46,6 +46,18 @@ def http_failure(error):
     return details
 
 
+def record_access_failure(queue, error):
+    from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+
+    failure = http_failure(error)
+    if failure['error_code'] in ACCESS_STOPS.values():
+        retry_after = max(time.time() + CURSOR_FAILURE_COOLDOWN, failure.get('retry_after', 0))
+        if queue is not None:
+            queue.pause_source('lenta', retry_after)
+        failure['retry_after'] = retry_after
+    return failure
+
+
 def published_menu(payload):
     rows = payload.get('categories') if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not rows:
@@ -159,7 +171,6 @@ async def read_window(reader, store, state, menu=None):
 
 
 async def start(engine, plan, budget_seconds):
-    from .catalog_queue import CURSOR_FAILURE_COOLDOWN
     from .preferences import sales_scope_allowed
 
     if not sales_scope_allowed('lenta', PICKUP_CHANNEL):
@@ -210,13 +221,11 @@ async def start(engine, plan, budget_seconds):
         except TimeoutError:
             return {'status':'time_limit'}
         except httpx.HTTPStatusError as error:
-            failure = http_failure(error)
-            code = failure['error_code']
-            if code in ACCESS_STOPS.values():
-                pause = max(time.time()+CURSOR_FAILURE_COOLDOWN,failure.get('retry_after',0))
-                queue.pause_source('lenta',pause)
-                return {'status':code,'retry_after':pause}
-            return {'status':code}
+            failure = record_access_failure(queue,error)
+            reply = {'status':failure['error_code']}
+            if 'retry_after' in failure:
+                reply['retry_after'] = failure['retry_after']
+            return reply
         except httpx.HTTPError:
             return {'status':'lenta_catalog_unavailable'}
         except ValueError as error:

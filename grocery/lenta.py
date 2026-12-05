@@ -17,6 +17,7 @@ from .product_media import attach_photo
 BASE = 'https://integration.api.lenta.com'
 CHANNEL = 'locc'
 PICKUP_CHANNEL = 'lenta_online_pickup'
+EXACT_PRICE_CONTEXT = 'lenta_exact_item_store_readback'
 NUTRITION_MISSING_WARNING = 'КБЖУ в ответе этого API отсутствуют.'
 HUB_FORMATS = {'hypermarket': 'HM', 'supermarket': 'SM'}
 PROYEZD = re.compile(r'(?<![\w-])(?:проезд|пр\s*-\s*д)(?![\w-])', re.IGNORECASE)
@@ -153,6 +154,19 @@ def catalog_params(store, query=None, *, offset=None, limit=None, category=None)
     return params
 
 
+def exact_item_url(sku):
+    return f'{BASE}/catalog/v1/items/{sku}'
+
+
+def has_saved_exact_pickup_identity(offer):
+    return (offer.sales_channel == PICKUP_CHANNEL and offer.fulfillment == 'pickup'
+            and offer.store_context_verified and offer.store is not None
+            and offer.id.isascii() and offer.id.isdecimal() and offer.catalog_product_id == offer.id
+            and offer.store.id.isascii() and offer.store.id.isdecimal()
+            and offer.price_context_method == EXACT_PRICE_CONTEXT
+            and exact_item_url(offer.id) + '?' + urlencode(catalog_params(offer.store)) in offer.evidence_urls)
+
+
 def parse_product(raw, store, stamp, query, *, offset=None, limit=None, category=None):
     if str(raw.get('storeId')) != store.id or not raw.get('id') or pickup_price_issue(raw):
         return None
@@ -191,9 +205,8 @@ def parse_product_detail(raw, store, stamp, query):
     if number(raw.get('count')) == 0 and number(limit.get('maxSaleQuantity')) == 0:
         offer.availability = 'unavailable'
         offer.warnings.append('Карточка выбранного филиала сообщает нулевое количество для онлайн-самовывоза.')
-    offer.price_context_method = 'lenta_exact_item_store_readback'
-    offer.evidence_urls = [BASE + f'/catalog/v1/items/{offer.id}?' + urlencode(
-        {'stores':store.id,'channel':CHANNEL,'retailBrand':'lo'})]
+    offer.price_context_method = EXACT_PRICE_CONTEXT
+    offer.evidence_urls = [exact_item_url(offer.id) + '?' + urlencode(catalog_params(store))]
     return offer
 
 

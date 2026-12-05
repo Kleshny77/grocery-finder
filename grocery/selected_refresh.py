@@ -266,20 +266,28 @@ class OzonSelected(BackgroundOzon):
         return found
 
 
-async def read_lenta(t,old):
-    from .lenta import BASE,CHANNEL,parse_product,parse_product_detail
-    params = {'stores':old.store.id, 'channel':CHANNEL, 'retailBrand':'lo'}
-    if old.id.isdecimal() and old.store.id.isdecimal():
+async def read_lenta(t, old, *, exact_only=False):
+    from .lenta import BASE, catalog_params, exact_item_url, parse_product, parse_product_detail
+
+    params = catalog_params(old.store)
+    if old.id.isascii() and old.id.isdecimal() and old.store.id.isascii() and old.store.id.isdecimal():
         try:
-            detail = await t.json(BASE+'/catalog/v1/items/'+old.id, params=params)
+            detail = await t.json(exact_item_url(old.id), params=params)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code not in {404, 405}:
+            status = error.response.status_code
+            if status not in {404, 405} or error.response.headers.get('Retry-After'):
                 raise
+            if exact_only:
+                return None, 'product_page_missing' if status == 404 else 'unconfirmed'
         else:
             if isinstance(detail, dict) and detail.get('id') is not None:
                 if str(detail['id']) != old.id or str(detail.get('storeId')) != old.store.id:
                     return None, 'context_changed'
+                if not isinstance(detail.get('name'),str) or not clean(detail['name']):
+                    return None, 'unconfirmed'
                 return parse_product_detail(detail, old.store, now(), old.name), 'unconfirmed'
+    if exact_only:
+        return None, 'unconfirmed'
     data = await t.json(BASE+'/catalog/v1/items', params={**params, 'query':old.name, 'limit':40, 'offset':0})
     rows = data.get('items') if isinstance(data, dict) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -357,6 +365,53 @@ class LentaSelected(LentaNative):
             except NetworkBlocked:
                 results.append((None, 'network_blocked'))
         return results
+
+
+async def refresh_lenta(engine, pairs, results, *, exact_only=False):
+    from .lenta import has_saved_exact_pickup_identity
+    from .lenta_catalog import record_access_failure
+
+    queue = getattr(engine,'catalog_queue',None)
+    if queue is not None and queue.source_retry_after('lenta') > time.time():
+        results.update((index,(None,'network_blocked')) for index,_ in pairs)
+        return
+
+    missing = []
+    for index, old in pairs:
+        if (not allowed(old) or not old.store or not old.store_context_verified
+                or exact_only and not has_saved_exact_pickup_identity(old)):
+            results[index] = (None,'not_supported')
+            continue
+        native = not exact_only and any(urlsplit(url).netloc == 'lenta.com'
+                                       and urlsplit(url).path.startswith('/api-gateway/') for url in old.evidence_urls)
+        try:
+            result = (None,'unconfirmed') if native else await read_lenta(engine.transport,old,exact_only=exact_only)
+        except httpx.HTTPStatusError as error:
+            if 'retry_after' in record_access_failure(queue,error):
+                for pending,_ in pairs:
+                    results.setdefault(pending,(None,'network_blocked'))
+                return
+            result = (None,'error')
+        except NetworkBlocked:
+            for pending,_ in pairs:
+                results.setdefault(pending,(None,'network_blocked'))
+            return
+        except (httpx.HTTPError,ValueError):
+            result = (None,'error')
+        results[index] = result
+        if result[0] is None and not exact_only:
+            missing.append((index,old))
+
+    if missing:
+        rows = await LentaSelected(engine.transport).search([old for _,old in missing])
+        if isinstance(rows,list):
+            for (index,_),result in zip(missing,rows):
+                if result[0] is not None or results[index][1] in {'unconfirmed','error','network_blocked'}:
+                    results[index] = result
+        elif isinstance(rows,SourceResult):
+            for index,_ in missing:
+                if results[index][1] in {'unconfirmed','error','network_blocked'}:
+                    results[index] = (None,rows.status)
 
 
 async def read_dixy(transport, old, request):
@@ -472,7 +527,8 @@ async def read_magnolia(transport, pairs, results, *, access_stopped=False, queu
 
 
 async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
-                         magnolia_access_stopped=False, globus_access_stopped=False, magnit_independent_fields=False):
+                         magnolia_access_stopped=False, globus_access_stopped=False, magnit_independent_fields=False,
+                         lenta_exact_only=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -580,33 +636,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                         if isinstance(rows,list):
                             for (i,_),row in zip(safe,rows):results[i]=(row,'unconfirmed')
                 elif source=='lenta':
-                    missing=[]
-                    for i, old in pairs:
-                        if not allowed(old) or not old.store or not old.store_context_verified:
-                            results[i] = (None, 'not_supported')
-                            continue
-                        try:
-                            result = (None, 'unconfirmed') if any(
-                                urlsplit(u).netloc == 'lenta.com' and urlsplit(u).path.startswith('/api-gateway/')
-                                for u in old.evidence_urls
-                            ) else await read_lenta(engine.transport, old)
-                        except NetworkBlocked:
-                            result = (None, 'network_blocked')
-                        except (httpx.HTTPError, ValueError):
-                            result = (None, 'error')
-                        results[i] = result
-                        if result[0] is None:
-                            missing.append((i, old))
-                    if missing:
-                        rows = await LentaSelected(engine.transport).search([o for _, o in missing])
-                        if isinstance(rows, list):
-                            for (i, _), result in zip(missing, rows):
-                                if result[0] is not None or results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
-                                    results[i] = result
-                        elif isinstance(rows, SourceResult):
-                            for i, _ in missing:
-                                if results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
-                                    results[i] = (None, rows.status)
+                    await refresh_lenta(engine,pairs,results,exact_only=lenta_exact_only)
                 else:
                     from .magnit_backoff import record_publisher_pause
 
@@ -666,7 +696,8 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
-async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,magnit_independent_fields=False):
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,magnit_independent_fields=False,
+                  lenta_exact_only=False):
     """One bounded refresh, yielding completed batches for durable partial results."""
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
@@ -680,7 +711,8 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
         else:
             options = {f'{source}_access_stopped': True for source in stopped}
             rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,
-                                       magnit_independent_fields=magnit_independent_fields,**options))['items']
+                                       magnit_independent_fields=magnit_independent_fields,
+                                       lenta_exact_only=lenta_exact_only,**options))['items']
         stopped.update(r['old']['source'] for r in rows
                        if r['old']['source'] in {'globus', 'magnolia'} and r['status'] == 'network_blocked')
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])

@@ -306,6 +306,93 @@ async def test_selected_lenta_prefers_exact_card_and_respects_pickup_quantity(br
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('case','outcome'), [
+    ('price','refreshed'), ('zero_pickup','unavailable'), ('wrong_branch','context_changed'),
+    ('wrong_variant','identity_changed'), ('bundle_price','unconfirmed'), ('missing','product_page_missing'),
+    ('forbidden','network_blocked'), ('rate_limited','network_blocked'),
+])
+async def test_due_lenta_wishlist_uses_one_exact_pickup_read_and_preserves_choice(tmp_path,monkeypatch,case,outcome):
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.lenta import parse_product_detail
+    from grocery.wishlist import install, key_of
+
+    store = match_hub([DIRECTORY],[HUB],REQ)
+    item = {'id':123,'storeId':1515,'name':'Творог малина 200 г',
+            'prices':{'price':11499,'priceRegular':13999}}
+    fresh = parse_product_detail(dict(item,id=124),store,now(),REQ.query).model_dump()
+    outdated = parse_product_detail(item,store,'2026-01-01T10:00:00+00:00',REQ.query).model_dump()
+    unsupported = parse_product(dict(item,id=125),store,outdated['observed_at'],REQ.query).model_dump()
+    branch_candidate = {**outdated,'id':'126','catalog_product_id':'126','price_context_method':'lenta_exact_item_store_readback'}
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    state = app.state.wishlist
+    token = state.register('lenta-pickup',[fresh,unsupported,branch_candidate,outdated],'Проверка')
+    key = key_of(outdated)
+    selected = [key_of(row) for row in (fresh,unsupported,branch_candidate)]
+    state.import_selection('lenta-pickup',token,selected,1)
+    calls = []
+
+    async def exact(url, *, params):
+        calls.append(url)
+        assert url.endswith('/catalog/v1/items/123')
+        assert params=={'stores':'1515','channel':'locc','retailBrand':'lo'}
+        if case in {'missing','forbidden','rate_limited'}:
+            error = {'missing':404,'forbidden':403,'rate_limited':429}[case]
+            response = httpx.Response(error,request=httpx.Request('GET',url), headers={'Retry-After':'1800'} if error==429 else {})
+            response.raise_for_status()
+        return {**item,'storeId':326 if case=='wrong_branch' else 1515,
+                'name':'Творог вишня 200 г' if case=='wrong_variant' else item['name'],
+                'prices':{'price':11999,'priceRegular':13999},'count':0 if case=='zero_pickup' else 6,
+                'saleLimit':{'minSaleQuantity':2 if case=='bundle_price' else 1,
+                             'maxSaleQuantity':0 if case=='zero_pickup' else 6,'foldQuantity':1}}
+
+    def unexpected_fallback(*args):
+        pytest.fail('A queued exact read or access denial must not start a fallback')
+
+    monkeypatch.setattr(engine.transport,'json',exact)
+    monkeypatch.setattr('grocery.selected_refresh.LentaSelected',unexpected_fallback)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as client:
+            path = '/api/wishlist/refresh-due-prices'
+            headers = {'Idempotency-Key':'lenta-pickup-wishlist-1'}
+            empty = (await client.post(path,headers=headers)).raise_for_status().json()
+            assert empty['status']=='not_due' and not calls
+            state.import_selection('lenta-pickup',token,[*selected,key],2)
+            start = (await client.post(path,headers=headers)).raise_for_status().json()
+            poll = '/api/wishlist/jobs/'+start['job_id']
+            result = (await client.get(poll)).raise_for_status().json()
+            repeated = (await client.post(path,headers=headers)).raise_for_status().json()
+            assert len(calls)==1 and repeated['job_id']==start['job_id']
+            assert result['check_summary']['outcomes']=={key:outcome}
+            assert result['check_summary']['price_read']==int(case in {'price','zero_pickup'})
+            assert result['check_summary']['availability_read']==0
+
+            if outcome=='network_blocked':
+                assert engine.catalog_queue.source_retry_after('lenta')>0
+                manual = (await client.post('/api/wishlist/refresh',json={'keys':[key]})).raise_for_status().json()
+                manual = (await client.get('/api/wishlist/jobs/'+manual['job_id'])).raise_for_status().json()
+                assert manual['check_summary']['outcomes']=={key:'network_blocked'} and len(calls)==1
+            view = (await client.get('/api/wishlist')).raise_for_status().json()
+            saved = next(row for row in view['items'] if row['key']==key)
+            assert saved['disposition']=='wishlist' and not saved.get('online_stock_check')
+            offer = saved['current'] or saved['original']
+            assert offer['fulfillment']=='pickup' and offer['stock'] is None
+            assert saved['observation']['physical_stock_guaranteed'] is False
+            if case in {'price','zero_pickup'}:
+                assert offer['price_rub']==119.99 and offer['observed_at']!=outdated['observed_at']
+                assert saved['observation']['availability_observation']['state']==(
+                    'unavailable' if case=='zero_pickup' else 'unknown')
+            else:
+                assert offer['price_rub']==114.99 and offer['observed_at']==outdated['observed_at']
+                assert saved['observation']['price_fresh'] is False
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fault,expected_status', [
     (None, None), ('after_snapshot_expired',None), ('short','pagination_unverified'), ('foreign','context_unverified'),
     ('overlap','index_restarted'), ('reordered','index_restarted'), ('new_total','index_restarted'),

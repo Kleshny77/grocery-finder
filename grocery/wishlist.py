@@ -24,6 +24,7 @@ from .selected_refresh import (REFRESH_SOURCES, context_equal, has_saved_x5_iden
 from .offer_state import (PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS, availability_observation, catalog_order_unavailable,
                           evidence_age, fresh_observation, observation, price_refresh_due_at)
 from .discounts import legacy_globus_weight_price
+from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL, has_saved_exact_pickup_identity
 from .magnolia import has_saved_pickup_identity
 from .perekrestok import has_saved_retail_identity, perekrestok_access_retry_after
 from .progress import current_progress, save_progress
@@ -69,8 +70,9 @@ def wishlist_retail_pauses(engine, rows):
 
     runtime = engine.transport.runtime
     current_pauses = read_status(runtime).get('source_paused_until',{})
+    sources = {name for name,_ in WISHLIST_RETAIL_STOCK} | {'lenta'}
     pauses = {source:max(engine.catalog_queue.source_retry_after(source),current_pauses.get(source,0))
-              for source in {name for name,_ in WISHLIST_RETAIL_STOCK}}
+              for source in sources}
     pauses['perekrestok'] = max(pauses['perekrestok'],perekrestok_access_retry_after(runtime))
     branches = {str(store['id']) for row in rows if row['original']['source']=='perekrestok'
                 and (store:=row['original'].get('store')) and store.get('id')}
@@ -83,7 +85,10 @@ def due_wishlist_offers(selected, clock, pauses):
     retry_after = []
     for row in selected:
         raw = row['current'] or row['original']
-        if not isinstance(raw,dict) or not tracks_retail_stock(raw):
+        if not isinstance(raw,dict):
+            continue
+        tracks_stock = tracks_retail_stock(raw)
+        if not (tracks_stock or (raw.get('source'),raw.get('sales_channel'))==('lenta',LENTA_PICKUP_CHANNEL)):
             continue
         due = price_refresh_due_at(raw)
         price_tried = evidence_age(row.get('checked_at'), as_of=clock)
@@ -92,12 +97,14 @@ def due_wishlist_offers(selected, clock, pauses):
                          else WISHLIST_RETRY_SECONDS)
         price_paused = last_status!='refreshed' and price_tried is not None and 0<=price_tried<retry_seconds
         price_due = due is not None and due <= clock.timestamp() and not price_paused
-        availability = wishlist_stock(row, raw, as_of=clock)
-        last_stock_attempt = row.get('online_stock_check') or {}
-        stock_tried = evidence_age(last_stock_attempt.get('checked_at'), as_of=clock)
-        stock_paused = (last_stock_attempt.get('outcome') != 'confirmed' and stock_tried is not None
-                        and 0 <= stock_tried < WISHLIST_RETRY_SECONDS)
-        stock_due = raw['source']!='magnolia' and availability['state']=='unknown' and not stock_paused
+        stock_due = False
+        if not price_due and tracks_stock and raw['source']!='magnolia':
+            availability = wishlist_stock(row,raw,as_of=clock)
+            last_stock_attempt = row.get('online_stock_check') or {}
+            stock_tried = evidence_age(last_stock_attempt.get('checked_at'),as_of=clock)
+            stock_paused = (last_stock_attempt.get('outcome')!='confirmed' and stock_tried is not None
+                            and 0 <= stock_tried < WISHLIST_RETRY_SECONDS)
+            stock_due = availability['state']=='unknown' and not stock_paused
         if not (price_due or stock_due):
             continue
         try:
@@ -115,6 +122,9 @@ def due_wishlist_offers(selected, clock, pauses):
                 continue
         elif offer.source=='pyaterochka':
             if not has_saved_x5_identity(offer):
+                continue
+        elif offer.source=='lenta':
+            if not has_saved_exact_pickup_identity(offer):
                 continue
         elif not has_saved_pickup_identity(offer):
             continue
@@ -582,6 +592,8 @@ class Wishlist:
                 evidence = row['observation']
                 price_age = evidence_age(evidence['price_observed_at'], as_of=started)
                 summary['price_read'] += bool(evidence['price_observation_fresh'] and price_age is not None and price_age<=0)
+                if not tracks_retail_stock(row['current'] or row['original']):
+                    continue
                 stock = evidence['availability_observation']
                 stock_age = evidence_age(stock['observed_at'], as_of=started)
                 summary['availability_read'] += bool(stock['state']!='unknown' and stock_age is not None and stock_age<=0)
@@ -627,7 +639,7 @@ class Wishlist:
                     if not valid:
                         continue
                     try:
-                        options = {'magnit_independent_fields':True} if due_prices else {}
+                        options = ({'magnit_independent_fields':True,'lenta_exact_only':True} if due_prices else {})
                         result=await refresh(engine,[offer for _,offer in valid],request,
                                              budget_seconds=min(remaining,110),**options)
                         items=result['items']
