@@ -229,6 +229,9 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
             'photo_observation':{'state':'working','url':photo_url,'mime':'image/webp','sha256':'a'*64,
                                  'checked_at':stamp}},stamp)
         saved = ledger.details(sid,FIRST_SKU)
+        candidates = ledger.detail_candidates(sid,verify_photos=True)
+        assert FIRST_SKU not in candidates and '1002' not in candidates
+        assert next(iter(candidates)) == exact_sku
         url = f'/api/catalog-snapshots/{sid}'
         report = (await client.get(url)).raise_for_status().json()
         trace = (await client.get(url, params={'sku':FIRST_SKU})).raise_for_status().json()
@@ -244,6 +247,8 @@ async def test_magnit_snapshot_keeps_assortment_rows_without_counting_exact_fiel
     assert gallery['stop_reason'] == 'gallery_sku_not_eligible_in_snapshot'
     assert card_requests == [exact_sku] and photo_requests == [photo_url]
     assert enriched['details_attempted'] == 1
+    assert report['detail_observations']['unresolved_assortment_skus'] == 2
+    assert enriched['snapshot']['detail_observations']['unresolved_assortment_skus'] == 2
     for key in ('exact_name','working_photo','nutrition','complete_card'):
         assert report['field_coverage'][key]['confirmed'] == 0
         assert enriched['snapshot']['field_coverage'][key]['confirmed'] == 1

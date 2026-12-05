@@ -330,7 +330,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     quantity_to_check = {sku for sku in quantity_skus if request.snapshot_retry_details
                          or not saved_details.get(sku,{}).get('conditional_price_checked_at')}
     eligible = ((sku,name) for sku, name in candidates.items()
-                if re.fullmatch(r'[0-9]{2,14}',sku) and (sku in quantity_to_check or not assorted_product(name)))
+                if re.fullmatch(r'[0-9]{2,14}',sku))
     for sku, name in islice(eligible,1 if target else request.snapshot_detail_limit):
         assorted = assorted_product(name)
         budget = current_budget.get()

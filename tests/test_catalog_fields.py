@@ -4,7 +4,7 @@ import pytest
 
 from grocery.catalog_fields import catalog_field_coverage
 from grocery.catalog_progress import CatalogProgress
-from grocery.deep_catalog import branch_card_freshness
+from grocery.deep_catalog import branch_card_freshness, kbju_complete, snapshot_nutrition_evidence
 
 
 def test_catalog_field_coverage_intersects_evidence_and_keeps_nutrition_bases_distinct():
@@ -43,6 +43,23 @@ def test_catalog_field_coverage_accepts_explicit_zero_but_not_false_for_no_obser
     assert empty['working_photo'] == empty['complete_card'] == {'confirmed': 0, 'total': 0}
     invalid = catalog_field_coverage([], reported_total=False)
     assert invalid['assortment'] == {'confirmed': 0, 'total': None, 'total_basis': 'unknown'}
+
+
+@pytest.mark.parametrize('extra, complete', [
+    ({}, True),
+    ({'basis': '100ml', 'ranges': {}}, True),
+    ({'ranges': {'fat': [0, 0]}}, True),
+    ({'ranges': {'fiber': [1, 2]}}, True),
+    ({'ranges': {'fat': [0, 2]}}, False),
+    ({'ranges': {'kcal': [72, 72]}}, False),
+    ({'ranges': {'fat': [False, False]}}, False),
+])
+def test_complete_kbju_requires_an_exact_value_for_each_required_nutrient(extra, complete):
+    label = {'basis': '100g', 'kcal': 75, 'protein': 12, 'fat': 0, 'carbs': 7} | extra
+    assert kbju_complete(label) is complete
+    row = {'name': 'Творог 200 г', 'offer': {'nutrition': label}}
+    evidence = snapshot_nutrition_evidence(row, {'observed_at': '2026-12-04T18:00:00+00:00'}, {}, {}, {})
+    assert evidence['state'] == ('catalog_only' if complete else 'unknown')
 
 
 def test_branch_card_freshness_independently_ages_catalog_prices_and_availability():

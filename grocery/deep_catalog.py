@@ -206,9 +206,16 @@ NUTRITION_FIELDS = ('kcal','protein','fat','carbs')
 
 
 def kbju_complete(nutrition):
-    return (isinstance(nutrition,dict) and nutrition.get('basis') in {'100g','100ml'}
+    """Require exact scalar values even when the parser preserves a range."""
+    if not (isinstance(nutrition,dict) and nutrition.get('basis') in {'100g','100ml'}
             and all(type(value := nutrition.get(field)) in {int,float} and isfinite(value) and value>=0
-                    for field in NUTRITION_FIELDS))
+                    for field in NUTRITION_FIELDS)):
+        return False
+    ranges = nutrition.get('ranges', {})
+    return isinstance(ranges, dict) and all(
+        isinstance(bounds, list) and len(bounds) == 2
+        and all(type(bound) in (int,float) and bound == nutrition[field] for bound in bounds)
+        for field, bounds in ranges.items() if field in NUTRITION_FIELDS)
 
 
 def snapshot_photo_working(source, photo):
@@ -585,16 +592,18 @@ class CatalogSnapshots:
 
     def detail_candidates(self, ident, *, retry=False, verify_photos=False, quantity_skus=()):
         checked = self.details(ident)
+        source = self.context(ident)['source']
+        quantity_to_check = {sku for sku in quantity_skus
+                             if retry or not checked.get(sku, {}).get('conditional_price_checked_at')}
         observed = {row['sku']:row['name'] for page in self.pages(ident) for row in page['rows']
-                    if row['price_state'] != 'excluded_adult' and row.get('name')}
-        quantity_pending = {sku for sku in quantity_skus if sku in checked
-                            and checked[sku].get('last_attempt_state', checked[sku]['state']) == 'verified'
-                            and not checked[sku].get('conditional_price_checked_at')}
+                    if row['price_state'] != 'excluded_adult' and row.get('name')
+                    and (row['sku'] in quantity_to_check or not unresolved_assortment_variant(source,row,{}))}
+        quantity_pending = {sku for sku in quantity_to_check if sku in checked
+                            and checked[sku].get('last_attempt_state', checked[sku]['state']) == 'verified'}
         if not retry:
             return {sku:name for sku,name in observed.items()
                     if sku not in checked or (not detail_excluded_adult(checked[sku])
                         and (sku in quantity_pending or verify_photos and 'photo_observation' not in checked[sku]))}
-        source = self.context(ident)['source']
         unresolved = (sku for sku, detail in checked.items()
                       if sku in observed and not detail_excluded_adult(detail)
                       and (sku in quantity_skus or detail_needs_card_retry(detail)
@@ -885,6 +894,7 @@ class CatalogSnapshots:
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
                                  for c,count in sorted(detail_categories.items())],
             'detail_observations':{'attempted_skus':len(details),
+                'unresolved_assortment_skus':len(assorted_skus),
                 'verified_cards':sum(sku not in assorted_skus and detail_field_matches_variant(d,d.get('name_observed_at'))
                                      for sku, d in details.items()),
                 'category_observed_skus':len(detail_memberships),

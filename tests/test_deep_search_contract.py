@@ -193,7 +193,7 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
             response = await client.get(f'/api/catalog-snapshots/{sid}')
             manifest = response.json()
             assert manifest['detail_observations'] == {
-                'attempted_skus':3,'verified_cards':1,'category_observed_skus':1,
+                'attempted_skus':3,'unresolved_assortment_skus':0,'verified_cards':1,'category_observed_skus':1,
                 'category_missing_after_enrichment_skus':2,'overlapping_category_memberships':1,
                 'nutrition_observed_skus':1,'full_kbju_skus':0,
                 'unresolved_conflict_skus':1,'unresolved_category_conflict_skus':0,
