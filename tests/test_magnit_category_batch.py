@@ -298,6 +298,63 @@ async def test_automatic_batch_moves_past_a_rejected_first_window_without_counti
     assert next(row for row in tree['categories'] if row['id'] == EGGS_ID)['snapshot_id'] is None
 
 
+@pytest.mark.parametrize('both_unstable',[False,True])
+@pytest.mark.asyncio
+async def test_automatic_batch_recovers_an_unstable_order_without_blocking_next_sections(tmp_path,both_unstable):
+    class Publisher(MagnitBatchAPI):
+        async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
+            if not json or json.get('categories')!=[EGGS_ID]:
+                return await super().read(url,method=method,params=params,json=json,**kwargs)
+            consume()
+            ordering = json['sort']['type']
+            probe = ('eggs',ordering)
+            self.calls.append(probe)
+            assert json['storeCode']==STORE.id and json['catalogType']=='1'
+            assert json['pagination']['offset']==0
+            items = [{'id':sku,'name':f'Яйца {sku} 10 шт','price':12000,
+                      'quantity':3,'storeCode':STORE.id,'catalogType':'1'} for sku in ('101','102')]
+            if (ordering=='price' or both_unstable) and self.calls.count(probe)==2:
+                items.reverse()
+            return {'category':EGGS,'items':items,'pagination':{
+                **json['pagination'],'hasMore':False,'nextOffset':None,'totalCount':2}}
+
+    original = Publisher()
+    async with scan_client(tmp_path,original) as client:
+        first = await submit_snapshot(client,automatic_body(2))
+        refused, milk = first['categories']
+        rejected = (await client.get(snapshot_url(refused['snapshot_id']))).raise_for_status().json()
+    assert first['menu_reconfirmed']
+    assert first['status']=='partial' and first['pending_category_ids']==[EGGS_ID]
+    assert refused['state']=='unresolved' and refused['alternate_sort_pending']=='popularity'
+    assert rejected['snapshot_decision']['reason']=='snapshot_boundary_changed'
+    assert rejected['pages']==0 and milk['state']=='read'
+    assert original.calls==[LOCATOR,MENU,('eggs','price'),('eggs','price'),
+                            category_call(MILK_ID),category_call(MILK_ID),MENU]
+
+    reopened = Publisher()
+    async with scan_client(tmp_path,reopened) as client:
+        second = await submit_snapshot(client,automatic_body(2))
+        recovered, dairy = second['categories']
+        followup = await submit_snapshot(client,automatic_body(2))
+        assert (await client.get(snapshot_url(refused['snapshot_id']))).raise_for_status().json()['snapshot_decision']==rejected['snapshot_decision']
+        tree = (await client.get(f'/api/catalog-tree-coverage/magnit/{STORE.id}')).raise_for_status().json()
+    assert reopened.calls==[LOCATOR,MENU,('eggs','popularity'),('eggs','popularity'),
+                            category_call(DAIRY_ID),category_call(DAIRY_ID),MENU,LOCATOR,MENU,MENU]
+    assert second['category_candidates']['recoverable']==1
+    assert second['menu_reconfirmed'] and dairy['state']=='read'
+    assert recovered['sort']=='popularity' and recovered['snapshot_id']!=refused['snapshot_id']
+    assert recovered['retry_of_snapshot_id']==refused['snapshot_id']
+    assert 'alternate_sort_pending' not in recovered
+    assert followup['selected_category_ids']==[]
+    assert tree['category_counts']['declared_count_matched']==(2 if both_unstable else 3)
+    if both_unstable:
+        assert recovered['state']=='unresolved'
+        assert followup['stop_reason']=='category_gaps_require_review'
+    else:
+        assert recovered['state']=='read' and followup['status']=='complete'
+        assert followup['category_candidates']['already_read']==3
+
+
 @pytest.mark.asyncio
 async def test_batch_reopens_same_partial_snapshot_and_skips_a_completed_category(tmp_path):
     first = MagnitBatchAPI()
