@@ -579,6 +579,17 @@ def test_c04_worker_runtime_argument_keeps_old_default_without_copying_sessions(
     assert worker_runtime(["worker.py", "browser", str(actual)], default) == actual.resolve()
 
 
+def test_observed_bootstrap_version_accepts_only_official_customer_prefix():
+    from grocery.perekrestok_routes import customer_api_version
+
+    assert customer_api_version('https://www.perekrestok.ru/api/customer/1.4.1.0/catalog?x=1.5.0') == '1.4.1.0'
+    assert customer_api_version('https://www.perekrestok.ru/api/customer/1.5/catalog') == '1.5'
+    for url in ('https://www.perekrestok.ru.example.test/api/customer/1.5/catalog',
+                'https://www.perekrestok.ru/api/customer/other/catalog',
+                'https://www.perekrestok.ru/else?url=/api/customer/1.5/catalog'):
+        assert customer_api_version(url) is None
+
+
 @pytest.mark.asyncio
 async def test_c04_native_launcher_passes_the_same_runtime_to_worker(tmp_path, monkeypatch):
     from grocery.perekrestok import Perekrestok

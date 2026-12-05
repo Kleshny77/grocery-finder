@@ -3,6 +3,16 @@ import re
 from pathlib import Path
 
 
+SITE_ORIGIN = 'https://www.perekrestok.ru'
+API_VERSION = r'[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}'
+CUSTOMER_API = re.compile(re.escape(SITE_ORIGIN) + r'/api/customer/(' + API_VERSION + r')/')
+
+
+def customer_api_version(url):
+    match = CUSTOMER_API.match(url)
+    return match[1] if match else None
+
+
 def allowed_route(route, method="GET", body=None):
     if not isinstance(route, str):
         return False
