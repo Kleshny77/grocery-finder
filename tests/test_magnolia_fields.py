@@ -22,9 +22,10 @@ PHOTO_PATH = '/upload/iblock/test/milk-101.png'
 
 
 class FieldSource:
-    def __init__(self, *, photo_status=200):
+    def __init__(self, *, photo_status=200, partial_second=False):
         self.calls = []
         self.photo_status = photo_status
+        self.partial_second = partial_second
 
     @property
     def details(self):
@@ -59,6 +60,11 @@ class FieldSource:
                     '<span class="m-nutri__value">3 г</span><span class="m-nutri__label">белки</span>'
                     '<span class="m-nutri__value">0 г</span><span class="m-nutri__label">жиры</span>'
                     '<span class="m-nutri__value">5 г</span><span class="m-nutri__label">углеводы</span></section>')
+            elif self.partial_second:
+                body += ('<section class="m-pdp-facts__nutri"><h2>Пищевая ценность на 100 г</h2>'
+                         '<span class="m-nutri__value">42</span><span class="m-nutri__label">ккал</span>'
+                         '<span class="m-nutri__value">3 г</span><span class="m-nutri__label">белки</span>'
+                         '<span class="m-nutri__value">0 г</span><span class="m-nutri__label">жиры</span></section>')
             return httpx.Response(200,headers={'Content-Type':'text/html'},text=body)
         if request.url.path == PHOTO_PATH:
             if self.photo_status != 200:
@@ -180,8 +186,9 @@ async def test_magnolia_field_sku_selects_the_second_card_and_guards_against_unv
 
 
 @pytest.mark.asyncio
-async def test_magnolia_fields_resume_unpriced_sku_after_reopen_without_changing_prices(tmp_path,monkeypatch):
-    source = FieldSource()
+@pytest.mark.parametrize('partial_second', [False, True])
+async def test_magnolia_fields_resume_unpriced_sku_after_reopen_without_changing_prices(tmp_path,monkeypatch,partial_second):
+    source = FieldSource(partial_second=partial_second)
     install_source(monkeypatch,source)
     original = await new_engine(tmp_path,source)
     try:
@@ -200,6 +207,8 @@ async def test_magnolia_fields_resume_unpriced_sku_after_reopen_without_changing
         assert depth['field_coverage'] == first['field_coverage'] and isinstance(depth['field_audit'],dict)
         assert depth['field_audit']['details_verified'] == 1
         assert depth['field_audit']['pending'] == 1 and depth['field_audit']['eligible'] == 2
+        assert depth['field_audit']['nutrition_labels'] == {
+            'partial': 0, 'no_usable_label': 0, 'missing_fields_in_partial': {}}
         assert source.details == ['/catalog/moloko_101/'] and source.photos == [PHOTO_PATH]
         assert stored_prices(original) == before_prices and pass_prices(original) == before_pass
         assert accepted_generations(original) == before_generations
@@ -218,6 +227,10 @@ async def test_magnolia_fields_resume_unpriced_sku_after_reopen_without_changing
         assert depth['field_coverage'] == second['field_coverage'] and isinstance(depth['field_audit'],dict)
         assert depth['field_audit']['details_verified'] == 2
         assert depth['field_audit']['pending'] == 0 and depth['field_audit']['eligible'] == 2
+        assert depth['field_audit']['nutrition_labels'] == second['field_audit']['nutrition_labels'] == {
+            'partial': int(partial_second), 'no_usable_label': int(not partial_second),
+            'missing_fields_in_partial': {'carbs': 1} if partial_second else {},
+        }
         assert source.details == ['/catalog/moloko_101/','/catalog/moloko_102/'] and source.photos == [PHOTO_PATH]
         assert source.calls == calls
         assert cursor_position(reopened.catalog_queue.get(cursor['id'])) == position

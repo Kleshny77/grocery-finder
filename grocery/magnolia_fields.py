@@ -16,6 +16,7 @@ from .product_media import image_url, verify_photo
 MEASURE_BY_BASIS = {'package':'шт', 'kg':'кг', 'liter':'л'}
 MAX_PHOTO_CANDIDATES = 5
 REQUEST_INTERVAL = 1
+NUTRITION_FIELDS = ('kcal', 'protein', 'fat', 'carbs')
 
 
 def _anchor(sku, name, path, measure, photos=()):
@@ -56,26 +57,40 @@ def field_summary(row):
     checked = {sku:entry for sku,entry in fields.items() if sku in anchors and entry.get('detail_status')=='verified'}
     failures = Counter(entry['detail_status'] for sku,entry in fields.items()
                        if sku in anchors and entry['detail_status'] not in {'verified','pending'})
-    nutrition = {}
+    nutrition, partial_labels = {}, {}
     for sku, entry in checked.items():
         label = entry['nutrition']
+        basis = label.get('basis')
+        if basis not in ('100g', '100ml'):
+            continue
         ranges = label.get('ranges') or {}
-        if all(label.get(name) is not None or name in ranges for name in ('kcal','protein','fat','carbs')):
-            nutrition[sku] = label.get('basis')
+        missing = [name for name in NUTRITION_FIELDS if label.get(name) is None and name not in ranges]
+        if not missing:
+            nutrition[sku] = basis
+        elif len(missing) < len(NUTRITION_FIELDS):
+            partial_labels[sku] = missing
     photos = {sku for sku,entry in checked.items() if entry['photo']['state']=='working'}
     related_labels = {sku:entry['nutrition']['basis'] for sku,entry in reused.items()
                       if 'nutrition' in entry and sku not in nutrition}
+    complete_labels = nutrition | related_labels
+    partial_labels = {sku:missing for sku,missing in partial_labels.items() if sku not in complete_labels}
+    missing_fields = Counter(name for missing in partial_labels.values() for name in missing)
     related_photos = {sku for sku,entry in reused.items() if 'photo' in entry and sku not in photos}
     total = row.get('total') if (row['starts_at_zero'] and not row.get('total_changed')
                                  and not row.get('duplicate_or_invalid_ids')) else None
     return {
         'field_coverage':catalog_field_coverage(row['ids'], reported_total=total, price=row.get('sku_prices',{}),
             availability=(sku for sku,entry in checked.items() if entry['published_availability']!='unknown'),
-            nutrition=nutrition | related_labels, exact_name=anchors, working_photo=photos | related_photos),
+            nutrition=complete_labels, exact_name=anchors, working_photo=photos | related_photos),
         'field_audit':{
             'eligible':len(anchors), 'without_variant_anchor':len(row['ids'])-len(anchors),
             'details_verified':len(checked), 'pending':len(pending_field_skus(row)),
             'reused_nutrition':len(related_labels), 'reused_photos':len(related_photos),
+            'nutrition_labels':{
+                'partial':len(partial_labels),
+                'no_usable_label':len(checked.keys() - (complete_labels.keys() | partial_labels.keys())),
+                'missing_fields_in_partial':dict(sorted(missing_fields.items())),
+            },
             'detail_failures':dict(sorted(failures.items())),
             'physical_stock_verified':False,
         },

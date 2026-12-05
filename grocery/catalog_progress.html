@@ -156,15 +156,20 @@ function amwineSlots(x){
  return '<small>'+label+' · '+esc(slots.rows_read)+' из '+esc(slots.reported_rows)
   +(slots.rows_without_article?' · без артикула '+esc(slots.rows_without_article):'')+'</small>';
 }
-function addressedFields(x,fields=x.catalog_field_coverage){
+function addressedFields(x,fields=x.catalog_field_coverage??x.field_coverage){
  const isBristol=x.source==='bristol'&&x.scope==='published_product_category';
  const isLenta=x.source==='lenta'&&x.scope==='published_product_category';
+ const isMagnolia=x.source==='magnolia'&&x.scope==='published_product_category';
  const isAmwine=x.source==='amwine';
- const isCategory=x.scope==='selected_store_category_feed'||isBristol||isLenta||
+ const isCategory=x.scope==='selected_store_category_feed'||isBristol||isLenta||isMagnolia||
   (isAmwine&&x.scope==='category_then_branch_cards');
  if((x.source!=='dixy'&&!isCategory&&!isAmwine)||!fields)return '';
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');
  const bases=fields.nutrition?.bases;
+ const labels=isMagnolia?x.field_audit?.nutrition_labels:null;
+ const missingLabels={kcal:'калорийность',protein:'белки',fat:'жиры',carbs:'углеводы'};
+ const missing=Object.entries(missingLabels).filter(([key])=>labels?.missing_fields_in_partial?.[key]>0)
+  .map(([key,title])=>title+' · '+esc(labels.missing_fields_in_partial[key])).join(', ');
  const scope=!isCategory?' точных адресных карточек · полный ассортимент филиала неизвестен'
   :isAmwine&&(x.amwine_unidentified_manifest_rows||x.amwine_card_slots?.rows_without_article)
     ?' точных артикулов в проверенных карточках'
@@ -175,6 +180,8 @@ function addressedFields(x,fields=x.catalog_field_coverage){
   +(bases?' (100 г: '+esc(bases['100g']??'?')+' · 100 мл: '+esc(bases['100ml']??'?')+')':'')+'</small>'
   +'<small>Проверенное фото '+count('working_photo')+(isCategory||isAmwine?' · онлайн-статус ':' · наличие подтверждено ')+count('availability')
   +(isCategory?' · все поля витрины ':' · все поля карточки ')+count('complete_card')+'</small>'
+  +(labels?.partial?'<small>Неполное КБЖУ · '+esc(labels.partial)+(missing?' · поля без значения · '+missing:'')+'</small>':'')
+  +(labels?.no_usable_label?'<small>КБЖУ не получено из проверенных карточек · '+esc(labels.no_usable_label)+'</small>':'')
   +(isBristol?'<small>Опубликованное название '+count('published_name')+' · индикатор наличия '+count('published_stock_indicator')
    +' · ссылки на фото '+count('published_photo_links')+'</small>':'')
   +(isLenta&&x.lenta_public_catalog_nutrition?.confirmed
