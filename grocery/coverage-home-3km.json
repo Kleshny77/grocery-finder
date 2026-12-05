@@ -1,8 +1,8 @@
 {
   "generated_at": "2026-11-16T01:30:28.266161+00:00",
-  "address": "Москва, метро ВДНХ",
-  "latitude": 55.822,
-  "longitude": 37.641,
+  "address": "Демонстрационная область каталога",
+  "latitude": 55.81,
+  "longitude": 37.77,
   "radius_m": 3000,
   "inventory_complete": false,
   "catalog_complete": false,

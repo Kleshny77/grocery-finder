@@ -1,4 +1,4 @@
-"""Local search zones, with a public retail address for a clean checkout."""
+"""Local search zones, with public demo landmarks for a clean checkout."""
 import json
 from pathlib import Path
 
@@ -8,7 +8,7 @@ SAMPLE_HOME = {
     'latitude': 55.822,
     'longitude': 37.641,
     'radius_m': 3000,
-    'source': 'https://magnit.ru/shops',
+    'source': 'https://www.openstreetmap.org/',
 }
 SAMPLE_CENTRE = {
     'address': 'Москва, метро Воробьёвы горы',

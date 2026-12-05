@@ -1,0 +1,16 @@
+{
+  "home": {
+    "address": "Москва, метро ВДНХ",
+    "latitude": 55.822,
+    "longitude": 37.641,
+    "radius_m": 3000,
+    "source": "https://www.openstreetmap.org/"
+  },
+  "pokra": {
+    "address": "Москва, метро Воробьёвы горы",
+    "latitude": 55.71,
+    "longitude": 37.559,
+    "radius_m": 2000,
+    "source": "https://www.openstreetmap.org/"
+  }
+}

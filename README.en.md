@@ -21,7 +21,7 @@ python3 -m venv .venv
 
 The server listens on `127.0.0.1:8847`. Check it with `curl -fsS http://127.0.0.1:8847/health`. The [web interface](http://127.0.0.1:8847) is available at that address and HTTP MCP at `/mcp/`. For stdio MCP, run `.venv/bin/python -m grocery.proxy` from the repository root.
 
-For custom areas, create `.runtime/location.json` using [location.example.json](location.example.json) as a template, then restart the server. The example uses a public store as a reference point. To use your own branch directory, create `.runtime/coverage-home-3km.json` with the fields in `grocery/coverage-home-3km.json`. Verified prices come from the local history and live catalogs.
+For custom areas, create `.runtime/location.json` using [location.example.json](location.example.json) as a template, then restart the server. The examples use public landmarks. The bundled demo branch directory uses a rounded center. To use your own branch directory, create `.runtime/coverage-home-3km.json` with the fields in `grocery/coverage-home-3km.json`. Verified prices come from the local history and live catalogs.
 
 ## Background reads
 
