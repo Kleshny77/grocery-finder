@@ -26,7 +26,7 @@ from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field
 from .globus_queue import cursor_scope as globus_cursor_scope
 from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
 from .lenta_catalog import category_id as lenta_category_id
-from .lenta_category_fields import REQUEST_LIMIT as LENTA_FIELD_REQUESTS
+from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
@@ -598,7 +598,7 @@ def prepare_catalog_attempt(runtime, state):
         request.update(perekrestok_label_limit=FIELD_AUDIT_LIMIT,max_requests=PEREKRESTOK_LABEL_REQUESTS,
                        perekrestok_label_generation=field_generation(row))
     elif field and row['source'] == 'lenta':
-        request.update(lenta_field_limit=FIELD_AUDIT_LIMIT,max_requests=LENTA_FIELD_REQUESTS)
+        request.update(lenta_field_limit=LENTA_FIELD_ITEMS,max_requests=2*LENTA_FIELD_ITEMS)
     elif field and row['source'] == 'amwine' and row.get('amwine_nutrition'):
         request.update(amwine_nutrition_limit=FIELD_AUDIT_LIMIT,max_requests=AMWINE_NUTRITION_REQUESTS)
     elif field and row['source'] == 'amwine':
