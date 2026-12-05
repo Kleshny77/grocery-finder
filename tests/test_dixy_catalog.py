@@ -65,13 +65,13 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
                 return httpx.Response(200,json={'products':[[]]})
         if (mode=='budget' and i==102) or (mode=='weighted_budget' and i==101):
             raise BudgetExceeded()
-        if mode=='missing' and i==102:
+        if mode=='no_address_cards' or mode=='missing' and i==102:
             return httpx.Response(200,json={'query':str(i),'hasCategories':True,'template':'suggestions'})
         wrong_address = mode=='wrong_store' or (mode=='repair' and i==101)
         product = row(i if mode!='wrong_article' else 999,'Другой адрес' if wrong_address else ADDRESS)
         if mode=='off_query' and i in {108,118}:
             product.update(title='Кефир 200 мл', priceSimple='55.49')
-        if mode=='hidden_price' and i==102:
+        if mode=='all_hidden' or mode=='hidden_price' and i==102:
             product['hidePrice'] = True
         if mode=='conflicting_article' and i==102:
             product['xml_id'] = '999'
@@ -103,6 +103,39 @@ async def test_all_index_articles_are_read_with_real_prices_and_pagination(monke
     assert not any('listing-json' in str(c.url) for c in calls)
     assert all(o.stock is None for o in r.offers)
     assert {o.metrics['catalog_read']['network_index_article'] for o in r.offers} == set(p['product_ids'])
+
+
+@pytest.mark.parametrize('mode',['no_address_cards','all_hidden',None])
+@pytest.mark.asyncio
+async def test_dixy_search_and_journal_distinguish_index_from_address_cards(tmp_path,monkeypatch,mode):
+    from grocery.coverage_journal import load_journal
+
+    connect(monkeypatch,mode)
+    engine = Engine(tmp_path)
+    engine.providers['dixy'] = Dixy(engine.transport)
+    request = SearchRequest(query='творог',sources=['dixy'],dixy_store_id='1',location={
+        'latitude':55.8084,'longitude':37.7601,'radius_m':100})
+    try:
+        result = await engine.search(request)
+    finally:
+        await engine.transport.close()
+    source = next(row for row in result['sources'] if row['source']=='dixy')
+    check, = source['branch_checks']
+    page, = source['browser_evidence']['pagination']
+    journal = load_journal(tmp_path/'coverage-observations.json')['branches']['dixy:1']
+    assert len(page['product_ids'])==10 and page['next_offset']==10
+    assert source['catalog_received'] is (mode!='no_address_cards')
+    if mode is None:
+        assert check['state']=='prices_observed'
+        assert journal['last_catalog_read']['state']=='offers'
+        assert journal['last_price_example']['price_rub']==79.99
+    else:
+        assert check['state']==source['readiness']==journal['last_attempt']['state']=='prices_unverified'
+        assert 'last_catalog_read' not in journal and 'last_price_example' not in journal
+        assert len(page['dixy_card_observations'])==(10 if mode=='all_hidden' else 0)
+        assert source['readiness_label'].startswith('Адресные карточки' if mode=='all_hidden' else 'Индекс сети')
+        gap = next(row for row in result['comparison_gaps']['sources'] if row['source']=='dixy')
+        assert gap['branches'][0]['state']=='prices_unverified'
 
 
 @pytest.mark.asyncio

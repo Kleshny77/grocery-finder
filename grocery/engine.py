@@ -70,6 +70,14 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     counts = {field: check.get(field) if check else None for field in COUNT_FIELDS}
     status = check.get("status") if check else "not_checked"
     method = check.get("read_method") if check else None
+    index_only = False
+    unpriced_dixy_cards = False
+    if info['id']=='dixy' and check and not check.get('offer_count') and status in SUCCESS_STATUSES:
+        from .dixy import index_without_addressed_cards
+
+        index_only = index_without_addressed_cards(check.get('browser_evidence',{}))
+        unpriced_dixy_cards = not index_only and any(
+            row.get('state')=='prices_unverified' for row in check.get('branch_checks',()))
     if info.get("excluded_by_user"):
         status = "disabled"
         state, label = "excluded_by_user", "Исключён из поиска пользователем"
@@ -86,6 +94,10 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     elif not capable:
         state = "access_only" if check and status in SUCCESS_STATUSES else "not_connected"
         label = "Сайт ответил; каталог не подключён" if state == "access_only" else "Каталог не подключён"
+    elif index_only:
+        state, label = 'prices_unverified', 'Индекс сети прочитан. Адресные карточки не подтверждены'
+    elif unpriced_dixy_cards:
+        state, label = 'prices_unverified', 'Адресные карточки прочитаны. Сопоставимые цены не подтверждены'
     elif method == "access_check" and info.get("agent_browser_primary"):
         state, label = "background_not_configured", "Фоновое подключение не настроено"
     elif method == "access_check":
@@ -113,14 +125,14 @@ def source_entry(info, check, *, provider_present, checked_in_search=None, reque
     else:
         state, label = "unverified", "Данные требуют проверки"
     stale = bool(check and check.get("data_age_seconds") is not None and check["data_age_seconds"] > 600)
-    if stale and capable and method != "access_check" and status in SUCCESS_STATUSES:
+    if stale and capable and method != "access_check" and status in SUCCESS_STATUSES and not index_only:
         state, label = "stale", "Проверка устарела — нужен новый поиск"
     if not capable or method == "access_check" or status not in SUCCESS_STATUSES:
         counts = {field: None for field in COUNT_FIELDS}
     result = {**info, "source": info["id"], "status": status,
               "catalog_implemented": info.get("catalog_implemented") is True,
               "independent_catalog_source": capable, "readiness": state, "readiness_label": label,
-              "catalog_received": bool(capable and method != "access_check" and status in SUCCESS_STATUSES),
+              "catalog_received": bool(capable and method != "access_check" and status in SUCCESS_STATUSES and not index_only),
               "home_offers_verified": bool(not stale and ((counts["confirmed_nearby_offer_count"] or 0) + (counts["confirmed_delivery_offer_count"] or 0))),
               "data_stale": stale,
               "offer_count": check.get("offer_count") if check else None, **counts,
