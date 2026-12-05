@@ -1,4 +1,8 @@
 import json
+import os
+from pathlib import Path
+import runpy
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +20,35 @@ from grocery.transport import NetworkBlocked
 FIRST_ADDRESS = 'Тестовая ул., 11 к. 3'
 OTHER_ADDRESS = 'Тестовая ул., 11 к. 1'
 LOCATION = Location(address='Москва, Тестовая улица, дом 11 корпус 3')
+
+
+@pytest.mark.parametrize('configured_runtime', [False, True])
+def test_ozon_worker_checks_only_the_selected_runtime(tmp_path, monkeypatch, capsys, configured_runtime):
+    script = Path(__file__).resolve().parents[1] / 'background-ozon-worker.py'
+    runtime = tmp_path / 'service-runtime' if configured_runtime else script.parent / '.runtime'
+    arguments = [str(script), 'browser']
+    if configured_runtime:
+        arguments.append(str(runtime))
+    checked_paths = []
+    is_file = Path.is_file
+
+    def check_options(path):
+        if path.name != 'background-ozon-options.json':
+            return is_file(path)
+        checked_paths.append(path)
+        return False
+
+    def unexpected_browser(**kwargs):
+        pytest.fail('A missing options file must not start a browser')
+
+    monkeypatch.setattr(sys, 'argv', arguments)
+    monkeypatch.setattr(os, 'umask', lambda _mode: 0)
+    monkeypatch.setattr(Path, 'is_file', check_options)
+    monkeypatch.setitem(sys.modules, 'camoufox.async_api', SimpleNamespace(AsyncCamoufox=unexpected_browser))
+    runpy.run_path(str(script), run_name='__main__')
+
+    assert checked_paths == [runtime / 'background-ozon-options.json']
+    assert json.loads(capsys.readouterr().out) == {'ready': False, 'error': 'needs_setup'}
 
 
 def catalog(address=FIRST_ADDRESS, sku=None, fresh=True):
@@ -105,6 +138,7 @@ async def test_product_rechecks_home_fresh_and_ordinary_price(address, fresh, co
     req = SearchRequest(query='кола', location=LOCATION)
     result = await provider.read_catalog(req)
     assert len(result.offers) == count
+    assert set(result.browser_evidence['ozon_card_fields']) == ({'688374530'} if count else set())
     if count:
         offer = result.offers[0]
         assert offer.catalog_product_id == '688374530'
@@ -114,6 +148,113 @@ async def test_product_rechecks_home_fresh_and_ordinary_price(address, fresh, co
         photo = saved_photo(offer)
         assert photo['sku'] == offer.catalog_product_id and photo['images'] == [cover]
         assert photo['observed_at'] == offer.observed_at and 'verification' not in photo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('price_state', ['missing', 'conflicting'])
+async def test_exact_card_fields_survive_absent_or_conflicting_prices(price_state):
+    provider = BackgroundOzon(SimpleNamespace())
+    sku = '688374530'
+    cover = 'https://ir.ozone.ru/s3/cola.webp'
+
+    async def page(path):
+        if not path.startswith('/product/'):
+            data = catalog()
+            data['widgetStates']['infiniteVirtualPaginator-1'] = json.dumps({'nextPage': ''})
+            return data
+        data = catalog(FIRST_ADDRESS, sku)
+        widgets = data['widgetStates']
+        if price_state == 'missing':
+            del widgets['webPrice-1']
+        else:
+            widgets['webPrice-2'] = json.dumps({'price': '89 ₽'})
+        widgets['webGallery-1'] = json.dumps({'sku':sku, 'coverImage':cover,
+                                              'images':[{'src':'https://example.test/foreign.png'}]})
+        widgets['webNutritionInfo-1'] = json.dumps({'valuesSubtitle':'На 100 мл', 'values':[
+            {'label':'ккал','value':'42'}, {'label':'белки','value':'0'},
+            {'label':'жиры','value':'0'}, {'label':'углеводы','value':'10'},
+        ]})
+        return data
+
+    provider.page = page
+    result = await provider.read_catalog(SearchRequest(query='кола', location=LOCATION))
+
+    assert not result.offers and not result.catalog_price_evidence
+    evidence = result.browser_evidence['ozon_card_fields'][sku]
+    assert set(evidence) == {'sku','name','url','observed_at','selected_address','nutrition','photo_candidates'}
+    assert evidence['sku'] == sku and evidence['name'] == 'Напиток Cola 1 л'
+    assert evidence['url'] == f'https://www.ozon.ru/product/{sku}/?miniapp=supermarket'
+    assert evidence['selected_address'] == FIRST_ADDRESS and evidence['photo_candidates'] == [cover]
+    assert {key: evidence['nutrition'][key] for key in ('basis','kcal','protein','fat','carbs')} == {
+        'basis':'100ml','kcal':42,'protein':0,'fat':0,'carbs':10}
+    cursor, = result.browser_evidence['pagination']
+    assert cursor['processed_product_ids'] == cursor['unresolved_product_ids'] == [sku]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['sku', 'missing_name', 'ambiguous_name', 'assorted', 'conflicting_fresh',
+                                   'conflicting_gallery', 'outside_query'])
+async def test_ozon_fields_require_exact_pdp_identity_without_changing_visible_offers(fault):
+    provider = BackgroundOzon(SimpleNamespace())
+    sku = '688374530'
+
+    async def page(path):
+        if not path.startswith('/product/'):
+            return catalog()
+        data = catalog(FIRST_ADDRESS, sku)
+        widgets = data['widgetStates']
+        if fault == 'sku':
+            widgets['webDetailSKU-1'] = json.dumps({'isFresh':True, 'text':'Артикул: 688374531'})
+        elif fault == 'missing_name':
+            del widgets['webProductHeading-1']
+        elif fault == 'ambiguous_name':
+            widgets['webProductHeading-2'] = json.dumps({'title':'Напиток Cola 2 л'})
+        elif fault == 'assorted':
+            widgets['webProductHeading-1'] = json.dumps({'title':'Напиток Cola в ассортименте 1 л'})
+        elif fault == 'conflicting_fresh':
+            widgets['webDetailSKU-2'] = json.dumps({'isFresh':False, 'text':f'Артикул: {sku}'})
+        elif fault == 'conflicting_gallery':
+            widgets['webGallery-1'] = json.dumps({'sku':'688374531','coverImage':'https://ir.ozone.ru/s3/other.webp'})
+        else:
+            widgets['webProductHeading-1'] = json.dumps({'title':'Мыло для рук 200 г'})
+        return data
+
+    provider.page = page
+    result = await provider.read_catalog(SearchRequest(query='кола', location=LOCATION))
+
+    assert len(result.offers) == int(fault in {'missing_name', 'assorted', 'conflicting_fresh', 'conflicting_gallery'})
+    assert [offer.catalog_product_id for offer in result.catalog_price_evidence] == ([sku] if fault=='outside_query' else [])
+    evidence = result.browser_evidence['ozon_card_fields']
+    assert set(evidence) == ({sku} if fault in {'conflicting_gallery', 'outside_query'} else set())
+    if fault == 'conflicting_gallery':
+        assert evidence[sku]['photo_candidates'] == []
+
+
+@pytest.mark.asyncio
+async def test_conflicting_native_nutrition_preserves_exact_photo_and_visible_price():
+    provider = BackgroundOzon(SimpleNamespace())
+    sku = '688374530'
+    cover = 'https://ir.ozone.ru/s3/cola.webp'
+
+    async def page(path):
+        if not path.startswith('/product/'):
+            return catalog()
+        data = catalog(FIRST_ADDRESS, sku)
+        data['widgetStates']['webGallery-1'] = json.dumps({'sku':sku, 'coverImage':cover})
+        data['widgetStates']['webNutritionInfo-1'] = json.dumps({'valuesSubtitle':'На 100 мл', 'values':[
+            {'label':'ккал','value':'42'}, {'label':'белки','value':'0'}, {'label':'жиры','value':'0'},
+            {'label':'углеводы','value':'10'}, {'label':'углеводы','value':'12'},
+        ]})
+        return data
+
+    provider.page = page
+    result = await provider.read_catalog(SearchRequest(query='кола', location=LOCATION))
+
+    offer, = result.offers
+    assert offer.price_rub == 79 and offer.nutrition.basis == 'unknown'
+    assert saved_photo(offer)['images'] == [cover]
+    fields = result.browser_evidence['ozon_card_fields'][sku]
+    assert fields['nutrition']['basis'] == 'unknown' and fields['photo_candidates'] == [cover]
 
 
 @pytest.mark.asyncio

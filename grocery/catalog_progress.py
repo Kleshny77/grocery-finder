@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from .catalog_fields import catalog_field_coverage
 from .coverage_signals import observe as observe_signal, tables as signal_tables
+from .ozon_card_fields import delivery_field_summary as ozon_delivery_fields
 from zoneinfo import ZoneInfo
 
 
@@ -391,6 +392,9 @@ class CatalogProgress:
         day=observation_day(stamp)
         starts_at_zero=offset in (0,[0,0])
         scope=scope or ('published_promotions' if channel=='edadeal' else 'search_results' if query else 'published_catalog')
+        ozon_delivery = source=='ozon_fresh' and channel=='delivery_catalog' and scope=='delivery_search'
+        if ozon_delivery:
+            total = None
         if magnolia_refresh is not None:
             try:
                 generation = magnolia_refresh['generation']
@@ -539,7 +543,7 @@ class CatalogProgress:
                     r['total_changed'] = True
             if not reset and offset != r.get('next_offset'):r['starts_at_zero']=False
             if total is not None and r.get('total') not in (None,total):r['total_changed']=True
-            r['total']=total if total is not None else r.get('total')
+            r['total']=total if total is not None or ozon_delivery else r.get('total')
             prior=set(r['ids'])
             if prior & ids or len(raw_ids)!=len(ids):
                 r['duplicate_or_invalid_ids']=True
@@ -1192,6 +1196,10 @@ class CatalogProgress:
                 r['single_retailer_revision_verified'] = False
             if r['source']=='bristol' and r.get('scope')=='published_product_category':
                 r['catalog_field_coverage'] = bristol_category_fields(r)
+                r.pop('sku_card_observations',None)
+                r['physical_shelf_verified'] = False
+            if r['source']=='ozon_fresh' and r['channel']=='delivery_catalog' and r.get('scope')=='delivery_search':
+                r.update(ozon_delivery_fields(r))
                 r.pop('sku_card_observations',None)
                 r['physical_shelf_verified'] = False
             if branch_cards:
