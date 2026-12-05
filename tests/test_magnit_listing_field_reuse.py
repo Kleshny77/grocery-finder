@@ -120,6 +120,43 @@ def test_automatic_lookup_skips_only_fresh_exact_proof(tmp_path,case):
     assert snapshots.manifest(target,clock=clock)['reused_variant_evidence']['donor_snapshot_id']==donor
 
 
+def test_observed_photo_conflict_blocks_same_variant_reuse_until_the_image_changes(tmp_path):
+    snapshots,target,donor,photo,detail_at = saved_snapshots(tmp_path,'matching-object')
+    clock = datetime.now(timezone.utc)
+    review = {'attribute':'flavor','catalog_value':'натуральный','photo_value':'клубника'}
+    baseline = snapshots.manifest(target,clock=clock)['field_coverage']
+    assert link_automatic_listing_fields(snapshots,target,clock)==1
+    with pytest.raises(ValueError,match='photo_variant_conflict_image_unverified'):
+        snapshots.record_photo_variant_conflict(donor,SKU,'b'*64,**review)
+    assert snapshots.record_photo_variant_conflict(donor,SKU,photo['sha256'],**review)
+    assert not snapshots.record_photo_variant_conflict(donor,SKU,photo['sha256'],**review)
+
+    reopened = CatalogSnapshots(snapshots.path,read_only=True)
+    for ident in (target,donor):
+        manifest = reopened.manifest(ident,clock=clock)
+        assert manifest['field_coverage']['working_photo']['confirmed']==0
+        assert manifest['field_coverage']['exact_name']['confirmed']==1
+        assert manifest['exact_photo_evidence']=={'cross_sku_shared_photo':0,'variant_conflict':1}
+        trace = reopened.trace(ident,SKU,clock=clock)
+        conflict = trace['exact_photo_evidence']
+        assert conflict['state']=='variant_conflict'
+        assert all(conflict['reviews'][0][field]==value for field,value in review.items())
+        assert conflict['reviews'][0]['photo']['sha256']==photo['sha256']
+        assert 'photo' not in trace.get('reused_variant_evidence',{})
+    assert reopened.trace(donor,SKU,clock=clock)['detail_observation']['photo_observation']==photo
+    assert reopened.manifest(target,clock=clock)['field_coverage']['price']==baseline['price']
+    assert reopened.manifest(target,clock=clock)['field_coverage']['availability']==baseline['availability']
+    assert SKU in scheduled_card_candidates(reopened,target,clock=clock)[0]
+
+    later = (datetime.fromisoformat(detail_at)+timedelta(seconds=5)).isoformat()
+    detail = snapshots.details(donor,SKU)[SKU]
+    updated = photo | {'sha256':'b'*64,'checked_at':later}
+    snapshots.record_detail(donor,SKU,detail | {'photo_observation':updated,
+        'photo_gallery':{'urls':[updated['url']],'observed_at':later}},later)
+    assert reopened.trace(target,SKU,clock=clock)['exact_photo_evidence']=={'source':'reused','state':'confirmed'}
+    assert SKU not in scheduled_card_candidates(reopened,target,clock=clock)[0]
+
+
 @pytest.mark.parametrize('kind',['nutrition','partial_nutrition','barcode'])
 def test_automatic_lookup_reports_disagreeing_donors_instead_of_skipping_card(tmp_path,kind):
     snapshots,target,donor,_,_ = saved_snapshots(tmp_path,'unknown-target-gtin')

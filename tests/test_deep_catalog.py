@@ -305,6 +305,34 @@ def test_magnit_photo_trace_and_manifest_pick_same_listing_when_clocks_tie(tmp_p
     assert trace['exact_photo_evidence'] == {'state':'confirmed','source':'native'}
 
 
+def test_photo_variant_review_withholds_label_from_only_matching_name_and_verified_bytes(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/back.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    nutrition = {'basis':'100g','kcal':100,'protein':17,'fat':2,'carbs':0}
+    sku = ROW['sku']
+    proof = {}
+    names = ('Рыба с лимоном 150 г','Рыба с укропом 150 г')
+    for name in names:
+        ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+        record(snapshots,ident,0,1,[dict(ROW,name=name)])
+        snapshots.record_detail(ident,sku,{'state':'verified','verified_name':name,
+            'photo_observation':photo,'photo_gallery':{'urls':[photo['url']],'observed_at':STAMP}},STAMP)
+        snapshots.record_package_label(ident,sku,photo['sha256'],name=name,package_amount=150,package_unit='g',
+                                       gtin='4640167418681',nutrition=nutrition)
+        assert snapshots.trace(ident,sku)['nutrition_evidence']['state']=='package_only'
+        proof[name] = ident
+    reviewed, other = (proof[name] for name in names)
+    assert snapshots.record_photo_variant_conflict(reviewed,sku,photo['sha256'],
+        attribute='flavor',catalog_value='лимон',photo_value='укроп')
+    trace = snapshots.trace(reviewed,sku)
+    assert trace['nutrition_evidence']['state']=='unknown'
+    assert 'pictured_package_nutrition' not in trace
+    assert snapshots.manifest(reviewed)['nutrition_evidence']['complete_card']['confirmed']==0
+    assert snapshots.trace(other,sku)['nutrition_evidence']['state']=='package_only'
+    assert snapshots.trace(other,sku)['exact_photo_evidence']['state']=='confirmed'
+
+
 def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation(tmp_path):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
