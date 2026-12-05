@@ -81,7 +81,14 @@ class MagnoliaCategoryPlan(BaseModel):
     model_config=ConfigDict(extra='forbid')
     store_id:str=Field(pattern=r'^[0-9]{1,12}$')
     location:Location
-    selectors:list[Annotated[str,Field(min_length=1,max_length=256)]]=Field(min_length=1,max_length=12)
+    selectors:list[Annotated[str,Field(min_length=1,max_length=256)]]|None=Field(default=None,min_length=1,max_length=12)
+    all_published:StrictBool=False
+
+    @model_validator(mode='after')
+    def require_selection(self):
+        if self.all_published == (self.selectors is not None):
+            raise ValueError('Укажите выбранные разделы или запросите всё опубликованное меню.')
+        return self
 
 
 class GlobusCategoryPlan(BaseModel):
@@ -265,7 +272,8 @@ def install(app,engine,jobs):
                                                 'field_audit_recover':'amwine_photo_recover',
                                                 'nutrition_audit_limit':'amwine_nutrition_limit'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
-                                                   'max_selectors':12,'field_audit_limit':'magnolia_field_limit'},
+                                                   'max_selectors':12,'all_published_field':'all_published',
+                                                   'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
                                                 'discovery_field':'globus_discovery',
                                                 'max_explicit_paths':12,'omitted_paths':'all_supported_menu_paths',
@@ -452,8 +460,8 @@ def install(app,engine,jobs):
             if pause>time.time():
                 return {'status':'backoff','retry_after':pause}
             try:
-                store, categories=await Magnolia(engine.transport).plan_categories(req,plan.store_id,plan.selectors)
-                queued=engine.catalog_queue.register_magnolia_categories(req,store,categories)
+                store, categories, menu=await Magnolia(engine.transport).plan_categories(req,plan.store_id,plan.selectors)
+                queued=engine.catalog_queue.register_magnolia_categories(req,store,categories,menu)
             except BudgetExceeded:
                 return {'status':'request_budget'}
             except httpx.HTTPStatusError as error:
@@ -468,7 +476,8 @@ def install(app,engine,jobs):
                                    'category_menu_unverified','category_menu_hierarchy_unverified','category_menu_changed'}:
                     reason='context_unverified'
                 return {'status':reason}
-        return {'status':'categories_queued','store_id':store.id,'categories':queued}
+        return {'status':'categories_queued','store_id':store.id,'categories':queued,
+                'published_navigation_count':len(menu),'full_assortment_verified':False}
 
     async def queue_globus_categories(plan):
         from .background_maintenance import read_status
@@ -635,7 +644,8 @@ def install(app,engine,jobs):
     @router.get('/catalog-progress')
     async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
                                globus_store_id: str | None = None, dixy_store_id: str | None = None,
-                               pyaterochka_store_id: str | None = None, perekrestok_store_id: str | None = None):
+                               pyaterochka_store_id: str | None = None, perekrestok_store_id: str | None = None,
+                               magnolia_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -729,6 +739,9 @@ def install(app,engine,jobs):
         if globus_store_id is not None:
             result['globus_menu']=(engine.catalog_queue.globus_menu_progress(globus_store_id,passes=passes)
                                    if sales_scope_allowed('globus','direct') else None)
+        if magnolia_store_id is not None:
+            result['magnolia_menu']=(engine.catalog_queue.magnolia_menu_progress(magnolia_store_id,rows,passes)
+                                     if sales_scope_allowed('magnolia','direct') else None)
         if perekrestok_store_id is not None:
             result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
                                       if sales_scope_allowed('perekrestok','direct') else None)

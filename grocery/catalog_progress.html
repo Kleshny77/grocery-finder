@@ -14,6 +14,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <p id="background-status"></p>
 <p id="last-checks"></p>
 <p id="fixprice-parent" hidden></p>
+<p id="magnolia-menu" hidden></p>
 <section id="globus-menu" hidden></section>
 <section id="dixy-progress" hidden></section>
 <h2>Очередь по сетям</h2>
@@ -280,6 +281,8 @@ async function load(){
   if(fixpriceStore)selected.set('fixprice_store_id',fixpriceStore);
   const globusStore=parameters.get('globus_store_id');
   if(globusStore)selected.set('globus_store_id',globusStore);
+  const magnoliaStore=parameters.get('magnolia_store_id');
+  if(magnoliaStore)selected.set('magnolia_store_id',magnoliaStore);
   const dixyStore=parameters.get('dixy_store_id');
   if(dixyStore)selected.set('dixy_store_id',dixyStore);
   const query=selected.toString()?'?'+selected:'';
@@ -297,6 +300,10 @@ async function load(){
   const globusStatus=$('globus-menu');
   globusStatus.hidden=!data.globus_menu;
   globusStatus.innerHTML=globusMenu(data.globus_menu);
+  const magnoliaStatus=$('magnolia-menu'), magnolia=data.magnolia_menu;
+  magnoliaStatus.hidden=!magnolia;
+  if(magnolia)magnoliaStatus.textContent='Магнолия №'+magnoliaStore+' · разделов в меню сети '+magnolia.published_navigation_count
+   +' · в очереди филиала '+magnolia.registered_categories+' · дочитано за последние сутки '+magnolia.completed_fresh_categories;
   const dixyStatus=$('dixy-progress');
   const dixyContent=dixyProgress(data.dixy_branch_coverage||[],data.dixy_category_access||[]);
   dixyStatus.hidden=!dixyContent;
@@ -334,8 +341,10 @@ async function load(){
   $('sources').innerHTML=data.sources.map(x=>'<tr><td>'+esc(names[x.source]||x.source)+'</td><td>'+x.pages_read+'</td><td>'
    +x.unfinished_queries+(x.paused_queries?'<small>На паузе · '+x.paused_queries+'</small>':'')+'</td><td>'+
    unresolved(x)+(x.completed_queries_with_unresolved?'<small>Выдача дочитана в '+x.completed_queries_with_unresolved+' запросах с пропусками цен</small>':'')+'</td></tr>').join('');
-  const categoryPasses=globusStore?data.globus_menu?.category_passes||[]:data.passes;
-  $('rows-title').textContent=globusStore?'Разделы выбранного филиала «Глобуса»':'Прочитанные страницы';
+  const categoryPasses=globusStore?data.globus_menu?.category_passes||[]:
+   magnoliaStore?data.passes.filter(row=>row.source==='magnolia'&&row.store.id===magnoliaStore):data.passes;
+  $('rows-title').textContent=globusStore?'Разделы выбранного филиала «Глобуса»':
+   magnoliaStore?'Разделы выбранного филиала «Магнолии»':'Прочитанные страницы';
   $('rows').innerHTML=categoryPasses.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
    +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
      x.scope==='published_city_category'&&x.published_category?.title?scopes[x.scope]+' · '+x.published_category.title:

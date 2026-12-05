@@ -482,14 +482,14 @@ class Magnolia:
     def client(self):return BudgetClient(base_url=BASE,timeout=15,follow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
 
     async def plan_categories(self, request: SearchRequest, store_id: str,
-                              selectors: list[str]) -> tuple[Store, tuple[PublishedCategory, ...]]:
+                              selectors: list[str] | None) -> tuple[Store, tuple[PublishedCategory, ...], dict[str, str]]:
         async with self.client() as client:
             matches = [store for store in await read_directory(client, request) if store.id == store_id]
             if len(matches) != 1:
                 raise ValueError('context_unverified')
             store, = matches
             menu = await read_published_category_menu(client)
-        return store, category_targets(selectors, menu)
+        return store, category_targets(selectors, menu), menu
 
     def failure(self, reason, *, evidence=None):
         return SourceResult(source=self.id,status='partial',error_code=reason,truncated=True,browser_evidence=evidence or {})

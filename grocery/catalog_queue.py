@@ -1168,6 +1168,8 @@ class CatalogQueue:
             db.execute('''CREATE TABLE IF NOT EXISTS perekrestok_menus(
                 store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL,
                 job_id TEXT, new_candidates INTEGER NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS magnolia_menus(
+                store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
                 cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
                 identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
@@ -1666,7 +1668,7 @@ class CatalogQueue:
             db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?,?)',(key,json.dumps(row,ensure_ascii=False),stamp))
         return row
 
-    def register_magnolia_categories(self, request, store, categories):
+    def register_magnolia_categories(self, request, store, categories, menu):
         """Register page-one work together, without creating an observation."""
         from .continuation import same_branch
         from .models import SearchRequest, Store
@@ -1693,6 +1695,12 @@ class CatalogQueue:
 
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT data,observed FROM magnolia_menus WHERE store_id=?',(store.id,)).fetchone()
+            if previous and (previous[1]>stamp or not same_branch(Store.model_validate(json.loads(previous[0])['store']),store)):
+                raise ValueError('category_branch_changed')
+            navigation = {'store':store_data,'paths':menu}
+            db.execute('INSERT OR REPLACE INTO magnolia_menus VALUES(?,?,?)',
+                       (store.id,json.dumps(navigation,ensure_ascii=False),stamp))
             existing = {}
             for data, in db.execute('''
                 SELECT data FROM cursors
@@ -1718,6 +1726,39 @@ class CatalogQueue:
                 queued.append({'path':category['path'],'title':category['title'],'queue_id':row['id'],
                                'created':prior is None,'status':row['status']})
         return queued
+
+    def magnolia_menu_progress(self, store_id, rows, passes):
+        from .continuation import same_branch
+        from .models import Store
+
+        with closing(sqlite3.connect(self.path)) as db:
+            stored = db.execute('SELECT data,observed FROM magnolia_menus WHERE store_id=?',(store_id,)).fetchone()
+        if not stored:
+            return None
+        navigation = json.loads(stored[0])
+        paths = navigation['paths']
+        store = Store.model_validate(navigation['store'])
+
+        def category_in_menu(category):
+            path = category.get('path')
+            chain = category.get('path_titles') or ()
+            return (path in paths and category.get('title') == paths[path] and chain
+                    and all(paths.get(entry['path']) == entry['title'] for entry in chain))
+
+        registered = {row['state']['magnolia_category']['path'] for row in rows if row['source'] == 'magnolia'
+                      and (category := row['state'].get('magnolia_category')) and category_in_menu(category)
+                      and cursor_channel(row['state']) == 'direct'
+                      and same_branch(Store.model_validate(row['state']['store']),store)}
+        completed = {entry['published_category']['path'] for entry in passes if entry['source'] == 'magnolia'
+                     and entry['channel'] == 'direct' and entry['scope'] == MAGNOLIA_CATEGORY_SCOPE
+                     and entry['complete'] and entry['fresh']
+                     and (category := entry.get('published_category')) and category_in_menu(category)
+                     and same_branch(Store.model_validate(entry['store']),store)}
+        return {'scope':'published_network_navigation','store':navigation['store'],'observed_at':stored[1],
+                'published_navigation_count':len(paths),'registered_categories':len(registered),
+                'completed_fresh_categories':len(completed),
+                'navigation_sha256':hashlib.sha256(json.dumps(paths,ensure_ascii=False,sort_keys=True).encode()).hexdigest(),
+                'full_assortment_verified':False}
 
     def register_globus_categories(self, request, store, report, paths=None, *, refresh_completed=True):
         from .continuation import same_branch
