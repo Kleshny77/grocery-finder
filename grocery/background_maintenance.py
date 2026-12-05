@@ -25,7 +25,7 @@ from .globus_catalog import NAVIGATION_REQUESTS as GLOBUS_NAVIGATION_REQUESTS
 from .globus_fields import REQUEST_LIMIT as GLOBUS_FIELD_REQUESTS, pending_field_skus as globus_pending_fields
 from .globus_queue import cursor_scope as globus_cursor_scope
 from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
-from .lenta_catalog import category_id as lenta_category_id
+from .lenta_catalog import SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS, category_id as lenta_category_id
 from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
@@ -571,7 +571,11 @@ def prepare_catalog_attempt(runtime, state):
                 'request': {'globus_discovery':True,'idle_only':True,'budget_seconds':45,
                             'max_requests':GLOBUS_NAVIGATION_REQUESTS+1}}
     queue = CatalogQueue(runtime)
+    if (pause := queue.source_retry_after('lenta')) > clock:
+        state['source_paused_until']['lenta'] = max(pause,state['source_paused_until'].get('lenta',0))
     rows = queue.rows()
+    if seeded := queue.seed_lenta_category(rows,state,clock=clock):
+        rows.append(seeded)
     branches = load_journal(runtime / 'coverage-observations.json')['branches']
     next_batch = state.get('batches_started', 0)+1
     row = select_cursor(rows, state['source_paused_until'], branches,
@@ -620,6 +624,8 @@ def prepare_catalog_attempt(runtime, state):
     elif (menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None
           or magnolia_refresh_work(row)):
         request.update(max_pages=1,max_requests=6)
+    elif lenta_category_id(row['state']) is not None:
+        request.update(max_pages=1,max_requests=LENTA_PAGE_REQUESTS)
     else:
         request.update(max_pages=3,max_requests=100)
     attempt = {'attempt_key': uuid.uuid4().hex, 'number': next_batch, 'request':request,

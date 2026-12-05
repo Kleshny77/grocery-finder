@@ -25,6 +25,8 @@ PAGE_SIZE = 40
 # as unverified coverage and prefer a smaller published category.
 UNVERIFIED_WINDOW_SIZE = 1000
 PRICE_CONTEXT = 'lenta_category_store_readback'
+SCHEDULED_PAGE_REQUESTS = 6
+UNREADABLE_CATEGORY_STOPS = {'lenta_category_not_in_menu','lenta_category_changed','lenta_category_window_unverified'}
 
 
 def category_id(state):
@@ -126,6 +128,37 @@ def category_read_evidence(state):
     if digest := state.get('lenta_menu_sha256'):
         result['menu_sha256'] = digest
     return result
+
+
+def category_cursor(store, category, query):
+    return {'source':'lenta', 'sales_channel':PICKUP_CHANNEL, 'scope':SCOPE,
+            'store':store, 'query':query, 'next_offset':0,
+            'limit':PAGE_SIZE, 'lenta_category':category}
+
+
+def next_unread_category(menus, rows, paused_branches, clock):
+    """Use a saved menu to select work. The reader rechecks it before page one."""
+    work = defaultdict(dict)
+    for row in rows:
+        state = row['state']
+        if (cid := category_id(state)) is not None:
+            work[state['store']['id']][cid] = row['last_attempt']
+    options = []
+    for menu in menus:
+        store = menu['store']
+        store_id = store['id']
+        if paused_branches.get(f'lenta:{store_id}',0)>clock:
+            continue
+        entries = {item['category_id']:item for item in menu['categories']}
+        parents = {item['parent_id'] for item in entries.values()}
+        history = work[store_id]
+        unread = min(entries.keys()-history.keys(), key=lambda cid:(cid in parents,cid), default=None)
+        if unread is not None:
+            options.append((max(history.values(),default=0), store_id, menu, category_path(entries,unread)))
+    if not options:
+        return None
+    _, _, menu, category = min(options, key=lambda item:item[:2])
+    return menu, category
 
 
 def menu_progress(queue_path, store_id, passes, clock):
@@ -271,9 +304,7 @@ async def start(engine, plan, budget_seconds):
                 if plan.category_id is None:
                     return base | {'status':'lenta_menu_observed', 'categories':list(menu.values())}
                 category, _ = selection(menu, plan.category_id)
-                state = {'source':'lenta', 'sales_channel':PICKUP_CHANNEL, 'scope':SCOPE,
-                         'store':store.model_dump(), 'query':req.query, 'next_offset':0,
-                         'limit':PAGE_SIZE, 'lenta_category':category}
+                state = category_cursor(store.model_dump(),category,req.query)
                 previous = queue.current(req, state)
                 if (previous and previous['state'].get('lenta_category') == category
                         and previous['state'].get('lenta_menu_sha256') == menu_digest):

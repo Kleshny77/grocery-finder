@@ -12,8 +12,9 @@ from uuid import uuid4
 from urllib.parse import urlencode
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, amwine_nutrition_record, observation_day, card_observed_time
-from .lenta_catalog import (PRICE_CONTEXT as LENTA_CATEGORY_PRICE_CONTEXT, category_id as lenta_category_id,
-                            category_read_evidence as lenta_category_read_evidence)
+from .lenta_catalog import (PRICE_CONTEXT as LENTA_CATEGORY_PRICE_CONTEXT, UNREADABLE_CATEGORY_STOPS,
+                            category_cursor as lenta_category_cursor, category_id as lenta_category_id,
+                            category_read_evidence as lenta_category_read_evidence, next_unread_category)
 from .lenta import BASE as LENTA_BASE, PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL, catalog_params as lenta_catalog_params
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .globus_queue import (SCOPE as GLOBUS_CATEGORY_SCOPE, cursor_scope as globus_cursor_scope,
@@ -1166,6 +1167,8 @@ def scheduled_at(row, state, *, retry_prices=False):
         return None
     if source == 'globus' and cursor.get('globus_in_menu') is False:
         return None
+    if source=='lenta' and lenta_category_id(cursor) is not None and row.get('last_error') in UNREADABLE_CATEGORY_STOPS:
+        return None
     if source=='krasnoe_beloe' and cursor.get('kb_manifest_day')!=observation_day(time.time()):
         return None
     if source=='krasnoe_beloe' and cursor.get('scope')==KB_CATEGORY_SCOPE and not usable_category_manifest(cursor.get('kb_city_category')):
@@ -1547,6 +1550,39 @@ class CatalogQueue:
             return None
         row['state'].setdefault('read_at',row['last_attempt'])
         return row
+
+    def seed_lenta_category(self, rows, maintenance, *, clock):
+        """Register one addressed section without treating registration as a read."""
+        from .models import SearchRequest
+
+        if (not source_policy('lenta')['scheduled_discovery']
+                or not sales_scope_allowed('lenta',LENTA_PICKUP_CHANNEL)
+                or max(self.source_retry_after('lenta'),maintenance.get('source_paused_until',{}).get('lenta',0))>clock):
+            return None
+        lenta_rows = [row for row in rows if row['source']=='lenta' and lenta_category_id(row['state']) is not None]
+        if any((due:=scheduled_at(row,maintenance)) is not None and due<=clock for row in lenta_rows):
+            return None
+        with closing(sqlite3.connect(self.path)) as db, db:
+            menus = [json.loads(data) for data, in db.execute('SELECT data FROM lenta_menus WHERE observed<=?',(clock,))]
+            target = next_unread_category(menus,lenta_rows,maintenance.get('branch_paused_until',{}),clock)
+            if target is None:
+                return None
+            menu, category = target
+            store = menu['store']
+            query = f"раздел {category['category_id']}"
+            request = SearchRequest(query=query,sources=['lenta'],location={
+                **{field:store[field] for field in ('address','latitude','longitude')},'radius_m':100,
+            })
+            state = lenta_category_cursor(store,category,query) | {'read_at':clock,'offset':0,
+                'product_ids':[],'lenta_menu_sha256':menu['menu_sha256']}
+            row = {'id':self.key(state,request),'source':'lenta','state':state,'request':request.model_dump(),
+                   'read_day':observation_day(clock),'seen_ids':[],'unique_products_read':0,'unresolved_ids':[],
+                   'unresolved_days':{},'unresolved_reasons':{},'remaining_rows':None,'pages_read':0,
+                   'status':'pending','last_error':None,'retry_after':0,'last_attempt':clock,
+                   'full_assortment_verified':False}
+            added = db.execute('INSERT OR IGNORE INTO cursors VALUES(?,?,?)',
+                               (row['id'],json.dumps(row,ensure_ascii=False),clock))
+            return row if added.rowcount else None
 
     @staticmethod
     def _perekrestok_category(db, store_id, category_id, sap=None):

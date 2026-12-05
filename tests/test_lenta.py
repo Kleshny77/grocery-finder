@@ -597,3 +597,90 @@ async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(
             assert fields['availability']['confirmed'] == fields['working_photo']['confirmed'] == fields['nutrition']['confirmed'] == 0
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_lenta_background_catalog_resumes_a_section_from_the_saved_menu(tmp_path, monkeypatch):
+    import time
+
+    from grocery.background_maintenance import prepare_catalog_attempt
+    from grocery.catalog_queue import CatalogQueue
+    from grocery.engine import Engine
+    from tests.test_magnolia_category import category_api
+
+    engine = Engine(tmp_path)
+    menu = [{'id':25,'name':'Крупы','parentId':0,'level':1},
+            {'id':28,'name':'Гречка','parentId':25,'level':2},
+            {'id':29,'name':'Рис','parentId':25,'level':2}]
+    calls = []
+
+    async def cached_json(url, **kwargs):
+        return {'hubs':[HUB]} if url.endswith('/hub') else {'stores':[DIRECTORY]}
+
+    async def read_json(url, params):
+        assert params['stores']=='1515' and params['channel']=='locc'
+        if url.endswith('/categories'):
+            return {'categories':menu}
+        assert url.endswith('/items') and params['categoryId'] in (28,29) and 'query' not in params
+        category=params['categoryId']
+        offset=params['offset']
+        if category==28:
+            calls.append(offset)
+        total=41 if category==28 else 1000
+        return {'total':total,'items':[{'id':i,'storeId':1515,'categoryId':category,'isWeight':False,
+                                    'name':f'Гречка {i} 200 г','prices':{'price':10000}}
+                                   for i in range(offset+1,min(offset+40,total)+1)]}
+
+    monkeypatch.setattr(engine.transport,'cached_json',cached_json)
+    monkeypatch.setattr(engine.transport,'json',read_json)
+    try:
+        async with category_api(engine) as api:
+            async def submit(body, key):
+                result = (await api.post('/api/catalog-queue/continue',json=body,
+                                        headers={'Idempotency-Key':'lenta-schedule-test-'+key})).raise_for_status().json()
+                while result.get('status')=='running':
+                    result = (await api.get(f"/api/catalog-queue/jobs/{result['job_id']}")).raise_for_status().json()
+                return result
+
+            assert prepare_catalog_attempt(tmp_path,{}) is None
+            location=REQ.location.model_dump() | {'address':DIRECTORY['address']}
+            observed=await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3},'menu')
+            assert observed['status']=='lenta_menu_observed'
+            state={'batches_started':0}
+            initial=prepare_catalog_attempt(tmp_path,state)
+            assert initial['request']['max_pages']==1 and initial['request']['max_requests']==6
+            row,=engine.catalog_queue.rows()
+            assert row['state']['lenta_category']['category_id']==28 and row['pages_read']==0
+            # Planning again and explicitly opening the category reuse the same cursor.
+            assert prepare_catalog_attempt(tmp_path,state)['request']['queue_id']==row['id']
+            assert len(engine.catalog_queue.rows())==1
+            existing=await submit({'lenta_category':{'store_id':'1515','location':location,'category_id':28}},'manual')
+            assert existing['queue_id']==row['id'] and not calls
+            first=await submit(initial['request'],initial['attempt_key'])
+            assert first['continuation']['pages_read']==1 and calls==[0]
+            await submit(initial['request'],initial['attempt_key'])
+            assert calls==[0]
+            engine.search_snapshots.clear()
+            reopened=CatalogQueue(tmp_path).get(row['id'])
+            assert reopened['state']['next_offset']==40 and reopened['unique_products_read']==40
+            resumed=prepare_catalog_attempt(tmp_path,{'batches_started':1})
+            assert resumed['request']['queue_id']==row['id']
+            assert resumed['request']['expected_last_attempt']==reopened['last_attempt']
+            await submit(resumed['request'],resumed['attempt_key'])
+            assert calls==[0,0,40,0]
+            checked=(await api.get('/api/catalog-progress?lenta_store_id=1515')).raise_for_status().json()
+            assert checked['lenta_menu']['completed_current_menu']==1
+            assert checked['passes'][0]['catalog_field_coverage']['price']['confirmed']==41
+            following=prepare_catalog_attempt(tmp_path,{'batches_started':2})
+            next_row=engine.catalog_queue.get(following['request']['queue_id'])
+            assert next_row['state']['lenta_category']['category_id']==29
+            await submit(following['request'],following['attempt_key'])
+            stalled=engine.catalog_queue.get(next_row['id'])
+            assert stalled['last_error']=='lenta_category_window_unverified' and stalled['pages_read']==0
+            following=prepare_catalog_attempt(tmp_path,{'batches_started':2})
+            assert engine.catalog_queue.get(following['request']['queue_id'])['state']['lenta_category']['category_id']==25
+            engine.catalog_queue.pause_source('lenta',time.time()+300)
+            assert prepare_catalog_attempt(tmp_path,{}) is None
+            assert len(engine.catalog_queue.rows())==3
+    finally:
+        await engine.transport.close()
