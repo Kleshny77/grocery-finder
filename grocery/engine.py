@@ -14,6 +14,7 @@ from .access import access_failure
 from .progress import current_progress
 from .diagnostics import failure
 from .coverage_journal import CoverageJournal
+from .coverage_scope import price_scope
 from .price_history import PriceHistory
 from .retail_promotions import PerekrestokPromotions
 from .models import RecompareRequest, SearchRequest, SourceResult, now
@@ -281,7 +282,8 @@ class Engine:
         if info.get("excluded_by_user"):
             return SourceResult(source=source, status="disabled", message=info["reason"])
         started = time.monotonic()
-        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit, req.pyaterochka_store, tuple(req.exclude))
+        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
+               req.pyaterochka_store, req.dixy_store_id, req.branch_price_only, tuple(req.exclude))
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
@@ -291,7 +293,10 @@ class Engine:
                 return result
             try:
                 info = next((item for item in self.catalog if item["id"] == source), {})
-                if source == "pyaterochka" and req.pyaterochka_store:
+                if req.branch_price_only:
+                    result = (await self._fetch_source(source,req) if source in self.providers
+                              else SourceResult(source=source,status='disabled',message='Прямой каталог пока не подключён.'))
+                elif source == 'pyaterochka' and req.pyaterochka_store:
                     result = await self._fetch_source(source, req)
                 elif source in self.pomerado.configured:
                     async with self.browser_search_lock:
@@ -518,6 +523,18 @@ class Engine:
                 results.append(SourceResult(source=source, status="disabled", message=info.get("reason", "Каталог не подключён")))
         search_id = self._save_snapshot(req, results)
         response=self._comparison(req, results, search_id)
+        if req.branch_price_only:
+            # The queue can resume after the temporary search snapshot has expired.
+            response['branch_price_observations'] = [
+                offer.model_dump() for result in results if result.status in SUCCESS_STATUSES
+                for offer in result.offers
+                if offer.source == result.source and offer.store_context_verified and offer.fulfillment == 'pickup'
+                and offer.sales_channel not in EXCLUDED_SALES_CHANNELS and not offer.cache_hit
+                and not offer.price_is_reference_only and getattr(offer, 'price_audience', None) != 'personal'
+                and price_scope(result.source, offer.sales_channel, offer.price_context_method,
+                                result.browser_evidence.get('scope') or result.browser_evidence.get('catalog_scope'))
+                == 'branch_catalog'
+            ]
         if stopped:response.update(stop_reason=stopped,partial=True)
         return response
 

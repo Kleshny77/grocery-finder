@@ -10,6 +10,7 @@ HOME = ZONE_SETTINGS['home']
 
 SearchLimit = Annotated[int, Field(ge=1, le=100, description="Количество разных товаров в выдаче: от 1 до 100.")]
 PyaterochkaStore = Annotated[str, Field(pattern=r'^(nearby|[A-Z0-9]{4})$', description='nearby или SAP-код филиала из результата поиска')]
+DixyStoreId = Annotated[str, Field(strict=True,pattern=r'^[1-9][0-9]{0,11}$')]
 
 
 def now() -> str:
@@ -32,11 +33,14 @@ class SearchRequest(BaseModel):
     per_source_limit: int = Field(default=40, ge=10, le=100)
     sources: list[str] | None = None
     pyaterochka_store: PyaterochkaStore | None = None
+    dixy_store_id: DixyStoreId | None = Field(default=None,exclude_if=lambda value:value is None)
 
     @model_validator(mode="after")
     def validate_exact_store(self):
         if self.pyaterochka_store and self.sources not in (None, ["pyaterochka"]):
             raise ValueError("Для выбора конкретной Пятёрочки укажите только эту сеть.")
+        if self.dixy_store_id and (self.sources!=['dixy'] or not self.branch_price_only or self.pyaterochka_store):
+            raise ValueError('Один филиал Дикси можно выбрать для проверки прямой цены.')
         if self.catalog_offset and (not self.pyaterochka_store or self.pyaterochka_store=='nearby'):
             raise ValueError('Смещение страницы допустимо только для одного филиала Пятёрочки.')
         return self
@@ -52,6 +56,7 @@ class SearchRequest(BaseModel):
     verified_only: bool = True
     # Compare the catalog of a selected store/address, without checkout conditions.
     catalog_only: bool = True
+    branch_price_only: bool = Field(default=False,exclude_if=lambda value: not value)
     # Used only by the bounded multi-category collector, never by a retailer query.
     match_queries: list[str] = Field(default_factory=list, max_length=12)
     purpose: Literal['general', 'daily', 'sweets', 'gifts'] = 'general'
