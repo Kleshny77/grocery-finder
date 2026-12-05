@@ -190,6 +190,9 @@ def category_page_matches(url,path,page):
 
 class _Window(HTMLParser):
     VOID = {'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+    EMPTY_CLASSES = {'m-catalog__empty','m-empty'}
+    EMPTY_SECTION = 'В вашем магазине сейчас нет товаров из этого раздела.'
+    EMPTY_SUGGESTION = 'Загляните в соседние разделы или выберите другой адрес.'
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -202,6 +205,9 @@ class _Window(HTMLParser):
         self.metadata_captures = []
         self.next_links = []
         self.terminal = False
+        self.empty_blocks = 0
+        self.empty_texts = []
+        self.has_product_cards = False
 
     def _page_head(self):
         return next((classes for tag, classes in reversed(self.stack)
@@ -222,6 +228,15 @@ class _Window(HTMLParser):
         if tag == 'div' and attrs.get('id') == 'kea-marker-category-id' and 'm-catalog__kea' in classes:
             text = []
             self.native_ids.append(text)
+            self.metadata_captures.append((len(self.stack), text))
+        if tag == 'article' and 'data-m-product' in attrs:
+            self.has_product_cards = True
+        if tag == 'div' and self.EMPTY_CLASSES <= classes:
+            self.empty_blocks += 1
+        if (tag == 'p' and 'm-empty__text' in classes
+                and any(parent == 'div' and self.EMPTY_CLASSES <= group for parent,group in self.stack)):
+            text = []
+            self.empty_texts.append(text)
             self.metadata_captures.append((len(self.stack), text))
         if (tag == 'link' and attrs.get('rel') == 'next'
                 or tag == 'a' and attrs.get('aria-label') == 'Следующая страница'):
@@ -277,6 +292,12 @@ class _Window(HTMLParser):
             native_id = int(native)
         return total, native_id
 
+    def published_empty(self):
+        if self.empty_blocks != 1 or len(self.empty_texts) != 1:
+            return False
+        message = clean(''.join(self.empty_texts[0]))
+        return message in {self.EMPTY_SECTION, f'{self.EMPTY_SECTION} {self.EMPTY_SUGGESTION}'}
+
 
 def validate_category_window(text, *, url,path,title,page):
     if not category_page_matches(url,path,page):
@@ -296,6 +317,11 @@ def validate_category_window(text, *, url,path,title,page):
     if parser.terminal and following:
         raise ValueError('category_pagination_context_changed')
     declared_total, native_category_id = parser.publisher_metadata()
+    if parser.published_empty():
+        if (page != 1 or native_category_id is None or following or parser.has_product_cards
+                or declared_total not in (0,None)):
+            raise ValueError('category_pagination_context_changed')
+        declared_total = 0
     if not following and not parser.terminal and declared_total is None:
         raise ValueError('category_pagination_unverified')
     return {'title':clean(title),'next_url':next(iter(following),None),

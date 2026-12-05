@@ -7,7 +7,7 @@ import pytest
 from grocery.engine import Engine
 from grocery.magnolia import SELECTOR, Magnolia
 from grocery.magnolia_categories import BASE, category_targets
-from tests.test_magnolia_category import (CATEGORY, CATEGORY_TITLE, MENU as MENU_PATH, OTHER_CATEGORY,
+from tests.test_magnolia_category import (CATEGORY, CATEGORY_TITLE, EMPTY_SECTION, MENU as MENU_PATH, OTHER_CATEGORY,
                                           ROOT_CATEGORY, category_api, category_context_response,
                                           category_page, category_request, continue_category, next_page, stored_prices)
 
@@ -51,6 +51,41 @@ async def submit_magnolia_plan(api, selectors):
             polled = await api.get(f"/api/catalog-queue/jobs/{reply['job_id']}")
             reply = polled.raise_for_status().json()
         return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('actual_store', [9, 43])
+async def test_magnolia_queues_zero_only_for_the_verified_pickup_branch(tmp_path, monkeypatch, actual_store):
+    def upstream(request):
+        if response := category_context_response(request):
+            return response
+        assert request.url.path == CATEGORY and not request.url.query
+        page = category_page((), price=0, store=actual_store, native_id=394, navigation=EMPTY_SECTION)
+        return httpx.Response(200, text=page)
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            plan = await submit_magnolia_plan(api, [CATEGORY])
+            ident = plan['categories'][0]['queue_id']
+            result = await continue_category(api, engine.catalog_queue.get(ident))
+            passes = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+
+        row = engine.catalog_queue.get(ident)
+        assert stored_prices(engine) == []
+        if actual_store == 9:
+            assert result['continuation']['pages_read'] == 1 and row['status'] == 'complete'
+            pass_, = passes
+            assert pass_['total'] == pass_['unique_products_read'] == 0
+            assert pass_['complete'] and pass_['end_reached'] and not pass_['full_assortment_verified']
+            assert pass_['published_category']['native_category_id'] == 394
+        else:
+            assert result['status'] == 'context_unverified' and row['status'] == 'paused'
+            assert passes == []
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
