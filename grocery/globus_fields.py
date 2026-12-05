@@ -13,7 +13,8 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .catalog_fields import catalog_field_coverage
 from .globus_catalog import SKU, category_http_error
 from .globus_gallery import gallery_photo
-from .globus_nutrition import CHECKPOINT_SIZE, complete_nutrition, read_product_label, validated_nutrition
+from .globus_nutrition import (CHECKPOINT_SIZE, complete_nutrition, has_spaced_package_separator, read_product_label,
+                               validated_nutrition)
 from .globus_package_labels import consensus, package_key, read_package_labels
 from .globus_queue import SCOPE
 from .models import SearchRequest, Store, now
@@ -58,13 +59,24 @@ def field_anchors(row):
     return anchors
 
 
-def _pending(entry):
-    return not entry or entry['detail']['status'] == DETAIL_RETRY or entry['photo']['state'] == 'pending'
+def _needs_detail(entry, anchor):
+    if not entry:
+        return True
+    detail = entry['detail']
+    if detail['status'] == DETAIL_RETRY:
+        return True
+    return (detail['status'] == 'identity_unverified' and 'identity_check' not in detail
+            and detail.get('selected_store_verified') is True and entry.get('variant_anchor') == anchor
+            and detail.get('name') == anchor['name'] and has_spaced_package_separator(anchor['name']))
+
+
+def _pending(entry, anchor):
+    return _needs_detail(entry, anchor) or entry['photo']['state'] == 'pending'
 
 
 def pending_field_skus(row):
     fields = row.get('sku_fields', {})
-    return sorted((sku for sku in field_anchors(row) if _pending(fields.get(sku))),
+    return sorted((sku for sku, anchor in field_anchors(row).items() if _pending(fields.get(sku), anchor)),
                   key=lambda sku: fields.get(sku, {}).get('retry_attempt_at', ''))
 
 
@@ -126,7 +138,8 @@ def field_summary(row, package_labels):
             availability=availability, nutrition=nutrition, exact_name=_exact_names(row), working_photo=unique_photos),
         'field_audit': {
             'eligible': len(anchors), 'without_variant_anchor': len(row['ids']) - len(anchors),
-            'details_verified': len(verified), 'pending': sum(_pending(checked.get(sku)) for sku in anchors),
+            'details_verified': len(verified),
+            'pending': sum(_pending(checked.get(sku), anchor) for sku, anchor in anchors.items()),
             'reused_from_other_category': sum('reused_from' in entry for entry in verified.values()),
             'detail_failures': dict(sorted(failures.items())),
             'nutrition_evidence': {key: label_counts[key]
@@ -284,7 +297,7 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None,
         budget = Budget(REQUEST_LIMIT, parent=current_budget.get())
         detail_limit = max(0, budget.remaining() - STORE_CONTEXT_REQUESTS)
         fields = target.get('sku_fields', {})
-        unread_details = [sku for sku in pending if sku not in fields or fields[sku]['detail']['status'] == DETAIL_RETRY]
+        unread_details = [sku for sku in pending if _needs_detail(fields.get(sku), anchors[sku])]
         details = unread_details[:detail_limit]
         token = current_budget.set(budget)
         stage = 'directory'

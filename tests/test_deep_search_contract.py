@@ -252,8 +252,11 @@ async def test_magnit_card_jobs_enrich_categories_and_label_without_rewriting_sn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('failure', 'source_stop'), [(500, False), ('timeout', False), (429, True), (503, True)])
-async def test_magnit_card_failure_is_retryable_without_blocking_untouched_skus(tmp_path, failure, source_stop):
+@pytest.mark.parametrize(('failure', 'source_stop', 'reason'), [
+    (500, False, 'HTTP 500'), ('timeout', False, 'ReadTimeout'),
+    ('protocol', False, 'RemoteProtocolError'), (429, True, 'HTTP 429'), (503, True, 'HTTP 503'),
+])
+async def test_magnit_card_failure_is_retryable_without_blocking_untouched_skus(tmp_path, failure, source_stop, reason):
     snapshots, sid = add_snapshot(tmp_path, CLOCK.isoformat())
     generations = CatalogGenerations(snapshots)
     initial_page = snapshots.page(sid, 0)
@@ -266,6 +269,8 @@ async def test_magnit_card_failure_is_retryable_without_blocking_untouched_skus(
             request = httpx.Request('GET', url)
             if failure == 'timeout':
                 raise httpx.ReadTimeout('Timed out', request=request)
+            if failure == 'protocol':
+                raise httpx.RemoteProtocolError('Server closed the connection', request=request)
             httpx.Response(failure, request=request).raise_for_status()
         return {'id':sku, 'name':{'1000':'Батат','1001':'Рис'}[sku], 'storeCode':STORE.id,
                 'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1',
@@ -275,7 +280,7 @@ async def test_magnit_card_failure_is_retryable_without_blocking_untouched_skus(
     request = PromotionScanRequest(source='magnit', store_ids=[STORE.id], record_snapshot=True,
                                    snapshot_id=sid, snapshot_detail_limit=2)
     result = await enrich_snapshot(reader, snapshots, generations, sid, STORE, '1', request, monotonic()+5)
-    reason = 'ReadTimeout' if failure == 'timeout' else f'HTTP {failure}'
+    assert result['status'] == 'partial'
     assert result['stop_reason'] == reason and calls == ['1000']
     assert result['snapshot']['detail_observations']['verified_cards'] == 0
     if source_stop:
