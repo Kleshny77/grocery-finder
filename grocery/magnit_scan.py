@@ -16,7 +16,7 @@ from .normalize import assorted_product, clean
 from .budget import BudgetExceeded, current_budget
 from .field_feedback import FieldFeedback
 from .catalog_progress import CatalogProgress
-from .deep_catalog import (CATEGORY_SCOPE, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
+from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION_FIELDS, CatalogSnapshots, branch_matches,
                            detail_field_matches_variant, detail_needs_card_retry, kbju_complete,
                            listing_variant_fingerprint, ordered_listing_variants)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
@@ -294,29 +294,42 @@ def saved_photo_gallery(detail, listing_name):
     return None
 
 
-async def read_gallery_photo(http, urls, deadline):
+async def read_gallery_photo(transport, urls, deadline, *, reuse=False, not_before=None):
     if not urls:
         return {'state':'not_disclosed','checked_at':now()}, None
+    cache = getattr(transport, 'magnit_photo_cache', None)
     budget = current_budget.get()
     photo = {'state':'unverified','checked_at':now()}
     for url in urls:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or budget and not budget.remaining():
+        if remaining <= 0:
+            return photo, 'budget'
+        if reuse and cache is not None and (saved := cache.lookup(url, not_before=not_before)):
+            return saved, None
+        if budget and not budget.remaining():
             return photo, 'budget'
         try:
-            photo = await asyncio.wait_for(verify_photo(http,'magnit',url),remaining)
+            photo = await asyncio.wait_for(verify_photo(transport.http,'magnit',url),remaining)
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             photo = {'state':'not_found' if status in {404,410} else 'unverified','checked_at':now()}
             if status in {401,403,429} or 'Retry-After' in error.response.headers:
+                if cache is not None:
+                    cache.discard(url)
                 reason = 'Retry-After' if 'Retry-After' in error.response.headers else f'HTTP {status}'
                 return photo, reason
         except (NetworkBlocked, BudgetExceeded, httpx.TimeoutException, asyncio.TimeoutError) as error:
+            if cache is not None and not isinstance(error, BudgetExceeded):
+                cache.discard(url)
             return {'state':'unverified','checked_at':now()}, type(error).__name__
         except httpx.TransportError:
             photo = {'state':'unverified','checked_at':now()}
         if photo['state'] == 'working':
+            if cache is not None:
+                cache.remember(url, photo)
             break
+        if cache is not None:
+            cache.discard(url)
     return photo, None
 
 
@@ -326,7 +339,7 @@ async def verify_snapshot_gallery_position(reader, snapshots, ident, target, gal
     if len(urls) < target.position:
         return result | {'state':'position_not_published'}, None
     url = urls[target.position-1]
-    photo, stop = await read_gallery_photo(reader.t.http,[url],deadline)
+    photo, stop = await read_gallery_photo(reader.t,[url],deadline)
     stored = photo['state']!='unverified' and snapshots.record_gallery_photo(
         ident,target.sku,gallery,photo,gallery_url=url)
     state = 'context_changed' if photo['state']=='working' and not stored else photo['state']
@@ -369,6 +382,9 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             stop = 'budget'
             break
         detail = saved_details.get(sku)
+        identity = ((detail or {}).get('last_conflicts') or {}).get('identity')
+        matched_at = (identity or {}).get('matched_again_at')
+        reuse_photo = not request.snapshot_retry_details
         check_quantity = sku in quantity_to_check
         if (detail and not assorted and not check_quantity
                 and not (request.snapshot_retry_details and detail_needs_card_retry(detail))):
@@ -379,7 +395,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
                     reader,snapshots,ident,target,gallery,deadline)
                 break
             if gallery and not target:
-                photo, stop = await read_gallery_photo(reader.t.http,gallery['urls'][:2],deadline)
+                photo, stop = await read_gallery_photo(reader.t,gallery['urls'][:2],deadline,
+                                                     reuse=reuse_photo,not_before=matched_at)
                 snapshots.record_gallery_photo(ident,sku,gallery,photo)
                 attempted += 1
                 if stop:
@@ -421,7 +438,11 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         if verify_photos and not assorted:
             photo = {'state':'unverified','checked_at':stamp}
             if evidence['state'] == 'verified':
-                photo, stop = await read_gallery_photo(reader.t.http,urls[:2],deadline)
+                if (identity and not matched_at
+                        or (detail or {}).get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS):
+                    matched_at = stamp
+                photo, stop = await read_gallery_photo(reader.t,urls[:2],deadline,
+                                                     reuse=reuse_photo,not_before=matched_at)
             evidence['photo_observation'] = photo
         snapshots.record_detail(ident,sku,dict(evidence,source_url=endpoint+'?storetype='+store_type+'&catalogtype=1'),stamp)
         attempted += 1
