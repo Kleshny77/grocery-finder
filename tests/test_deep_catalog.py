@@ -210,6 +210,101 @@ def test_temporary_photo_failure_preserves_working_evidence(tmp_path,retry_state
     assert reopened.manifest(ident)['field_coverage']['working_photo']['confirmed'] == 0
 
 
+@pytest.mark.parametrize(('case','matched_by'), [
+    ('same_url', ['url']),
+    ('same_digest', ['sha256']),
+    ('same_asset', ['asset']),
+    ('distinct', []),
+])
+def test_native_magnit_photo_coverage_requires_distinct_variants(tmp_path,case,matched_by):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)
+    rows = [dict(ROW, name='Йогурт манго 150 г'),dict(ROW,sku='2',name='Йогурт малина 150 г')]
+    record(snapshots,ident,0,2,rows)
+    host = 'https://images-foodtech.magnit.ru'
+    if case == 'same_asset':
+        path = f'/plain/s3://img-dostavka/catalog/pim/goods/1/image/{"a"*32}.jpeg@webp'
+        urls = [f'{host}/{"A"*43}/rs:fit:1600:1600{path}',f'{host}/{"B"*43}/rs:fit:400:400{path}']
+    else:
+        urls = [f'{host}/yogurt-1.webp',f'{host}/yogurt-{1 if case=="same_url" else 2}.webp']
+    for row, url, digest in zip(rows,urls,('a'*64, ('a' if case=='same_digest' else 'b')*64)):
+        photo = {'state':'working','url':url,'sha256':digest,'mime':'image/webp','checked_at':STAMP}
+        alternate = f'{host}/alternate-{row["sku"]}.webp'
+        gallery = {'urls':[url,alternate],'observed_at':STAMP}
+        snapshots.record_detail(ident,row['sku'],{'state':'verified','verified_name':row['name'],
+            'photo_observation':photo,'photo_gallery':gallery},STAMP)
+        assert snapshots.record_gallery_photo(ident,row['sku'],gallery,
+            photo | {'url':alternate},gallery_url=alternate)
+
+    reopened = CatalogSnapshots(snapshots.path,read_only=True)
+    manifest = reopened.manifest(ident)
+    assert manifest['field_coverage']['working_photo'] == {'confirmed':0 if matched_by else 2,'total':2}
+    assert manifest['exact_photo_evidence']['cross_sku_shared_photo'] == (2 if matched_by else 0)
+    for row in rows:
+        trace = reopened.trace(ident,row['sku'])
+        assert trace['detail_observation']['photo_observation']['state'] == 'working'
+        assert trace['exact_photo_evidence'] == (
+            {'state':'cross_sku_shared_photo','matched_by':matched_by} if matched_by
+            else {'state':'confirmed','source':'native'})
+
+
+def test_shared_native_and_reused_photo_are_both_unconfirmed_in_same_snapshot(tmp_path):
+    from grocery.magnit_listing_fields import link_listing_fields
+
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    donor_category = {'id':640,'title':'Молочные продукты'}
+    target_category = {'id':642,'title':'Йогурт'}
+    donor = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3,
+        scope=CATEGORY_SCOPE,category={**donor_category,'path':[donor_category]})
+    target = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3,
+        scope=CATEGORY_SCOPE,category={**target_category,'path':[donor_category,target_category]})
+    preview = (f'https://images-foodtech.magnit.ru/{"A"*43}/rs:fit:1600:1600/plain/'
+               f's3://img-dostavka/catalog/pim/goods/1/image/{"a"*32}.jpeg@webp')
+    first = dict(ROW,name='Йогурт манго 150 г',listing_photo_urls=[preview])
+    second = dict(ROW,sku='2',name='Йогурт малина 150 г')
+    record(snapshots,donor,0,2,[first],category_echo=donor_category)
+    record(snapshots,target,0,3,[first,second],category_echo=target_category)
+    photo = {'state':'working','url':preview,'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    snapshots.record_detail(donor,'1',{'state':'verified','verified_name':first['name'],
+        'source_url':f'https://magnit.ru/webgate/v2/goods/1/stores/{STORE.id}?storetype=1&catalogtype=1',
+        'photo_gallery':{'urls':[preview],'observed_at':STAMP},'photo_observation':photo},STAMP)
+    link_listing_fields(snapshots,target,donor)
+    clock = datetime.fromisoformat('2026-12-03T00:01:00+00:00')
+    assert snapshots.trace(target,'1',clock=clock)['reused_variant_evidence']['photo']['sha256'] == photo['sha256']
+
+    native_url = 'https://images-foodtech.magnit.ru/other-pdp.webp'
+    snapshots.record_detail(target,'2',{'state':'verified','verified_name':second['name'],
+        'photo_observation':photo | {'url':native_url}},STAMP)
+    manifest = snapshots.manifest(target,clock=clock)
+    assert manifest['field_coverage']['working_photo']['confirmed'] == 0
+    assert manifest['reused_variant_evidence']['photo'] == 0
+    assert manifest['field_coverage']['exact_name']['confirmed'] == 2
+    for sku in ('1','2'):
+        trace = snapshots.trace(target,sku,clock=clock)
+        assert trace['exact_photo_evidence'] == {'state':'cross_sku_shared_photo','matched_by':['sha256']}
+        assert 'photo' not in trace.get('reused_variant_evidence',{})
+    assert snapshots.manifest(donor,clock=clock)['field_coverage']['working_photo']['confirmed'] == 1
+
+
+def test_magnit_photo_trace_and_manifest_pick_same_listing_when_clocks_tie(tmp_path):
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,1)
+    latest = dict(ROW,name='Батат белый')
+    assert snapshots.record(ident,store=STORE.model_dump(),channel='magnit_in_store',offset=0,total=2,
+                            next_offset=1,rows=[ROW],observed_at=STAMP)
+    assert record(snapshots,ident,1,2,[latest])
+    photo = {'state':'working','url':'https://images-foodtech.magnit.ru/batat-white.webp',
+             'sha256':'a'*64,'mime':'image/webp','checked_at':STAMP}
+    snapshots.record_detail(ident,ROW['sku'],
+        {'state':'verified','verified_name':latest['name'],'photo_observation':photo},STAMP)
+
+    manifest = snapshots.manifest(ident)
+    trace = snapshots.trace(ident,ROW['sku'])
+    assert manifest['field_coverage']['working_photo']['confirmed'] == 1
+    assert trace['source_offset'] == 1 and trace['name'] == latest['name']
+    assert trace['exact_photo_evidence'] == {'state':'confirmed','source':'native'}
+
+
 def test_variant_mismatch_retains_historical_label_and_requires_new_confirmation(tmp_path):
     snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
     ident = snapshots.start('magnit',STORE.model_dump(),'magnit_in_store',SORT,3)

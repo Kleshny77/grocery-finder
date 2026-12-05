@@ -267,6 +267,72 @@ def snapshot_photo_working(source, photo):
     return verified_photo(source,photo) is not None
 
 
+def exact_detail_name(row, detail):
+    name = detail.get('verified_name')
+    return (isinstance(name,str) and bool(name) and bool(row.get('name'))
+            and detail_field_matches_variant(detail,detail.get('name_observed_at'))
+            and canonical_text(name)==canonical_text(row['name']))
+
+
+def native_exact_photo(source, row, detail):
+    if unresolved_assortment_variant(source,row,detail) or not exact_detail_name(row,detail):
+        return None
+    photo = verified_photo(source,detail.get('photo_observation'))
+    if photo and detail_field_matches_variant(detail,photo['checked_at']):
+        return photo
+    return None
+
+
+def snapshot_photo_fields(source, rows, details, reused):
+    """Keep fetch results intact while rejecting photos shared by distinct listed SKUs."""
+    from .magnit_listing_fields import image_asset
+
+    choices = {sku:(fields['photo'],'reused') for sku,fields in reused.items() if 'photo' in fields}
+    for sku, detail in details.items():
+        if sku in rows and (photo := native_exact_photo(source,rows[sku],detail)):
+            choices[sku] = photo,'native'
+    if source != 'magnit':
+        return {sku:{'state':'confirmed','source':origin} for sku,(_,origin) in choices.items()}
+
+    def keys(photo):
+        url = photo['url']
+        fields = [('url',url),('sha256',photo['sha256'])]
+        if asset := image_asset(url):
+            fields.append(('asset',asset))
+        return fields
+
+    owners = defaultdict(set)
+    chosen_keys = {sku:keys(photo) for sku,(photo,_) in choices.items()}
+    for sku, photo_keys in chosen_keys.items():
+        for key in photo_keys:
+            owners[key].add(sku)
+    for sku, detail in details.items():
+        if sku not in rows or not detail.get('photo_gallery_observations'):
+            continue
+        for photo in label_photos(source,rows[sku],detail):
+            for key in keys(photo):
+                owners[key].add(sku)
+
+    projected = {}
+    for sku, (_, origin) in choices.items():
+        matches = sorted(key[0] for key in chosen_keys[sku] if len(owners[key]) > 1)
+        if matches:
+            projected[sku] = {'state':'cross_sku_shared_photo','matched_by':matches}
+            if sku in reused:
+                # The inherited fields are a projection, never the saved source observations.
+                reused[sku].pop('photo',None)
+                if not reused[sku]:
+                    reused.pop(sku)
+        else:
+            projected[sku] = {'state':'confirmed','source':origin}
+    return projected
+
+
+def latest_listing_rows(pages):
+    return {row['sku']:(page,row) for page in sorted(pages,key=lambda page:page['observed_at'])
+            for row in page['rows']}
+
+
 def unresolved_detail_conflicts(detail):
     return {field for field, event in (detail.get('last_conflicts') or {}).items()
             if not event.get('matched_again_at')}
@@ -615,8 +681,10 @@ class CatalogSnapshots:
                 WHERE snapshot_id=? AND (? IS NULL OR sku=?)""",(ident,sku,sku)).fetchall()
         return {key: dict(json.loads(raw), observed_at=stamp) for key, stamp, raw in details}
 
-    def latest_listing(self, ident, sku):
-        return max(((page,row) for page in self.pages(ident) for row in page['rows'] if row['sku']==sku),
+    def latest_listing(self, ident, sku, *, pages=None):
+        pages = self.pages(ident) if pages is None else pages
+        # Match the manifest's stable sort when two observations share a clock.
+        return max(((page,row) for page in reversed(pages) for row in reversed(page['rows']) if row['sku']==sku),
                    key=lambda pair: pair[0]['observed_at'], default=None)
 
     def package_labels(self, ident, sku=None):
@@ -824,9 +892,8 @@ class CatalogSnapshots:
         pages = self.pages(ident)
         listing, all_rows, ids = snapshot_listing_manifest(context, pages)
         details = {sku: detail for sku, detail in self.details(ident).items() if sku in ids}
-        newest = {}
-        for page in sorted(pages, key=lambda p: p['observed_at']):
-            newest.update((row['sku'], (page, row)) for row in page['rows'])
+        newest = latest_listing_rows(pages)
+        rows = {sku:row for sku,(_,row) in newest.items()}
         assorted_skus = {sku for sku, (_, row) in newest.items()
                          if unresolved_assortment_variant(context['source'],row,details.get(sku,{}))}
         by_category = defaultdict(set)
@@ -857,7 +924,7 @@ class CatalogSnapshots:
         fresh = {'price': Counter(), 'stock': Counter()}
         catalog_availability = Counter()
         conditional_prices = Counter()
-        priced, stock, exact_names, photos = set(), set(), set(), set()
+        priced, stock, exact_names = set(), set(), set()
         nutrition_bases = {}
         nutrition_states, resolved_nutrition = Counter(), {}
         native_nutrition_checks = Counter()
@@ -866,8 +933,9 @@ class CatalogSnapshots:
         package_conflicts = 0
         package_identities = 0
         package_identity_conflicts = 0
-        provenance, reused = snapshot_field_evidence(self, ident, context,
-            {sku: row for sku, (_, row) in newest.items()}, details, clock)
+        provenance, reused = snapshot_field_evidence(self, ident, context, rows, details, clock)
+        photo_fields = snapshot_photo_fields(context['source'],rows,details,reused)
+        photos = {sku for sku, evidence in photo_fields.items() if evidence['state']=='confirmed'}
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
                 priced.add(sku)
@@ -890,15 +958,8 @@ class CatalogSnapshots:
             package_conflicts += int('conflicting_package_labels' in package)
             if label := package.get('pictured_package_nutrition'):
                 package_comparisons[label['branch_comparison']['state']] += 1
-            name = detail.get('verified_name')
-            if (isinstance(name,str) and name and row.get('name')
-                    and detail_field_matches_variant(detail,detail.get('name_observed_at'))
-                    and canonical_text(name)==canonical_text(row['name'])):
+            if exact_detail_name(row,detail):
                 exact_names.add(sku)
-                photo = detail.get('photo_observation')
-                if (snapshot_photo_working(context['source'],photo)
-                        and detail_field_matches_variant(detail,photo.get('checked_at'))):
-                    photos.add(sku)
             listing_label = (row.get('offer') or {}).get('nutrition')
             if sku in confirmed_detail_kbju:
                 nutrition_bases[sku] = detail['nutrition']['basis']
@@ -908,8 +969,6 @@ class CatalogSnapshots:
                 nutrition_bases[sku] = reused[sku]['nutrition']['value']['basis']
             if sku in reused and 'exact_name' in reused[sku]:
                 exact_names.add(sku)
-            if sku in reused and 'photo' in reused[sku]:
-                photos.add(sku)
             resolved = snapshot_nutrition_evidence(row,page,detail,package,reused.get(sku,{}))
             nutrition_states[resolved['state']] += 1
             if 'values' in resolved:
@@ -939,6 +998,8 @@ class CatalogSnapshots:
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
             'field_coverage':catalog_field_coverage(ids,reported_total=listing['reported_total'],price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
+            **({'exact_photo_evidence':{'cross_sku_shared_photo':len(photo_fields)-len(photos)}}
+               if context['source']=='magnit' else {}),
             'nutrition_evidence':{
                 'confirmed':len(resolved_nutrition),'total':len(ids),
                 **{state:nutrition_states[state] for state in ('catalog_only','package_only','agree','conflicting')},
@@ -984,14 +1045,27 @@ class CatalogSnapshots:
         clock = clock or datetime.now(timezone.utc)
         policy = freshness_policy(clock, price_max_age_seconds, stock_max_age_seconds)
         context = self.context(ident)
-        record = self.latest_listing(ident,sku)
+        pages = self.pages(ident)
+        record = self.latest_listing(ident,sku,pages=pages)
         if not record:
             return {'snapshot_id':ident,'sku':sku,'state':'not_observed_in_snapshot','stock_inference':False,
                     'freshness':policy | row_freshness({}, {'price_state':'not_observed'}, context, clock,
                                                        price_max_age_seconds, stock_max_age_seconds)}
         page,row=record
         detail = self.details(ident,sku).get(sku)
-        provenance, reused = snapshot_field_evidence(self, ident, context, {sku: row}, {sku: detail}, clock)
+        source = context['source']
+        check_photo = source=='magnit' and native_exact_photo(source,row,detail or {}) is not None
+        if not check_photo:
+            provenance,reused = snapshot_field_evidence(self,ident,context,{sku:row},{sku:detail},clock)
+            check_photo = source=='magnit' and 'photo' in reused.get(sku,{})
+        photo_evidence = {'state':'unknown'}
+        if check_photo:
+            newest = latest_listing_rows(pages)
+            rows = {key:listing for key,(_,listing) in newest.items()}
+            details = self.details(ident)
+            detail = details.get(sku)
+            provenance,reused = snapshot_field_evidence(self,ident,context,rows,details,clock)
+            photo_evidence = snapshot_photo_fields(source,rows,details,reused).get(sku,photo_evidence)
         package_projection = pictured_package_evidence(context['source'],row,detail or {},
                                                         self.package_labels(ident,sku).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
@@ -1032,6 +1106,7 @@ class CatalogSnapshots:
                 'nutrition_evidence':resolved,
                 **({'reused_variant_evidence': (provenance | reused[sku])}
                    if not assorted and sku in reused else {}),
+                **({'exact_photo_evidence':photo_evidence} if source=='magnit' else {}),
                 **({'variant_state':'assortment_unspecified'} if assorted else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,

@@ -194,6 +194,43 @@ def test_restored_menu_excludes_older_same_digest_observations(history):
     assert report['observed_unique_skus'] == report['observed_unique_variants'] == 1
 
 
+def test_menu_reports_fresh_quantity_terms_separately_from_comparable_prices(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, first = record_menu(ledger, STORE, '1', nodes, at(1))
+    menu_context = {'digest': digest, 'menu_time': first}
+    start_at(11)
+    fresh = listing('2', 'Творог 250 г', priced=False) | {'price_state': 'quantity_required'}
+    expired = listing('3', 'Сыр 150 г', priced=False) | {'price_state': 'quantity_required'}
+    missing = listing('4', 'Молоко 900 мл', priced=False)
+    root = save_listing(ledger, nodes[0], [listing('1', 'Молоко 100 мл'), fresh, expired, missing],
+                        at(12), **menu_context)
+    save_listing(ledger, nodes[1], [fresh], at(14), **menu_context)
+    for row, expires in ((fresh, at(7200)), (expired, at(60))):
+        ledger.record_detail(root, row['sku'], {
+            'state': 'verified', 'verified_name': row['name'],
+            'conditional_price_observation': {
+                'condition': 'от 2 шт по карте', 'minimum_quantity': 2, 'requires_loyalty': True,
+                'advertised_price_rub': 70.0, 'minimum_total_rub': 140.0, 'valid_until': expires,
+            },
+        }, at(20))
+
+    report = tree_progress(ledger, STORE['id'])
+    observed = categories(report)
+    assert observed[100]['field_coverage']['price'] == {'confirmed': 1, 'total': 4}
+    assert observed[100]['conditional_price_coverage'] == {'confirmed': 1, 'total': 2, 'stale': 0, 'expired': 1}
+    assert observed[100]['price_options'] == {
+        'fresh_comparable_prices': 1, 'fresh_quantity_quotes': 1, 'without_fresh_price': 2,
+    }
+    assert observed[101]['price_options']['without_fresh_price'] == 1
+    assert observed[102]['price_options'] is None
+    assert report['observed_unique_skus'] == 4
+    assert report['category_price_options'] == {
+        'scope': 'category_observations',
+        'fresh_comparable_prices': 1, 'fresh_quantity_quotes': 1, 'without_fresh_price': 3,
+    }
+
+
 def test_late_different_tree_breaks_continuity_without_replacing_current_menu(history):
     ledger, at, start_at = history
     nodes = menu()
