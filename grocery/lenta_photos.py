@@ -395,7 +395,14 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                     listed_at = now()
                     if record_cards:
                         store.record_category_card(target,raw,listed_at)
-                    detail_urls = [url for url in product_images(raw) if exact_photo_url(sku,url)]
+                    detail_images = [url for url in product_images(raw) if url]
+                    detail_urls = [url for url in detail_images if exact_photo_url(sku,url)]
+                    if not detail_urls:
+                        if gallery:
+                            item['photos'] = []
+                        state = 'photo_url_unverified' if detail_images else 'photo_not_published'
+                        items[sku] = item | {'state':state}
+                        continue
                     if target.images is None:
                         candidates = detail_urls
                     if gallery:

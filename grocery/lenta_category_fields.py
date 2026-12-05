@@ -11,7 +11,7 @@ from .catalog_progress import card_observed_time, pass_key
 from .deep_catalog import branch_card_freshness
 from .lenta import PICKUP_CHANNEL
 from .lenta_catalog import SCOPE, category_id
-from .lenta_nutrition import LentaNutritionEvidence, nutrition_panel, select_observation
+from .lenta_nutrition import LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation
 from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
 from .normalize import amount_from_name
@@ -66,33 +66,40 @@ def category_field_coverage(runtime, rows, clock):
     photos = store.lookup(keys,clock)
     shared = store.lookup_other_branches(keys,clock)
     cards = store.category_cards(keys,clock)
-    labels = LentaNutritionEvidence(runtime).lookup(keys,{
+    ledger = LentaNutritionEvidence(runtime)
+    labels = ledger.lookup(keys,{
         (key,photo['url'],photo['sha256']):photo for key,proofs in photos.items() for photo in proofs})
+    public = ledger.public_cards(keys,clock)
     result = {}
     for row in rows:
         working, availability, nutrition = set(), {}, {}
         reused_photos = 0
         published_nutrition = 0
+        public_cards = 0
         nutrition_conflicts = 0
         targets = by_row[row['key']]
         for key,target in targets.items():
             if (card := cards.get(key)) and card_stamp(card) >= target.listing_time:
                 availability[target.id] = card
             card_images = availability.get(target.id,{}).get('images')
-            if not (proofs := target.relevant_proofs(photos.get(key,()),card_images=card_images)):
-                if target.matching_shared_proofs(shared.get(key,()),card_images):
-                    working.add(target.id)
-                    reused_photos += 1
-                continue
-            working.add(target.id)
+            proofs = target.relevant_proofs(photos.get(key,()),card_images=card_images)
+            if proofs:
+                working.add(target.id)
+            elif target.matching_shared_proofs(shared.get(key,()),card_images):
+                working.add(target.id)
+                reused_photos += 1
             urls = {proof['url'] for proof in proofs}
-            label = select_observation([observation for observation in labels.get(key,())
-                                        if nutrition_panel(observation)['photo']['url'] in urls])
+            independent = select_observation([observation for observation in labels.get(key,())
+                                              if nutrition_panel(observation)['photo']['url'] in urls])
+            publication = public.get(key)
+            label = merge_public_evidence(independent,publication)
             if label and label['state']=='conflicting':
                 nutrition_conflicts += 1
             elif label:
                 nutrition[target.id] = nutrition_panel(label)['values']['basis']
                 published_nutrition += label['state']=='published_agree'
+            elif publication:
+                public_cards += 1
         freshness = branch_card_freshness(row['ids'],row.get('sku_prices',{}),availability,
             datetime.fromtimestamp(clock,timezone.utc),stock_statuses={'available':'available','unavailable':'unavailable'})
         active = {sku for sku,card in availability.items() if card['published_availability'] in ('available','unavailable')
@@ -103,6 +110,7 @@ def category_field_coverage(runtime, rows, clock):
             working_photo=working,availability=active,nutrition=nutrition),
             'freshness':freshness,'physical_shelf_verified':False,'single_retailer_revision_verified':False,
             'lenta_photo_reused_from_other_branch':reused_photos,
+            'lenta_public_catalog_nutrition':{'confirmed':public_cards,'total':len(row['ids'])},
             'lenta_nutrition_sources':{'package_photo':len(nutrition)-published_nutrition,'conflicts':nutrition_conflicts,
                                        'manufacturer_and_retailer':published_nutrition}}
     return result
