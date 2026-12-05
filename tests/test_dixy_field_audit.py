@@ -36,7 +36,7 @@ def audit(monkeypatch):
     return module
 
 
-def archive(tmp_path, *, card_observations=None):
+def archive(tmp_path, *, card_observations=None, assorted=False):
     runtime = tmp_path / 'archive'
     runtime.mkdir()
     args = SimpleNamespace(runtime=runtime, report=tmp_path / 'fields.json', store=STORE['id'],
@@ -53,6 +53,8 @@ def archive(tmp_path, *, card_observations=None):
     prices['2000001004']['price_basis'] = 'kg'
     prices['2000001005']['url'] = 'https://dixy.ru/product/tvorog-2000001015/'
     prices['2000001006']['price_context_method'] = 'network_index'
+    if assorted:
+        prices[SECOND]['name'] += ' в ассортименте'
     indexed = [*prices, *(card_observations or {})]
     progress.record('dixy', STORE, 'dixy_http_store', QUERY, indexed, total=9, complete=True,
                     observed_at=datetime.fromisoformat(STAMP).timestamp(),
@@ -118,6 +120,28 @@ async def test_dixy_photo_denial_keeps_confirmed_fields_and_blocks_report_retry(
         await audit.run(args)
     assert len(transports) == 1 and transports[0].http.is_closed
     assert len(calls) == 2 and args.report.read_bytes() == saved and ledger.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_dixy_audit_keeps_an_assorted_address_price_out_of_exact_fields(tmp_path,monkeypatch,audit):
+    args,_,prices = archive(tmp_path,assorted=True)
+    calls = []
+
+    def handle(request):
+        calls.append(str(request.url))
+        assert calls==[prices[FIRST]['url']]
+        return page(FIRST,prices[FIRST])
+
+    use_mock_transport(audit,monkeypatch,handle)
+    result = await audit.run(args)
+    saved = json.loads(args.report.read_text())
+    assert set(saved['anchors'])=={FIRST,SECOND}
+    assert set(saved['observations'])=={FIRST}
+    assert result['unresolved_variant_articles']==1
+    fields = result['catalog_fields']
+    assert fields['price']==fields['exact_name']=={'confirmed':1,'total':1}
+    assert result['public_details_pending']==0
+    assert (await audit.run(args))['last_run']['requests']==0
 
 
 @pytest.mark.asyncio
