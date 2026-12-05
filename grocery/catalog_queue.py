@@ -28,7 +28,8 @@ from .ozon_card_fields import delivery_batch as ozon_delivery_batch
 from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CANDIDATE,
                                    SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
                                    category_cursor_scope as perekrestok_cursor_scope, category_request,
-                                   menu_candidate_cursor_scope as perekrestok_candidate_scope)
+                                   menu_candidate_cursor_scope as perekrestok_candidate_scope,
+                                   refresh_anchor as perekrestok_refresh_anchor)
 from .winelab import published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
@@ -1127,7 +1128,7 @@ def perekrestok_refresh_due(row):
             and type(read_at) in (int,float) and math.isfinite(read_at) and read_at > 0
             and state.get('next_offset') is None and perekrestok_cursor_eligible(state)
             and perekrestok_cursor_scope(state)
-            and state['perekrestok_category'].get('generation')):
+            and perekrestok_refresh_anchor(state['perekrestok_category'])):
         return read_at + 24 * 3600
     return None
 
@@ -1674,7 +1675,7 @@ class CatalogQueue:
 
     def save_perekrestok_category(self, request, state, depth=None, *, expected=None, error=None,
                                  restart=False, source_blocked=False, require_unstarted=False,
-                                 expected_candidate=None, menu=None, expected_refresh_generation=None):
+                                 expected_candidate=None, menu=None, expected_refresh_anchor=None):
         key = self.key(state,request)
         stamp = time.time()
         observed_at = state['read_at']
@@ -1696,10 +1697,10 @@ class CatalogQueue:
             if expected is not None and (old.get('last_attempt')!=expected
                                          or not perekrestok_cursor_eligible(old.get('state') or {})):
                 return None
-            if expected_refresh_generation is not None:
+            if expected_refresh_anchor is not None:
                 saved = old.get('state') or {}
                 if (current_menu != menu or old.get('status') != 'complete' or saved.get('next_offset') is not None
-                        or (saved.get('perekrestok_category') or {}).get('generation') != expected_refresh_generation):
+                        or perekrestok_refresh_anchor(saved.get('perekrestok_category') or {}) != expected_refresh_anchor):
                     return None
             if depth:
                 progress = CatalogProgress(self.path.parent)

@@ -373,10 +373,12 @@ class CatalogProgress:
 
     @staticmethod
     def _perekrestok_archive(db, row, replaced_at):
-        generation = (row.get('published_category') or {}).get('generation')
-        if generation and row['end_reached'] and row['starts_at_zero'] and not row.get('duplicate_or_invalid_ids'):
+        from .perekrestok_progress import refresh_anchor
+
+        anchor = refresh_anchor(row.get('published_category') or {})
+        if anchor and row['end_reached'] and row['starts_at_zero'] and not row.get('duplicate_or_invalid_ids'):
             db.execute('INSERT OR IGNORE INTO perekrestok_category_archives VALUES (?,?,?,?)',
-                       (row['key'], generation, replaced_at, json.dumps(row,ensure_ascii=False)))
+                       (row['key'], anchor, replaced_at, json.dumps(row,ensure_ascii=False)))
 
     def record(self,source,store,channel,query,ids,*,offset=0,next_offset=None,total=None,
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
@@ -488,13 +490,14 @@ class CatalogProgress:
                     return previous_magnolia
             if perekrestok_refresh_from:
                 from .deep_catalog import branch_matches
+                from .perekrestok_progress import refresh_anchor
 
                 previous_live = old
                 generation = (published_category or {}).get('generation')
-                previous_generation = (old.get('published_category') or {}).get('generation')
+                previous_anchor = refresh_anchor(old.get('published_category') or {})
                 if (source != 'perekrestok' or channel != 'direct' or scope != 'selected_store_category_feed'
                         or not generation or generation == perekrestok_refresh_from
-                        or previous_generation != perekrestok_refresh_from
+                        or previous_anchor != perekrestok_refresh_from
                         or not old.get('end_reached') or not old.get('starts_at_zero')
                         or old.get('duplicate_or_invalid_ids') or not branch_matches(old['store'],store)
                         or stamp <= old['last_attempt_at']):
@@ -1145,15 +1148,17 @@ class CatalogProgress:
                     'next_offset':pending.get('next_offset'),
                 }
             previous_perekrestok = {}
-            for key, generation, replaced_at, raw in db.execute('''
+            for key, anchor, replaced_at, raw in db.execute('''
                 SELECT a.pass_key, a.generation, a.replaced_at, a.snapshot
                 FROM perekrestok_category_archives a
                 WHERE NOT EXISTS (SELECT 1 FROM perekrestok_category_archives b
                     WHERE b.pass_key=a.pass_key AND b.replaced_at>a.replaced_at)
                 ORDER BY a.generation'''):
                 archived = json.loads(raw)
+                generation = (archived.get('published_category') or {}).get('generation')
                 previous_perekrestok[key] = {
                     'generation':generation,'observed_at':archived.get('last_observed_at'),
+                    **({'report_fingerprint':anchor} if generation is None else {}),
                     'replaced_at':replaced_at,'historical':True,'observed_skus':len(archived['ids']),
                     'address_prices':len(archived.get('sku_prices',{})),
                 }

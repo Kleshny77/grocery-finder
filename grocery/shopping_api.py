@@ -736,7 +736,7 @@ def install(app,engine,jobs):
                                     cursor_position, perekrestok_cursor_eligible, price_retry_backoff, queue_by_source,
                                     queue_status as count_queue, scheduled_at)
         from .deep_catalog import branch_matches
-        from .perekrestok_progress import category_cursor_scope, menu_candidate_cursor_scope
+        from .perekrestok_progress import category_cursor_scope, menu_candidate_cursor_scope, refresh_anchor
         from .preferences import sales_scope_allowed
         saved_rows=engine.catalog_queue.rows()
         rows=[row for row in saved_rows if cursor_in_sales_scope(row)]
@@ -814,7 +814,7 @@ def install(app,engine,jobs):
                 continue
             cursor = perekrestok_refreshes.get(observed['key'])
             saved = cursor['state'] if cursor else {}
-            if (not cursor or saved.get('perekrestok_refresh_from') != observed['published_category']['generation']
+            if (not cursor or saved.get('perekrestok_refresh_from') != refresh_anchor(observed['published_category'])
                     or saved['perekrestok_category'].get('generation') != refresh_pending['generation']
                     or saved['next_offset'] != refresh_pending['next_offset']
                     or saved['read_at'] != refresh_pending['observed_at']
