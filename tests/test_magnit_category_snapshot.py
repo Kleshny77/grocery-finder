@@ -883,6 +883,232 @@ async def test_magnit_targeted_gallery_photo_preserves_primary_and_checks_varian
         assert detail == as_saved | {'photo_gallery_observations':detail['photo_gallery_observations']}
 
 
+class GalleryBatchAPI(MagnitCategoryAPI):
+    branch_path = '/webgate/v1/stores-facade/search/detail'
+    menu_path = f'/webgate/v3/categories/store/{STORE.id}'
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.galleries = {
+            sku:[f'https://images-foodtech.magnit.ru/fixture/{sku}-{angle}.png' for angle in ('front','label')]
+            for sku in (FIRST_SKU,'1002')
+        }
+
+    async def read(self, url, *, method='GET', params=None, **kwargs):
+        path = urlsplit(url).path
+        self.calls.append(path)
+        if path.startswith('/webgate/v2/goods/') and path.endswith('/stores/'+STORE.id):
+            consume()
+            sku = path.split('/')[4]
+            assert method == 'GET' and params == {'catalogtype':'1','storetype':'1'}
+            product = {'id':sku,'name':f'Яйца {sku} 10 шт','storeCode':STORE.id,'catalogType':'1',
+                       'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1',
+                       'quantity':3,'details':[native_label(('Жиры',3),('Белки',8))]}
+            if sku in self.galleries:
+                product['gallery'] = [{'type':'IMAGE','url':url} for url in self.galleries[sku]]
+            return product
+        return await super().read(url,method=method,params=params,**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('first_status','first_result'), [(200,'working'),(404,'not_found')])
+async def test_magnit_gallery_batch_resumes_local_budget_without_revisiting_terminal_angles(
+    tmp_path,first_status,first_result,
+):
+    upstream = GalleryBatchAPI()
+    photo_requests = []
+    first_url = upstream.galleries[FIRST_SKU][1]
+    second_url = upstream.galleries['1002'][1]
+    angles = [{'sku':FIRST_SKU,'position':2},{'sku':'1002','position':2}]
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+
+    def serve_image(request):
+        consume()
+        url = str(request.url)
+        photo_requests.append(url)
+        return httpx.Response(first_status if url == first_url else 200,
+            headers={'Content-Type':'image/png'},content=png())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            sid = (await submit_snapshot(client,BODY))['snapshot']['id']
+            job = {**BODY,'snapshot_id':sid}
+            seeded = await submit_snapshot(client,{**job,'snapshot_detail_limit':2})
+            saved_details = ledger.details(sid)
+            saved_pages = ledger.pages(sid)
+            assert seeded['details_attempted'] == 2 and not photo_requests
+            assert set(saved_details) == {FIRST_SKU,'1002'}
+            upstream.calls.clear()
+            initial = await submit_snapshot(client,{**job,'max_requests':3,'snapshot_gallery_batch':angles})
+            assert initial['details_attempted'] == 0
+            assert initial['stop_reason'] == 'budget'
+            assert initial['request_budget']['used'] == 3
+            assert initial['pending_gallery_photos'] == angles[1:]
+            first,pending = initial['gallery_photos']
+            assert {key:first[key] for key in ('sku','position','state','stored')} == (
+                angles[0] | {'state':first_result,'stored':True})
+            assert {key:pending[key] for key in ('sku','position','state','stored')} == (
+                angles[1] | {'state':'unverified','stored':False})
+            assert upstream.calls == [upstream.branch_path,upstream.menu_path]
+            assert photo_requests == [first_url]
+        first_record = ledger.details(sid,FIRST_SKU)[FIRST_SKU]['photo_gallery_observations'][first_url]
+        assert first_record['state'] == first_result
+        assert 'photo_gallery_observations' not in ledger.details(sid,'1002')['1002']
+        upstream.calls.clear()
+
+        # A fresh app has a new transport/cache. The replay must use the durable per-angle observation.
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            resumed = await submit_snapshot(client,{**job,'max_requests':3,'snapshot_gallery_batch':angles})
+            assert resumed['details_attempted'] == 0 and not resumed['stop_reason']
+            assert resumed['request_budget']['used'] == 3 and not resumed['pending_gallery_photos']
+            first,second = resumed['gallery_photos']
+            assert first['state'] == first_result and first['already_checked'] is True
+            assert {key:second[key] for key in ('sku','position','state','stored')} == (
+                angles[1] | {'state':'working','stored':True})
+            route = f'/api/catalog-snapshots/{sid}'
+            trace = (await client.get(route,params={'sku':'1002'})).raise_for_status().json()
+            actual = trace['detail_observation']['photo_gallery_observations'][second_url]
+            assert actual['state'] == 'working' and actual['sha256'] == second['sha256']
+
+    assert upstream.calls == [upstream.branch_path,upstream.menu_path]
+    assert photo_requests == [first_url,second_url]
+    saved_after = ledger.details(sid)
+    assert saved_after[FIRST_SKU]['photo_gallery_observations'] == {first_url:first_record}
+    assert saved_after['1002']['photo_gallery_observations'] == {second_url:actual}
+    assert {sku:{key:value for key,value in detail.items() if key != 'photo_gallery_observations'}
+            for sku,detail in saved_after.items()} == saved_details
+    assert ledger.pages(sid) == saved_pages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('headers','stop_reason'), [({},'HTTP 403'),({'Retry-After':'60'},'Retry-After')])
+async def test_magnit_gallery_batch_stops_at_source_refusal(tmp_path,headers,stop_reason):
+    upstream = GalleryBatchAPI()
+    photo_requests = []
+    angles = [{'sku':FIRST_SKU,'position':2},{'sku':'1002','position':2}]
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+
+    def refuse_image(request):
+        consume()
+        photo_requests.append(str(request.url))
+        return httpx.Response(403,headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse_image)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            sid = (await submit_snapshot(client,BODY))['snapshot']['id']
+            job = {**BODY,'snapshot_id':sid}
+            await submit_snapshot(client,{**job,'snapshot_detail_limit':2})
+            saved_details = ledger.details(sid)
+            saved_pages = ledger.pages(sid)
+            upstream.calls.clear()
+            result = await submit_snapshot(client,{**job,'snapshot_gallery_batch':angles})
+
+    assert result['details_attempted'] == 0 and result['stop_reason'] == stop_reason
+    assert result['request_budget']['used'] == 3
+    assert result['pending_gallery_photos'] == angles
+    rejected, = result['gallery_photos']
+    assert {key:rejected[key] for key in ('sku','position','state','stored')} == (
+        angles[0] | {'state':'unverified','stored':False})
+    assert upstream.calls == [upstream.branch_path,upstream.menu_path]
+    assert photo_requests == [upstream.galleries[FIRST_SKU][1]]
+    assert ledger.details(sid) == saved_details and ledger.pages(sid) == saved_pages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('cause','request_limit','reason','upstream_calls'), [
+    ('budget',1,'budget',1),
+    ('menu_forbidden',8,'HTTP 403',2),
+    ('source_paused',8,'source_paused',0),
+])
+async def test_magnit_gallery_batch_preserves_all_targets_on_preflight_stop(
+    tmp_path,cause,request_limit,reason,upstream_calls,
+):
+    from grocery.background_maintenance import save_status
+
+    class PreflightAPI(GalleryBatchAPI):
+        deny_menu = False
+
+        async def read(self, url, *, method='GET', **kwargs):
+            if self.deny_menu and urlsplit(url).path == self.menu_path:
+                self.calls.append(self.menu_path)
+                consume()
+                httpx.Response(403,request=httpx.Request(method,url)).raise_for_status()
+            return await super().read(url,method=method,**kwargs)
+
+    upstream = PreflightAPI()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    angles = [{'sku':FIRST_SKU,'position':2},{'sku':'1002','position':2}]
+
+    def no_photo(request):
+        pytest.fail(f'Unexpected photo request during a gallery preflight stop: {request.url}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_photo)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            sid = (await submit_snapshot(client,BODY))['snapshot']['id']
+            job = {**BODY,'snapshot_id':sid}
+            await submit_snapshot(client,{**job,'snapshot_detail_limit':2})
+            saved_details = ledger.details(sid)
+            saved_pages = ledger.pages(sid)
+            assert all(saved_details[angle['sku']]['photo_gallery']['urls'] for angle in angles)
+            upstream.calls.clear()
+            upstream.deny_menu = cause == 'menu_forbidden'
+            if cause == 'source_paused':
+                pause = datetime.now(timezone.utc)+timedelta(minutes=5)
+                save_status(tmp_path,{'source_paused_until':{'magnit':pause.timestamp()}})
+            result = await submit_snapshot(client,{**job,'max_requests':request_limit,'snapshot_gallery_batch':angles})
+
+    assert result['status'] == 'partial' and result['stop_reason'] == reason
+    assert result['details_attempted'] == 0 and result['gallery_photos'] == []
+    assert result['pending_gallery_photos'] == angles
+    assert result['request_budget']['used'] == upstream_calls
+    assert upstream.calls == [upstream.branch_path,upstream.menu_path][:upstream_calls]
+    assert ledger.details(sid) == saved_details and ledger.pages(sid) == saved_pages
+
+
+@pytest.mark.asyncio
+async def test_magnit_gallery_batch_skips_card_without_verified_gallery(tmp_path):
+    upstream = GalleryBatchAPI()
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    angle = {'sku':'1003','position':1}
+
+    def no_photo(request):
+        pytest.fail(f'Unexpected photo request for a SKU without a verified gallery: {request.url}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_photo)) as images:
+        async with scan_client(tmp_path,upstream,http=images) as client:
+            sid = (await submit_snapshot(client,BODY))['snapshot']['id']
+            job = {**BODY,'snapshot_id':sid}
+            await submit_snapshot(client,{**job,'snapshot_detail_limit':3})
+            details = ledger.details(sid)
+            assert details['1003']['last_attempt_state'] == 'verified' and not details['1003'].get('photo_gallery')
+            upstream.calls.clear()
+            result = await submit_snapshot(client,{**job,'snapshot_gallery_batch':[angle]})
+
+    assert result['details_attempted'] == 0 and not result['pending_gallery_photos']
+    assert result['request_budget']['used'] == 2
+    rejected, = result['gallery_photos']
+    assert {key:rejected[key] for key in ('sku','position','state','stored')} == (
+        angle | {'state':'gallery_not_verified','stored':False})
+    assert upstream.calls == [upstream.branch_path,upstream.menu_path]
+    assert ledger.details(sid) == details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('overrides', [
+    {'snapshot_gallery_batch':[{'sku':FIRST_SKU,'position':2}]*2},
+    {'snapshot_gallery_batch':[{'sku':FIRST_SKU,'position':position} for position in range(1,10)]},
+    {'snapshot_detail_limit':1},
+    {'snapshot_gallery_photo':{'sku':FIRST_SKU,'position':2}},
+])
+async def test_magnit_gallery_batch_rejects_malformed_or_conflicting_modes(tmp_path,overrides):
+    upstream = GalleryBatchAPI()
+    async with scan_client(tmp_path,upstream) as client:
+        response = await client.post('/api/promotion-scan-jobs/start',json={
+            **BODY,'snapshot_id':'a'*32,'snapshot_gallery_batch':[{'sku':FIRST_SKU,'position':2}],**overrides})
+    assert response.status_code == 422 and not upstream.calls
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('out_of_stock',[{'quantity':0},{'isMissing':True}],ids=['zero-quantity','missing-marker'])
 async def test_magnit_exact_detail_refreshes_catalog_stock_without_replacing_listing(tmp_path,monkeypatch,out_of_stock):
