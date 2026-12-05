@@ -314,6 +314,19 @@ def search_result_counts(rows):
     }
 
 
+def retail_search_page(data, sap, page):
+    """Verify the addressed window independently of its continuation flag."""
+    pager, items = data.get('paginator'), data.get('items')
+    if (str(data.get('sapId')) != sap or not isinstance(pager, dict)
+            or type(pager.get('current')) is not int or pager['current'] != page
+            or not isinstance(items, list) or not all(isinstance(item, dict) for item in items)):
+        raise ValueError('Search ignored selected branch or pagination')
+    has_next = pager.get('nextPageExists')
+    if type(has_next) is not bool or (has_next and not items):
+        has_next = None
+    return items, has_next
+
+
 def perekrestok_access_retry_after(runtime):
     try:
         until = json.loads((runtime/'background-perekrestok-cooldown.json').read_text()).get('until',0)
@@ -531,11 +544,7 @@ class Perekrestok(BackgroundX5):
                     requests+=1
                     data=await self.rpc('catalog/product/feed','POST',{'filter':{'textQuery':req.query},
                         'page':page,'perPage':24,'withBestProductReviews':False})
-                    pager=data.get('paginator') or {}
-                    items=data.get('items')
-                    if (str(data.get('sapId'))!=state['sap'] or pager.get('current')!=page
-                            or not isinstance(items,list) or not all(isinstance(item,dict) for item in items)):
-                        raise ValueError('Search ignored selected branch or pagination')
+                    items, more = retail_search_page(data, state['sap'], page)
                     stamp=now();branch['rows_read']+=len(items)
                     state['feed_rows'].extend(items)
                     processed=[];taken=0
@@ -544,7 +553,12 @@ class Perekrestok(BackgroundX5):
                         offer=parse_product(product,state['store'],stamp,rejections=branch['price_rejection_counts'])
                         if offer and relevance(offer,req):state['found'][offer.id]=offer
                         if len(state['found'])>=req.per_source_limit:break
-                    more=bool(pager.get('nextPageExists'))
+                    if more is None:
+                        state['next_page'] = None
+                        branch.update(state='offers' if state['found'] else 'unavailable',
+                            reason='Источник не подтвердил продолжение выдачи.', pagination_error='pagination_unverified',
+                            offers_count=min(len(state['found']),req.per_source_limit), truncated=True)
+                        continue
                     rest=taken<len(items)
                     state['processed_rows'].extend(items[:taken])
                     prior=state.get('cursor',{})
@@ -567,8 +581,9 @@ class Perekrestok(BackgroundX5):
             branch = state['branch']
             branch['price_rejection_counts'] = dict(branch['price_rejection_counts'])
             branch['excluded_unit_count'] = sum(branch['price_rejection_counts'].values())
-            if state.get('cursor'):
+            if state['feed_rows'] or state.get('cursor'):
                 state['branch']['initial_search_counts'] = search_result_counts(state['feed_rows'])
+            if state.get('cursor'):
                 state['cursor']['sku_categories'] = product_categories(state['processed_rows'])
         checked=sum(b['state'] in {'offers','no_matches'} for b in branches)
         offers=[o for s in states for o in list(s['found'].values())[:req.per_source_limit]]

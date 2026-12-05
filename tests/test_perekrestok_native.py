@@ -66,7 +66,7 @@ async def test_bad_price_row_does_not_hide_weighted_offer_or_look_like_missing_s
             return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
         if route.startswith('delivery/'):
             return SELECTION
-        return {'sapId': '2017', 'paginator': {'current': body['page']},
+        return {'sapId': '2017', 'paginator': {'current': body['page'], 'nextPageExists': False},
                 'items': [unknown_step, unknown_terms, BANANAS]}
 
     reader = Perekrestok(SimpleNamespace())
@@ -86,6 +86,76 @@ async def test_bad_price_row_does_not_hide_weighted_offer_or_look_like_missing_s
     cursor, = page.browser_evidence['pagination']
     assert page.truncated and cursor['page_price_rejection_counts'] == branch['price_rejection_counts']
     assert [(item.catalog_product_id, item.price_basis) for item in page.offers] == [('3757', 'kg')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ambiguous_page', [1, 2])
+async def test_search_keeps_addressed_offers_without_advancing_ambiguous_pagination(ambiguous_page):
+    reader = Perekrestok(SimpleNamespace())
+    reader.access_blocked = False
+    requested_pages = []
+
+    async def rpc(route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
+        if route == 'delivery/mode/pickup/410':
+            return SELECTION
+        page = body['page']
+        requested_pages.append(page)
+        pager = {'current': page}
+        if page != ambiguous_page:
+            pager['nextPageExists'] = True
+        product = {**ROW, 'masterData': {**ROW['masterData'], 'plu': str(100 + page)}}
+        return {'sapId': '2017', 'paginator': pager, 'items': [product]}
+
+    reader.rpc = rpc
+    result = await reader.read_catalog(retail_search_request(query='кола'))
+    assert requested_pages == list(range(1, ambiguous_page + 1))
+    assert [offer.catalog_product_id for offer in result.offers] == [str(100 + page) for page in requested_pages]
+    assert all(offer.store_context_verified and offer.store.id == '410' for offer in result.offers)
+    branch, = result.browser_evidence['branches']
+    assert branch['pagination_error'] == 'pagination_unverified' and result.status == 'partial' and result.truncated
+    assert branch['initial_search_counts']['rows_returned'] == ambiguous_page
+    cursors = result.browser_evidence['pagination']
+    if ambiguous_page == 1:
+        assert cursors == []
+    else:
+        cursor, = cursors
+        assert cursor['next_page'] == 2 and cursor['initial_processed_ids'] == ['101']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ambiguous_page', [1, 2])
+@pytest.mark.parametrize('next_flag', [None, 'false', 0])
+async def test_search_continuation_does_not_restart_or_complete_with_ambiguous_flag(ambiguous_page, next_flag):
+    reader = PerekrestokContinuation(SimpleNamespace())
+    reader.verify_boundary = True
+    reader.continuation_state = {'store': STORE.model_dump(), 'sap_id': '2017', 'page': 1,
+                                 'next_page': 2, 'product_ids': ['101']}
+    requested_pages = []
+
+    async def rpc(route, method='GET', body=None):
+        if route == 'shop/points':
+            return {'items': [{'id': 410, 'location': {'coordinates': [STORE.longitude, STORE.latitude]}}]}
+        if route == 'delivery/mode/pickup/410':
+            return SELECTION
+        page = body['page']
+        requested_pages.append(page)
+        pager = {'current': page, 'nextPageExists': page == 1}
+        if page == ambiguous_page:
+            if next_flag is None:
+                pager.pop('nextPageExists')
+            else:
+                pager['nextPageExists'] = next_flag
+        product = {**ROW, 'masterData': {**ROW['masterData'], 'plu': str(100 + page)}}
+        return {'sapId': '2017', 'paginator': pager, 'items': [product]}
+
+    reader.rpc = rpc
+    result = await reader.read_catalog(retail_search_request(query='кола'))
+    assert requested_pages == list(range(1, ambiguous_page + 1))
+    assert result.error_code == 'pagination_unverified' and result.truncated and not result.offers
+    assert result.browser_evidence == {'failure_scope': 'branch'}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case',[None,'foreign_sap','foreign_sku','same_sku_unavailable'])
@@ -381,8 +451,8 @@ async def test_catalog_progress_preserves_observed_categories_across_perekrestok
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('location_shift', [0, .002])
-async def test_catalog_restarts_after_verified_page_order_changed(tmp_path, monkeypatch, location_shift):
+@pytest.mark.parametrize('location_shift,has_next', [(0, False), (.002, False), (0, None)])
+async def test_catalog_restarts_only_after_verified_page_order_changed(tmp_path, monkeypatch, location_shift, has_next):
     from grocery.continuation import ContinueRequest, more
     from grocery.engine import Engine
     from grocery.models import SourceResult
@@ -402,7 +472,10 @@ async def test_catalog_restarts_after_verified_page_order_changed(tmp_path, monk
         if route.startswith('delivery/'):
             return SELECTION
         pages.append(body['page'])
-        return {'sapId': '2017', 'paginator': {'current': body['page']}, 'items': feed}
+        paginator = {'current': body['page']}
+        if has_next is not None:
+            paginator['nextPageExists'] = has_next
+        return {'sapId': '2017', 'paginator': paginator, 'items': feed}
 
     async def use_one_worker(self, operation, *, ready_timeout):
         return await operation()
@@ -415,7 +488,11 @@ async def test_catalog_restarts_after_verified_page_order_changed(tmp_path, monk
         res = await more(engine, sid, ContinueRequest(source='perekrestok', store_id=STORE.id,
                                                      max_pages=2, budget_seconds=30))
         saved = engine.catalog_queue.get(row['id'])
-        if location_shift:
+        if has_next is None:
+            assert pages == [1] and res['status'] == 'pagination_unverified' and res['pages_read'] == 0
+            assert saved['status'] == 'paused' and saved['state']['next_detail_offset'] == 1
+            assert saved['seen_ids'] == ['old']
+        elif location_shift:
             assert pages == [1]
             assert res['status'] == 'page_changed'
             assert saved['status'] == 'paused' and saved['state']['next_detail_offset'] == 1

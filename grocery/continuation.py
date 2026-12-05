@@ -731,9 +731,15 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
                 verified = sum(bool(branch.get('verified_product_cards')) for branch in branches.values()) if amwine else len(stores)
             original.browser_evidence.update(branches=list(branches.values()),verified_branch_count=verified)
         same_pass = not restarted and observation_day(state['read_at'])==previous_day
+        keep_other_channels = request.source == 'perekrestok'
+        keep_other_stores = packet_reader or keep_other_channels
+        channel = cursor_channel(state)
         merged={reference_key(o):o for o in original.offers
-                if same_pass or packet_reader and o.store and o.store.id!=request.store_id}
+                if same_pass or keep_other_channels and o.sales_channel!=channel
+                or keep_other_stores and o.store and o.store.id!=request.store_id}
         for result in pages:
+            if request.source == 'perekrestok':
+                result = engine._apply_product_labels(result)
             for o in result.offers:merged[reference_key(o)]=o
         if fixprice:
             evidence={reference_key(o):o for o in original.catalog_price_evidence

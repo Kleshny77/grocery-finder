@@ -82,6 +82,60 @@ async def test_continuation_preserves_query_old_times_and_rejects_repeated_page(
     finally:await e.transport.close()
 
 
+@pytest.mark.asyncio
+async def test_perekrestok_page_restart_keeps_other_stores_and_price_channels(tmp_path,monkeypatch):
+    from grocery.perekrestok_continuation import PerekrestokContinuation
+    from tests.test_magnolia_category import category_api
+    from tests.test_perekrestok_labels_engine import LABEL_STAMP, label_store
+
+    engine = Engine(tmp_path)
+    old = item('perekrestok','410',110).model_copy(update={
+        'id':'410:100001', 'catalog_product_id':'100001', 'observed_at':'2026-12-03T11:00:00+00:00'})
+    sibling = item('perekrestok','998',115).model_copy(update={
+        'id':'998:100001', 'catalog_product_id':'100001', 'observed_at':'2026-12-03T11:02:00+00:00'})
+    promotion = old.model_copy(update={'sales_channel':'edadeal','price_rub':105,
+                                      'observed_at':'2026-12-03T11:05:00+00:00'})
+    fresh = old.model_copy(update={'id':'410:100002','catalog_product_id':'100002',
+                                  'price_rub':120,'observed_at':now()})
+    request = SearchRequest(query='кола',sources=['perekrestok'])
+    old_page = {'source':old.source,'store':old.store.model_dump(),'sap_id':'2017','query':request.query,
+                'page':1,'next_page':2,'detail_offset':0,'next_detail_offset':0,
+                'product_ids':['100001'],'processed_product_ids':['100001']}
+    search_id = engine._save_snapshot(request,[SourceResult(source=old.source,status='partial',
+        offers=[old,sibling,promotion],stores=[old.store,sibling.store],browser_evidence={'pagination':[old_page]})])
+    requested_pages = []
+
+    async def with_worker(self, operation, *, ready_timeout):
+        return await operation()
+
+    async def read_page(self, req):
+        requested_pages.append(self.continuation_state['next_page'])
+        if requested_pages[-1] == 2:
+            return SourceResult(source=old.source,status='partial',error_code='page_changed',
+                stores=[old.store],browser_evidence={'pagination_restart_sap_id':'2017'})
+        page = old_page | {'next_page':None,'product_ids':['100002'],'processed_product_ids':['100002']}
+        return SourceResult(source=old.source,status='ok',offers=[fresh],stores=[old.store],
+            browser_evidence={'pagination':[page]})
+
+    monkeypatch.setattr(PerekrestokContinuation,'with_worker',with_worker)
+    monkeypatch.setattr(PerekrestokContinuation,'read_catalog',read_page)
+    _, label_reads = label_store(monkeypatch,tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.post('/api/search/'+search_id+'/continue',
+                json={'source':old.source,'store_id':'410','max_pages':2})).raise_for_status().json()
+        assert requested_pages == [2,1]
+        assert response['continuation']['pages_read'] == 1
+        saved = engine._get_snapshot(search_id).results[0].offers
+        assert [(o.store.id,o.sales_channel,o.id,o.price_rub,o.observed_at) for o in saved] == [
+            (o.store.id,o.sales_channel,o.id,o.price_rub,o.observed_at) for o in (sibling,promotion,fresh)]
+        assert label_reads == [['100002']]
+        assert [o.nutrition.protein for o in saved] == [None,None,16]
+        assert saved[-1].metrics['nutrition_observation']['observed_at'] == LABEL_STAMP
+    finally:
+        await engine.transport.close()
+
+
 def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offset=0, response_override=None):
     """One exact SAP, an old window and mutable native search responses."""
     from grocery.budget import consume
