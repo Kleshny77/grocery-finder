@@ -1031,3 +1031,24 @@ def test_perekrestok_label_branch_refusal_preserves_deadline_and_records_fields(
     assert state['last_batch']['journal_status'] == 'field_audit'
     assert state['last_batch']['field_audit'] == result['field_audit']
     assert not state['last_batch']['new_deal_event_ids'] and state['last_batch']['price_rows'] == 0
+
+
+@pytest.mark.parametrize('reason, branch_blocked', [
+    ('context_unverified',True), ('lenta_menu_unverified',True), ('lenta_category_window_unverified',False),
+])
+def test_lenta_background_branch_pause_only_applies_to_branch_context(tmp_path, reason, branch_blocked):
+    deadline = time.time()
+    state = {'active_job':{'source':'lenta','store_id':'382','queue_id':'section','job_id':'saved'}}
+
+    def handle(request):
+        assert request.url.path=='/api/catalog-queue/jobs/saved'
+        return httpx.Response(200,json={'status':reason,'pages_read':0})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        catalog_tick(tmp_path,client,state,None)
+
+    assert state['last_batch']['reason']==reason and state['last_batch']['pages_read']==0
+    assert not state.get('source_paused_until')
+    pause = state.get('branch_paused_until',{}).get('lenta:382',0)
+    assert (pause>deadline)==branch_blocked
+    assert state['last_batch']['failure_scope']==('branch' if branch_blocked else None)

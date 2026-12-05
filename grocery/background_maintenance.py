@@ -453,6 +453,10 @@ def finish_catalog_job(runtime, client, state, ledger):
     reason = (page.get('stop_reason') or result.get('stop_reason')
               or result.get('error_code') or result.get('status') or 'page_saved')
     scope = page.get('failure_scope') or result.get('failure_scope')
+    lenta_branch_failure = (not field_audit and active['source']=='lenta' and scope!='source'
+                            and reason in {'context_unverified','lenta_empty_catalog_unverified','lenta_menu_unverified'})
+    if lenta_branch_failure:
+        scope = 'branch'
     clock = time.time()
     retry_after = result.get('retry_after',0)
     if type(retry_after) not in (int,float) or not math.isfinite(retry_after):
@@ -473,7 +477,7 @@ def finish_catalog_job(runtime, client, state, ledger):
         if (stopped := result.get('stop_queue_id')) in {entry['queue_id'] for entry in magnolia_batch}:
             cursor_id = stopped
         cursor_pauses[cursor_id] = max(cursor_pauses.get(cursor_id,0),clock+JOB_FAILURE_COOLDOWN,retry_after)
-        if scope == 'branch' and active.get('store_id') and reason in RETAILER_BLOCKS:
+        if scope == 'branch' and active.get('store_id') and (reason in RETAILER_BLOCKS or lenta_branch_failure):
             branch_pauses = state.setdefault('branch_paused_until', {})
             branch = branch_key(active)
             branch_pauses[branch] = max(branch_pauses.get(branch,0),clock+JOB_FAILURE_COOLDOWN,retry_after)
