@@ -375,7 +375,12 @@ def native_nutrition_check(row, detail):
 
 
 def unresolved_assortment_variant(source, row, detail):
-    return source == 'magnit' and (assorted_product(row.get('name')) or assorted_product(detail.get('verified_name')))
+    return source == 'magnit' and (manufacturer_unspecified(row, detail) or assorted_product(row.get('name'))
+                                   or assorted_product(detail.get('verified_name')))
+
+
+def manufacturer_unspecified(row, detail):
+    return row.get('manufacturer_varies') is True or bool(detail.get('manufacturer_variation_observed_at'))
 
 
 def label_photos(source, row, detail):
@@ -455,7 +460,7 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
     """Resolve one exact variant without crediting contradictory evidence."""
     from .catalog_category_fields import nutrition_agrees
 
-    if row.get('price_state') == 'excluded_adult' or not row.get('name'):
+    if row.get('price_state') == 'excluded_adult' or not row.get('name') or manufacturer_unspecified(row, detail):
         return {'state':'unknown'}
     conflicts = unresolved_detail_conflicts(detail)
     if (conflicts & {'identity','nutrition','nutrition_blocks'}
@@ -855,6 +860,7 @@ class CatalogSnapshots:
             observation = payload.pop('stock_observation',None)
             conditional_price = payload.pop('conditional_price_observation', None)
             native_nutrition_state = payload.pop('native_nutrition_state', None)
+            manufacturer_varies = payload.pop('manufacturer_varies', False)
             conflicts = dict(previous.get('last_conflicts') or {})
             if found and previous.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
                 conflicts.setdefault('identity', {'observed_at':found[0], 'state':previous['last_attempt_state']})
@@ -900,6 +906,8 @@ class CatalogSnapshots:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+                if manufacturer_varies is True:
+                    payload['manufacturer_variation_observed_at'] = stamp
                 if native_nutrition_state in NATIVE_NUTRITION_CHECK_STATES:
                     payload['native_nutrition_check'] = {'state': native_nutrition_state, 'observed_at': stamp}
                 if 'conditional_price_observation' in evidence:
@@ -965,6 +973,8 @@ class CatalogSnapshots:
         rows = {sku:row for sku,(_,row) in newest.items()}
         assorted_skus = {sku for sku, (_, row) in newest.items()
                          if unresolved_assortment_variant(context['source'],row,details.get(sku,{}))}
+        manufacturer_unspecified_skus = {sku for sku in assorted_skus
+                                         if manufacturer_unspecified(rows[sku],details.get(sku,{}))}
         by_category = defaultdict(set)
         categorized = set()
         for row in all_rows:
@@ -1009,7 +1019,7 @@ class CatalogSnapshots:
         photo_fields = snapshot_photo_fields(context['source'], rows, details, reused, variant_conflicts,
                                              witnesses=photo_witnesses)
         photo_states = Counter(evidence['state'] for evidence in photo_fields.values())
-        photos = {sku for sku, evidence in photo_fields.items() if evidence['state']=='confirmed'}
+        photos = {sku for sku, evidence in photo_fields.items() if evidence['state']=='confirmed'} - assorted_skus
         for sku, (page, row) in newest.items():
             if price_matches_snapshot(row, context):
                 priced.add(sku)
@@ -1026,7 +1036,8 @@ class CatalogSnapshots:
             catalog_availability[fields['stock']['availability']] += 1
             if sku in assorted_skus:
                 if variant_witnesses is not None:
-                    variant_witnesses[sku] = {'row': row, 'photos': {}, 'identity_conflict': True}
+                    variant_witnesses[sku] = {'row': row, 'photos': {}, 'identity_conflict': True,
+                                              'variant_unresolved': True}
                 continue
             if context['source'] == 'magnit' and row.get('name') and row.get('price_state') != 'excluded_adult':
                 native_nutrition_checks[native_nutrition_check(row, detail)['state']] += 1
@@ -1111,6 +1122,7 @@ class CatalogSnapshots:
                 'total':len(ids),'total_basis':'observed_skus','branch_comparison':dict(package_comparisons),
                 'conflicting_skus':package_conflicts},
             'availability_observed_skus':len({r['sku'] for r in all_rows if r.get('availability') in {'available','unavailable'}}),
+            'manufacturer_unspecified_skus':len(manufacturer_unspecified_skus),
             'nutrition_observed_skus':len({r['sku'] for r in all_rows
                                            if r['sku'] not in assorted_skus and r.get('known_nutrition')}),
             'detail_categories':[{'category':c,'expected':None,'observed_unique_skus':count}
@@ -1183,6 +1195,8 @@ class CatalogSnapshots:
         else:
             state = 'comparable_price'
         assorted = unresolved_assortment_variant(context['source'],row,detail or {})
+        variant_state = ('manufacturer_unspecified' if manufacturer_unspecified(row,detail or {})
+                         else 'assortment_unspecified')
         resolved = (snapshot_nutrition_evidence(row,page,detail or {},package_projection,reused.get(sku,{}))
                     if not assorted else {'state':'unknown'})
         if assorted and detail:
@@ -1203,8 +1217,8 @@ class CatalogSnapshots:
                 'nutrition_evidence':resolved,
                 **({'reused_variant_evidence': (provenance | reused[sku])}
                    if not assorted and sku in reused else {}),
-                **({'exact_photo_evidence':photo_evidence} if source=='magnit' else {}),
-                **({'variant_state':'assortment_unspecified'} if assorted else {}),
+                **({'exact_photo_evidence':{'state':'unknown'} if assorted else photo_evidence} if source=='magnit' else {}),
+                **({'variant_state':variant_state} if assorted else {}),
                 'detail_observation':detail,
                 'name':row['name'],'normalization_state':row['price_state'],'matches_query':search_match,
                 'state':state,'stock_inference':False,'price_scope':'same_branch_online_catalog',

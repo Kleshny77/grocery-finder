@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from .models import SourceResult,Offer,now
-from .providers import Magnit,extract_nutrition,store_model,magnit_regular_price,magnit_multibuy_badge,magnit_stock
+from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_regular_price, magnit_stock,
+                        magnit_various_manufacturers, store_model)
 from .discounts import checkout_prices
 from .live_product import parse_branch
 from .market import canonical_text
@@ -226,6 +227,7 @@ def snapshot_row(raw, store, store_type, observed_at=None):
               if result.get('product_name') and published_gallery and image_url('magnit', published_gallery[0]) else [])
     return {'sku':sku,'name':(offer or {}).get('name') or result.get('product_name'),
             **({'listing_photo_urls': list(dict.fromkeys(photos))[:10]} if photos else {}),
+            **({'manufacturer_varies':True} if result.get('manufacturer_varies') else {}),
             'price_state':result['status'],'offer':offer,
             'availability':result.get('availability', 'unknown'),
             'stock_observed_at':result.get('stock_observed_at'),
@@ -299,7 +301,9 @@ def magnit_detail_observation(data, sku, listing_name, store, store_type):
     if availability in {'confirmed','unavailable'}:
         evidence['stock_observation'] = {'availability':'available' if availability=='confirmed' else availability,
                                          'evidence':'magnit_exact_pdp'}
-    if not assorted_product(listing_name):
+    if magnit_various_manufacturers(data):
+        evidence['manufacturer_varies'] = True
+    elif not assorted_product(listing_name):
         evidence.update(native_nutrition_observation(data.get('details')))
     return evidence
 
@@ -502,7 +506,8 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
             data = await asyncio.wait_for(reader.t.json(endpoint,params=params),remaining)
             evidence = magnit_detail_observation(data,sku,name,store,store_type)
             if target and evidence['state']=='verified':
-                evidence = {'state':'verified','verified_name':evidence['verified_name']}
+                evidence = {key:evidence[key] for key in ('state','verified_name','manufacturer_varies')
+                            if key in evidence}
             if sku in quantity_skus and evidence['state'] == 'verified':
                 available = evidence.get('stock_observation', {}).get('availability') != 'unavailable'
                 evidence['conditional_price_observation'] = confirmed_detail_quantity_price(data) if available else None

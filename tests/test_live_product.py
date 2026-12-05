@@ -52,6 +52,21 @@ async def test_reopening_reads_again_and_does_not_reuse_old_price():
 
 
 @pytest.mark.asyncio
+async def test_magnit_various_brands_does_not_treat_one_label_as_branch_nutrition():
+    transport = ExactTransport()
+    transport.detail_overrides.update(details=[
+        {'type':'tableType','name':'Характеристики','parameters':[{'name':'Бренд','value':'Различные бренды'}]},
+        {'type':'nutritionFactsType','name':'Пищевая ценность на 100 г',
+         'parameters':[{'name':'Белки','value':'12 г'}]},
+    ])
+    result = await read_nearby(transport, SearchRequest(query='11'))
+    branch, = result['branches']
+    assert branch['status'] == 'priced' and branch['offer']['price_rub'] == 120
+    assert branch['offer']['metrics']['manufacturer_varies'] is True
+    assert branch['offer']['nutrition']['protein'] is None
+
+
+@pytest.mark.asyncio
 async def test_public_route_uses_bounded_background_job_and_no_cache():
     transport = ExactTransport()
     app = FastAPI()

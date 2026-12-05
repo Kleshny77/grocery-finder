@@ -173,6 +173,7 @@ def observed_category(node, manifest):
     if manifest is None:
         return node | {'state': 'not_read', 'snapshot_id': None, 'source_expected_count': None,
                        'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None,
+                       'manufacturer_unspecified_skus': None,
                        'conditional_price_coverage': None, 'quantity_prices_unknown_loyalty': None,
                        'price_options': None, 'exact_photo_evidence': None}
     category = manifest['category_listing']
@@ -187,6 +188,7 @@ def observed_category(node, manifest):
         'last_observed_at': manifest['end'], 'source_revision': manifest['source_revision'],
         'field_coverage': manifest['field_coverage'], 'nutrition_evidence': manifest['nutrition_evidence'],
         'exact_photo_evidence': manifest['exact_photo_evidence'],
+        'manufacturer_unspecified_skus': manifest['manufacturer_unspecified_skus'],
         'conditional_price_coverage': conditional,
         'quantity_prices_unknown_loyalty': manifest['quantity_prices_unknown_loyalty'],
         'price_options': {
@@ -256,6 +258,10 @@ def menu_coverage(reader, db, store_id, clock):
         for witness in witnesses.values():
             if variant := listing_variant(witness['row']):
                 observations[variant].append(witness)
+    unresolved = {variant for variant, witnesses in observations.items()
+                  if any(witness.get('variant_unresolved') for witness in witnesses)}
+    variants.difference_update(unresolved)
+    unknown_variants.update(variant[0] for variant in unresolved)
     counts = Counter(node['state'] for node in observed)
     price_options = Counter()
     for node in observed:
