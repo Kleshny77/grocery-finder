@@ -227,6 +227,25 @@ def addressed_card_observations(store, products):
     return cards
 
 
+def addressed_read_state(priced, cards, wrong, failed):
+    if priced:
+        return 'offers'
+    if cards:
+        return 'prices_unverified'
+    if wrong:
+        return 'context_mismatch'
+    return 'unavailable' if failed else 'prices_unverified'
+
+
+def index_without_addressed_cards(evidence):
+    pages = [row for row in evidence.get('pagination', [])
+             if isinstance(row,dict) and row.get('sales_channel',row.get('channel')) in {'dixy_http_store','dixy_web_store'}
+             and row.get('scope')=='network_index_then_store_article_prices'
+             and (row.get('product_ids') or row.get('pages_read') or row.get('total_index_hits')==0)]
+    return bool(pages) and all(not row.get('dixy_card_observations')
+        and set(row.get('product_ids',())) <= set(row.get('unresolved_product_ids',())) for row in pages)
+
+
 def article_failure(rows, exact, candidate, store):
     if not exact:
         article = article_code(candidate['id'])
@@ -728,7 +747,7 @@ class Dixy:
         pagination, price_retry = [], None
         access_failure = None
         catalog_price_evidence = []
-        for result in results:
+        for store, result in zip(stores, results):
             if isinstance(result, BaseException):
                 failures += 1
                 if price_retry_mode:
@@ -743,6 +762,13 @@ class Dixy:
                     pause_access(queue, access_failure)
                 if not price_retry_mode:
                     pagination.append(state)
+                    if not delivery:
+                        verification = addressed_read_state(
+                            any(o.store_context_verified for o in found) or price_evidence,
+                            state.get('dixy_card_observations'),wrong,state.get('stop_reason'))
+                        context_checks.append(dict(store_id=store.id,address=store.address,state=verification,
+                            sales_channel='direct',observed_at=now(),
+                            directory='official_pickup_directory' if store.id in pickup_ids else 'official_store_map'))
                 else:
                     price_retry = state
                 if state.get("stop_reason"):

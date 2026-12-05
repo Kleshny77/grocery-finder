@@ -89,7 +89,8 @@ def test_malformed_empty_catalog_is_not_no_matches():
 
 
 @pytest.mark.asyncio
-async def test_exact_native_start_saves_cards_for_requested_store_before_continuation(monkeypatch):
+@pytest.mark.parametrize('empty',[False,True])
+async def test_exact_native_start_saves_cards_for_requested_store_before_continuation(monkeypatch,empty):
     reader = DixyNative(SimpleNamespace())
     calls = []
 
@@ -108,7 +109,7 @@ async def test_exact_native_start_saves_cards_for_requested_store_before_continu
             assert command == {'action':'select','store_id':'1523'}
             return {'selection_sent':True}
         assert command == {'action':'search','query':RAW['xml_id']}
-        return {'products':[deepcopy(RAW)]}
+        return {'products':[] if empty else [deepcopy(RAW)]}
 
     monkeypatch.setattr(Dixy, '_index', index)
     monkeypatch.setattr(reader, 'read', read)
@@ -117,11 +118,20 @@ async def test_exact_native_start_saves_cards_for_requested_store_before_continu
     })
     result = await reader.read_catalog(request)
     assert [entry['action'] for entry in calls] == ['stores','select','search']
-    verified, = [*result.offers, *result.catalog_price_evidence]
-    assert verified.store_context_verified and verified.store.id == '1523'
     cursor, = result.browser_evidence['pagination']
+    branch, = result.browser_evidence['branches']
     assert cursor['next_offset'] == 1 and cursor['pages_read'] == 1
-    assert set(cursor['dixy_card_observations']) == {RAW['xml_id']}
+    assert branch['sales_channel']=='dixy_web_store'
+    if empty:
+        assert not result.offers and not result.catalog_price_evidence
+        assert branch['state']=='prices_unverified'
+        assert cursor['dixy_card_observations']=={}
+        assert cursor['unresolved_reasons']=={RAW['xml_id']:'empty_article_response'}
+    else:
+        verified, = [*result.offers, *result.catalog_price_evidence]
+        assert verified.store_context_verified and verified.store.id == '1523'
+        assert branch['state']=='offers'
+        assert set(cursor['dixy_card_observations']) == {RAW['xml_id']}
     assert result.browser_evidence['official_nearby_store_records'] == 2
     calls.clear()
     missing = await reader.read_catalog(request.model_copy(update={'dixy_store_id':'9999999'}))

@@ -5,8 +5,8 @@ import httpx
 from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, CatalogFormatError,
                                 CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded
-from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, addressed_card_observations, article_failure,
-                   matches_article, price_retry_evidence, dixy_retry_discovery, dixy_unresolved_anchors,
+from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, addressed_card_observations, addressed_read_state,
+                   article_failure, matches_article, price_retry_evidence, dixy_retry_discovery, dixy_unresolved_anchors,
                    read_failure_details, requested_store_missing, same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
@@ -142,7 +142,7 @@ class DixyNative(BackgroundCatalogWorker):
                                                       'read_failure': read_failure},
                                     message='Индекс Дикси не прочитан; продолжение не подтверждено.')
         read_indexed_articles = discovery is not None and (continuation is not None or target is not None)
-        branches = [dict(store_id=s.id, address=s.address, state='not_read') for s in stores]
+        branches = [dict(store_id=s.id, address=s.address, state='not_read', sales_channel='dixy_web_store') for s in stores]
         offers, pagination = [], []
         catalog_price_evidence = []
         price_retry = None
@@ -201,7 +201,11 @@ class DixyNative(BackgroundCatalogWorker):
                 offer.warnings.append('Покупка/самовывоз не проверяются; это цены адресного каталога сайта.')
             offers.extend(found)
             catalog_price_evidence.extend(price_evidence)
-            if products or not stop:
+            cards = addressed_card_observations(store, products) if read_indexed_articles else {}
+            if read_indexed_articles:
+                branch.update(state=addressed_read_state(found or price_evidence,cards,wrong,stop),
+                              offers=len(found), observed_at=now(), rejected_contexts=wrong, skipped_weighted=weighted)
+            elif products or not stop:
                 branch.update(state='offers' if found else 'context_mismatch' if wrong else 'no_matches',
                               offers=len(found), observed_at=now(), rejected_contexts=wrong,
                               skipped_weighted=weighted)
@@ -209,7 +213,7 @@ class DixyNative(BackgroundCatalogWorker):
                 # This is a separate index walk. Skip already priced articles
                 # without moving the saved catalog continuation.
                 price_retry = price_retry_evidence(discovery, attempted, unresolved, failures, stop,
-                    card_observations=addressed_card_observations(store, products))
+                    card_observations=cards)
                 if stop:
                     price_retry['read_failure'] = read_failure
             elif discovery and (not stop or attempted):
@@ -219,7 +223,7 @@ class DixyNative(BackgroundCatalogWorker):
                     next_offset=end if end < discovery['total'] else None,
                     total_index_hits=discovery['total'], product_ids=attempted,
                     unresolved_product_ids=unresolved, sku_categories=categories,
-                    dixy_card_observations=addressed_card_observations(store, products) if read_indexed_articles else {},
+                    dixy_card_observations=cards,
                     dixy_article_anchors=dixy_unresolved_anchors(discovery, attempted, unresolved),
                     unresolved_reasons={sku:failures[sku] for sku in unresolved}, stop_reason=stop,
                     index_observed_at=discovery['observed_at'], scope='network_index_then_store_article_prices',
