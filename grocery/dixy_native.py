@@ -72,6 +72,9 @@ class DixyNative(BackgroundCatalogWorker):
         if target_ids is not None:
             stores = [s for s in stores if s.id in target_ids]
             ambiguous = [s for s in ambiguous if s.id in target_ids]
+        if req.dixy_store_id and not stores:
+            return SourceResult(source=self.id,status='partial',error_code='store_context_unverified',
+                                browser_evidence={'branches':[{'store_id':req.dixy_store_id,'state':'context_mismatch'}]})
         continuation = self.continuation_state
         if continuation:
             old = Store.model_validate(continuation['store'])

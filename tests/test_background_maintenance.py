@@ -57,11 +57,16 @@ def cursor(source, key, *, retry_after=0):
             'last_attempt': time.time(), 'state': {'store': {'id': key, 'distance_m': 200}}}
 
 
+def price_example(stamp, channel='magnit_in_store'):
+    return {'id':'sample','name':'Молоко 1 л','observed_at':stamp,'sales_channel':channel,
+            'price_rub':100,'price_is_reference_only':False}
+
+
 def test_selection_favors_stale_branch_and_skips_blocked_source():
     now = time.time()
     rows = [cursor('perekrestok', '1'), cursor('dixy', '2'), cursor('dixy', '3', retry_after=now+100),
             cursor('dixy', '4')]
-    journal = {'dixy:2': {'last_price_example': {'observed_at': datetime.now(timezone.utc).isoformat()}}}
+    journal = {'dixy:2': {'source':'dixy','last_price_example':price_example(datetime.now(timezone.utc).isoformat(),'dixy_web_store')}}
     assert select_cursor(rows, {'perekrestok': now+100}, journal, now=now)['id'] == '4'
     assert select_cursor(rows, {'perekrestok': now+100}, journal, now=now, cursor_cooldowns={'4': now+100})['id'] == '2'
 
@@ -78,8 +83,8 @@ def test_pokra_cursor_cannot_report_a_deal_as_near_home(home_area):
 def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts(home_area):
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
     home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
-    stale = {'source': 'magnit', 'store': home, 'last_price_example': {
-        'name': 'Молоко 1 л', 'observed_at': '2026-11-25T10:00:00+00:00'}}
+    stale = {'source':'magnit','store_id':'123','store':home,
+             'last_price_example':price_example('2026-11-25T10:00:00+00:00')}
     branches = {'old': stale, 'nearer': {**stale, 'last_price_example': {
         **stale['last_price_example'], 'observed_at': '2026-11-27T10:00:00+00:00'}},
         'outside': {**stale, 'store': {**home, 'longitude': home_area.longitude + 1}},
@@ -92,8 +97,8 @@ def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts(home
 def test_stale_branch_probe_revisits_an_expired_offer_before_daily_refresh(home_area):
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
     home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
-    sample = {'name': 'Молоко 1 л', 'observed_at': '2026-12-02T09:00:00+00:00'}
-    baseline = {'source': 'magnit', 'store': home, 'last_price_example': sample}
+    sample = price_example('2026-12-02T09:00:00+00:00')
+    baseline = {'source':'magnit','store_id':'123','store':home,'last_price_example':sample}
     expired = {**baseline, 'last_price_example': {**sample, 'price_valid_until': '2026-12-02T10:00:00+00:00'}}
     bundle = {**baseline, 'last_price_example': {
         **sample, 'quantity_promotion': {'valid_until': '2026-12-02T10:30:00+00:00'}}}
@@ -103,15 +108,36 @@ def test_stale_branch_probe_revisits_an_expired_offer_before_daily_refresh(home_
     assert oldest_branch({'fresh': baseline}, {}, set(), now=now) is None
 
 
-def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(tmp_path, home_area):
+def test_stale_branch_probe_uses_direct_history_even_if_latest_promotion_is_newer(home_area):
+    now = datetime(2026,12,2,11,tzinfo=timezone.utc).timestamp()
+    store = {'latitude':home_area.latitude,'longitude':home_area.longitude,'address':home_area.address}
+    promotion = price_example('2026-11-23T09:00:00+00:00','edadeal')
+    direct = price_example('2026-11-29T09:00:00+00:00','dixy_web_store')
+    promo_only = {'source':'dixy','store_id':'edadeal:known','store':store,'last_price_example':promotion}
+    unknown = {**promo_only,'store_id':'1777','last_price_example':{**promotion,'sales_channel':'direct',
+               'catalog_scope':'published_offers'}}
+    verified = {**promo_only,'store_id':'1778','last_direct_price_example':direct,
+                'last_price_example':{**promotion,'observed_at':'2026-12-02T10:00:00+00:00'}}
+    assert oldest_branch({'promo':promo_only,'unknown':unknown}, {}, set(), now=now) is None
+    assert oldest_branch({'promo':promo_only,'hours':verified}, {}, set(), now=now) is verified
+
+
+@pytest.mark.parametrize('price_readback', ['legacy_snapshot', 'saved_job', 'expired_snapshot'])
+def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(tmp_path, home_area, price_readback):
     from grocery.background_maintenance import refresh_branch
 
     now = time.time()
     observed = datetime.fromtimestamp(now - 3, timezone.utc).isoformat()
-    store = {'id': '123', 'latitude': home_area.latitude, 'longitude': home_area.longitude}
-    offer = {'id': 'fresh', 'source': 'magnit', 'sales_channel': 'magnit_in_store',
+    store = {'id':'123','address':home_area.address,'latitude':home_area.latitude,'longitude':home_area.longitude}
+    offer = {'id': 'fresh', 'source': 'magnit', 'sales_channel': 'magnit_in_store', 'fulfillment':'pickup',
              'store_context_verified': True, 'store': store, 'observed_at': observed, 'price_rub': 100}
     attempts = []
+    observations = [offer, {**offer,'id':'cached','cache_hit':True},
+                    {**offer,'id':'expired','price_valid_until':observed},
+                    {**offer,'id':'other_channel','sales_channel':'direct'},
+                    {**offer,'id':'other_branch','store':{'id':'456'}},
+                    {**offer,'id':'same_id_wrong_address','store':{**store,'longitude':home_area.longitude+1}},
+                    {**offer,'id':'pre_probe','observed_at':datetime.fromtimestamp(now - 30, timezone.utc).isoformat()}]
 
     class Ledger:
         def compare(self, offers, _wishes, *, check_wishes):
@@ -121,23 +147,31 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
     def handle(request):
         assert request.method == 'GET'
         if request.url.path == '/api/search-jobs/saved':
-            return httpx.Response(200, json={'search_id': 'result', 'sources': [{'source': 'magnit', 'status': 'ok'}]})
+            result = {'search_id': 'result', 'sources': [{'source': 'magnit', 'status': 'ok'}]}
+            if price_readback == 'saved_job':
+                result['branch_price_observations'] = observations
+            return httpx.Response(200, json=result)
         if request.url.path == '/api/search/result/catalog-prices':
-            return httpx.Response(200, json={'offers': [offer, {**offer,'id':'cached','cache_hit':True},
-                {**offer,'id':'expired','price_valid_until':observed},
-                {**offer,'id':'other_channel','sales_channel':'direct'},
-                {**offer,'id':'other_branch','store':{'id':'456'}},
-                {**offer,'id':'pre_probe','observed_at':datetime.fromtimestamp(now - 30, timezone.utc).isoformat()}]})
+            assert price_readback != 'saved_job'
+            if price_readback == 'expired_snapshot':
+                return httpx.Response(404)
+            return httpx.Response(200, json={'offers': observations})
         assert request.url.path == '/api/wishlist'
         return httpx.Response(200, json={'items': []})
 
     state = {'active_branch_refresh': {'job_id': 'saved', 'started_at': now - 10,
-              'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store'}}
+              'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store','request':{'location':store}}}
     with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
         refresh_branch(tmp_path,client,state,Ledger())
-    assert attempts == ['fresh']
-    assert state['last_branch_refresh']['price_rows'] == 1
-    assert state['last_branch_refresh']['unconfirmed_price_rows'] == 4
+    result = state['last_branch_refresh']
+    if price_readback == 'expired_snapshot':
+        assert not attempts
+        assert result['price_rows'] == 0
+        assert result['reason'] == 'catalog_snapshot_expired'
+    else:
+        assert attempts == ['fresh']
+        assert result['price_rows'] == 1
+        assert result['unconfirmed_price_rows'] == 5
 
 
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
@@ -145,17 +179,52 @@ def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     exact = {'id':'1660', 'source':'dixy', 'identity_status':'source_record',
              'latitude':55.79, 'longitude':37.78, 'address':'3-я Парковая, 22'}
     x5 = {**exact,'id':'3AFV','source':'pyaterochka'}
+    stamp = datetime.fromtimestamp(now-60,timezone.utc).isoformat()
     raw = {'stores':[exact, x5, {**exact,'id':'osm:node:1','identity_status':'map_candidate'},
-                     {**exact,'id':'1523','has_dated_price_example':True},
-                     {**exact,'id':'1520'}, {**exact,'id':'1518','identity_conflict':True},
-                     {**exact,'id':'1557'}, {**exact,'id':'edadeal:known','canonical_store_id':'1557',
-                                             'has_dated_price_example':True}],
+                     {**exact,'id':'1523','has_dated_price_example':True,'last_price_example':price_example(stamp,'dixy_web_store')},
+                     {**exact,'id':'1520'}, {**exact,'id':'1518','identity_conflict':True}],
            'mandatory_progress':{'closed_exclusions':[{'source':'dixy','store_id':'1520'}]}}
     assert unpriced_branch(raw, {}, now=now)['store_id'] == '1660'
     retry = {'source_paused_until':{'dixy':now+60}}
     assert unpriced_branch(raw, retry, now=now)['store_id'] == '3AFV'
     retry['branch_refresh_attempts'] = {'pyaterochka:3AFV':now-20}
     assert unpriced_branch(raw, retry, now=now) is None
+
+
+def test_promotional_alias_does_not_make_an_addressed_branch_priced():
+    now = time.time()
+    stamp = datetime.fromtimestamp(now-60,timezone.utc).isoformat()
+    exact = {'id':'1660','source':'dixy','identity_status':'source_record','latitude':10,'longitude':20,'address':'Тестовая улица, 4'}
+    alias = {**exact,'id':'edadeal:known','canonical_store_id':'1660','has_dated_price_example':True,
+             'last_price_example':price_example(stamp,'edadeal')}
+    raw = {'stores':[exact,alias],'mandatory_progress':{'closed_exclusions':[]}}
+    assert unpriced_branch(raw,{},now=now)['store_id']=='1660'
+
+
+def test_confirmed_magnit_promotion_schedules_a_new_read_for_its_exact_branch(tmp_path):
+    now = time.time()
+    store = {'id':'469004','source':'magnit','identity_status':'source_record',
+             'address':'Москва, Тестовая улица, 1','latitude':55.8,'longitude':37.6}
+    quote = {**price_example(datetime.fromtimestamp(now-60,timezone.utc).isoformat(),'magnit_in_store'),
+             'name':'Молоко 1 л','scope':'native_catalog_pages'}
+    raw = {'stores':[{**store,'last_price_example':quote}],'mandatory_progress':{'closed_exclusions':[]}}
+    assert unpriced_branch(raw,{'source_paused_until':{'magnit': now+60}},now=now) is None
+    assert unpriced_branch({**raw,'stores':[store]}, {}, now=now) is None
+    planned = []
+
+    def handle(request):
+        if request.url.path == '/api/coverage':
+            return httpx.Response(200,json=raw)
+        assert request.url.path == '/api/search-jobs/start'
+        planned.append(json.loads(request.content))
+        return httpx.Response(200,json={'status':'busy'})
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        background_maintenance.refresh_branch(tmp_path,client,{},None)
+    request, = planned
+    assert request['magnit_store_id'] == store['id']
+    assert request['query'] == quote['name']
+    assert request['sources'] == ['magnit'] and request['branch_price_only']
 
 
 def test_existing_job_is_recovered_without_another_start(tmp_path, home_area):

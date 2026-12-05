@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import time
 import pytest
 
 from grocery.coverage import merge_observations, saved_check
@@ -40,6 +42,93 @@ def test_price_example_keeps_expiry_as_separate_field(tmp_path):
     journal.record(SearchRequest(query='молоко'),result)
     quote=load_journal(journal.path)['branches']['pyaterochka:37']['last_price_example']
     assert quote['observed_at']==STAMP and quote['price_valid_until']==expires
+
+
+def test_direct_price_survives_newer_promotion_in_same_response_and_later(tmp_path):
+    from grocery.coverage_scope import direct_price_sample
+    import time
+
+    request=SearchRequest(query='молоко')
+    base=sample()
+    catalog=base.offers[0].model_copy(update={'sales_channel':'direct','price_rub':85})
+    promotion=catalog.model_copy(update={'id':'published','sales_channel':'edadeal','price_rub':69,
+                                         'observed_at':'2026-11-15T10:01:00Z'})
+    journal=CoverageJournal(tmp_path)
+    journal.record(request,base.model_copy(update={'offers':[promotion,catalog]}))
+    result=journal.data['branches']['pyaterochka:37']
+    assert result['last_price_example']['sales_channel']=='edadeal'
+    assert result['last_direct_price_example']['observed_at']==STAMP
+    direct=direct_price_sample(result,now=time.time())
+    assert direct['price_rub']==85
+
+    saved=journal.data
+    del saved['branches']['pyaterochka:37']['last_direct_price_example']
+    saved['branches']['pyaterochka:37']['last_price_example']=direct
+    journal.path.write_text(json.dumps(saved,ensure_ascii=False))  # Journal left by the existing release.
+    journal.record(request,base.model_copy(update={'offers':[promotion]}))
+    assert journal.data['branches']['pyaterochka:37']['last_direct_price_example']==direct
+
+    address=base.stores[0]
+    coverage={'latitude':address.latitude,'longitude':address.longitude,'radius_m':5000,'stores':[]}
+    merge_observations(coverage,journal.data)
+    row,=coverage['stores']
+    assert row['last_price_example']['price_rub']==69
+    assert row['last_direct_price_example']==direct
+
+
+def test_magnit_promotions_keep_the_ordinary_address_price_and_original_date(tmp_path):
+    from grocery.coverage_scope import direct_price_sample
+
+    base = sample()
+    ordinary = base.offers[0].model_copy(update={'source':'magnit','sales_channel':'magnit_in_store'})
+    journal = CoverageJournal(tmp_path)
+    query = SearchRequest(query='молоко')
+    journal.record(query,base.model_copy(update={'source':'magnit','offers':[ordinary]}))
+    promo = ordinary.model_copy(update={'id':'sale','price_rub':65,'observed_at':'2026-11-15T11:00:00Z'})
+    journal.record(query,base.model_copy(update={'source':'magnit','offers':[promo], 'observed_at':promo.observed_at,
+                   'browser_evidence':{'scope':'native_catalog_pages'}}))
+    branch = journal.data['branches']['magnit:37']
+    assert branch['last_price_example']['price_rub'] == 65
+    assert direct_price_sample(branch,now=time.time())['observed_at'] == STAMP
+
+
+@pytest.mark.parametrize('matches', [True, False])
+def test_saved_magnit_price_is_reclassified_only_with_an_exact_promotion_receipt(tmp_path, matches):
+    from grocery.coverage_scope import direct_price_sample
+    from grocery.jobs import SearchJobs
+
+    journal = CoverageJournal(tmp_path)
+    base = sample()
+    query = SearchRequest(query='молоко')
+    offer = base.offers[0].model_copy(update={'source':'magnit','sales_channel':'magnit_in_store'})
+    journal.record(query,base.model_copy(update={'source':'magnit','offers':[offer]}))
+    legacy = journal.data['branches']['magnit:37']
+    assert legacy['last_direct_price_example'] == legacy['last_price_example']
+    jobs = tmp_path / 'promotion-jobs.sqlite3'
+    SearchJobs(None, storage_path=jobs)
+    quote = offer.model_dump()
+    if not matches:
+        quote['store']['address'] = 'Москва, Тестовая улица, 9'
+    receipt = {'status':'complete','source':'magnit','scope':'native_catalog_pages','offers':[quote]}
+    with sqlite3.connect(jobs) as db:
+        db.execute('INSERT INTO jobs VALUES (?,?,?,?,?)', ('saved','finished',json.dumps(receipt),time.time(),0))
+    jobs_bytes = jobs.read_bytes()
+    journal.record(query,base)
+    fresh = journal.data['branches']['magnit:37']
+    assert jobs.read_bytes() == jobs_bytes
+    assert fresh['last_price_example']['observed_at'] == legacy['last_price_example']['observed_at']
+    assert fresh['last_price_example']['price_rub'] == legacy['last_price_example']['price_rub']
+    if matches:
+        assert fresh['last_price_example']['scope'] == 'native_catalog_pages'
+        assert direct_price_sample(fresh,now=time.time()) is None
+        data = {'latitude':offer.store.latitude,'longitude':offer.store.longitude,'radius_m':1000,'stores':[]}
+        merge_observations(data,{'branches':{'magnit:37':fresh}})
+        assert data['stores'][0]['catalog_scope'] == 'Опубликованные акции'
+    else:
+        assert fresh == legacy
+    saved = journal.data
+    journal.record(query,base)
+    assert journal.data == saved
 
 
 def test_unscoped_excluded_and_stock_only_do_not_create_price_evidence(tmp_path):
@@ -116,6 +205,7 @@ def test_branch_move_clears_old_price_without_losing_provenance(tmp_path):
     branch = journal.data['branches']['pyaterochka:37']
     assert branch['store']['address']==store.address and branch['previous_address']==old.stores[0].address
     assert 'last_price_example' not in branch
+    assert 'last_direct_price_example' not in branch
     record={'source':'pyaterochka',**old.stores[0].model_dump(),'distance_m':10,'evidence':'historical_sample',
             'observed_at':STAMP,'last_price_example':{'id':old.offers[0].id,'name':old.offers[0].name,
             'price_rub':80,'price_is_reference_only':False,'observed_at':STAMP}}

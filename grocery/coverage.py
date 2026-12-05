@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from .coverage_journal import load_journal
+from .coverage_scope import direct_price_sample, price_scope
+from .offer_state import timestamp
 from .normalize import distance
 from .preferences import EXCLUDED_SOURCES,DEFERRED_CONNECTION_SOURCES,source_policy
 from .ranking import normalized_address
@@ -159,6 +161,7 @@ def merge_observations(data,journal):
     """Overlay exact branch identities, without borrowing another branch's prices."""
     if data.get('latitude') is None or data.get('longitude') is None:return
     indexed={(r['source'],str(r['id'])):r for r in data['stores']}
+    now = datetime.now(timezone.utc).timestamp()
     for entry in journal.get('branches',{}).values():
         store=entry.get('store') or {};source=entry.get('source');code=entry.get('store_id')
         if not source or not code or store.get('latitude') is None or store.get('longitude') is None:continue
@@ -172,7 +175,7 @@ def merge_observations(data,journal):
                 del indexed[(source,str(code))]
             continue
         if moved:
-            for key in ('last_price_example','last_catalog_read','last_promotion_scan',
+            for key in ('last_price_example','last_direct_price_example','last_catalog_read','last_promotion_scan',
                         'operation_observation','closure_observation','stock_sample'):
                 row.pop(key,None)
             row.update(address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
@@ -189,6 +192,10 @@ def merge_observations(data,journal):
         # the adapter's parent chain name. This does not create price evidence.
         if store.get('name'):
             row['name'] = store['name']
+        direct = direct_price_sample(entry,now=now)
+        previous = direct_price_sample(row,now=now)
+        if direct and (not previous or timestamp(direct['observed_at'])>=timestamp(previous['observed_at'])):
+            row['last_direct_price_example'] = direct
         row['last_attempt']=entry.get('last_attempt')
         if entry.get('last_catalog_read'):row['last_catalog_read']=entry['last_catalog_read']
         if entry.get('last_promotion_scan'):row['last_promotion_scan']=entry['last_promotion_scan']
@@ -196,11 +203,15 @@ def merge_observations(data,journal):
         if has_price_example(candidate) and (not has_price_example(row) or
                 datetime.fromisoformat(example['observed_at'].replace('Z','+00:00'))>=
                 datetime.fromisoformat(row['observed_at'].replace('Z','+00:00'))):
+            channel = example.get('sales_channel','direct')
+            is_promotion = price_scope(source,channel,example.get('price_context_method'),
+                                       example.get('scope') or example.get('catalog_scope')) == 'promotions'
             row.update(candidate,address=store['address'],latitude=store['latitude'],longitude=store['longitude'],
                 distance_m=metres,url=example.get('url') or '',last_price_example=example,
                 catalog_scope=('«Базовая корзина»: цена по правилу сети для Москвы + остаток филиала; только товары, названные в правиле'
-                    if example.get('sales_channel') == 'vkusvill_base_basket' else
-                    'Опубликованные акции Едадила' if example.get('sales_channel')=='edadeal' else 'Адресный каталог · '+str(example.get('sales_channel','direct'))))
+                    if channel == 'vkusvill_base_basket' else
+                    'Опубликованные акции Едадила' if channel == 'edadeal' else
+                    'Опубликованные акции' if is_promotion else 'Адресный каталог · '+str(channel)))
     data['stores'].sort(key=lambda r:(r['source'],r['distance_m'],str(r['id'])))
 
 

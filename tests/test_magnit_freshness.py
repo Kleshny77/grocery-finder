@@ -19,6 +19,32 @@ def saved_offer():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('target,selected', [('56123',['56123','56123']), ('112233',[])])
+async def test_magnit_branch_price_search_does_not_read_neighbouring_catalogues(target, selected):
+    from grocery.providers import Magnit
+
+    reader = Magnit(None)
+    store = saved_offer().store
+    native_store = {'externalId':{'storeCode':store.id}, 'storeTypeV2':'MM','address':store.address,
+                    'coordinates':{'latitude':store.latitude,'longitude':store.longitude}}
+    neighbour = {**native_store,'externalId':{'storeCode':'55555'}}
+    requested = []
+
+    async def post(path, body):
+        if path.endswith('/search/detail'):
+            return {'items':[neighbour,native_store]}
+        requested.append(body['storeCode'])
+        return {'items':[]}
+
+    reader.post = post
+    result = await reader.search(SearchRequest(query='сыр', sources=['magnit'], branch_price_only=True,
+        magnit_store_id=target, location={'address':store.address,'latitude':store.latitude,
+                                          'longitude':store.longitude,'radius_m':100}))
+    assert requested == selected
+    assert [row.id for row in result.stores] == ([target] if selected else [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('reported','status','availability'), [
     ({'quantity':4},'availability_only','available'),
     ({'quantity':0},'availability_only','unavailable'),
