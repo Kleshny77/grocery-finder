@@ -240,6 +240,7 @@ def native_label(*parameters):
     ([native_label(('Жиры', None))], 'unreadable'),
     ([native_label(('Жиры', 0))], 'partial'),
     ([native_label(('Ккал', 70), ('Белки', 8), ('Жиры', 0), ('Углеводы', 3))], 'complete'),
+    ([native_label(('Ккал', '4'), ('Белки', '3'), ('Жиры', '3.2'))], 'conflicting'),
     ([native_label(('Белки', 1), ('Белки', 2))], 'conflicting'),
     ([native_label(('Жиры', '0,5–1,5 г'))], 'conflicting'),
     ([native_label(('Жиры', '0,5–1,5 г')) | {'name': 'Пищевая ценность'}], 'unreadable'),
@@ -291,7 +292,7 @@ async def test_magnit_nutrition_diagnostics_keep_exact_evidence_dates_and_confli
         retry = {**BODY, 'snapshot_id': snapshot_id, 'snapshot_retry_details': True,
                  'snapshot_detail_limit': 1, 'snapshot_verify_photos': True}
         for state, details, coverage in [('complete', [full_label], 1), ('not_published', [], 1),
-                                         ('conflicting', [native_label(('Жиры', '1–2 г'))], 0)]:
+                                         ('conflicting', [native_label(('Ккал', '4'), ('Белки', '3'), ('Жиры', '3.2'))], 0)]:
             upstream.details = details
             manifest = (await submit_snapshot(client, retry))['snapshot']
             trace = (await client.get(url, params={'sku': FIRST_SKU})).raise_for_status().json()

@@ -67,6 +67,23 @@ async def test_magnit_various_brands_does_not_treat_one_label_as_branch_nutritio
 
 
 @pytest.mark.asyncio
+async def test_magnit_inconsistent_label_is_hidden_from_product_and_address_price():
+    details = [{'type':'nutritionFactsType','name':'Пищевая ценность в 100 граммах',
+                'parameters':[{'name':'Ккал','value':'4'}, {'name':'Белки','value':'3'},
+                              {'name':'Жиры','value':'3.2'}]}]
+    media = product_content({'id':'11','name':'Кефир 930 г','details':details},'11')
+    assert media['nutrition_conflicting'] and media['nutrition']['kcal'] is None
+
+    transport = ExactTransport()
+    transport.detail_overrides['details'] = details
+    result = await read_nearby(transport, SearchRequest(query='11'))
+    branch, = result['branches']
+    assert branch['status'] == 'priced' and branch['offer']['price_rub'] == 120
+    assert branch['offer']['nutrition']['kcal'] is None
+    assert any('калорийность и БЖУ' in line for line in branch['offer']['warnings'])
+
+
+@pytest.mark.asyncio
 async def test_public_route_uses_bounded_background_job_and_no_cache():
     transport = ExactTransport()
     app = FastAPI()

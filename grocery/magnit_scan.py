@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from .models import SourceResult,Offer,now
-from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_regular_price, magnit_stock,
+from .providers import (Magnit, extract_nutrition, magnit_energy_conflicts, magnit_multibuy_badge, magnit_regular_price, magnit_stock,
                         magnit_various_manufacturers, store_model)
 from .discounts import checkout_prices, price_is_current
 from .live_product import parse_branch
@@ -278,6 +278,8 @@ def native_nutrition_observation(details):
         parsed = extract_nutrition(block)
         if parsed.basis not in {'100g', '100ml'}:
             continue
+        if magnit_energy_conflicts(parsed):
+            return conflict
         parameters = block.get('parameters')
         if isinstance(parameters, list):
             for entry in parameters:

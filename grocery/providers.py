@@ -406,6 +406,14 @@ def magnit_various_manufacturers(data):
     return False
 
 
+def magnit_energy_conflicts(nutrition: Nutrition) -> bool:
+    if nutrition.basis not in {'100g', '100ml'} or nutrition.kcal is None:
+        return False
+    # Use protein and fat alone, with room for rounding on the published label.
+    minimum_energy = 4 * (nutrition.protein or 0) + 9 * (nutrition.fat or 0)
+    return nutrition.kcal + 10 < minimum_energy
+
+
 def set_magnit_nutrition(offer, data, *, manufacturer_varies=None):
     if manufacturer_varies is None:
         manufacturer_varies = magnit_various_manufacturers(data)
@@ -416,6 +424,9 @@ def set_magnit_nutrition(offer, data, *, manufacturer_varies=None):
         offer.metrics['manufacturer_varies'] = True
     else:
         offer.nutrition = extract_nutrition(data)
+        if magnit_energy_conflicts(offer.nutrition):
+            offer.nutrition = Nutrition()
+            offer.warnings.append('В карточке Магнита противоречат друг другу калорийность и БЖУ.')
 
 
 class Magnit(Provider):

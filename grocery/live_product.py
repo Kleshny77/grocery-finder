@@ -13,7 +13,7 @@ from .models import Nutrition, Offer, SearchRequest, now
 from .normalize import clean, finalize_offer, number
 from .product_links import magnit_product_url
 from .progress import current_progress
-from .providers import (Magnit, extract_nutrition, magnit_multibuy_badge, magnit_price_expiry, magnit_regular_price,
+from .providers import (Magnit, extract_nutrition, magnit_energy_conflicts, magnit_multibuy_badge, magnit_price_expiry, magnit_regular_price,
                         magnit_stock, magnit_various_manufacturers, magnit_weighted_price, set_magnit_nutrition, store_model)
 from .discounts import price_is_current
 from .magnit_promotions import magnit_bundle
@@ -39,9 +39,13 @@ def product_content(data, product_id):
     ratings = data.get('ratings') or {}
     manufacturer_varies = magnit_various_manufacturers(data)
     nutrition = Nutrition() if manufacturer_varies else extract_nutrition(data)
+    energy_conflicts = magnit_energy_conflicts(nutrition)
+    if energy_conflicts:
+        nutrition = Nutrition()
     return {'id': product_id, 'name': clean(data['name']), 'images': images[:20],
             'sections': sections, 'rating': number(ratings.get('rating')),
             'ratings_count': number(ratings.get('scoresCount')), 'nutrition':nutrition.model_dump(),
+            **({'nutrition_conflicting':True} if energy_conflicts else {}),
             **({'manufacturer_varies':True} if manufacturer_varies else {}), 'observed_at': now()}
 
 
