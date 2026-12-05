@@ -9,7 +9,7 @@ STAMP='2026-11-15T10:00:00Z'
 
 
 def sample():
-    store=Store(id='37',name='Сеть',address='Москва, Амурская 1А к3',latitude=55.80835,longitude=37.76008)
+    store=Store(id='37',name='Сеть',address='Москва, Тестовая улица, 1',latitude=55.822,longitude=37.641)
     offer=Offer(id='37:sku',source='pyaterochka',name='Молоко 1 л',price_rub=80,
         fulfillment='pickup',store=store,store_context_verified=True,observed_at=STAMP)
     return SourceResult(source='pyaterochka',status='ok',offers=[offer],stores=[store],observed_at=STAMP)
@@ -30,6 +30,16 @@ def test_restart_failure_and_cache_preserve_original_price_time(tmp_path):
     assert load_journal(restarted.path)==data
     assert restarted.path.stat().st_mode & 0o777 == 0o600
     assert saved_check(data['networks']['pyaterochka'])['status']=='Сайт отказал в доступе'
+
+
+def test_price_example_keeps_expiry_as_separate_field(tmp_path):
+    journal=CoverageJournal(tmp_path)
+    result=sample()
+    expires='2026-11-15T12:00:00Z'
+    result.offers[0].price_valid_until=expires
+    journal.record(SearchRequest(query='молоко'),result)
+    quote=load_journal(journal.path)['branches']['pyaterochka:37']['last_price_example']
+    assert quote['observed_at']==STAMP and quote['price_valid_until']==expires
 
 
 def test_unscoped_excluded_and_stock_only_do_not_create_price_evidence(tmp_path):
@@ -60,8 +70,9 @@ def test_overlay_uses_home_coordinates_and_exact_branch_ids(tmp_path):
     far=result.model_copy(deep=True);far.stores[0].id='pokra';far.offers[0].store=far.stores[0]
     far.stores[0].latitude=55.75444;far.stores[0].longitude=37.64861;far.stores[0].distance_m=5
     journal.record(SearchRequest(query='молоко'),far)
-    data=dict(latitude=55.822,longitude=37.641,radius_m=3000,stores=[
-        dict(source='pyaterochka',id='37',address='А',latitude=55.80835,longitude=37.76008,
+    store=result.stores[0]
+    data=dict(latitude=store.latitude,longitude=store.longitude,radius_m=3000,stores=[
+        dict(source='pyaterochka',id='37',address=store.address,latitude=store.latitude,longitude=store.longitude,
             distance_m=1,evidence='official_locator',observed_at=None)])
     merge_observations(data,journal.data);merge_observations(data,journal.data)
     assert len(data['stores'])==1
@@ -97,7 +108,7 @@ def test_branch_move_clears_old_price_without_losing_provenance(tmp_path):
     journal = CoverageJournal(tmp_path)
     old = sample()
     journal.record(req,old)
-    store = old.stores[0].model_copy(update={'address':'Москва, Амурская 2 к1','longitude':37.762})
+    store = old.stores[0].model_copy(update={'address':'Москва, Тестовая улица, 2','longitude':37.643})
     new = SourceResult(source=old.source,status='partial',stores=[store],observed_at='2026-11-15T11:00:00Z',
         browser_evidence={'branches':[{'store_id':store.id,'state':'no_matches'}]})
     journal.record(req,new)
@@ -108,7 +119,7 @@ def test_branch_move_clears_old_price_without_losing_provenance(tmp_path):
     record={'source':'pyaterochka',**old.stores[0].model_dump(),'distance_m':10,'evidence':'historical_sample',
             'observed_at':STAMP,'last_price_example':{'id':old.offers[0].id,'name':old.offers[0].name,
             'price_rub':80,'price_is_reference_only':False,'observed_at':STAMP}}
-    data={'latitude':55.80835,'longitude':37.76008,'radius_m':3000,'stores':[record]}
+    data={'latitude':old.stores[0].latitude,'longitude':old.stores[0].longitude,'radius_m':3000,'stores':[record]}
     merge_observations(data,journal.data)
     assert data['stores'][0]['address']==store.address and not data['stores'][0].get('last_price_example')
     historical=PriceHistory(tmp_path)

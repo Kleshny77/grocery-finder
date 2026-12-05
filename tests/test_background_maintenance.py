@@ -89,6 +89,57 @@ def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts(home
     assert oldest_branch(branches, {}, {'magnit'}, now=now) is None
 
 
+def test_stale_branch_probe_revisits_an_expired_offer_before_daily_refresh(home_area):
+    now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc).timestamp()
+    home = {'latitude': home_area.latitude, 'longitude': home_area.longitude, 'address': home_area.address}
+    sample = {'name': 'Молоко 1 л', 'observed_at': '2026-12-02T09:00:00+00:00'}
+    baseline = {'source': 'magnit', 'store': home, 'last_price_example': sample}
+    expired = {**baseline, 'last_price_example': {**sample, 'price_valid_until': '2026-12-02T10:00:00+00:00'}}
+    bundle = {**baseline, 'last_price_example': {
+        **sample, 'quantity_promotion': {'valid_until': '2026-12-02T10:30:00+00:00'}}}
+    branches = {'old': expired, 'nearer': bundle, 'fresh': baseline}
+    assert oldest_branch(branches, {}, set(), now=now) is expired
+    assert oldest_branch(branches, {'old': now-20}, set(), now=now) is bundle
+    assert oldest_branch({'fresh': baseline}, {}, set(), now=now) is None
+
+
+def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(tmp_path, home_area):
+    from grocery.background_maintenance import refresh_branch
+
+    now = time.time()
+    observed = datetime.fromtimestamp(now - 3, timezone.utc).isoformat()
+    store = {'id': '123', 'latitude': home_area.latitude, 'longitude': home_area.longitude}
+    offer = {'id': 'fresh', 'source': 'magnit', 'sales_channel': 'magnit_in_store',
+             'store_context_verified': True, 'store': store, 'observed_at': observed, 'price_rub': 100}
+    attempts = []
+
+    class Ledger:
+        def compare(self, offers, _wishes, *, check_wishes):
+            assert not check_wishes
+            attempts.extend(row['id'] for row in offers)
+
+    def handle(request):
+        assert request.method == 'GET'
+        if request.url.path == '/api/search-jobs/saved':
+            return httpx.Response(200, json={'search_id': 'result', 'sources': [{'source': 'magnit', 'status': 'ok'}]})
+        if request.url.path == '/api/search/result/catalog-prices':
+            return httpx.Response(200, json={'offers': [offer, {**offer,'id':'cached','cache_hit':True},
+                {**offer,'id':'expired','price_valid_until':observed},
+                {**offer,'id':'other_channel','sales_channel':'direct'},
+                {**offer,'id':'other_branch','store':{'id':'456'}},
+                {**offer,'id':'pre_probe','observed_at':datetime.fromtimestamp(now - 30, timezone.utc).isoformat()}]})
+        assert request.url.path == '/api/wishlist'
+        return httpx.Response(200, json={'items': []})
+
+    state = {'active_branch_refresh': {'job_id': 'saved', 'started_at': now - 10,
+              'source': 'magnit', 'store_id': '123', 'sales_channel': 'magnit_in_store'}}
+    with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
+        refresh_branch(tmp_path,client,state,Ledger())
+    assert attempts == ['fresh']
+    assert state['last_branch_refresh']['price_rows'] == 1
+    assert state['last_branch_refresh']['unconfirmed_price_rows'] == 4
+
+
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     now = time.time()
     exact = {'id':'1660', 'source':'dixy', 'identity_status':'source_record',
@@ -277,6 +328,91 @@ def test_fresh_probe_can_restart_an_interrupted_job_at_the_next_tick(tmp_path):
     with httpx.Client(base_url='http://testserver', transport=transport) as client:
         poll_fresh_access(tmp_path, client, state)
     assert 'fresh_access_probe' not in state and state['status'] == 'retry_next_tick'
+
+
+def test_due_wishlist_recovers_lost_start_and_existing_job_without_duplicate(tmp_path):
+    from grocery.background_maintenance import refresh_due_wishlist_prices
+
+    attempts = []
+    polls = []
+
+    def handle(request):
+        if request.method == 'POST':
+            assert request.url.path == '/api/wishlist/refresh-due-prices'
+            attempts.append(request.headers['Idempotency-Key'])
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout('response lost', request=request)
+            return httpx.Response(200, json={'status': 'running', 'job_id': 'same-result'})
+        assert request.url.path == '/api/wishlist/jobs/same-result'
+        polls.append(request.url.path)
+        if len(polls) == 1:
+            raise RuntimeError('maintenance stopped')
+        return httpx.Response(200, json={'status': 'complete', 'check_summary': {
+            'read': 1, 'price_read': 1, 'availability_read': 0}})
+
+    with httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            refresh_due_wishlist_prices(tmp_path, client, {})
+        planned = read_status(tmp_path)
+        assert planned['active_wishlist_price_refresh']['attempt_key'] == attempts[0]
+        with pytest.raises(RuntimeError, match='maintenance stopped'):
+            refresh_due_wishlist_prices(tmp_path, client, planned)
+        running = read_status(tmp_path)
+        assert running['active_wishlist_price_refresh']['job_id'] == 'same-result'
+        refresh_due_wishlist_prices(tmp_path, client, running)
+    saved = read_status(tmp_path)
+    assert attempts == [attempts[0]] * 2 and len(polls) == 2
+    assert 'active_wishlist_price_refresh' not in saved
+    assert saved['last_wishlist_price_refresh']['status'] == 'complete'
+    assert saved['last_wishlist_price_refresh']['price_read'] == 1
+
+
+def test_wishlist_backoff_delays_only_its_own_slot(tmp_path):
+    from grocery.background_maintenance import refresh_due_wishlist_prices
+
+    until = time.time() + 30 * 60
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={'status': 'backoff', 'retry_after': until}))
+    state = {'branch_refresh_at': 7, 'last_magnit_scan_at': 8}
+    with httpx.Client(base_url='http://testserver', transport=transport) as client:
+        refresh_due_wishlist_prices(tmp_path, client, state)
+    saved = read_status(tmp_path)
+    assert saved['wishlist_price_next_at'] == until
+    assert saved['branch_refresh_at'] == 7 and saved['last_magnit_scan_at'] == 8
+
+
+def test_maintenance_runs_wishlist_once_when_idle_and_keeps_magnit_pause(tmp_path, monkeypatch):
+    from grocery import selected_refresh
+
+    now = time.time()
+    paused_until = now + 30 * 60
+    posts = []
+    busy = True
+
+    def handle(request):
+        if request.method == 'GET':
+            assert request.url.path == '/api/background-status'
+            return httpx.Response(200, json={'running_jobs': {'search': int(busy)}})
+        assert request.url.path == '/api/wishlist/refresh-due-prices'
+        posts.append(request.headers['Idempotency-Key'])
+        return httpx.Response(200, json={'status': 'backoff', 'retry_after': paused_until})
+
+    client = httpx.Client
+    monkeypatch.setattr(background_maintenance.httpx, 'Client', lambda **kwargs:
+                        client(transport=httpx.MockTransport(handle), **kwargs))
+    monkeypatch.setattr(background_maintenance,'ensure_server',lambda:None)
+    monkeypatch.setattr(background_maintenance,'scheduled_run_due',lambda *_args, **_kwargs:False)
+    monkeypatch.setattr(selected_refresh,'magnit_retry_after',lambda runtime:paused_until)
+
+    background_maintenance.tick(tmp_path)
+    assert not posts
+    busy = False
+    background_maintenance.tick(tmp_path)
+    background_maintenance.tick(tmp_path)
+    saved = read_status(tmp_path)
+    assert len(posts) == 1
+    assert saved['source_paused_until']['magnit'] == paused_until
+    assert saved['wishlist_price_next_at'] == paused_until
+    assert saved['last_wishlist_price_refresh']['status'] == 'backoff'
 
 
 def test_startup_timeout_preserves_the_saved_task_for_the_next_tick(tmp_path, monkeypatch):

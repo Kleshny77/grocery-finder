@@ -1,5 +1,84 @@
 import json
+import pytest
 from grocery.wishlist import Wishlist,key_of
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('case','outcome','price_read','stock_read'),[
+    ('price','refreshed',1,1),('stock_only','availability_only',0,1),('rate_limit','network_blocked',0,0),
+])
+async def test_due_price_refresh_uses_one_addressed_magnit_card(tmp_path,monkeypatch,case,outcome,price_read,stock_read):
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.models import Offer, Store
+    from grocery.wishlist import install
+
+    clock = datetime.now(timezone.utc)
+    store = Store(id='56123',name='Магнит',address='Москва, Тестовая улица, 9',latitude=55.8,longitude=37.75)
+    sku = '1010'
+    base = 'https://magnit.ru/webgate/v2/goods/1010/stores/56123'
+    old = Offer(source='magnit',id=sku,name='Сыр контрольный 200 г',store=store,store_context_verified=True,
+                sales_channel='magnit_in_store',fulfillment='pickup',amount=200,amount_unit='g',
+                price_rub=90,regular_price_rub=120,observed_at=(clock-timedelta(hours=2)).isoformat(),
+                price_valid_until=(clock-timedelta(minutes=1)).isoformat(),
+                evidence_urls=[base+'?storetype=1&catalogtype=1']).model_dump()
+    fresh = {**old, 'observed_at':clock.isoformat(),'price_valid_until':None,'stock':9,
+             'stock_observed_at':clock.isoformat(),'stock_evidence':'magnit_branch_detail'}
+    calls = []
+
+    async def exact(url,*,params):
+        calls.append(url)
+        assert url==base and params=={'storetype':'1','catalogtype':'1'}
+        if case=='rate_limit':
+            httpx.Response(429,request=httpx.Request('GET',url),headers={'Retry-After':'1800'}).raise_for_status()
+        return {'storeCode':store.id,'id':sku,'name':old['name'],'quantity':4,
+                'price':10900 if case=='price' else None}
+
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    state = app.state.wishlist
+    key = key_of(old)
+    token = state.register('from-a-single-card',[fresh],'Проверка')
+    state.import_selection('from-a-single-card',token,[key],1)
+    monkeypatch.setattr(engine.transport,'json',exact)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as client:
+            path = '/api/wishlist/refresh-due-prices'
+            headers = {'Idempotency-Key':'magnit-single-wishlist-pilot'}
+            assert (await client.post(path,headers=headers)).raise_for_status().json()['status']=='not_due'
+            # A new report with the saved, expired terms represents the next queue candidate.
+            state.set_choice(key,'archive',state.selected()[0]['version'],'not_today')
+            other_sku = '1011'
+            old.update(id=other_sku,evidence_urls=[base.replace(sku,other_sku)+'?storetype=1&catalogtype=1'])
+            token = state.register('expired-price',[old],'Проверка')
+            key = key_of(old)
+            state.import_selection('expired-price',token,[key],2)
+            sku, base = other_sku, base.replace(sku,other_sku)
+            started = (await client.post(path,headers=headers)).raise_for_status().json()
+            reply = (await client.get('/api/wishlist/jobs/'+started['job_id'])).raise_for_status().json()
+            repeated = (await client.post(path,headers=headers)).raise_for_status().json()
+            assert repeated['job_id']==started['job_id'] and len(calls)==1
+            assert reply['check_summary']['outcomes']=={key:outcome}
+            assert reply['check_summary']['price_read']==price_read
+            assert reply['check_summary']['availability_read']==stock_read
+            current = (await client.get('/api/wishlist')).raise_for_status().json()
+            row = next(item for item in current['items'] if item['key']==key)
+            assert row['disposition']=='wishlist' and row['original']['observed_at']==old['observed_at']
+            assert row['observation']['price_fresh'] is bool(price_read)
+            assert (row['current'] or row['original'])['price_rub']==(109 if price_read else 90)
+            if stock_read:
+                stock = row['observation']['availability_observation']
+                assert stock['state']=='available' and stock['observed_at']!=old['observed_at']
+            if case=='rate_limit':
+                blocked = (await client.post(path,headers={'Idempotency-Key':'magnit-next-wishlist-pilot'})).raise_for_status().json()
+                assert blocked['status']=='backoff' and blocked['retry_after']>=clock.timestamp()+1800
+    finally:
+        await jobs.close()
+        await engine.transport.close()
 
 
 def offers():

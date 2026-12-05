@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+from math import isfinite
 import os
 import time
 import uuid
@@ -18,7 +19,8 @@ from .coverage_journal import load_journal
 from .deal_watch import (Ledger, ROOT, advance_promotion, promotion_request, run,
                          scheduled_run_due, wait_job, watch_lock)
 from .normalize import distance
-from .preferences import source_policy
+from .offer_state import price_refresh_due_at, timestamp
+from .preferences import EXCLUDED_SALES_CHANNELS, source_policy
 from .proxy import CatalogStartupError, ensure_server
 from .zones import location_for
 
@@ -30,10 +32,12 @@ FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
 BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
 MAGNIT_SCAN_INTERVAL = 15 * 60
+WISHLIST_PRICE_INTERVAL = 15 * 60
 RETAILER_BLOCKS = {'access_check', 'captcha', 'http_forbidden', 'rate_limited', 'network_blocked', 'needs_login',
                    'disabled', 'cooldown', 'catalog_layout_unverified', 'needs_setup'}
 JOBS = '/api/catalog-queue/jobs/'
 SEARCH_JOBS = '/api/search-jobs/'
+WISHLIST_PRICE_JOBS = '/api/wishlist/jobs/'
 
 
 def status_path(runtime):
@@ -88,8 +92,8 @@ def select_cursor(rows, cooldowns, observations, *, now, cursor_cooldowns=None,
     def priority(row):
         store = row['state'].get('store') or {}
         branch = observations.get(f"{row['source']}:{store.get('id')}", {})
-        stamp = (branch.get('last_price_example') or {}).get('observed_at')
-        stale = not stamp or now - datetime.fromisoformat(stamp).timestamp() >= 24 * 3600
+        deadline = price_refresh_due_at(branch.get('last_price_example') or {})
+        stale = deadline is None or deadline <= now
         return (-(source_last_attempts or {}).get(row['source'], 0),
                 queue_priority(row) + (4 if store and stale else 0))
 
@@ -149,9 +153,9 @@ def oldest_branch(observations, attempted, paused_sources, *, now):
                 or distance(home.latitude, home.longitude, lat, lon) > home.radius_m
                 or now-attempted.get(key, 0) < BRANCH_PROBE_COOLDOWN):
             continue
-        stamp = datetime.fromisoformat(sample['observed_at']).timestamp()
-        if now-stamp >= 86400:
-            candidates.append((stamp, key, observed))
+        deadline = price_refresh_due_at(sample)
+        if deadline is not None and deadline <= now:
+            candidates.append((deadline, key, observed))
     return min(candidates, default=(None, None, None))[2]
 
 
@@ -383,7 +387,10 @@ def refresh_branch(runtime, client, state, ledger):
         closed = {f"{row['source']}:{row['store_id']}" for row in coverage['mandatory_progress']['closed_exclusions']}
         branches = {key: value for key, value in branches.items() if key not in closed
                     and state.get('branch_paused_until', {}).get(key, 0) <= now}
-        row = unpriced_branch(coverage, state, now=now) or oldest_branch(branches, attempted, paused, now=now)
+        unpriced = unpriced_branch(coverage, state, now=now)
+        stale = oldest_branch(branches, attempted, paused, now=now)
+        last_kind = (state.get('last_branch_refresh') or {}).get('probe_kind')
+        row = (unpriced or stale) if last_kind == 'stale_price' else (stale or unpriced)
         if not row:
             state['branch_refresh_at'] = now
             return
@@ -399,8 +406,10 @@ def refresh_branch(runtime, client, state, ledger):
         }
         if source == 'pyaterochka' and len(str(store['id'])) == 4 and str(store['id']).isalnum():
             request['pyaterochka_store'] = str(store['id'])
-        active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,
+        active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
+        if sample and sample.get('sales_channel'):
+            active['sales_channel'] = sample['sales_channel']
         state['active_branch_refresh'] = active
         state['status'] = 'branch_refresh_running'
         save_status(runtime, state)
@@ -414,6 +423,7 @@ def refresh_branch(runtime, client, state, ledger):
         return
     match = next((row for row in result.get('sources', []) if row['source'] == active['source']), {})
     prices = []
+    unconfirmed_prices = 0
     if search_id := result.get('search_id'):
         try:
             offers = get(client, f'/api/search/{search_id}/catalog-prices')['offers']
@@ -421,9 +431,24 @@ def refresh_branch(runtime, client, state, ledger):
             if error.response.status_code != 404:
                 raise
         else:
-            prices = [offer for offer in offers if offer['source'] == active['source']
-                      and (offer.get('store') or {}).get('id') == active['store_id']
-                      and offer.get('store_context_verified') and not offer.get('price_is_reference_only')]
+            checked_at = time.time()
+            for offer in offers:
+                if (offer['source'] != active['source'] or (offer.get('store') or {}).get('id') != active['store_id']
+                        or not offer.get('store_context_verified') or offer.get('price_is_reference_only')
+                        or offer.get('price_audience') == 'personal'):
+                    continue
+                channel = offer.get('sales_channel')
+                price = offer.get('price_rub')
+                observed_at = timestamp(offer.get('observed_at'))
+                deadline = price_refresh_due_at(offer)
+                if ((active.get('sales_channel') and channel != active['sales_channel'])
+                        or channel in EXCLUDED_SALES_CHANNELS or offer.get('cache_hit')
+                        or type(price) not in {int,float} or not isfinite(price) or price <= 0
+                        or observed_at is None or not active.get('started_at', 0) <= observed_at <= checked_at
+                        or deadline is None or deadline <= checked_at):
+                    unconfirmed_prices += 1
+                    continue
+                prices.append(offer)
             if prices:
                 ledger.compare(home_prices(prices), get(client, '/api/wishlist?monitor=true&include_items=false'), check_wishes=False)
     clock = time.time()
@@ -438,13 +463,49 @@ def refresh_branch(runtime, client, state, ledger):
     state['branch_refresh_attempts'] = {key: stamp for key, stamp in attempts.items() if clock-stamp < BRANCH_PROBE_COOLDOWN}
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
-                                    'price_rows': len(prices), 'reason': match.get('error_code')}
+                                    'price_rows': len(prices), 'unconfirmed_price_rows': unconfirmed_prices,
+                                    'reason': match.get('error_code')}
     state['branch_refresh_at'] = clock
     state.pop('active_branch_refresh')
     state['status'] = 'branch_refresh_checked'
 
 
+def refresh_due_wishlist_prices(runtime, client, state):
+    active = state.get('active_wishlist_price_refresh')
+    if not active:
+        active = {'attempt_key': 'wishlist-due-prices-' + uuid.uuid4().hex}
+        state['active_wishlist_price_refresh'] = active
+        state['status'] = 'wishlist_price_refresh_running'
+        save_status(runtime, state)
+    if job_id := active.get('job_id'):
+        first = get(client, WISHLIST_PRICE_JOBS + job_id)
+    else:
+        response = client.post('/api/wishlist/refresh-due-prices', headers={'Idempotency-Key': active['attempt_key']})
+        first = {'status': 'unsupported'} if response.status_code == 404 else response.raise_for_status().json()
+        if job_id := first.get('job_id'):
+            active['job_id'] = job_id
+            save_status(runtime, state)
+    result = wait_job(client, first, WISHLIST_PRICE_JOBS, 60)
+    clock = time.time()
+    status = result.get('stop_reason') or result['status']
+    interval = {'busy': INTERVAL_SECONDS, 'not_found': INTERVAL_SECONDS,
+                'process_interrupted': INTERVAL_SECONDS, 'unsupported': FRESH_ACCESS_PROBE_INTERVAL
+                }.get(status, WISHLIST_PRICE_INTERVAL)
+    checked = result.get('check_summary') or {}
+    state['last_wishlist_price_refresh'] = {
+        'finished_at': clock, 'job_id': job_id, 'status': status,
+        **{key: checked[key] for key in ('selected_at_start','read','unverified','price_read','availability_read')
+           if key in checked},
+    }
+    state['wishlist_price_next_at'] = max(clock + interval, result.get('retry_after') or 0)
+    state.pop('active_wishlist_price_refresh')
+    state['status'] = 'wishlist_price_refresh_checked'
+    save_status(runtime, state)
+
+
 def tick(runtime):
+    from .selected_refresh import magnit_retry_after
+
     runtime.mkdir(exist_ok=True, mode=0o700)
     with (runtime / 'background-maintenance.lock').open('a') as lock:
         try:
@@ -460,11 +521,15 @@ def tick(runtime):
             sample_job_storage(runtime, state, state['last_tick_at'])
             ledger.sync_wishlist_events()
             ensure_server()
+            if (pause := magnit_retry_after(runtime)) > time.time():
+                paused_sources = state.setdefault('source_paused_until', {})
+                paused_sources['magnit'] = max(paused_sources.get('magnit', 0), pause)
             with watch_lock(runtime) as acquired:
                 if not acquired:
                     state['status'] = 'daily_check_running'
                     return
-                if scheduled_run_due(ledger.last_daily_run(), datetime.now(timezone.utc), grace_minutes=15):
+                if (not state.get('active_wishlist_price_refresh')
+                        and scheduled_run_due(ledger.last_daily_run(), datetime.now(timezone.utc), grace_minutes=15)):
                     state['status'] = 'daily_catchup_running'
                     save_status(runtime, state)
                     run(runtime, scheduled=True)
@@ -482,18 +547,39 @@ def tick(runtime):
                                time.time()-state.get('branch_refresh_at', 0) >= BRANCH_REFRESH_INTERVAL)
                 fresh_due = (state.get('last_batch') and
                              time.time()-probe.get('finished_at', 0) >= FRESH_ACCESS_PROBE_INTERVAL)
-                magnit_due = time.time()-state.get('last_magnit_scan_at', 0) >= MAGNIT_SCAN_INTERVAL
-                can_probe = (not (state.get('active_job') or state.get('pending_start')) and (refresh_due or fresh_due or magnit_due)
+                clock = time.time()
+                magnit_due = (clock >= state.get('source_paused_until', {}).get('magnit', 0)
+                              and clock-state.get('last_magnit_scan_at', 0) >= MAGNIT_SCAN_INTERVAL)
+                wishlist_price_due = clock >= state.get('wishlist_price_next_at', 0)
+                can_probe = (not (state.get('active_job') or state.get('pending_start'))
+                             and (refresh_due or fresh_due or magnit_due or wishlist_price_due)
                              and not any(get(client, '/api/background-status')['running_jobs'].values()))
-                if state.get('active_branch_refresh') or (can_probe and refresh_due and not fresh_due):
+                if state.get('active_branch_refresh'):
                     refresh_branch(runtime, client, state, ledger)
-                elif probe.get('job_id') or probe.get('request') or (can_probe and fresh_due):
+                elif probe.get('job_id') or probe.get('request'):
                     state['status'] = 'fresh_access_probe'
                     poll_fresh_access(runtime, client, state)
-                elif state.get('active_magnit_scan') or (can_probe and magnit_due):
+                elif state.get('active_magnit_scan'):
                     with watch_lock(runtime) as acquired:
                         if acquired:
                             scan_magnit_tick(runtime,client,state,ledger)
+                elif state.get('active_wishlist_price_refresh'):
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            refresh_due_wishlist_prices(runtime,client,state)
+                elif can_probe and refresh_due and not fresh_due:
+                    refresh_branch(runtime,client,state,ledger)
+                elif can_probe and fresh_due:
+                    state['status'] = 'fresh_access_probe'
+                    poll_fresh_access(runtime,client,state)
+                elif can_probe and magnit_due:
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            scan_magnit_tick(runtime,client,state,ledger)
+                elif can_probe and wishlist_price_due:
+                    with watch_lock(runtime) as acquired:
+                        if acquired:
+                            refresh_due_wishlist_prices(runtime,client,state)
                 else:
                     catalog_tick(runtime, client, state, ledger)
         except (CatalogStartupError, OSError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError) as error:

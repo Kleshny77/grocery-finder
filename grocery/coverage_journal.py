@@ -97,8 +97,13 @@ class CoverageJournal:
                 entry['last_catalog_read']=attempt
             if store_id in priced and priced[store_id].observed_at >= (prior.get('last_price_example') or {}).get('observed_at', ''):
                 o=priced[store_id]
-                entry['last_price_example']={k:getattr(o,k) for k in
+                sample={k:getattr(o,k) for k in
                     ('id','name','price_rub','price_basis','sales_channel','observed_at','url','price_is_reference_only','price_context_method')}
+                if o.price_valid_until:
+                    sample['price_valid_until'] = o.price_valid_until
+                if o.quantity_promotion and o.quantity_promotion.valid_until:
+                    sample['quantity_promotion'] = {'valid_until':o.quantity_promotion.valid_until}
+                entry['last_price_example'] = sample
             data['branches'][key]=entry
         if len(data['branches'])>2000:
             ordered=sorted(data['branches'].items(),key=lambda kv:kv[1]['last_attempt']['observed_at'],reverse=True)

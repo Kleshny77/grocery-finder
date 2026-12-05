@@ -1,6 +1,7 @@
 """Refresh selected identities only; never fall back to an all-store search."""
 import asyncio
 import re
+from time import time
 from urllib.parse import urlsplit,parse_qs,urlencode
 
 import httpx
@@ -16,6 +17,7 @@ from .background_ozon import BackgroundOzon,selected_address,fresh_page
 from .ozon_fresh import parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
 from .offer_state import observation
+from .magnit_backoff import magnit_retry_after, record_magnit_access_failure
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
 from .transport import NetworkBlocked
 
@@ -135,40 +137,77 @@ def magnit_store_type(old):
     return st if st in set(Magnit.OFFLINE_TYPES.values()) else None
 
 
-async def read_magnit(t,old):
-    if not old.store or old.sales_channel!='magnit_in_store' or old.price_basis!='package' or not old.id.isdigit():return None
+async def read_magnit(t,old,*,independent_fields=False):
+    if (not old.store or old.sales_channel!='magnit_in_store' or old.price_basis!='package'
+            or not old.id.isascii() or not old.id.isdecimal()):
+        return None
+    if independent_fields and (not old.store_context_verified or not old.store.address
+                               or not old.store.id.isascii() or not old.store.id.isdecimal()
+                               or None in (old.store.latitude,old.store.longitude)):
+        return None
     if not (st:=magnit_store_type(old)):return None
     endpoint = f'https://magnit.ru/webgate/v2/goods/{old.id}/stores/{old.store.id}'
     params = {'storetype':st,'catalogtype':'1'}
     data=await t.json(endpoint,params=params)
-    if str(data.get('storeCode'))!=old.store.id or str(data.get('id'))!=old.id:return None
+    if not isinstance(data,dict) or str(data.get('storeCode'))!=old.store.id or str(data.get('id'))!=old.id:return None
+    raw_name=data.get('name')
+    name=clean(raw_name) if isinstance(raw_name,str) else ''
+    if independent_fields and not name:return None
     if data.get('pageUrl'):
         q=parse_qs(urlsplit(data['pageUrl']).query)
         if any(q.get(k) not in (None,[v]) for k,v in {'shopCode':old.store.id,'shopType':st,'catalogType':'1'}.items()):return None
-    if data.get('weighted',{}).get('isWeighted'):return None
+    if (data.get('weighted') or {}).get('isWeighted'):return None
     from .providers import extract_nutrition,Magnit,magnit_brand,magnit_regular_price,magnit_multibuy_badge
     from .magnit_promotions import magnit_bundle
-    condition = magnit_multibuy_badge(data)
-    bundle = magnit_bundle(data) if condition else None
-    if condition and not bundle:return None
-    if (old.store.id,old.id) in Magnit.price_disputes():return None
-    price=number(data.get('price'))
-    if not price or price<=0:return None
+    raw_promotion=data.get('promotion')
+    malformed_promotion=raw_promotion is not None and not isinstance(raw_promotion,dict)
+    promotion=raw_promotion if isinstance(raw_promotion,dict) else {}
+    badges=data.get('badges')
+    malformed_badges=badges is not None and not isinstance(badges,list)
+    condition=None if malformed_badges else magnit_multibuy_badge(data)
+    bundle=magnit_bundle(data) if condition and not malformed_promotion else None
+    raw_price=data.get('price')
+    price=number(raw_price) if (isinstance(raw_price,(int,float)) or
+                               isinstance(raw_price,str) and re.fullmatch(r'\d+(?:[.,]\d+)?',raw_price.strip())) else None
+    regular=None if malformed_promotion or malformed_badges else magnit_regular_price(data)
+    advertised_old=number(promotion.get('oldPrice'))
+    invalid_terms=(independent_fields and not condition and promotion.get('isPromotion') is not False
+                   and price and advertised_old and 0<price<advertised_old and regular is None)
+    price_blocked=(malformed_promotion or malformed_badges or (condition and not bundle)
+                   or (old.store.id,old.id) in Magnit.price_disputes() or invalid_terms)
+    if price_blocked:
+        price,bundle,regular=None,None,None
+    if price and price>0:
+        price=bundle[0] if bundle else price/100
+    else:
+        price=None
     stock=number(data.get('quantity'))
+    if independent_fields and (data.get('isMissing') is True or (stock is not None and stock<0)):
+        stock=None
+    availability=('unavailable' if data.get('isMissing') is True or stock==0 else
+                  'confirmed' if stock is not None and stock>0 else 'unknown')
+    if not price and (not independent_fields or availability=='unknown'):return None
     ingredients=next((clean(entry.get('value')) for entry in data.get('details',[])
                       if entry.get('type')=='stringType' and clean(entry.get('name')).casefold()=='состав'),None)
     taste=next((clean(attr.get('value')) for entry in data.get('details',[]) if entry.get('type')=='tableType'
                 for attr in entry.get('parameters',[]) if clean(attr.get('name')).casefold()=='вкус/добавка'),None)
     categories=[str(code) for code in data.get('categories',[]) if str(code).isdigit()]
     stamp=now()
-    offer=finalize_offer(old.model_copy(update={'name':clean(data.get('name') or old.name),'amount':None,'amount_unit':'unknown',
+    confirmed_stock=bool(name and old.store_context_verified and availability!='unknown')
+    offer=finalize_offer(old.model_copy(update={'name':name or old.name,'amount':None,'amount_unit':'unknown',
         'brand':magnit_brand(data) or old.brand,
         'url':magnit_product_url(old.id,old.store.id,st,data),
-        'price_rub':bundle[0] if bundle else price/100,'regular_price_rub':magnit_regular_price(data),
+        'price_rub':price or old.price_rub,'regular_price_rub':regular if price else None,
+        'price_is_reference_only':not bool(price),
+        'price_valid_until':promotion.get('endDate') if price and regular and not bundle else None,
         'quantity_promotion':bundle[1] if bundle else None,'applied_min_quantity':None,
-        'requires_loyalty':not bundle and any('карт' in clean(b.get('text')).lower() for b in data.get('badges',[])),
-        'nutrition':extract_nutrition(data),'stock':stock,'availability':'unavailable' if data.get('isMissing') is True or stock==0 else 'confirmed' if stock and stock>0 else 'unknown',
-        'observed_at':stamp,'cache_hit':False,'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
+        'requires_loyalty':not bundle and not malformed_badges and any('карт' in clean(b.get('text')).lower()
+                                                                    for b in badges or [] if isinstance(b,dict)),
+        'nutrition':extract_nutrition(data),'stock':stock,'availability':availability,
+        'stock_observed_at':stamp if confirmed_stock else None,
+        'stock_evidence':'magnit_branch_detail' if confirmed_stock else None,
+        'observed_at':stamp if price else old.observed_at,'cache_hit':False,
+        'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'metrics':{'magnit_variant':{'categories':categories,'taste':taste}},
         'evidence_urls':list(dict.fromkeys([endpoint+'?'+urlencode(params), *old.evidence_urls]))}))
     from .product_media import attach_photo,gallery_urls,saved_photo
@@ -374,7 +413,7 @@ async def read_magnolia(transport, pairs, results):
                     results[i] = (None,status)
 
 
-async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,magnit_independent_fields=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -487,12 +526,18 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
                                 if results[i][1] in {'unconfirmed', 'error', 'network_blocked'}:
                                     results[i] = (None, rows.status)
                 else:
+                    runtime=getattr(engine.transport,'runtime',None)
+                    if magnit_retry_after(runtime)>time():
+                        for i,_ in pairs:results[i]=(None,'network_blocked')
+                        return
+                    detail_options={'independent_fields':True} if magnit_independent_fields else {}
                     for i, o in pairs:
                         try:
-                            results[i] = (await read_magnit(engine.transport, o) if allowed(o) else None, 'unconfirmed')
+                            results[i] = (await read_magnit(engine.transport,o,**detail_options) if allowed(o) else None,'unconfirmed')
                         except httpx.HTTPStatusError as error:
-                            if error.response.status_code in {401, 403, 429}:
-                                raise
+                            if record_magnit_access_failure(runtime,error):
+                                for index,_ in pairs:results.setdefault(index,(None,'network_blocked'))
+                                return
                             results[i] = (None, 'unconfirmed' if error.response.status_code == 404 else 'error')
                         except (ValueError, httpx.TransportError):
                             results[i] = (None, 'error')
@@ -506,18 +551,23 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20):
         if new:
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
+            elif (magnit_independent_fields and new.source=='magnit' and new.stock_evidence=='magnit_branch_detail'
+                  and new.price_is_reference_only):
+                status='availability_only'
             else:status='unavailable' if new.availability=='unavailable' else 'refreshed'
         output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
             'current':new.model_dump() if new else None,
             'price_change_rub':round(new.price_rub-old.price_rub,2)
                 if new and not new.price_is_reference_only and not old.price_is_reference_only else None,
-            'terms_changed':bool(new and (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
+            'terms_changed':bool(new and not new.price_is_reference_only and
+                                 (old.requires_loyalty,old.quantity_promotion)!=(new.requires_loyalty,new.quantity_promotion)),
             'checked_at':now(),'read_mode':'selected_product' if status!='not_supported' else 'not_supported',
-            'note':'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.'})
+            'note':('Онлайн-наличие выбранного филиала. Цена не подтверждена.' if status=='availability_only' else
+                    'Точная цена выбранного контекста; физический остаток не гарантирован. Широкий поиск не запускался.')})
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
-async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None):
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,magnit_independent_fields=False):
     """One bounded refresh, yielding completed batches for durable partial results."""
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
@@ -527,11 +577,14 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
         chunk=items[offset:offset+20]
         if remaining<=0:
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
-        else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining))['items']
+        else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,
+                                       magnit_independent_fields=magnit_independent_fields))['items']
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)
-        good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and r['status']=='refreshed']
+        good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and (
+            r['status']=='refreshed' or (magnit_independent_fields and r['status']=='unavailable'
+                                        and r['observation']['price_observation_fresh']))]
         for source in {o.source for o in good}:
             result=SourceResult(source=source,status='partial',offers=[o for o in good if o.source==source],message='Точечная проверка выбранного товара')
             if hasattr(engine,'price_history'):engine.price_history.record(request,result)
