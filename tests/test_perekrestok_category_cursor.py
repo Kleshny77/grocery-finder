@@ -84,6 +84,10 @@ async def test_menu_job_keeps_safe_startup_evidence_and_respects_pause(tmp_path,
     async def receive(self, timeout):
         return {'ready': False, 'error': 'bootstrap_incomplete', 'navigation_status': 200,
                 'bootstrap_status': [200, 'private-fixture-sentinel', status, 700, False],
+                'trace': {'api_requests': 2, 'api_responses': 2, 'script_failures': 1, 'script_responses': False,
+                          'page_errors': -1, 'request_failures': 0, 'auth_present': False, 'same_origin': True,
+                          'customer_api_versions': ['1.4.1.0', '1.4.1.0', '1.5', 'private-fixture-sentinel'],
+                          'url': 'https://www.perekrestok.ru/?secret=private-fixture-sentinel'},
                 'headers': {'auth': 'private-fixture-sentinel'}}
 
     async def close(self):
@@ -108,7 +112,10 @@ async def test_menu_job_keeps_safe_startup_evidence_and_respects_pause(tmp_path,
             retry = await submit(46)
             assert failure['status'] == reason and failure['failure_scope'] == 'source'
             assert failure['startup'] == {'error': 'bootstrap_incomplete', 'navigation_status': 200,
-                                          'bootstrap_status': [200, status]}
+                                          'bootstrap_status': [200, status],
+                                          'trace': {'api_requests': 2, 'api_responses': 2, 'script_failures': 1,
+                                                    'request_failures': 0, 'auth_present': False, 'same_origin': True,
+                                                    'customer_api_versions': ['1.4.1.0', '1.5']}}
             assert failure.get('http_status') == (403 if status == 403 else None)
             assert failure['request_budget']['used'] == 0
             assert 'private-fixture-sentinel' not in json.dumps(failure)

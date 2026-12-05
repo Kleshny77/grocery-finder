@@ -8,10 +8,10 @@ import sys
 from camoufox.async_api import AsyncCamoufox
 
 from grocery.browser_cache import limit_firefox_cache
-from grocery.perekrestok_routes import allowed_route, worker_runtime
+from grocery.perekrestok_routes import SITE_ORIGIN, allowed_route, customer_api_version, worker_runtime
 
 OUTPUT = sys.stdout
-BASE = 'https://www.perekrestok.ru/api/customer/1.4.1.0/'
+BASE = SITE_ORIGIN + '/api/customer/1.4.1.0/'
 
 def send(data):
     OUTPUT.write(json.dumps(data, ensure_ascii=False)+'\n'); OUTPUT.flush()
@@ -26,25 +26,45 @@ async def main():
     limit_firefox_cache(options)
     async with AsyncCamoufox(from_options=options,persistent_context=True,headless=True) as context:
         page=await context.new_page();headers={};warmed=asyncio.Event();seen_status=[]
+        trace = dict(api_requests=0, api_responses=0, script_responses=0, script_failures=0,
+                     request_failures=0, page_errors=0)
+        versions = set()
         for other in context.pages:
             if other!=page:await other.close()
         def capture(request):
+            if len(versions) < 8 and (version := customer_api_version(request.url)):
+                versions.add(version)
             if request.url.startswith(BASE):
+                trace['api_requests'] += 1
                 headers.update({k:v for k,v in request.headers.items() if k in {'auth','x-device-id'}})
         def seen(response):
             if response.url.startswith(BASE):
+                trace['api_responses'] += 1
                 seen_status.append(response.status)
                 if response.status==200:warmed.set()
+            if response.request.resource_type == 'script':
+                trace['script_responses'] += 1
+                trace['script_failures'] += int(response.status >= 400)
+        def request_failed(request):
+            trace['request_failures'] += 1
+            trace['script_failures'] += int(request.resource_type == 'script')
+        def page_error(_error):
+            trace['page_errors'] += 1
         page.on('request',capture);page.on('response',seen)
-        navigation=await page.goto('https://www.perekrestok.ru/',wait_until='domcontentloaded',timeout=30000)
+        page.on('requestfailed',request_failed);page.on('pageerror',page_error)
+        navigation=await page.goto(SITE_ORIGIN+'/',wait_until='domcontentloaded',timeout=30000)
         for _ in range(20):
             if warmed.is_set() and headers.get('auth'):break
             await asyncio.sleep(1)
         if not warmed.is_set() or not headers.get('auth'):
             status=navigation.status if navigation else None
             blocked=status in {401,403,429} or any(s in {401,403,429} for s in seen_status)
+            trace.update(customer_api_versions=sorted(versions),auth_present=bool(headers.get('auth')),
+                         same_origin=page.url.startswith(SITE_ORIGIN+'/'))
             send({'ready':False,'error':'access_blocked' if blocked else 'bootstrap_incomplete',
-                'navigation_status':status,'bootstrap_status':seen_status[-8:]});return
+                'navigation_status':status,'bootstrap_status':seen_status[-8:],'trace':trace});return
+        page.remove_listener('requestfailed',request_failed)
+        page.remove_listener('pageerror',page_error)
         send({'ready':True})
         while True:
             line=await asyncio.to_thread(sys.stdin.readline)

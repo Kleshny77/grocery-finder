@@ -12,6 +12,7 @@ from .background_x5 import BackgroundX5
 from .background_worker import response_http_status
 from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, WeightPromotion, now
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
+from .perekrestok_routes import API_VERSION
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
 from .product_media import attach_photo, image_url
@@ -313,14 +314,25 @@ def perekrestok_access_retry_after(runtime):
 
 
 def startup_evidence(report):
-    """Keep only recognized startup failures and HTTP status codes."""
+    """Keep startup diagnostics without URLs, response content or headers."""
     error = report.get('error')
     if error not in ('bootstrap_incomplete', 'access_blocked', 'worker_failed'):
         return None
     statuses = report.get('bootstrap_status')
-    return {'error':error,'navigation_status':response_http_status(report.get('navigation_status')),
-            'bootstrap_status':[status for value in statuses[-8:] if (status := response_http_status(value))]
-                               if isinstance(statuses,list) else []}
+    evidence = {'error':error,'navigation_status':response_http_status(report.get('navigation_status')),
+                'bootstrap_status':[status for value in statuses[-8:] if (status := response_http_status(value))]
+                                   if isinstance(statuses,list) else []}
+    if isinstance(trace := report.get('trace'),dict):
+        counts = ('api_requests','api_responses','script_responses','script_failures','request_failures','page_errors')
+        checked = {field:value for field in counts if type(value := trace.get(field)) is int and 0 <= value <= 10000}
+        checked.update((field,value) for field in ('auth_present','same_origin')
+                       if type(value := trace.get(field)) is bool)
+        if isinstance(versions := trace.get('customer_api_versions'),list):
+            checked['customer_api_versions'] = sorted({version for version in versions[:8]
+                                                       if isinstance(version,str) and re.fullmatch(API_VERSION,version)})
+        if checked:
+            evidence['trace'] = checked
+    return evidence
 
 
 class Perekrestok(BackgroundX5):
