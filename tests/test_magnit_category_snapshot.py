@@ -12,6 +12,7 @@ from grocery.budget import consume
 from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CatalogSnapshots
+from grocery.magnit_photo_cache import MagnitPhotoCache
 from grocery.magnit_scan import SORT, native_nutrition_observation
 from grocery.models import Store, now
 from grocery.promotion_scan import install
@@ -112,7 +113,7 @@ class MagnitCategoryAPI:
 
 @asynccontextmanager
 async def scan_client(runtime, upstream, *, http=None):
-    transport = SimpleNamespace(runtime=runtime, json=upstream.read, http=http)
+    transport = SimpleNamespace(runtime=runtime, json=upstream.read, http=http, magnit_photo_cache=MagnitPhotoCache())
     engine = SimpleNamespace(transport=transport, search_lock=asyncio.Lock())
     app = FastAPI()
     jobs = install(app, engine)
@@ -525,6 +526,93 @@ async def test_magnit_photo_reuses_only_fresh_exact_gallery_after_reopen(tmp_pat
         assert after['photo_gallery'] == before['photo_gallery']
     if case == 'conflict-during-image':
         assert 'photo_observation' not in after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('second_card', ['matches', 'wrong_branch', 'recovered_variant'])
+async def test_magnit_shares_validated_photo_only_after_second_exact_pdp(tmp_path, second_card):
+    photo_url = 'https://images-foodtech.magnit.ru/fixture/shared.png'
+    second_id = '501'
+    card_reads = []
+    image_reads = []
+
+    class TwoBranches(MagnitCategoryAPI):
+        async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
+            path = urlsplit(url).path
+            if path == '/webgate/v1/stores-facade/search/detail':
+                data = await super().read(url, method=method, params=params, json=json, **kwargs)
+                data['items'].append({**data['items'][0], 'externalId': {'storeCode': second_id},
+                                      'storeTypeV2': 'ZARYAD', 'address': 'Москва, Тестовая улица, 11'})
+                return data
+            if path.startswith('/webgate/v3/categories/store/'):
+                assert path.rsplit('/',1)[1] in {STORE.id, second_id}
+                first_path = f'https://magnit.ru/webgate/v3/categories/store/{STORE.id}'
+                return await super().read(first_path,
+                                          method=method, params={'storetype': '1', 'catalogtype': '1'}, **kwargs)
+            if path == '/webgate/v2/goods/search':
+                selected = json['storeCode']
+                data = await super().read(url, method=method, json={**json, 'storeCode': STORE.id, 'storeType': '1'}, **kwargs)
+                price = 12000 if selected == STORE.id else 15000
+                data['items'] = [{**data['items'][0], 'storeCode': selected, 'price': price}]
+                data['pagination'].update(totalCount=1, hasMore=False, nextOffset=None)
+                return data
+            consume()
+            selected = path.rsplit('/',1)[1]
+            assert path == f'/webgate/v2/goods/{FIRST_SKU}/stores/{selected}'
+            assert selected in {STORE.id, second_id}
+            store_type = '1' if selected == STORE.id else '16'
+            assert method == 'GET' and params == {'storetype': store_type, 'catalogtype': '1'}
+            card_reads.append(selected)
+            echoed = selected if selected == STORE.id or second_card != 'wrong_branch' else '999'
+            return {'id': FIRST_SKU, 'name': f'Яйца {FIRST_SKU} 10 шт', 'storeCode': echoed,
+                    'pageUrl': f'https://magnit.ru/product/{FIRST_SKU}?shopCode={echoed}&shopType={store_type}&catalogType=1',
+                    'gallery': [{'type': 'IMAGE', 'url': photo_url}], 'quantity': 7 if selected == STORE.id else 0,
+                    'details': [native_label(('Ккал', 70), ('Белки', 8 if selected == STORE.id else 9),
+                                             ('Жиры', 0), ('Углеводы', 3))]}
+
+    def serve_image(request):
+        consume()
+        image_reads.append(str(request.url))
+        return httpx.Response(200, headers={'Content-Type': 'image/png'}, content=png())
+
+    ledger = CatalogSnapshots(CatalogProgress(tmp_path).path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path, TwoBranches(), http=images) as client:
+            results = []
+            for store in (STORE.id, second_id):
+                body = {**BODY, 'store_ids': [store]}
+                ident = (await submit_snapshot(client, body))['snapshot']['id']
+                before = ledger.page(ident, 0)
+                if store == second_id and second_card == 'recovered_variant':
+                    ledger.record_detail(ident,FIRST_SKU,{'state':'variant_unverified'},now())
+                result = await submit_snapshot(client, {**body, 'snapshot_id': ident, 'snapshot_detail_limit': 1,
+                                                        'snapshot_verify_photos': True})
+                assert ledger.page(ident, 0) == before
+                results.append((result, ledger.details(ident, FIRST_SKU)[FIRST_SKU]))
+            assert card_reads == [STORE.id, second_id]
+            assert image_reads == [photo_url] * (2 if second_card == 'recovered_variant' else 1)
+            if second_card == 'matches':
+                gallery = await submit_snapshot(client, {**body, 'snapshot_id': ident,
+                    'snapshot_gallery_photo': {'sku': FIRST_SKU, 'position': 1}})
+                assert gallery['gallery_photo']['stored']
+                assert image_reads == [photo_url, photo_url]
+
+    (first_job, first), (second_job, second) = results
+    assert first_job['request_budget']['used'] == 4
+    assert second_job['request_budget']['used'] == (4 if second_card == 'recovered_variant' else 3)
+    if second_card != 'wrong_branch':
+        if second_card == 'matches':
+            assert second['photo_observation'] == first['photo_observation']
+            assert second['name_observed_at'] > second['photo_observation']['checked_at']
+        else:
+            assert second['name_observed_at'] <= second['photo_observation']['checked_at']
+            assert second['last_conflicts']['identity']['matched_again_at'] == second['name_observed_at']
+        assert (first['stock_observation']['availability'], second['stock_observation']['availability']) == ('available','unavailable')
+        assert (first['nutrition']['protein'],second['nutrition']['protein']) == (8,9)
+    else:
+        assert second['last_attempt_state'] == 'context_unverified'
+        assert second['photo_observation']['state'] == 'unverified'
+        assert second_job['snapshot']['field_coverage']['working_photo']['confirmed'] == 0
 
 
 @pytest.mark.asyncio
