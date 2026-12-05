@@ -335,6 +335,18 @@ def startup_evidence(report):
     return evidence
 
 
+def catalog_failure_evidence(failure):
+    evidence = {}
+    if failure.get('failure_scope') in {'source', 'branch'}:
+        evidence['failure_scope'] = failure['failure_scope']
+    if status := response_http_status(failure.get('http_status')):
+        evidence['http_status'] = status
+    startup = failure.get('startup')
+    if isinstance(startup, dict) and (checked := startup_evidence(startup)):
+        evidence['startup'] = checked
+    return evidence
+
+
 class Perekrestok(BackgroundX5):
     id,name='perekrestok','Перекрёсток'
     async def rpc(self,route,method='GET',body=None):

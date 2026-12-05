@@ -30,6 +30,7 @@ from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_scope
+from .perekrestok_progress import refresh_anchor as perekrestok_refresh_anchor
 from .preferences import sales_scope_allowed, source_policy
 from .proxy import CatalogStartupError, ensure_server
 from .zones import location_for
@@ -205,7 +206,7 @@ def field_generation(row):
     if row['source'] == 'pyaterochka':
         return row.get('x5_field_generation')
     if row['source'] == 'perekrestok':
-        return row['state']['perekrestok_category'].get('generation')
+        return perekrestok_refresh_anchor(row['state']['perekrestok_category'])
     return row['state'].get('globus_generation')
 
 

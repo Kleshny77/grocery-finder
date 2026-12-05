@@ -10,24 +10,19 @@ from .catalog_progress import CatalogProgress
 from .continuation import same_branch
 from .deep_catalog import kbju_complete
 from .models import SourceResult, Store
-from .perekrestok import Perekrestok
+from .perekrestok import Perekrestok, catalog_failure_evidence
 from .perekrestok_catalog import (LABEL_CHECKPOINT_SIZE, LABEL_SELECTION_REQUESTS, read_label_checkpoint,
                                   select_catalog_store, source_enabled)
 from .perekrestok_labels import PerekrestokLabels, branch_key, label_record, timestamp, verified_label
-from .perekrestok_progress import (SCOPE, SOURCE, catalog_read_failure, category_access_pause,
-                                    category_field_coverage, category_variant_identity, completed_category)
+from .perekrestok_progress import (SOURCE, catalog_read_failure, category_access_pause,
+                                    category_field_coverage, category_variant_identity, completed_category,
+                                    refresh_anchor)
 from .progress import current_job_id
 from .worker_limit import catalog_slot
 
 
 LABEL_RECHECK_SECONDS = 24 * 60 * 60
 CONTEXT_REQUESTS = LABEL_SELECTION_REQUESTS + 1
-
-
-def category_target(runtime, row):
-    if not (row['state'].get('perekrestok_category') or {}).get('generation'):
-        return None
-    return completed_category(runtime, row)
 
 
 def pending_labels(labels, target, now):
@@ -50,10 +45,10 @@ def pending_labels(labels, target, now):
 
 def field_plan(runtime, row, *, now):
     try:
-        if target := category_target(runtime, row):
+        if target := completed_category(runtime, row):
             plan = pending_labels(PerekrestokLabels(runtime), target, now)
             return {key: plan[key] for key in ('eligible', 'pending', 'retry_after')} | {
-                'generation': target['published_category']['generation']}
+                'generation': refresh_anchor(target['published_category'])}
     except (OSError, sqlite3.Error):
         # A local read failure must not make all labels look missing to the scheduler.
         return None
@@ -109,8 +104,8 @@ async def read_group(transport, target, selected, maximum, seconds):
     finally:
         current_budget.reset(token)
     if isinstance(attempts, SourceResult):
-        attempts = attempts.model_dump(include={'status', 'error_code'}) | {
-            key: value for key, value in attempts.browser_evidence.items() if key in {'failure_scope', 'http_status'}}
+        failure = catalog_failure_evidence(attempts.browser_evidence)
+        attempts = attempts.model_dump(include={'status', 'error_code'}) | failure
     return attempts, {'used': budget.used, 'limit': maximum}
 
 
@@ -141,17 +136,18 @@ async def audit_locked(engine, labels, queue_id, limit, budget_seconds, expected
         row = queue.get(queue_id)
     except ValueError:
         return receipt or {'status': 'cursor_expired'}
-    target = category_target(runtime, row)
+    target = completed_category(runtime, row)
+    category = target['published_category'] if target else {}
+    generation = refresh_anchor(category)
     if receipt:
-        if target and target['published_category']['generation'] == receipt['generation']:
+        if target and generation == receipt['generation']:
             return audit_report(runtime, target, receipt)
         return receipt
     if expected_last_attempt is not None and row['last_attempt'] != expected_last_attempt:
         return {'status': 'cursor_already_advanced'}
     if target is None:
         return {'status': 'perekrestok_category_pass_required'}
-    category = target['published_category']
-    generation, sap = category['generation'], category['selected_sap_id']
+    sap = category['selected_sap_id']
     if expected_generation != generation:
         return {'status': 'catalog_generation_changed'}
 
