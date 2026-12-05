@@ -108,6 +108,41 @@ def test_malformed_tree_cannot_replace_valid_branch_menu(history, bad_tree):
     assert report['menu_observed_at'] == at(1)
 
 
+def test_rejected_windows_do_not_replace_supported_branch_coverage(history):
+    ledger, at, start_at = history
+    nodes = menu()
+    digest, first_observed_at = record_menu(ledger, STORE, '1', nodes, at(1))
+    current = {'digest': digest, 'menu_time': at(1), 'menu_first': at(1)}
+
+    start_at(5)
+    previous = save_listing(ledger, nodes[1], [listing('1', 'Молоко 900 мл')], at(6), **current)
+    start_at(10)
+    rejected = save_listing(ledger, nodes[1], [listing('2', 'Молоко 500 мл')], at(11),
+                            total=2, next_offset=1, **current)
+    rejected_only = save_listing(ledger, nodes[2], [listing('3', 'Творог 200 г')], at(12), **current)
+    generations = CatalogGenerations(ledger)
+    for snapshot in (rejected, rejected_only):
+        assert generations.finish_snapshot(snapshot, 'snapshot_boundary_changed')['status'] == 'quarantined'
+
+    report = tree_progress(ledger, STORE['id'])
+    entries = categories(report)
+    assert entries[101]['snapshot_id'] == previous
+    assert entries[101]['last_observed_at'] == at(6)
+    assert entries[102]['state'] == 'not_read'
+    assert report['category_counts'] == {'total': 4, 'read': 1, 'declared_count_matched': 1,
+                                         'partial': 0, 'not_read': 3}
+    assert report['observed_unique_variants'] == 1
+    assert report['variant_coverage']['field_coverage']['price'] == {'confirmed': 1, 'total': 1}
+    assert report['variant_coverage']['field_coverage']['availability'] == {'confirmed': 1, 'total': 1}
+
+    menu_context = {'menu_sha256': digest, 'menu_first_observed_at': first_observed_at, 'sort': PRICE}
+    checkpoints = batch_checkpoints(ledger, STORE, {node['id']: node for node in nodes}, menu_context,
+                                    include_failed_heads=True)
+    assert checkpoints[101]['id'] == rejected
+    assert checkpoints[102]['id'] == rejected_only
+    assert checkpoints[101]['snapshot_decision']['reason'] == 'snapshot_boundary_changed'
+
+
 def test_progress_selects_latest_actual_window_and_separates_fields_and_union(history):
     ledger, at, start_at = history
     nodes = menu()
@@ -444,3 +479,6 @@ def test_batch_checkpoint_supports_legacy_storage_without_decisions(history):
     assert checkpoint['snapshot_decision'] is None
     assert checkpoint['category_listing']['declared_count_matched'] is True
     assert checkpoint['reported_total'] == checkpoint['unique_skus'] == 0
+    entry = categories(tree_progress(ledger, STORE['id']))[category['id']]
+    assert entry['snapshot_id'] == ident
+    assert entry['state'] == 'declared_count_matched'

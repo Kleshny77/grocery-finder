@@ -128,10 +128,13 @@ class _ReportSnapshots(CatalogSnapshots):
 
 
 def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=None, strict_epoch=False,
-                        include_failed_heads=False, before=None):
+                        include_failed_heads=False, exclude_quarantined=False, before=None):
     # A rejected first window is useful for scheduling only. It adds no rows to coverage.
     page_proof = '''(p.snapshot_id IS NOT NULL OR EXISTS (SELECT 1 FROM deep_snapshot_decisions d
         WHERE d.snapshot_id=s.id AND json_extract(d.data,'$.status')='quarantined'))''' if include_failed_heads else 'p.snapshot_id IS NOT NULL'
+    if exclude_quarantined and db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_snapshot_decisions'").fetchone():
+        page_proof += ''' AND NOT EXISTS (SELECT 1 FROM deep_snapshot_decisions d
+            WHERE d.snapshot_id=s.id AND json_extract(d.data,'$.status')='quarantined')'''
     candidates = db.execute(f'''SELECT s.id,s.context,s.started_at,
         json_group_array(p.recorded_at) FILTER (WHERE p.snapshot_id IS NOT NULL)
         FROM deep_snapshots s LEFT JOIN deep_pages p ON p.snapshot_id=s.id
@@ -230,7 +233,7 @@ def menu_coverage(reader, db, store_id, clock):
         return None
     store, menu, digest, first, last = stored
     nodes = {node['id']: node for node in menu['nodes']}
-    selected = latest_observations(db, store, digest, stamp(first), nodes)
+    selected = latest_observations(db, store, digest, stamp(first), nodes, exclude_quarantined=True)
     observed = []
     memberships = defaultdict(set)
     variants = set()
