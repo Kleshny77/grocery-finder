@@ -1975,9 +1975,9 @@ class CatalogQueue:
                         and same_branch(Store.model_validate(catalog_pass['store']),Store.model_validate(state['store']))
                         and catalog_pass['unique_products_read'] == len(state['seen_ids'])):
                     category_passes.append(catalog_pass)
-            from .globus_hierarchy import complete_section_variants, hierarchy_progress
+            from .globus_hierarchy import complete_section_observations, hierarchy_progress
             result['category_passes'] = category_passes
-            evidence = complete_section_variants(self.path.parent/'catalog-progress.sqlite3',category_passes,rows)
+            evidence = complete_section_observations(self.path.parent/'catalog-progress.sqlite3',category_passes,rows)
             result['category_hierarchy'] = hierarchy_progress(entries,evidence)
         return result
 
