@@ -8,7 +8,7 @@ from grocery.engine import Engine
 from grocery.magnolia import SELECTOR, Magnolia
 from grocery.magnolia_categories import BASE, category_targets
 from tests.test_magnolia_category import (CATEGORY, CATEGORY_TITLE, EMPTY_SECTION, MENU as MENU_PATH, OTHER_CATEGORY,
-                                          PARENT_CATEGORY, ROOT_CATEGORY, category_api, category_context_response,
+                                          PARENT_CATEGORY, ROOT_CATEGORY, category_api, category_context_response, category_menu,
                                           category_page, category_request, continue_category, next_page, stored_prices)
 
 
@@ -142,6 +142,61 @@ async def test_magnolia_can_queue_navigation_without_claiming_unread_branch_asso
                 assert after['magnolia_menu']['full_assortment_verified'] is False
         finally:
             await reopened.transport.close()
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_magnolia_renamed_section_restarts_its_cursor_and_keeps_price_history(tmp_path, monkeypatch):
+    title = CATEGORY_TITLE
+    category_reads = []
+
+    def upstream(request):
+        menu = category_menu().replace(f'>{CATEGORY_TITLE}</a>', f'>{title}</a>')
+        if response := category_context_response(request, menu_html=menu):
+            return response
+        assert request.url.path == CATEGORY and not request.url.query
+        category_reads.append(title)
+        sku = 101 if title == CATEGORY_TITLE else 102
+        return httpx.Response(200, text=category_page((sku,), price=90, count='1 товар', title=title, native_id=394))
+
+    monkeypatch.setattr(Magnolia, 'client', lambda _: httpx.AsyncClient(
+        base_url=BASE, transport=httpx.MockTransport(upstream), follow_redirects=True))
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            plan = await submit_magnolia_plan(api, all_published=True)
+            ids = {item['path']:item['queue_id'] for item in plan['categories']}
+            first = await continue_category(api, engine.catalog_queue.get(ids[CATEGORY]))
+            assert first['continuation']['pages_read'] == 1
+            completed = engine.catalog_queue.get(ids[CATEGORY])
+            other = engine.catalog_queue.get(ids[OTHER_CATEGORY])
+            original_prices = stored_prices(engine)
+            assert completed['status'] == 'complete' and completed['seen_ids'] == ['101']
+
+            title = 'Молоко питьевое'
+            renamed = await submit_magnolia_plan(api, all_published=True)
+            assert {item['path']:item['queue_id'] for item in renamed['categories']} == ids
+            assert all(not item['created'] for item in renamed['categories'])
+            current = engine.catalog_queue.get(ids[CATEGORY])
+            assert current['status'] == 'pending' and current['seen_ids'] == []
+            assert current['state']['magnolia_category']['title'] == title
+            assert current['state']['next_page'] == 1
+            assert engine.catalog_queue.get(ids[OTHER_CATEGORY]) == other
+            assert stored_prices(engine) == original_prices and len(category_reads) == 1
+            progress = (await api.get('/api/catalog-progress', params={'magnolia_store_id':'9'})).raise_for_status().json()
+            assert progress['magnolia_menu']['registered_categories'] == 4
+            assert progress['magnolia_menu']['completed_fresh_categories'] == 0
+
+            stale = await continue_category(api, completed)
+            assert stale['status'] == 'cursor_already_advanced' and category_reads == [CATEGORY_TITLE]
+            again = await continue_category(api, current)
+            assert again['continuation']['pages_read'] == 1
+            reread = engine.catalog_queue.get(ids[CATEGORY])
+            assert reread['status'] == 'complete' and reread['seen_ids'] == ['102']
+            assert all(price in stored_prices(engine) for price in original_prices)
+            assert category_reads == [CATEGORY_TITLE, title]
+            assert len(stored_prices(engine)) == 2
     finally:
         await engine.transport.close()
 
