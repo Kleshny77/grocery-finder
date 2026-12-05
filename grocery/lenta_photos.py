@@ -82,7 +82,8 @@ def offer_target(offer):
             or offer.fulfillment != 'pickup' or not offer.store or offer.catalog_product_id != offer.id):
         return None
     urls = (saved_photo(offer) or {}).get('images',())
-    return PhotoTarget(offer.store, offer.id, offer.name, offer.price_basis, offer.amount, offer.amount_unit, tuple(urls))
+    return PhotoTarget(offer.store, offer.id, offer.name, offer.price_basis, offer.amount, offer.amount_unit,
+                       tuple(urls), card_observed_time(offer.observed_at))
 
 
 def photo_identity(offer):
@@ -174,6 +175,9 @@ class LentaPhotos:
         return found
 
     def lookup_other_branches(self, keys, read_at):
+        return {key:[photo for _,photo in entries] for key,entries in self.photo_donors(keys,read_at).items()}
+
+    def photo_donors(self, keys, read_at):
         if not keys or not self.path.is_file():
             return {}
         variants = {}
@@ -191,7 +195,7 @@ class LentaPhotos:
                         parts = json.loads(donor)
                         for store_id,key in variants.get(tuple(parts[2:]),()):
                             if parts[0] != store_id:
-                                found.setdefault(key,[]).append(photo)
+                                found.setdefault(key,[]).append((donor,photo))
         except (OSError,ValueError,TypeError,sqlite3.Error):
             return {}
         return found

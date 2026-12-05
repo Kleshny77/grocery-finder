@@ -502,3 +502,42 @@ def test_manufacturer_nutrition_requires_current_variant_photo_and_exposes_retai
     summary = category_field_coverage(tmp_path,[row],datetime.now(timezone.utc).timestamp())['category']
     assert summary['lenta_manufacturer_catalog_nutrition']['confirmed'] == 0
     assert summary['lenta_nutrition_sources']['conflicts'] == 1
+
+
+def test_matching_branch_card_can_reuse_label_and_conflict_until_photo_changes(tmp_path):
+    from grocery.lenta_category_fields import category_field_coverage
+    from tests.test_lenta_photos import exact_card
+
+    original = listed_offer()
+    peer_store = STORE.model_copy(update={'id':'327'})
+    peer = listed_offer(store=peer_store).model_copy(update={'price_rub':85.0})
+    assert peer.price_rub != original.price_rub
+    proof = store_photo(tmp_path,original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    sample = (STORE.id,SKU,IMAGE,proof['sha256'],PICTURED)
+    ledger.record_agreement(*sample,[published(PICTURED)])
+    assert ledger.apply_offers([peer]) == [peer]
+
+    store = LentaPhotos(tmp_path)
+    target = offer_target(peer)
+    store.record_category_card(target,exact_card(store=peer_store),datetime.now(timezone.utc).isoformat())
+    confirmed, = ledger.apply_offers([peer])
+    assert confirmed.nutrition == Nutrition(**PICTURED)
+    assert confirmed.price_rub == peer.price_rub and confirmed.observed_at == peer.observed_at
+    assert confirmed.stock == peer.stock and confirmed.stock_observed_at == peer.stock_observed_at
+
+    ledger.record(*sample,[published(PICTURED | {'kcal':325})])
+    conflict, = ledger.apply_offers([confirmed])
+    assert conflict.nutrition == Nutrition()
+    assert conflict.metrics['nutrition_evidence']['different_fields'] == ['kcal']
+    recipient_category = {'key':'recipient','store':peer_store.model_dump(),'ids':[SKU],
+                          'starts_at_zero':True,'total':1,'last_observed_at':target.listing_time,
+                          'variant_anchors':{SKU:{'exact_name':True,'name':TITLE,'price_basis':'kg','images':[IMAGE]}}}
+    summary = category_field_coverage(tmp_path,[recipient_category],datetime.now(timezone.utc).timestamp())['recipient']
+    assert summary['lenta_nutrition_sources']['conflicts'] == 1
+
+    newer_listing = listed_offer(store=peer_store,stamp=datetime.now(timezone.utc).isoformat())
+    assert ledger.apply_offers([newer_listing]) == [newer_listing]
+    store_photo(tmp_path,peer,content=png(bytes((0,0,0,0))))
+    revoked, = ledger.apply_offers([conflict])
+    assert revoked.nutrition == Nutrition() and 'nutrition_evidence' not in revoked.metrics

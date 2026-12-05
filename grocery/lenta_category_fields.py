@@ -11,9 +11,7 @@ from .catalog_progress import card_observed_time, pass_key
 from .deep_catalog import branch_card_freshness
 from .lenta import PICKUP_CHANNEL
 from .lenta_catalog import SCOPE, category_id, category_read_evidence
-from .lenta_nutrition import (
-    LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation, selected_manufacturer,
-)
+from .lenta_nutrition import LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation
 from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
 from .normalize import amount_from_name
@@ -67,13 +65,12 @@ def category_field_coverage(runtime, rows, clock):
     keys = sorted(set().union(*(targets.keys() for targets in by_row.values())))
     store = LentaPhotos(runtime)
     photos = store.lookup(keys,clock)
-    shared = store.lookup_other_branches(keys,clock)
+    donors = store.photo_donors(keys,clock)
+    shared = {key:[photo for _,photo in entries] for key,entries in donors.items()}
     cards = store.category_cards(keys,clock)
     ledger = LentaNutritionEvidence(runtime)
-    verified = {(key,photo['url'],photo['sha256']):photo for key,proofs in photos.items() for photo in proofs}
-    labels = ledger.lookup(keys,verified)
-    public = ledger.public_cards(keys,clock)
-    manufacturers = ledger.manufacturer_cards(keys,verified,clock)
+    readings = ledger.variant_readings({(row_key,key):(key,target) for row_key,targets in by_row.items()
+                                        for key,target in targets.items()},store,photos,cards,clock,donors=donors)
     result = {}
     for row in rows:
         working, availability, nutrition = set(), {}, {}
@@ -93,11 +90,8 @@ def category_field_coverage(runtime, rows, clock):
             elif target.matching_shared_proofs(shared.get(key,()),card_images):
                 working.add(target.id)
                 reused_photos += 1
-            urls = {proof['url'] for proof in proofs}
-            independent = select_observation([observation for observation in labels.get(key,())
-                                              if nutrition_panel(observation)['photo']['url'] in urls])
-            publication = public.get(key)
-            manufacturer = selected_manufacturer(manufacturers.get(key),urls)
+            reviewed, publication, manufacturer = readings.get((row['key'],key),([],None,None))
+            independent = select_observation(reviewed)
             label = merge_public_evidence(independent,publication,manufacturer)
             if label and label['state']=='conflicting':
                 nutrition_conflicts += 1

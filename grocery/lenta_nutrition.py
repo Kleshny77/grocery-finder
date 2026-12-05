@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from .catalog_progress import card_observed_time
 from .lenta import NUTRITION_MISSING_WARNING, PICKUP_CHANNEL
-from .lenta_photos import LentaPhotos, PHOTO_MAX_AGE, photo_identity, stored_photo_identities
+from .lenta_photos import LentaPhotos, PHOTO_MAX_AGE, offer_target, stored_photo_identities
 from .market import canonical_text
 from .models import Nutrition, now
 from .normalize import amount_from_name
@@ -121,6 +121,17 @@ def selected_manufacturer(card, urls):
         return None
     candidates = card['published_cards'] if card.get('state')=='conflicting' else [card]
     return merge_cards([entry for entry in candidates if entry['photo']['url'] in urls])
+
+
+def matching_nutrition_donors(target, donors, local, card):
+    urls = set(card.get('images',()))
+    if target.images is not None:
+        urls.intersection_update(target.images)
+    digests = {}
+    for photo in [*local, *(photo for _,photo in donors)]:
+        digests.setdefault(photo['url'],set()).add(photo['sha256'])
+    return [(origin,photo) for origin,photo in donors
+            if photo['url'] in urls and len(digests[photo['url']])==1]
 
 
 class LentaNutritionEvidence:
@@ -312,17 +323,64 @@ class LentaNutritionEvidence:
             return {}
         return found
 
+    def variant_readings(self, targets, photo_store, local, cards, clock, *, donors=None):
+        """Link reviewed labels to the current branch card and exact gallery file."""
+        if not targets or not self.path.is_file():
+            return {}
+        eligible = {key:current_category_card(cards.get(identity),target)
+                    for key,(identity,target) in targets.items()}
+        if donors is None:
+            branches = {identity for key,(identity,_) in targets.items() if eligible[key]}
+            donors = photo_store.photo_donors(sorted(branches),clock)
+        allowed, photos = {}, {}
+        for key,(identity,target) in targets.items():
+            card = eligible[key]
+            local_proofs = target.relevant_proofs(local.get(identity,()),card_images=card.get('images'))
+            borrowed = matching_nutrition_donors(target,donors.get(identity,()),local_proofs,card)
+            links = {}
+            for origin,photo in [(identity,photo) for photo in local_proofs] + borrowed:
+                signature = (photo['url'],photo['sha256'])
+                photos[origin,*signature] = photo
+                links.setdefault(origin,set()).add(signature)
+            allowed[key] = links
+        origins = list(dict.fromkeys(key for key,_,_ in photos))
+        labels = self.lookup(origins,photos)
+        manufacturers = self.manufacturer_cards(origins,photos,clock)
+        public = self.public_cards(list(dict.fromkeys(identity for identity,_ in targets.values())),clock)
+        result = {}
+        for key,links in allowed.items():
+            reviewed, makers = [], []
+            for origin, signatures in links.items():
+                reviewed.extend(entry for entry in labels.get(origin,())
+                                if photo_signature(nutrition_panel(entry)['photo']) in signatures)
+                if maker := manufacturers.get(origin):
+                    entries = maker['published_cards'] if maker.get('state')=='conflicting' else [maker]
+                    makers.extend(entry for entry in entries if photo_signature(entry['photo']) in signatures)
+            result[key] = (reviewed,public.get(targets[key][0]),merge_cards(makers))
+        return result
+
     def apply_offers(self, offers):
-        identities = [photo_identity(offer) for offer in offers] if self.path.is_file() else [None]*len(offers)
-        keys = list(dict.fromkeys(key for key in identities if key))
+        targets = {}
+        if self.path.is_file():
+            for index,offer in enumerate(offers):
+                if (target := offer_target(offer)) and (key := target.identity()):
+                    targets[index] = (key,target)
         clock = time.time()
-        verified = LentaPhotos(self.path.parent).lookup(keys,clock)
-        photos = {(key,photo['url'],photo['sha256']):photo for key,proofs in verified.items() for photo in proofs}
-        evidence = self.lookup(keys,photos)
-        public = self.public_cards(keys,clock)
-        makers = self.manufacturer_cards(keys,photos,clock)
-        return [apply_evidence(offer,evidence.get(key,()),public.get(key),makers.get(key))
-                for offer,key in zip(offers,identities,strict=True)]
+        store = LentaPhotos(self.path.parent)
+        keys = list(dict.fromkeys(key for key,_ in targets.values()))
+        readings = self.variant_readings(targets,store,store.lookup(keys,clock),store.category_cards(keys,clock),clock)
+        return [apply_evidence(offer,*readings.get(index,([],None,None))) for index,offer in enumerate(offers)]
+
+
+def photo_signature(photo):
+    return photo['url'],photo['sha256']
+
+
+def current_category_card(card, target):
+    if (card and target.listing_time is not None
+            and (card_observed_time(card.get('observed_at')) or 0)>=target.listing_time):
+        return card
+    return {}
 
 
 def read_observation(row, state, photo, read_at):
