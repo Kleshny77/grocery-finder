@@ -125,6 +125,46 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('target,selected', [('1',True),('3',False)])
+async def test_exact_dixy_probe_does_not_read_adjacent_store(tmp_path,monkeypatch,target,selected):
+    (tmp_path/'background-dixy.json').write_text('{"enabled":true}')
+    transport=SimpleNamespace(runtime=tmp_path)
+    calls=[]
+
+    async def with_worker(self, operation):
+        return await operation()
+
+    async def read(self, command):
+        calls.append(command)
+        if command['action']=='stores':
+            return {'items':[
+                {'id':'1','geometry':{'coordinates':[TEST_LOCATION.latitude,TEST_LOCATION.longitude]},
+                 'properties':{'balloonContentBody':ADDRESS}},
+                {'id':'2','geometry':{'coordinates':[TEST_LOCATION.latitude+0.0004,TEST_LOCATION.longitude]},
+                 'properties':{'balloonContentBody':'Москва, Тестовая, д. 2'}},
+            ]}
+        if command['action']=='select':
+            assert command['store_id']==target
+            return {}
+        return {'products':[row(100)]}
+
+    async def index(*args):
+        assert selected
+        return {'products':candidates(),'offset':0,'limit':10,'total':10,'observed_at':'2026-12-01T10:00:00+00:00'}
+
+    monkeypatch.setattr(DixyNative,'with_worker',with_worker)
+    monkeypatch.setattr(DixyNative,'read',read)
+    monkeypatch.setattr(Dixy,'_index',index)
+    request=SearchRequest(query='творог',location=TEST_LOCATION,sources=['dixy'],dixy_store_id=target,branch_price_only=True)
+    result=await Dixy(transport).search(request)
+    assert [op['action'] for op in calls]==(['stores','select','search'] if selected else ['stores'])
+    if selected:
+        assert [o.store.id for o in result.offers]==[target]
+    else:
+        assert result.error_code=='store_context_unverified' and not result.offers
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter'])
 async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp_path, monkeypatch, scenario):
     e=Engine(tmp_path)

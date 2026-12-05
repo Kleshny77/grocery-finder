@@ -2,8 +2,11 @@
 import json
 import os
 import fcntl
+import time
 from pathlib import Path
 
+from .coverage_scope import direct_price_sample
+from .offer_state import timestamp
 from .preferences import EXCLUDED_SALES_CHANNELS, EXCLUDED_SOURCES
 from .normalize import distance
 from .ranking import normalized_address
@@ -17,6 +20,7 @@ def load_journal(path):
                 # Legacy examples did not distinguish payable and reference prices.
                 for entry in data['branches'].values():
                     entry.pop('last_price_example', None)
+                    entry.pop('last_direct_price_example', None)
                     if entry.get('last_attempt', {}).get('state') == 'offers':
                         entry['last_attempt']['state'] = 'not_checked'
                 data['version'] = 2
@@ -41,6 +45,18 @@ class CoverageJournal:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self._record(request, result, self.data)
 
+    @staticmethod
+    def _price_sample(offer, scope):
+        sample = {k:getattr(offer,k) for k in ('id','name','price_rub','price_basis','sales_channel','observed_at',
+                                             'url','price_is_reference_only','price_context_method')}
+        if isinstance(scope,str) and scope:
+            sample['catalog_scope'] = scope
+        if offer.price_valid_until:
+            sample['price_valid_until'] = offer.price_valid_until
+        if offer.quantity_promotion and offer.quantity_promotion.valid_until:
+            sample['quantity_promotion'] = {'valid_until':offer.quantity_promotion.valid_until}
+        return sample
+
     def _record(self,request,result,data):
         source=result.source
         if result.observed_at >= data['networks'].get(source, {}).get('observed_at', ''):
@@ -50,14 +66,21 @@ class CoverageJournal:
                 'read_method':result.read_method,'truncated':result.truncated,'error_code':result.error_code}
         # Only a priced, store-scoped offer supplies price evidence. A store
         # directory, access probe or generic brand catalog cannot supply it.
-        priced={}
+        priced, direct_prices = {}, {}
+        clock = time.time()
+        scope = result.browser_evidence.get('scope') or result.browser_evidence.get('catalog_scope')
         if result.status in {'ok','partial'} and result.read_method in {'api','native_browser','pomerado'}:
             for offer in result.offers:
                 store=offer.store
-                if (offer.price_is_reference_only or offer.source!=source or offer.sales_channel in EXCLUDED_SALES_CHANNELS or
+                if (offer.price_is_reference_only or offer.cache_hit or getattr(offer,'price_audience',None)=='personal'
+                    or offer.source!=source or offer.sales_channel in EXCLUDED_SALES_CHANNELS or
                     not offer.store_context_verified or offer.fulfillment!='pickup' or not store or
                     not store.id or not store.address or store.latitude is None or store.longitude is None):continue
                 if store.id not in priced or offer.observed_at>priced[store.id].observed_at:priced[store.id]=offer
+                sample = self._price_sample(offer,scope)
+                if candidate := direct_price_sample({'source':source,'last_price_example':sample,
+                        'last_direct_price_example':direct_prices.get(store.id)},now=clock):
+                    direct_prices[store.id] = candidate
         stores={s.id:s for s in result.stores if s.id and s.address and s.latitude is not None and s.longitude is not None}
         stores.update({key:offer.store for key,offer in priced.items()})
         states={str(b.get('store_id')):b.get('state') for b in result.browser_evidence.get('branches',[])
@@ -95,15 +118,14 @@ class CoverageJournal:
                 entry['last_promotion_scan']=scans[store_id]
             if state in {'offers','no_matches','read_no_discounts','empty_catalog'} and result.observed_at >= (prior.get('last_catalog_read') or {}).get('observed_at', ''):
                 entry['last_catalog_read']=attempt
+            previous_direct = direct_price_sample({**prior,'source':source},now=clock)
+            observed_direct = direct_prices.get(store_id)
+            if observed_direct and (not previous_direct or timestamp(observed_direct['observed_at'])>=timestamp(previous_direct['observed_at'])):
+                entry['last_direct_price_example'] = observed_direct
+            elif previous_direct:
+                entry['last_direct_price_example'] = previous_direct
             if store_id in priced and priced[store_id].observed_at >= (prior.get('last_price_example') or {}).get('observed_at', ''):
-                o=priced[store_id]
-                sample={k:getattr(o,k) for k in
-                    ('id','name','price_rub','price_basis','sales_channel','observed_at','url','price_is_reference_only','price_context_method')}
-                if o.price_valid_until:
-                    sample['price_valid_until'] = o.price_valid_until
-                if o.quantity_promotion and o.quantity_promotion.valid_until:
-                    sample['quantity_promotion'] = {'valid_until':o.quantity_promotion.valid_until}
-                entry['last_price_example'] = sample
+                entry['last_price_example'] = self._price_sample(priced[store_id],scope)
             data['branches'][key]=entry
         if len(data['branches'])>2000:
             ordered=sorted(data['branches'].items(),key=lambda kv:kv[1]['last_attempt']['observed_at'],reverse=True)

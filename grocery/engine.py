@@ -281,7 +281,8 @@ class Engine:
         if info.get("excluded_by_user"):
             return SourceResult(source=source, status="disabled", message=info["reason"])
         started = time.monotonic()
-        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit, req.pyaterochka_store, tuple(req.exclude))
+        key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
+               req.pyaterochka_store, req.dixy_store_id, req.branch_price_only, tuple(req.exclude))
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
@@ -291,7 +292,10 @@ class Engine:
                 return result
             try:
                 info = next((item for item in self.catalog if item["id"] == source), {})
-                if source == "pyaterochka" and req.pyaterochka_store:
+                if req.branch_price_only:
+                    result = (await self._fetch_source(source,req) if source in self.providers
+                              else SourceResult(source=source,status='disabled',message='Прямой каталог пока не подключён.'))
+                elif source == 'pyaterochka' and req.pyaterochka_store:
                     result = await self._fetch_source(source, req)
                 elif source in self.pomerado.configured:
                     async with self.browser_search_lock:
