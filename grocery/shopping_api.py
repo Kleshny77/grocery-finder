@@ -726,7 +726,7 @@ def install(app,engine,jobs):
     async def catalog_progress(fixprice_store_id: str | None = None, bristol_store_id: str | None = None,
                                globus_store_id: str | None = None, dixy_store_id: str | None = None,
                                pyaterochka_store_id: str | None = None, perekrestok_store_id: str | None = None,
-                               magnolia_store_id: str | None = None):
+                               magnolia_store_id: str | None = None, lenta_store_id: str | None = None):
         from collections import Counter
         import time
         from .background_maintenance import INTERVAL_SECONDS, read_status
@@ -841,6 +841,11 @@ def install(app,engine,jobs):
         if magnolia_store_id is not None:
             result['magnolia_menu']=(engine.catalog_queue.magnolia_menu_progress(magnolia_store_id,rows,passes)
                                      if sales_scope_allowed('magnolia','direct') else None)
+        if lenta_store_id is not None:
+            from .lenta import PICKUP_CHANNEL
+            from .lenta_catalog import menu_progress
+            result['lenta_menu'] = (menu_progress(engine.catalog_queue.path,lenta_store_id,passes,time.time())
+                                    if sales_scope_allowed('lenta',PICKUP_CHANNEL) else None)
         if perekrestok_store_id is not None:
             result['perekrestok_menu']=(engine.catalog_queue.perekrestok_menu_progress(perekrestok_store_id)
                                       if sales_scope_allowed('perekrestok','direct') else None)

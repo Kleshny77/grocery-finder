@@ -1,14 +1,18 @@
 """Read documented, store-scoped category feeds without a text query."""
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import closing
 from hashlib import sha256
 import json
+import sqlite3
 import time
 
 import httpx
 
 from .budget import BudgetExceeded
+from .coverage_signals import stamp as observed_time
+from .deep_catalog import branch_matches, encoded
 from .lenta import (ACCESS_STOPS, BASE, PICKUP_CHANNEL, Lenta, addressed_prices, catalog_params,
                     directory_address_matches, directory_groups, is_weighted, page_error, product_images)
 from .models import SearchRequest, SourceResult, now
@@ -79,26 +83,86 @@ def published_menu(payload):
     return entries
 
 
-async def store_menu(reader, store):
+async def store_menu(reader, store, store_format):
     payload = await reader.t.json(BASE+'/catalog/v1/categories', params=catalog_params(store))
-    return published_menu(payload)
+    entries = published_menu(payload)
+    categories = [entries[cid] for cid in sorted(entries)]
+    digest = sha256(encoded(categories).encode()).hexdigest()
+    observed_at = now()
+    data = {'store':store.model_dump(), 'store_format':store_format, 'categories':categories,
+            'menu_sha256':digest, 'observed_at':observed_at}
+    with closing(sqlite3.connect(reader.t.runtime/'catalog-queue.sqlite3')) as db, db:
+        db.execute('''INSERT INTO lenta_menus(store_id,data,observed) VALUES(?,?,?)
+            ON CONFLICT(store_id) DO UPDATE SET data=excluded.data,observed=excluded.observed
+            WHERE excluded.observed>lenta_menus.observed''',
+            (store.id, encoded(data), observed_time(observed_at).timestamp()))
+    return entries, digest, observed_at
 
 
-def selection(menu, cid):
-    if cid not in menu:
-        raise ValueError('lenta_category_not_in_menu')
+def category_path(menu, cid):
     parents = []
     current = menu[cid]
     while (parent := current['parent_id']):
         parents.append(parent)
         current = menu[parent]
+    return menu[cid] | {'parent_ids':list(reversed(parents))}
+
+
+def selection(menu, cid):
+    if cid not in menu:
+        raise ValueError('lenta_category_not_in_menu')
+    category = category_path(menu,cid)
     children = defaultdict(list)
     for entry in menu.values():
         children[entry['parent_id']].append(entry['category_id'])
     descendants = [cid]
     for child in descendants:
         descendants.extend(children[child])
-    return menu[cid] | {'parent_ids': list(reversed(parents))}, set(parents + descendants)
+    return category, set(category['parent_ids'] + descendants)
+
+
+def category_read_evidence(state):
+    result = state['lenta_category'] | {'head_verified':state.get('lenta_head_verified') is True}
+    if digest := state.get('lenta_menu_sha256'):
+        result['menu_sha256'] = digest
+    return result
+
+
+def menu_progress(queue_path, store_id, passes, clock):
+    with closing(sqlite3.connect(queue_path)) as db:
+        saved = db.execute('SELECT data,observed FROM lenta_menus WHERE store_id=?',(store_id,)).fetchone()
+    if not saved:
+        return None
+    menu = json.loads(saved[0])
+    entries = {item['category_id']:item for item in menu.pop('categories')}
+    parents = {item['parent_id'] for item in entries.values()}
+    menu_fresh = 0 <= clock-saved[1] <= 86400
+    evidence = {}
+    for row in passes:
+        if (row['source']!='lenta' or row['channel']!=PICKUP_CHANNEL or row['scope']!=SCOPE
+                or not branch_matches(menu['store'],row['store'])):
+            continue
+        category = row.get('published_category') or {}
+        cid = category.get('category_id')
+        if (cid not in entries or category_path(entries,cid) !=
+                {key:value for key,value in category.items() if key not in {'head_verified','menu_sha256'}}):
+            continue
+        complete = row['complete'] and category.get('head_verified') is True
+        current = menu_fresh and row['fresh'] and category.get('menu_sha256')==menu['menu_sha256']
+        status = ('completed_current_menu' if current else 'completed_previous_observation') if complete else 'partial'
+        priority = (complete and current, complete, row.get('last_observed_at') or 0)
+        if cid not in evidence or priority > evidence[cid][0]:
+            evidence[cid] = (priority, {'status':status, 'last_observed_at':row.get('last_observed_at')})
+    sections = [item | (evidence[cid][1] if cid in evidence else {'status':'unread'}) for cid,item in entries.items()]
+    counts = Counter(item['status'] for item in sections)
+    return menu | {'scope':'published_store_navigation','sales_channel':PICKUP_CHANNEL,
+                   'menu_fresh':menu_fresh, 'published_sections':len(sections),
+                   'published_leaf_sections':sum(cid not in parents for cid in entries),
+                   'completed_current_menu':counts['completed_current_menu'],
+                   'completed_previous_observation':counts['completed_previous_observation'],
+                   'partial_sections':counts['partial'],'unread_sections':counts['unread'],
+                   'sections':sections, 'single_retailer_revision_verified':False,
+                   'full_assortment_verified':False}
 
 
 def listing_anchors(items):
@@ -115,11 +179,14 @@ def window_fingerprint(items, anchors):
     return sha256(json.dumps(sequence, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-async def read_window(reader, store, state, menu=None):
-    category, allowed = selection(menu if menu is not None else await store_menu(reader, store), category_id(state))
+async def read_window(reader, store, state, menu, menu_digest):
+    category, allowed = selection(menu, category_id(state))
     if category != state['lenta_category']:
         return SourceResult(source='lenta', status='error', error_code='lenta_category_changed')
     offset, limit = state['next_offset'], state['limit']
+    prior_menu = state.get('lenta_menu_sha256')
+    if offset and prior_menu and prior_menu != menu_digest:
+        return reader.changed_page(store)
 
     async def page(position):
         items, total = await reader.read_page(store, None, position, limit, category=category['category_id'])
@@ -165,6 +232,10 @@ async def read_window(reader, store, state, menu=None):
         'scope': SCOPE, 'lenta_category': category, 'lenta_boundary': fingerprint, 'lenta_head': head,
         'lenta_head_verified': offset + len(items) == total,
     }
+    # Older cursors can finish their saved observation without claiming a menu
+    # fingerprint that was never captured for their first page.
+    if not offset or prior_menu:
+        cursor['lenta_menu_sha256'] = menu_digest
     return SourceResult(source='lenta', status='partial', stores=[store], offers=prices,
                         catalog_price_evidence=prices, truncated=cursor['next_offset'] is not None,
                         observed_at=stamp, browser_evidence={'pagination':[cursor], 'lenta_variant_anchors':anchors})
@@ -192,9 +263,10 @@ async def start(engine, plan, budget_seconds):
                 store, store_format = await reader.resolve_group(groups[0], req)
                 if store is None or store.id != plan.store_id:
                     return {'status':'lenta_store_not_verified'}
-                menu = await store_menu(reader, store)
+                menu, menu_digest, observed_at = await store_menu(reader, store, store_format)
                 base = {'source': 'lenta', 'sales_channel': PICKUP_CHANNEL,
-                        'store_id':store.id, 'store_format':store_format, 'menu_observed_at':now(),
+                        'store_id':store.id, 'store_format':store_format, 'menu_observed_at':observed_at,
+                        'menu_sha256':menu_digest,
                         'menu_sections':len(menu), 'full_assortment_verified':False}
                 if plan.category_id is None:
                     return base | {'status':'lenta_menu_observed', 'categories':list(menu.values())}
@@ -203,13 +275,14 @@ async def start(engine, plan, budget_seconds):
                          'store':store.model_dump(), 'query':req.query, 'next_offset':0,
                          'limit':PAGE_SIZE, 'lenta_category':category}
                 previous = queue.current(req, state)
-                if previous and previous['state'].get('lenta_category') == category:
-                    same_address = directory_address_matches({'address':previous['state']['store']['address']},store.address)
+                if (previous and previous['state'].get('lenta_category') == category
+                        and previous['state'].get('lenta_menu_sha256') == menu_digest):
+                    same_store = branch_matches(previous['state']['store'],store.model_dump())
                     completed_recently = time.time() - previous['last_attempt'] < 86400
-                    if same_address and (previous['status'] != 'complete' or completed_recently):
+                    if same_store and (previous['status'] != 'complete' or completed_recently):
                         return base | {'status':'lenta_category_already_registered', 'queue_id':previous['id'],
                                        'next_position':previous['state']['next_offset']}
-                result = await read_window(reader, store, state, menu)
+                result = await read_window(reader, store, state, menu, menu_digest)
                 if result.error_code:
                     return base | {'status':result.error_code, **result.browser_evidence}
                 cursor, = result.browser_evidence['pagination']

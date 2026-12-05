@@ -10,7 +10,7 @@ from .catalog_fields import catalog_field_coverage
 from .catalog_progress import card_observed_time, pass_key
 from .deep_catalog import branch_card_freshness
 from .lenta import PICKUP_CHANNEL
-from .lenta_catalog import SCOPE, category_id
+from .lenta_catalog import SCOPE, category_id, category_read_evidence
 from .lenta_nutrition import LentaNutritionEvidence, merge_public_evidence, nutrition_panel, select_observation
 from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
@@ -33,7 +33,8 @@ def saved_category(progress, cursor):
     if not saved:
         return None
     row = json.loads(saved[0])
-    if (row['complete'] and row.get('published_category') == state['lenta_category'] | {'head_verified':True}
+    if (row['complete'] and state.get('lenta_head_verified') is True
+            and row.get('published_category') == category_read_evidence(state)
             and row['store'] == expected_store and set(row['ids']) == set(cursor['seen_ids'])):
         return row
     return None

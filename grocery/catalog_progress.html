@@ -15,6 +15,7 @@ button{font:inherit;margin-top:8px;padding:4px 8px}
 <p id="last-checks"></p>
 <p id="fixprice-parent" hidden></p>
 <p id="magnolia-menu" hidden></p>
+<p id="lenta-menu" hidden></p>
 <section id="globus-menu" hidden></section>
 <section id="dixy-progress" hidden></section>
 <h2>Очередь по сетям</h2>
@@ -324,6 +325,8 @@ async function load(){
   if(globusStore)selected.set('globus_store_id',globusStore);
   const magnoliaStore=parameters.get('magnolia_store_id');
   if(magnoliaStore)selected.set('magnolia_store_id',magnoliaStore);
+  const lentaStore=parameters.get('lenta_store_id');
+  if(lentaStore)selected.set('lenta_store_id',lentaStore);
   const dixyStore=parameters.get('dixy_store_id');
   if(dixyStore)selected.set('dixy_store_id',dixyStore);
   const query=selected.toString()?'?'+selected:'';
@@ -345,6 +348,14 @@ async function load(){
   magnoliaStatus.hidden=!magnolia;
   if(magnolia)magnoliaStatus.textContent='Магнолия №'+magnoliaStore+' · разделов в меню сети '+magnolia.published_navigation_count
    +' · в очереди филиала '+magnolia.registered_categories+' · дочитано за последние сутки '+magnolia.completed_fresh_categories;
+  const lentaStatus=$('lenta-menu'), lenta=data.lenta_menu;
+  lentaStatus.hidden=!lentaStore;
+  if(lentaStore)lentaStatus.textContent=lenta
+   ?'Лента №'+lentaStore+' · меню самовывоза от '+time(Date.parse(lenta.observed_at)/1000)
+    +(lenta.menu_fresh?'':' · меню устарело')+' · разделов '+lenta.published_sections
+    +' · дочитано по этому меню '+lenta.completed_current_menu+' · завершено при прежних проверках '+lenta.completed_previous_observation
+    +' · частично '+lenta.partial_sections+' · предстоит прочитать '+lenta.unread_sections
+   :'Лента №'+lentaStore+' · меню филиала ещё не сохранено';
   const dixyStatus=$('dixy-progress');
   const dixyContent=dixyProgress(data.dixy_branch_coverage||[],data.dixy_category_access||[]);
   dixyStatus.hidden=!dixyContent;
@@ -390,7 +401,9 @@ async function load(){
    magnoliaStore?data.passes.filter(row=>row.source==='magnolia'&&row.store.id===magnoliaStore):data.passes;
   $('rows-title').textContent=globusStore?'Разделы выбранного филиала «Глобуса»':
    magnoliaStore?'Разделы выбранного филиала «Магнолии»':'Прочитанные страницы';
-  $('rows').innerHTML=categoryPasses.map(x=>'<tr><td>'+store(x)+'</td><td>'+esc(x.label)
+  $('rows').innerHTML=categoryPasses.map(x=>'<tr><td>'+store(x)
+   +(x.source==='lenta'&&x.scope==='published_product_category'&&x.store?.id&&x.store.id!==lentaStore
+     ?'<small><a href="?lenta_store_id='+encodeURIComponent(x.store.id)+'">Меню филиала</a></small>':'')+'</td><td>'+esc(x.label)
    +'<small>'+esc(x.published_category?.kind==='food_root'?'Общая витрина «Продукты и напитки»':
      x.scope==='published_city_category'&&x.published_category?.title?scopes[x.scope]+' · '+x.published_category.title:
      x.published_category?.title||scopes[x.scope]||x.scope)+(x.pages!=null?' · чтений страниц: '+x.pages:'')+'</small>'

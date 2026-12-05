@@ -290,7 +290,7 @@ class Lenta:
 
     async def continue_search(self, req, groups):
         from .continuation import same_branch
-        from .lenta_catalog import category_error, category_id, http_failure, read_window
+        from .lenta_catalog import category_error, category_id, http_failure, read_window, store_menu
 
         state = self.continuation_state
         expected = Store.model_validate(state['store'])
@@ -302,7 +302,8 @@ class Lenta:
             if not store or not same_branch(store, expected):
                 return SourceResult(source=self.id, status='error', error_code='context_unverified')
             if category_id(state) is not None:
-                return await read_window(self, store, state)
+                menu, menu_digest, _ = await store_menu(self, store, store_format)
+                return await read_window(self, store, state, menu, menu_digest)
             offset, limit = state['next_offset'], state['limit']
             if offset and self.verify_boundary:
                 prior, prior_total = await self.read_page(store, req.query, state['offset'], limit)

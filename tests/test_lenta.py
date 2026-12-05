@@ -491,7 +491,7 @@ async def test_addressed_pickup_continuation_through_http(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fault,expected_status', [
-    (None, None), ('late_variant_change', 'index_restarted'),
+    (None, None), ('late_variant_change', 'index_restarted'), ('menu_changed','index_restarted'),
     ('wrong_category', 'lenta_category_membership_unverified'), ('capped', 'lenta_category_window_unverified'),
 ])
 async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(tmp_path, monkeypatch, fault, expected_status):
@@ -543,6 +543,15 @@ async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(
             menu_result = await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3})
             assert menu_result['status'] == 'lenta_menu_observed'
             assert menu_result['menu_sections'] == 4 and not calls and not engine.catalog_queue.rows()
+            async def menu_progress(store_id='1515'):
+                result = await api.get('/api/catalog-progress',params={'lenta_store_id':store_id})
+                return result.raise_for_status().json()['lenta_menu']
+
+            menu_report = await menu_progress()
+            assert menu_report['menu_sha256'] == menu_result['menu_sha256']
+            assert menu_report['published_sections'] == menu_report['unread_sections'] == 4
+            assert menu_report['published_leaf_sections'] == 2
+            assert await menu_progress('1516') is None
             section = {'store_id':'1515','location':location,'category_id':128}
             starting = await submit({'lenta_category':section,'max_requests':5})
             if fault == 'capped':
@@ -551,9 +560,23 @@ async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(
                 return
             assert starting['status'] == 'lenta_category_page_read' and starting['unique_products_read'] == 40
             assert starting['next_position'] == 40
+            if fault == 'menu_changed':
+                menu[-1]['name'] = 'Новое название другого раздела'
             engine.search_snapshots.clear()
             next_batch = await submit({'queue_id':starting['queue_id'],'max_requests':6})
             catalog, = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes']
+            progress = await menu_progress()
+            assert not progress['full_assortment_verified'] and not progress['single_retailer_revision_verified']
+            if fault == 'menu_changed':
+                assert progress['menu_sha256'] != starting['menu_sha256']
+                assert calls == [0]
+            if fault is None:
+                assert progress['completed_current_menu'] == 1 and progress['unread_sections'] == 3
+                assert catalog['published_category']['menu_sha256'] == progress['menu_sha256']
+                menu[-1]['name'] = 'Новое название другого раздела'
+                await submit({'lenta_category':{'store_id':'1515','location':location},'max_requests':3})
+                progress = await menu_progress()
+                assert progress['completed_current_menu'] == 0 and progress['completed_previous_observation'] == 1
         assert catalog['scope'] == 'published_product_category'
         assert catalog['channel'] == 'lenta_online_pickup'
         assert catalog['published_category']['category_id'] == 128
@@ -563,7 +586,7 @@ async def test_lenta_category_uses_addressed_publisher_filter_and_terminal_head(
         if expected_status:
             assert next_batch['status'] == expected_status
             assert not catalog['complete'] and catalog['catalog_field_coverage']['price']['confirmed'] == 40
-            assert saved['state']['next_offset'] == (0 if fault == 'late_variant_change' else 40)
+            assert saved['state']['next_offset'] == (0 if fault in {'late_variant_change','menu_changed'} else 40)
         else:
             assert calls == [0,0,40,0]
             assert saved['status'] == 'complete' and catalog['complete']

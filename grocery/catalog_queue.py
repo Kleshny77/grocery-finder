@@ -12,7 +12,8 @@ from uuid import uuid4
 from urllib.parse import urlencode
 from .bristol import CATEGORY_SCOPE as BRISTOL_CATEGORY_SCOPE, food_menu_fingerprint
 from .catalog_progress import CatalogProgress, amwine_nutrition_record, observation_day, card_observed_time
-from .lenta_catalog import PRICE_CONTEXT as LENTA_CATEGORY_PRICE_CONTEXT, category_id as lenta_category_id
+from .lenta_catalog import (PRICE_CONTEXT as LENTA_CATEGORY_PRICE_CONTEXT, category_id as lenta_category_id,
+                            category_read_evidence as lenta_category_read_evidence)
 from .lenta import BASE as LENTA_BASE, PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL, catalog_params as lenta_catalog_params
 from .fixprice import FOOD_CATEGORY_ID as FIXPRICE_FOOD_CATEGORY_ID, FOOD_ROOT as FIXPRICE_FOOD_ROOT
 from .globus_queue import (SCOPE as GLOBUS_CATEGORY_SCOPE, cursor_scope as globus_cursor_scope,
@@ -1249,6 +1250,8 @@ class CatalogQueue:
                 job_id TEXT, new_candidates INTEGER NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS magnolia_menus(
                 store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS lenta_menus(
+                store_id TEXT PRIMARY KEY, data TEXT NOT NULL, observed REAL NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS x5_detail_records(
                 cursor_id TEXT NOT NULL, generation TEXT NOT NULL, sku TEXT NOT NULL,
                 identity TEXT NOT NULL, listed_at REAL NOT NULL, anchor TEXT NOT NULL,
@@ -2134,7 +2137,7 @@ class CatalogQueue:
         pages_read=state.get('pages_read',1) if pages_read is None else pages_read
         published_category = None
         if lenta_category is not None:
-            published_category = state['lenta_category'] | {'head_verified':state.get('lenta_head_verified') is True}
+            published_category = lenta_category_read_evidence(state)
             if pages_read and following is None and not published_category['head_verified']:
                 raise ValueError('lenta_category_head_unverified')
         elif state['source']=='fixprice':
