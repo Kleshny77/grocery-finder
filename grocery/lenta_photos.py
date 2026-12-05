@@ -17,7 +17,7 @@ from .lenta import ACCESS_STOPS, BASE, CHANNEL, PICKUP_CHANNEL, product_images
 from .magnolia import category_http_failure
 from .market import canonical_text
 from .models import Store, now
-from .normalize import amount_from_name, assorted_product
+from .normalize import amount_from_name, assorted_product, clean
 from .product_media import image_url, saved_photo, verified_photo, verify_photo
 from .ranking import normalized_address
 
@@ -89,7 +89,7 @@ def exact_photo_url(sku, url):
 
 def exact_variant(raw, offer):
     if (not isinstance(raw,dict) or str(raw.get('id')) != offer.id or str(raw.get('storeId')) != offer.store.id
-            or not isinstance(raw.get('name'),str) or canonical_text(raw['name']) != canonical_text(offer.name)):
+            or not isinstance(raw.get('name'),str) or canonical_text(clean(raw['name'])) != canonical_text(clean(offer.name))):
         return False
     features = raw.get('features') or {}
     if not isinstance(features,dict):

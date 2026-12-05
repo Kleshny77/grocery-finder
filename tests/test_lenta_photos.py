@@ -84,7 +84,8 @@ async def test_saved_lenta_category_reads_exact_cards_without_refetching_prices(
             if request.url.path.endswith('/'+SKU):
                 return httpx.Response(200,json=first | {'count':11,'saleLimit':{'maxSaleQuantity':11,'minSaleQuantity':1}})
             assert request.url.path.endswith('/'+sku_without_price)
-            return httpx.Response(200,json=second | {'count':0,'saleLimit':{'maxSaleQuantity':0,'minSaleQuantity':1}})
+            return httpx.Response(200,json=second | {'name':'Сыр  Маасдам весовой',
+                                                    'count':0,'saleLimit':{'maxSaleQuantity':0,'minSaleQuantity':1}})
         calls.append(str(request.url))
         return httpx.Response(200,content=png() if str(request.url)==IMAGE else png(b'\0\x00\x00\x00'),
                               headers={'Content-Type':'image/png'})
