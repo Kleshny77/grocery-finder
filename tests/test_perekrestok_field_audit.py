@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import datetime, timezone
 import time
 
 import pytest
@@ -9,7 +10,7 @@ from grocery.budget import consume, current_budget
 from grocery.catalog_progress import CatalogProgress
 from grocery.engine import Engine
 from grocery.models import SourceResult
-from grocery.perekrestok_labels import PerekrestokLabels
+from grocery.perekrestok_labels import PerekrestokLabels, exact_identity, verified_label
 from grocery.perekrestok_progress import import_category_pass
 from grocery.progress import current_job_id
 from grocery.transport import NetworkBlocked
@@ -53,7 +54,9 @@ class Worker(CatalogTreeReader):
                 {'title': 'Ккал', 'displayValues': ['111 ккал']},
                 {'title': 'Белки', 'displayValues': ['16 г']},
                 {'title': 'Жиры', 'displayValues': ['5 г']},
-                {'title': 'Углеводы', 'displayValues': ['2 г']}]}] if sku != SKU[3] else []
+                {'title': 'Углеводы', 'displayValues': ['2 г']}]}]
+            if sku == SKU[3]:
+                fixture['features'][0]['items'] = fixture['features'][0]['items'][1:2]
             return fixture
         if route == 'user/current' and self.details and self.failure:
             consume()
@@ -106,8 +109,15 @@ async def test_queue_reuses_exact_labels_and_resumes_after_partial_label_outcome
             assert result['request_budget']['used'] == result['request_budget']['limit'] == 8
             assert result['field_audit']['outcomes'] == dict(zip(SKU[1:5],
                 ['complete', 'label_detail_not_found', 'incomplete_label', 'complete'], strict=True))
-            assert result['field_audit']['labels_written'] == 2
+            assert result['field_audit']['labels_written'] == 3
             assert result['field_coverage']['nutrition']['confirmed'] == 3
+            identity = exact_identity(SKU[3], TITLE)
+            read_at = datetime.now(timezone.utc)
+            saved = PerekrestokLabels(tmp_path).lookup([identity],read_at)
+            observed, proof = verified_label(saved,identity,None,read_at)
+            assert observed.protein == 16 and observed.kcal is None
+            assert proof['observed_at']
+            assert verified_label(saved,identity,None,read_at,require_complete=True) is None
             assert worker.details == SKU[1:5]
     finally:
         await engine.transport.close()

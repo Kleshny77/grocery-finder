@@ -84,14 +84,13 @@ def audit_outcomes(attempts, selected):
         checked = timestamp(attempt['context_checked_at'])
         if attempt['requested_sku'] != sku or not observed <= checked <= datetime.now(timezone.utc):
             raise ValueError('perekrestok_label_checkpoint_unverified')
-        if kbju_complete(attempt.get('nutrition')):
-            record = label_record(attempt)
-            if not record or record[:4] != identity:
-                raise ValueError('perekrestok_label_checkpoint_unverified')
+        complete = kbju_complete(attempt.get('nutrition'))
+        record = label_record(attempt) if attempt.get('nutrition_verified') is True else None
+        if complete and record is None or record is not None and record[:4] != identity:
+            raise ValueError('perekrestok_label_checkpoint_unverified')
+        if record is not None:
             records.append(record)
-            outcome = 'complete'
-        else:
-            outcome = attempt.get('error_code') or 'incomplete_label'
+        outcome = 'complete' if complete else attempt.get('error_code') or 'incomplete_label'
         delay = checked.timestamp() + LABEL_RECHECK_SECONDS
         outcomes.append((*identity, observed.isoformat(), checked.isoformat(), outcome, delay))
     return records, outcomes

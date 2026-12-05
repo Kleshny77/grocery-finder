@@ -56,6 +56,21 @@ def observed_nutrition(value):
     return label
 
 
+def label_data(raw):
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def labels_agree(first, second):
+    if not first or not second or first.get("basis") != second.get("basis"):
+        return False
+    shared = [field for field in NUTRIENTS if first.get(field) is not None and second.get(field) is not None]
+    return bool(shared) and all(first[field] == second[field] for field in shared)
+
+
 def detail_sale_basis_verified(attempt, weighted):
     units = attempt.get("source_units")
     if weighted:
@@ -117,8 +132,10 @@ def exact_offer_identity(offer):
 
 
 def offer_identity(offer):
-    # Prefer the source's in-response label. Never combine fields from two labels.
-    return exact_offer_identity(offer) if offer.nutrition.basis == "unknown" else None
+    identity = exact_offer_identity(offer)
+    if identity and not kbju_complete(offer.nutrition.model_dump(exclude_none=True)):
+        return identity
+    return None
 
 
 def verified_label(found, identity, branch, read_at, *, require_complete=False):
@@ -131,22 +148,22 @@ def verified_label(found, identity, branch, read_at, *, require_complete=False):
             observed_at, raw = saved
             if not read_at-LABEL_MAX_AGE <= timestamp(observed_at) <= read_at:
                 continue
-            data = json.loads(raw)
+            data = label_data(raw)
             nutrition = observed_nutrition(data)
-            if require_complete and not kbju_complete(data):
-                if key == branch:
-                    branch_partial = nutrition
-                continue
         except (TypeError, ValueError):
             continue
-        if branch_partial:
-            known = branch_partial.model_dump(exclude_none=True)
-            candidate = nutrition.model_dump(exclude_none=True)
-            if any(known[field] != candidate[field] for field in known.keys() & candidate.keys()):
-                return None
-        return nutrition, {"scope":scope, "observed_at":observed_at, "cache_hit":True,
-                           "source_url":API + "catalog/product/plu" + identity[0]}
-    return None
+        complete = kbju_complete(data)
+        result = nutrition, {"scope":scope, "observed_at":observed_at, "cache_hit":True,
+                             "source_url":API + "catalog/product/plu" + identity[0]}
+        if key == branch and not complete:
+            branch_partial = result
+            continue
+        if branch_partial and (not complete or not labels_agree(
+                branch_partial[0].model_dump(exclude_none=True), data)):
+            break
+        if complete or not require_complete:
+            return result
+    return None if require_complete else branch_partial
 
 
 class PerekrestokLabels:
@@ -175,10 +192,35 @@ class PerekrestokLabels:
             sku TEXT NOT NULL, title TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
             branch TEXT NOT NULL, observed_at TEXT NOT NULL, nutrition TEXT NOT NULL,
             PRIMARY KEY (sku,title,amount,unit,branch))""")
-        return db.executemany("""INSERT INTO labels VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(sku,title,amount,unit,branch) DO UPDATE SET
-                observed_at=excluded.observed_at, nutrition=excluded.nutrition
-            WHERE excluded.observed_at > labels.observed_at""", records).rowcount
+        db.execute('''CREATE TABLE IF NOT EXISTS label_complete_fallbacks(
+            sku TEXT NOT NULL, title TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
+            branch TEXT NOT NULL, observed_at TEXT NOT NULL, nutrition TEXT NOT NULL,
+            PRIMARY KEY (sku,title,amount,unit,branch))''')
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        written = 0
+        identity_filter = "sku=? AND title=? AND amount=? AND unit=? AND branch=?"
+        for record in records:
+            identity, observed, raw = record[:5], record[5], record[6]
+            saved = db.execute("SELECT observed_at,nutrition FROM labels WHERE " + identity_filter, identity).fetchone()
+            if saved is not None and observed <= saved[0]:
+                continue
+            current = label_data(raw)
+            retained = None
+            if not kbju_complete(current):
+                if saved and kbju_complete(label_data(saved[1])):
+                    retained = saved
+                else:
+                    retained = db.execute("SELECT observed_at,nutrition FROM label_complete_fallbacks WHERE "
+                                          + identity_filter, identity).fetchone()
+            # A conflicting observation invalidates the older complete label.
+            if retained and labels_agree(current, label_data(retained[1])):
+                db.execute("INSERT OR REPLACE INTO label_complete_fallbacks VALUES(?,?,?,?,?,?,?)", (*identity, *retained))
+            else:
+                db.execute("DELETE FROM label_complete_fallbacks WHERE " + identity_filter, identity)
+            db.execute("INSERT OR REPLACE INTO labels VALUES(?,?,?,?,?,?,?)", record)
+            written += 1
+        return written
 
     def _audit_data(self, table, query, parameters):
         if not self.path.is_file():
@@ -226,12 +268,24 @@ class PerekrestokLabels:
         found = {}
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                db.execute("BEGIN")
+                has_fallbacks = db.execute("SELECT 1 FROM sqlite_master WHERE name='label_complete_fallbacks'").fetchone()
                 for start in range(0, len(skus), 200):
                     window = skus[start:start + 200]
                     placeholders = ",".join("?" for _ in window)
-                    rows = db.execute(f"""SELECT sku,title,amount,unit,branch,observed_at,nutrition FROM labels
-                        WHERE sku IN ({placeholders}) AND observed_at >= ?""", (*window, lower_bound))
+                    params = (*window, lower_bound)
+                    listing = f"WHERE sku IN ({placeholders}) AND observed_at >= ?"
+                    rows = db.execute("SELECT sku,title,amount,unit,branch,observed_at,nutrition FROM labels " + listing, params)
                     found.update((tuple(row[:5]), tuple(row[5:])) for row in rows)
+                    if has_fallbacks:
+                        rows = db.execute("SELECT sku,title,amount,unit,branch,observed_at,nutrition FROM label_complete_fallbacks "
+                                          + listing, params)
+                        for row in rows:
+                            key = tuple(row[:5])
+                            fallback = label_data(row[6])
+                            if (key in found and kbju_complete(fallback)
+                                    and labels_agree(label_data(found[key][1]), fallback)):
+                                found[key] = tuple(row[5:])
         except (OSError, sqlite3.Error):
             if strict:
                 raise
@@ -251,10 +305,13 @@ class PerekrestokLabels:
                 updated.append(offer)
                 continue
             branch = branch_key(offer.store.id, offer.store.address) if offer.store and offer.store_context_verified else None
-            if label := verified_label(found,identity,branch,read_at):
+            partial = offer.nutrition.basis != "unknown"
+            if label := verified_label(found,identity,branch,read_at,require_complete=partial):
                 nutrition, evidence = label
-                offer = offer.model_copy(update={"nutrition": nutrition,
-                    "metrics": offer.metrics | {"nutrition_observation": evidence}})
+                if not partial or labels_agree(offer.nutrition.model_dump(exclude_none=True),
+                                               nutrition.model_dump(exclude_none=True)):
+                    offer = offer.model_copy(update={"nutrition": nutrition,
+                        "metrics": offer.metrics | {"nutrition_observation": evidence}})
             updated.append(offer)
         return updated
 
