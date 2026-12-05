@@ -222,7 +222,7 @@ class Dixy:
             if not verified:
                 mismatches += 1
                 warnings.append("Сайт не подтвердил запрошенный магазин в карточке; цена и наличие требуют проверки.")
-            if delivery:
+            if delivery and not req.branch_price_only:
                 warnings.append("Адрес магазина подтверждается отдельно от покрытия доставкой: адрес получателя, стоимость и минимум доставки не подтверждены.")
             field_amount, field_unit = amount_from_name(clean(raw.get("weight")))
             if amount and field_amount and (field_amount != amount or field_unit != unit):
@@ -259,7 +259,7 @@ class Dixy:
             config = json.loads(config_path.read_text())
             if config.get('enabled'):
                 from .dixy_native import DixyNative
-                reader = DixyNative(self.t)
+                reader = DixyNative(self.t,target_ids=(req.dixy_store_id,)) if req.dixy_store_id else DixyNative(self.t)
                 reader.continuation_state = getattr(self, 'continuation_state', None)
                 return await reader.search(req)
         async with self._client() as client:
@@ -271,9 +271,10 @@ class Dixy:
                 raise ValueError("Дикси: неверный формат магазинов")
             all_stores = sorted((store for raw in raw_stores if isinstance(raw, dict)
                                  if (store := self._store(raw, req)) is not None), key=lambda s: s.distance_m)
-            stores = [s for s in all_stores if s.distance_m <= req.location.radius_m]
+            stores = [s for s in all_stores if s.distance_m <= req.location.radius_m
+                      and (not req.dixy_store_id or s.id==req.dixy_store_id)]
             delivery = not stores
-            if delivery:
+            if delivery and not req.branch_price_only:
                 response = await client.post("/ajax/ajax.php", data={
                     "action": "getNearestStore", "lat": str(req.location.latitude),
                     "lon": str(req.location.longitude), "isDelivery": "true",

@@ -207,6 +207,8 @@ class MultiCatalog:
         exact = req.pyaterochka_store and self.id == "pyaterochka"
         nearby = req.pyaterochka_store == "nearby"
         retail_request = req.model_copy(update={"pyaterochka_store": None}) if nearby else req
+        if req.branch_price_only:
+            return await self.direct.search(retail_request)
         use_edadeal = self.edadeal and (not exact or nearby or req.pyaterochka_store in BRANCHES) and req.catalog_only
         if exact and not use_edadeal:
             return await self.direct.search(retail_request)

@@ -42,6 +42,38 @@ def test_price_example_keeps_expiry_as_separate_field(tmp_path):
     assert quote['observed_at']==STAMP and quote['price_valid_until']==expires
 
 
+def test_direct_price_survives_newer_promotion_in_same_response_and_later(tmp_path):
+    from grocery.coverage_scope import direct_price_sample
+    import time
+
+    request=SearchRequest(query='молоко')
+    base=sample()
+    catalog=base.offers[0].model_copy(update={'sales_channel':'direct','price_rub':85})
+    promotion=catalog.model_copy(update={'id':'published','sales_channel':'edadeal','price_rub':69,
+                                         'observed_at':'2026-11-15T10:01:00Z'})
+    journal=CoverageJournal(tmp_path)
+    journal.record(request,base.model_copy(update={'offers':[promotion,catalog]}))
+    result=journal.data['branches']['pyaterochka:37']
+    assert result['last_price_example']['sales_channel']=='edadeal'
+    assert result['last_direct_price_example']['observed_at']==STAMP
+    direct=direct_price_sample(result,now=time.time())
+    assert direct['price_rub']==85
+
+    saved=journal.data
+    del saved['branches']['pyaterochka:37']['last_direct_price_example']
+    saved['branches']['pyaterochka:37']['last_price_example']=direct
+    journal.path.write_text(json.dumps(saved,ensure_ascii=False))  # Journal left by the existing release.
+    journal.record(request,base.model_copy(update={'offers':[promotion]}))
+    assert journal.data['branches']['pyaterochka:37']['last_direct_price_example']==direct
+
+    address=base.stores[0]
+    coverage={'latitude':address.latitude,'longitude':address.longitude,'radius_m':5000,'stores':[]}
+    merge_observations(coverage,journal.data)
+    row,=coverage['stores']
+    assert row['last_price_example']['price_rub']==69
+    assert row['last_direct_price_example']==direct
+
+
 def test_unscoped_excluded_and_stock_only_do_not_create_price_evidence(tmp_path):
     journal=CoverageJournal(tmp_path);req=SearchRequest(query='молоко')
     for field,value in [('store_context_verified',False),('fulfillment','delivery_candidate'),('sales_channel','yandex_eda')]:
@@ -116,6 +148,7 @@ def test_branch_move_clears_old_price_without_losing_provenance(tmp_path):
     branch = journal.data['branches']['pyaterochka:37']
     assert branch['store']['address']==store.address and branch['previous_address']==old.stores[0].address
     assert 'last_price_example' not in branch
+    assert 'last_direct_price_example' not in branch
     record={'source':'pyaterochka',**old.stores[0].model_dump(),'distance_m':10,'evidence':'historical_sample',
             'observed_at':STAMP,'last_price_example':{'id':old.offers[0].id,'name':old.offers[0].name,
             'price_rub':80,'price_is_reference_only':False,'observed_at':STAMP}}
