@@ -170,10 +170,56 @@ async def test_lenta_category_reuses_bytes_only_after_exact_second_branch_card(t
         later = recipient.model_copy(update={'observed_at':(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()})
         assert store.apply_offers([later]) == [later]
     else:
-        assert store.apply_offers([recipient]) == [recipient]
+        projected, = store.apply_offers([recipient])
+        assert projected.metrics['product_photo'] == recipient.metrics['product_photo']
     if expected_state!='context_unverified':
         assert store.category_cards([target.identity()],time.time())[target.identity()]['published_availability']=='unavailable'
+        projected, = store.apply_offers([recipient])
+        assert projected.metrics['catalog_availability']['state'] == 'unavailable'
+    else:
+        assert projected == recipient
     assert not store.lookup([target.identity()],time.time())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age,with_limits', [(1,True),(301,True),(1,False)])
+async def test_product_route_reuses_only_verified_pickup_availability(tmp_path, age, with_limits):
+    from fastapi import FastAPI
+    from grocery.lenta_photos import LentaPhotos, offer_target
+    from tests.test_globus_label_routes import install_search_product_route
+
+    checked = datetime.now(timezone.utc)-timedelta(seconds=age)
+    listed = listed_offer(stamp=(checked-timedelta(hours=2)).isoformat())
+    peer = listed_offer(store=STORE.model_copy(update={'id':'327'}),stamp=listed.observed_at)
+    card = exact_card() | {'count':12}
+    if with_limits:
+        card['saleLimit'] = {'minSaleQuantity':1,'maxSaleQuantity':12}
+    store = LentaPhotos(tmp_path)
+    store.record_category_card(offer_target(listed),card,checked.isoformat())
+
+    def upstream(request):
+        pytest.fail(f'Reading saved availability contacted {request.url.host}')
+
+    async with local_api(tmp_path,upstream) as (engine,_):
+        _,search_id,_ = save_search(engine,listed,peer)
+        app = FastAPI()
+        install_search_product_route(app,engine)
+        async with httpx.AsyncClient(base_url='http://local',transport=httpx.ASGITransport(app=app)) as api:
+            path = f'/api/search/{search_id}/product'
+            result = (await api.get(path,params=reference(listed))).raise_for_status().json()
+            other = (await api.get(path,params=reference(peer))).raise_for_status().json()
+    assert 'catalog_availability' not in other
+    assert result['product']['observed_at'] == listed.observed_at
+    assert result['product']['price_rub'] == listed.price_rub
+    assert result['product']['availability'] == 'unknown'
+    assert result['product']['stock'] is None
+    if with_limits:
+        status = result['catalog_availability']
+        assert status['state'] == 'available' and status['fresh'] is (age < 300)
+        assert status['observed_at'] == checked.isoformat()
+        assert status['physical_stock_verified'] is False
+    else:
+        assert 'catalog_availability' not in result
 
 
 @asynccontextmanager

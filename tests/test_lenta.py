@@ -60,10 +60,15 @@ def test_lenta_accepts_correlated_weighted_price_with_separate_estimate(weighted
     store, raw = weighted_lenta_item
     observed_at = now()
     if exact:
+        from grocery.offer_state import catalog_availability_observation
+
         raw['features'] = {'isWeight': True}
         raw['saleLimit'] = {'foldQuantity': 1, 'maxSaleQuantity': 34, 'minSaleQuantity': 1}
         offer = parse_product_detail(raw, store, observed_at, 'молоко')
         assert offer.price_context_method == 'lenta_exact_item_store_readback'
+        available = catalog_availability_observation(offer.model_dump())
+        assert available['state'] == 'available' and available['fresh']
+        assert available['observed_at'] == observed_at and available['physical_stock_verified'] is False
     else:
         raw['isWeight'] = True
         offer = parse_product(raw, store, observed_at, 'молоко', offset=40, limit=40)

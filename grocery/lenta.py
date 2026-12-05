@@ -18,6 +18,7 @@ BASE = 'https://integration.api.lenta.com'
 CHANNEL = 'locc'
 PICKUP_CHANNEL = 'lenta_online_pickup'
 EXACT_PRICE_CONTEXT = 'lenta_exact_item_store_readback'
+PICKUP_AVAILABILITY_EVIDENCE = 'lenta_exact_item_sale_limits'
 NUTRITION_MISSING_WARNING = 'КБЖУ в ответе этого API отсутствуют.'
 HUB_FORMATS = {'hypermarket': 'HM', 'supermarket': 'SM'}
 PROYEZD = re.compile(r'(?<![\w-])(?:проезд|пр\s*-\s*д)(?![\w-])', re.IGNORECASE)
@@ -197,6 +198,34 @@ def parse_product(raw, store, stamp, query, *, offset=None, limit=None, category
     return offer
 
 
+def pickup_availability(card):
+    def quantity(value):
+        return value if type(value) in (int,float) and 0 <= value <= 1_000_000_000 else None
+
+    features = card.get('features')
+    limits = card.get('saleLimit') if isinstance(card.get('saleLimit'),dict) else {}
+    count = quantity(card.get('count'))
+    minimum, maximum = (quantity(limits.get(key)) for key in ('minSaleQuantity','maxSaleQuantity'))
+    blocked = card.get('isBlockedForSale') is True or (
+        isinstance(features,dict) and features.get('isBlockedForSale') is True)
+    status = 'unknown'
+    if blocked or count == maximum == 0:
+        status = 'unavailable'
+    elif all(value is not None for value in (count,minimum,maximum)) and 0 < minimum <= maximum <= count:
+        status = 'available'
+    return {'published_availability':status,'catalog_count':count,'min_sale_quantity':minimum,
+            'max_sale_quantity':maximum,'blocked_for_sale':blocked}
+
+
+def pickup_availability_metric(offer, card, stamp):
+    state = card.get('published_availability')
+    if state not in ('available','unavailable'):
+        return None
+    return {'scope':'selected_store_online_pickup', 'evidence':PICKUP_AVAILABILITY_EVIDENCE,
+            'state':state, 'sku':offer.catalog_product_id, 'store_id':offer.store.id, 'observed_at':stamp,
+            'physical_stock_verified':False}
+
+
 def parse_product_detail(raw, store, stamp, query):
     offer = parse_product(raw, store, stamp, query)
     if offer is None:
@@ -207,6 +236,8 @@ def parse_product_detail(raw, store, stamp, query):
         offer.warnings.append('Карточка выбранного филиала сообщает нулевое количество для онлайн-самовывоза.')
     offer.price_context_method = EXACT_PRICE_CONTEXT
     offer.evidence_urls = [exact_item_url(offer.id) + '?' + urlencode(catalog_params(store))]
+    if availability := pickup_availability_metric(offer,pickup_availability(raw),stamp):
+        offer.metrics['catalog_availability'] = availability
     return offer
 
 

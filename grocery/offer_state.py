@@ -56,11 +56,14 @@ FAILED_CHECKS = READ_FAILURES.keys() | {
 
 def catalog_availability_observation(offer, check_status='not_checked', *, as_of=None, max_age=300):
     store = (offer.get('store') or {}).get('id')
-    if (offer.get('source') != 'globus' or offer.get('sales_channel') != 'direct'
-            or not offer.get('store_context_verified') or not store):
+    if not offer.get('store_context_verified') or not store:
         return None
     sku = offer.get('catalog_product_id') or offer.get('id')
     value = (offer.get('metrics') or {}).get('catalog_availability')
+    if offer.get('source') == 'lenta' and offer.get('sales_channel') == 'lenta_online_pickup':
+        return lenta_pickup_observation(offer,value,sku,store,check_status,as_of,max_age)
+    if offer.get('source') != 'globus' or offer.get('sales_channel') != 'direct':
+        return None
     state = matching_storefront_status(value, sku=sku, store_id=store)
     if not state:
         return None
@@ -74,6 +77,28 @@ def catalog_availability_observation(offer, check_status='not_checked', *, as_of
             'sku': sku, 'store_id': store, 'observed_at': stamp, 'fresh': fresh,
             'label': labels[state] if fresh else 'Прошлая проверка онлайн-витрины: ' + labels[state].lower(),
             'physical_stock_verified': False}
+
+
+def lenta_pickup_observation(offer, value, sku, store, check_status, as_of, max_age):
+    from .lenta import PICKUP_AVAILABILITY_EVIDENCE
+
+    labels = {'available':'Доступен для онлайн-самовывоза в этом филиале',
+              'unavailable':'Недоступен для онлайн-самовывоза в этом филиале'}
+    if (not isinstance(value,dict) or offer.get('fulfillment') != 'pickup'
+            or not sku or offer.get('catalog_product_id') != offer.get('id')
+            or value.get('sku') != sku or value.get('store_id') != store
+            or value.get('scope') != 'selected_store_online_pickup'
+            or value.get('evidence') != PICKUP_AVAILABILITY_EVIDENCE
+            or value.get('physical_stock_verified') is not False):
+        return None
+    state = value.get('state')
+    stamp = value.get('observed_at')
+    age = evidence_age(stamp,as_of=as_of)
+    if state not in ('available','unavailable') or age is None or age < 0:
+        return None
+    fresh = check_status not in FAILED_CHECKS and age <= max_age
+    return {**value, 'fresh':fresh,
+            'label':labels[state] if fresh else 'Прошлая проверка самовывоза: ' + labels[state].lower()}
 
 
 def catalog_order_unavailable(status):

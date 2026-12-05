@@ -13,7 +13,8 @@ import httpx
 from .budget import BudgetExceeded
 from .catalog_progress import card_observed_time
 from .catalog_queue import CURSOR_FAILURE_COOLDOWN
-from .lenta import ACCESS_STOPS, BASE, CHANNEL, PICKUP_CHANNEL, product_images
+from .lenta import (ACCESS_STOPS, BASE, CHANNEL, PICKUP_CHANNEL, pickup_availability,
+                    pickup_availability_metric, product_images)
 from .magnolia import category_http_failure
 from .market import canonical_text
 from .models import Store, now
@@ -267,7 +268,7 @@ class LentaPhotos:
         stamp = card_observed_time(observed_at)
         identity = target.identity()
         if (not identity or target.listing_time is None or stamp is None
-                or not target.listing_time <= stamp <= time.time()):
+                or not target.listing_time <= stamp <= time.time() or not exact_variant(card,target)):
             return
         data = pickup_availability(card) | {'observed_at':observed_at,
             'images':[url for url in product_images(card) if exact_photo_url(target.id,url)]}
@@ -337,25 +338,39 @@ class LentaPhotos:
         targets = [offer_target(offer) for offer in offers]
         keys = [target.identity() if target else None for target in targets]
         clock = time.time()
-        found = self.lookup(list(dict.fromkeys(key for key in keys if key)),clock)
+        identities = list(dict.fromkeys(key for key in keys if key))
+        found = self.lookup(identities,clock)
         need_shared = {
             key for target,key in zip(targets,keys,strict=True)
             if key and target.images and not target.relevant_proofs(found.get(key,()))
         }
-        cards = self.category_cards(sorted(need_shared),clock)
-        shared = self.lookup_other_branches([key for key,card in cards.items() if card.get('images')],clock)
+        cards = self.category_cards(identities,clock)
+        shared = self.lookup_other_branches([key for key in sorted(need_shared) if cards.get(key,{}).get('images')],clock)
         result = []
         for offer,target,key in zip(offers,targets,keys,strict=True):
             proofs = found.get(key,())
-            if key in shared:
-                card = cards[key]
-                listed = card_observed_time(offer.observed_at)
+            if card := cards.get(key):
+                listed = target.listing_time
                 checked = card_observed_time(card.get('observed_at'))
                 if listed is not None and checked is not None and listed <= checked:
-                    borrowed = target.matching_shared_proofs(shared[key],card['images'])
-                    proofs = [*borrowed,*proofs]
+                    if key in shared:
+                        borrowed = target.matching_shared_proofs(shared[key],card['images'])
+                        proofs = [*borrowed,*proofs]
+                    offer = self.apply_pickup_availability(offer,card,checked)
             result.append(self.apply_photo(offer,proofs))
         return result
+
+    @staticmethod
+    def apply_pickup_availability(offer, card, checked):
+        metrics = offer.metrics.copy()
+        previous = metrics.get('catalog_availability') or {}
+        if checked <= (card_observed_time(previous.get('observed_at')) or 0):
+            return offer
+        if availability := pickup_availability_metric(offer,card,card['observed_at']):
+            metrics['catalog_availability'] = availability
+        else:
+            metrics.pop('catalog_availability',None)
+        return offer.model_copy(update={'metrics':metrics}) if metrics != offer.metrics else offer
 
     @staticmethod
     def apply_photo(offer, proofs):
@@ -383,24 +398,6 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
     if not all(targets):
         raise ValueError('Выберите точные товары самовывоза «Ленты».')
     return await audit_photo_targets(engine,targets,gallery=gallery)
-
-
-def pickup_availability(card):
-    def quantity(value):
-        return value if type(value) in (int,float) and 0 <= value <= 1_000_000_000 else None
-
-    features = card.get('features') or {}
-    limits = card.get('saleLimit') if isinstance(card.get('saleLimit'),dict) else {}
-    count = quantity(card.get('count'))
-    minimum, maximum = (quantity(limits.get(key)) for key in ('minSaleQuantity','maxSaleQuantity'))
-    blocked = card.get('isBlockedForSale') is True or features.get('isBlockedForSale') is True
-    status = 'unknown'
-    if blocked or count == maximum == 0:
-        status = 'unavailable'
-    elif all(value is not None for value in (count,minimum,maximum)) and 0 < minimum <= maximum <= count:
-        status = 'available'
-    return {'published_availability':status,'catalog_count':count,'min_sale_quantity':minimum,
-            'max_sale_quantity':maximum,'blocked_for_sale':blocked}
 
 
 async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=False):
