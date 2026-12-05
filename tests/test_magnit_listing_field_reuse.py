@@ -6,6 +6,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots
 from grocery.magnit_field_jobs import scheduled_card_candidates
@@ -29,7 +30,7 @@ def publisher_url(*, size=1600, image='a'*32, catalog=True):
             f's3://img-dostavka/{directory}pim/goods/{SKU}/image/{image}.jpeg@webp')
 
 
-def saved_snapshots(tmp_path, case):
+def saved_snapshots(tmp_path, case, *, donor_scope=CATEGORY_SCOPE):
     clock = datetime.now(timezone.utc)
     target_at = (clock - timedelta(minutes=1)).isoformat()
     donor_at = (clock - (timedelta(days=2) if case == 'expired' else timedelta(minutes=4))).isoformat()
@@ -37,11 +38,11 @@ def saved_snapshots(tmp_path, case):
     checked_at = (datetime.fromisoformat(detail_at) + timedelta(seconds=1)).isoformat()
     snapshots = CatalogSnapshots(CatalogProgress(tmp_path).path)
 
-    def save(node, at, store, name, price, availability, gtin, *, urls=()):
+    def save(node, at, store, name, price, availability, gtin, *, urls=(), scope=CATEGORY_SCOPE):
         lineage = [PARENT] if node == PARENT else [PARENT,node]
         schema = 2 if node==MILK and case=='different-schema' else 1
-        ident = snapshots.start('magnit',store,CHANNEL,{},40,scope=CATEGORY_SCOPE,schema=schema,
-                                category={**node,'path':lineage,'child_ids':[]})
+        category = {**node,'path':lineage,'child_ids':[]} if scope==CATEGORY_SCOPE else None
+        ident = snapshots.start('magnit',store,CHANNEL,{},40,scope=scope,schema=schema,category=category)
         package_g = 260 if name.endswith('260 г') else 160
         row = {'sku':SKU,'name':name,'price_state':'priced','availability':availability,'stock_observed_at':at,
                'offer':{'id':SKU,'name':name,'source':'magnit','sales_channel':CHANNEL,'store':store,
@@ -54,7 +55,7 @@ def saved_snapshots(tmp_path, case):
             rows.append({**row,'sku':'1004','name':'Йогурт с клубникой 160 г',
                          'offer':{**row['offer'],'id':'1004','name':'Йогурт с клубникой 160 г'}})
         assert snapshots.record(ident,store=store,channel=CHANNEL,offset=0,total=len(rows)+1,next_offset=None,
-                                rows=rows,observed_at=at,category_echo=node)
+                                rows=rows,observed_at=at,category_echo=node if category else None)
         return ident
 
     donor_url = publisher_url()
@@ -68,7 +69,7 @@ def saved_snapshots(tmp_path, case):
     target_store = OTHER_STORE if case=='different-branch' else STORE
     target_name = 'Йогурт натуральный 260 г' if case=='different-variant' else NAME
     target_gtin = {'different-gtin':'4600000000015','unknown-target-gtin':None}.get(case,'4600000000008')
-    donor = save(PARENT,donor_at,STORE,NAME,219.99,'available','4600000000008')
+    donor = save(PARENT,donor_at,STORE,NAME,219.99,'available','4600000000008',scope=donor_scope)
     target = save(MILK,target_at,target_store,target_name,49.99,'unavailable',target_gtin,urls=target_urls)
     photo = {'url':donor_url,'mime':'image/webp','sha256':sha256(WEBP).hexdigest(),
              'checked_at':checked_at,'state':'working'}
@@ -118,6 +119,32 @@ def test_automatic_lookup_skips_only_fresh_exact_proof(tmp_path,case):
     assert link_listing_fields(snapshots,target,donor)['donor_snapshot_id']==donor
     assert link_automatic_listing_fields(snapshots,target,clock)==0
     assert snapshots.manifest(target,clock=clock)['reused_variant_evidence']['donor_snapshot_id']==donor
+
+
+@pytest.mark.parametrize('case',['matching-object','different-branch','different-variant','expired','quarantined'])
+def test_category_job_reuses_exact_fields_from_same_branch_listing(tmp_path,case):
+    snapshots,target,donor,_,detail_at = saved_snapshots(tmp_path,case,donor_scope='published_catalog')
+    clock = datetime.now(timezone.utc)
+    if case=='quarantined':
+        decision = CatalogGenerations(snapshots).finish_snapshot(donor,'snapshot_boundary_changed')
+        assert decision['status']=='quarantined'
+    baseline = snapshots.manifest(target,clock=clock)['field_coverage']
+    assert SKU in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+    assert link_automatic_listing_fields(snapshots,target,clock)==int(case=='matching-object')
+    manifest = snapshots.manifest(target,clock=clock)
+    assert manifest['field_coverage']['price']==baseline['price']
+    assert manifest['field_coverage']['availability']==baseline['availability']
+    assert snapshots.details(target)=={}
+    if case!='matching-object':
+        assert 'reused_variant_evidence' not in manifest
+        assert SKU in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+        return
+    trace = snapshots.trace(target,SKU,clock=clock)['reused_variant_evidence']
+    assert trace['automatic_donor_snapshot_ids']==[donor]
+    assert trace['exact_name']['observed_at']==detail_at
+    assert trace['nutrition']['observed_at']==detail_at
+    assert trace['photo']['donor_snapshot_id']==donor
+    assert SKU not in scheduled_card_candidates(snapshots,target,clock=clock)[0]
 
 
 def test_observed_photo_conflict_blocks_same_variant_reuse_until_the_image_changes(tmp_path):

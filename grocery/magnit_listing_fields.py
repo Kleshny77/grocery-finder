@@ -13,6 +13,7 @@ from .product_media import verified_photo
 
 
 MAX_AGE = timedelta(hours=24)
+AUTOMATIC_DONOR_SCOPES = (CATEGORY_SCOPE, 'published_catalog')
 ASSET = re.compile(
     r'https://images-foodtech\.magnit\.ru/[A-Za-z0-9_-]{43}/rs:fit:[0-9]{2,4}:[0-9]{2,4}'
     r'/plain/s3://img-dostavka/(?:catalog/)?'
@@ -29,10 +30,10 @@ def preview_assets(row):
     return [image_asset(url) for url in row.get('listing_photo_urls', ())]
 
 
-def compatible_context(target, donor):
+def compatible_context(target, donor, *, donor_scopes=(CATEGORY_SCOPE,)):
     return (target['source'] == donor['source'] == 'magnit'
             and target['channel'] == donor['channel'] == 'magnit_in_store'
-            and target['scope'] == donor['scope'] == CATEGORY_SCOPE
+            and target['scope'] == CATEGORY_SCOPE and donor['scope'] in donor_scopes
             and target['schema'] == donor['schema']
             and branch_matches(target['store'], donor['store']))
 
@@ -174,12 +175,12 @@ def automatic_donor_ids(snapshots, context, target, skus, clock):
             LEFT JOIN deep_snapshot_decisions q ON q.snapshot_id=s.id
             WHERE s.id<>? AND json_extract(s.context,'$.source')='magnit'
             AND json_extract(s.context,'$.channel')='magnit_in_store'
-            AND json_extract(s.context,'$.scope')=?
+            AND json_extract(s.context,'$.scope') IN (?,?)
             AND CAST(json_extract(s.context,'$.store.id') AS TEXT)=?
             AND COALESCE(json_extract(q.data,'$.status'),'')<>'quarantined'
             AND json_extract(d.data,'$.state')='verified'
             AND julianday(d.observed_at)>=julianday(?) AND d.sku IN (SELECT value FROM json_each(?))
-            ORDER BY s.id''',(target,CATEGORY_SCOPE,str(context['store']['id']),
+            ORDER BY s.id''',(target,*AUTOMATIC_DONOR_SCOPES,str(context['store']['id']),
                 (clock-MAX_AGE).isoformat(),encoded(list(skus))))]
 
 
@@ -194,7 +195,7 @@ def link_automatic_listing_fields(snapshots, target, clock):
     relevant = {sku for sku,urls in assets[0].items() if urls and urls[0] and assets[1][urls[0]]==1}
     contributors = []
     for donor in automatic_donor_ids(snapshots,context,target,relevant,clock):
-        if not compatible_context(context,snapshots.context(donor)):
+        if not compatible_context(context,snapshots.context(donor),donor_scopes=AUTOMATIC_DONOR_SCOPES):
             continue
         fields, _ = donor_field_evidence(snapshots,donor,context,target_rows,details,clock,assets)
         if fields:
@@ -243,7 +244,7 @@ def automatic_listing_fields(snapshots, target, context, rows, details, clock):
     evidence = {}
     labels = snapshots.package_labels(target)
     for donor in donors:
-        if not compatible_context(context,snapshots.context(donor)):
+        if not compatible_context(context,snapshots.context(donor),donor_scopes=AUTOMATIC_DONOR_SCOPES):
             continue
         fields, witnesses = donor_field_evidence(snapshots,donor,context,rows,details,clock,assets,identities_required=True)
         for sku, product in fields.items():
