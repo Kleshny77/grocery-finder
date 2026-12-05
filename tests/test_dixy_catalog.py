@@ -788,7 +788,7 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter', 'budget_checkpoint'])
+@pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter', 'budget_checkpoint', 'legacy_tail'])
 async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp_path, monkeypatch, scenario):
     e=Engine(tmp_path)
     req=retail_search_request(query='творог')
@@ -796,6 +796,13 @@ async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp
     state={'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_web_store','query':req.query,
            'scope':'network_index_then_store_article_prices',
            'offset':0,'next_offset':0,'limit':10,'total_index_hits':3,'product_ids':[],'pages_read':0}
+    prior = None
+    if scenario=='legacy_tail':
+        state = {**state,'offset':30,'next_offset':50,'total_index_hits':753,
+                 'product_ids':[str(sku) for sku in range(100,120)],'pages_read':2,'read_at':time.time()}
+        e.catalog_queue.record(req,state,advance=True)
+        prior, = CatalogProgress(tmp_path).rows()
+        assert prior['unique_products_read']==20 and not prior['starts_at_zero']
     starts=[]
     offsets=[]
     foreground_tasks=[]
@@ -821,7 +828,8 @@ async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp
         if scenario=='blocked' and offset==2:
             raise NetworkBlocked('Third page blocked')
         next_state={**state,'offset':offset,'next_offset':offset+1 if offset<2 else None,
-                    'product_ids':[str(offset+1)],'unresolved_product_ids':[str(offset+1)],'pages_read':1}
+                    'total_index_hits':3,'product_ids':[str(offset+1)],
+                    'unresolved_product_ids':[str(offset+1)],'pages_read':1}
         if scenario=='changed_total' and offset==1:
             next_state['total_index_hits']=4
         evidence = {'pagination':[next_state]}
@@ -854,6 +862,15 @@ async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp
             assert offsets==[0,1] and result['continuation']['stop_reason']=='request_budget'
             assert result['continuation']['failure_scope'] is None
             assert saved['status']=='pending' and saved['state']['next_offset']==2 and saved['retry_after']==0
+        elif scenario=='legacy_tail':
+            assert offsets==[0,1,2] and result['continuation']['pages_read']==3
+            assert saved['status']=='complete' and saved['seen_ids']==['1','2','3']
+            current, = CatalogProgress(tmp_path).rows()
+            assert current['starts_at_zero'] and current['unique_products_read']==3
+            previous = current['previous_pass']
+            assert previous['index_candidates_read']==20 and previous['search_index_total']==753
+            assert previous['observed_at']==prior['last_observed_at']
+            assert previous['catalog_field_coverage']==prior['catalog_field_coverage']
         else:
             blocked=scenario=='blocked'
             assert offsets==[0,1,2]

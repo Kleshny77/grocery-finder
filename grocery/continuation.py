@@ -345,9 +345,22 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
         if amwine and state.get('am_manifest_day') not in (None,observation_day(time.time())):
             state=engine.catalog_queue.restart_offset_index(snapshot.request,state)
         following_position = cursor_position(state,following=True)
+        cursor_day = observation_day(state.get('read_at',time.time()))
+        restart_index = cursor_day != observation_day(time.time())
+        if dixy_addressed and following_position and not restart_index:
+            from .deep_catalog import branch_matches
+
+            store = state['store']
+            window = CatalogProgress(engine.transport.runtime).saved_pass(
+                'dixy',store['id'],cursor_channel(state),state['query'])
+            if (window and window.get('day')==cursor_day and window.get('scope')==state.get('scope')
+                    and window.get('starts_at_zero') is False and window.get('next_offset')==following_position
+                    and branch_matches(window.get('store'),store)):
+                # Legacy workers can save a current-day tail from a previous day's index.
+                restart_index = True
         if ((dixy_addressed or lenta or magnolia or bristol or winelab or fixprice) and following_position
                 and not (magnolia_category and following_position == [0,0])
-                and observation_day(state.get('read_at',time.time())) != observation_day(time.time())):
+                and restart_index):
             state=(engine.catalog_queue.restart_paged_index if magnolia else
                    engine.catalog_queue.restart_offset_index)(snapshot.request,state)
         state = {key:value for key,value in state.items() if key != 'read_failure'}
