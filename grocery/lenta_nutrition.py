@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from .catalog_progress import card_observed_time
 from .lenta import NUTRITION_MISSING_WARNING, PICKUP_CHANNEL
-from .lenta_photos import LentaPhotos, PHOTO_MAX_AGE, photo_identity
+from .lenta_photos import LentaPhotos, PHOTO_MAX_AGE, photo_identity, stored_photo_identities
 from .market import canonical_text
 from .models import Nutrition, now
 from .normalize import amount_from_name
@@ -218,21 +218,22 @@ class LentaNutritionEvidence:
                     if table not in existing:
                         continue
                     for start in range(0,len(keys),100):
-                        window = keys[start:start+100]
-                        placeholders = ','.join('?' for _ in window)
+                        window = stored_photo_identities(keys[start:start+100])
                         rows = db.execute(f'''SELECT identity,url,digest,pictured,published,recorded_at FROM {table}
-                            WHERE identity IN ({placeholders}) ORDER BY recorded_at DESC''',window)
+                            WHERE identity IN (SELECT value FROM json_each(?))
+                            ORDER BY recorded_at DESC''',(json.dumps(list(window)),))
                         for row in rows:
-                            key,url,digest,*_ = row
-                            anchor = (key,url,digest)
-                            photo = photos.get(anchor)
-                            if not photo or not (evidence := read_observation(row,state,photo,read_at)):
-                                continue
-                            values = nutrition_panel(evidence)['values']
-                            proof_key = (state,anchor,tuple(sorted(values.items())) if state in {'agree','published_agree'} else None)
-                            if proof_key not in processed:
-                                processed.add(proof_key)
-                                found.setdefault(key,[]).append(evidence)
+                            stored,url,digest,*_ = row
+                            for key in window[stored]:
+                                anchor = (key,url,digest)
+                                photo = photos.get(anchor)
+                                if not photo or not (evidence := read_observation(row,state,photo,read_at)):
+                                    continue
+                                values = nutrition_panel(evidence)['values']
+                                proof_key = (state,anchor,tuple(sorted(values.items())) if state in {'agree','published_agree'} else None)
+                                if proof_key not in processed:
+                                    processed.add(proof_key)
+                                    found.setdefault(key,[]).append(evidence)
         except (OSError,sqlite3.Error):
             return {}
         return found
