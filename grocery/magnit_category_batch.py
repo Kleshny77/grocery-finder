@@ -7,7 +7,7 @@ import httpx
 
 from .background_maintenance import read_status
 from .budget import Budget, BudgetExceeded, current_budget
-from .deep_catalog import CatalogSnapshots
+from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS
 from .magnit_listing_fields import link_automatic_listing_fields
 from .magnit_scan import (SNAPSHOT_SORTS, UNVERSIONED_RESUME_SECONDS, read_category_menu,
                           scan_snapshot)
@@ -58,12 +58,23 @@ def order_failure(checkpoint):
     return reason if decision.get('status')=='quarantined' and reason in ORDER_FAILURES else None
 
 
+def price_refresh_due(checkpoint):
+    observed = checkpoint.get('first_observed_at') or checkpoint.get('end')
+    age = evidence_age(observed)
+    return age is not None and age > PRICE_MAX_AGE_SECONDS
+
+
 def category_plan(primary, secondary, requested_sort):
     other_sort = alternate_sort(requested_sort)
-    if complete_listing(primary):
-        return primary, requested_sort, None
-    if complete_listing(secondary):
-        return secondary, other_sort, None
+    alternatives = ((primary,requested_sort),(secondary,other_sort))
+    completed = [(checkpoint,sort) for checkpoint,sort in alternatives if complete_listing(checkpoint)]
+    if completed:
+        latest, sort = max(completed,key=lambda pair:pair[0]['end'])
+        if price_refresh_due(latest):
+            for checkpoint, candidate_sort in alternatives:
+                if checkpoint_to_resume(checkpoint,SNAPSHOT_SORTS[candidate_sort]):
+                    return checkpoint, candidate_sort, None
+        return latest, sort, None
     if order_failure(primary) and not terminal_failure(secondary):
         return secondary, other_sort, primary
     if order_failure(secondary) and not terminal_failure(primary):
@@ -74,13 +85,18 @@ def category_plan(primary, secondary, requested_sort):
 
 
 def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
-    queues = {state:[] for state in ('resumable','recoverable','not_read','restartable','unresolved','already_read')}
+    queues = {state:[] for state in ('resumable','recoverable','not_read','restartable','unresolved',
+                                     'already_read','refreshable')}
     plans = {}
     for category, node in nodes.items():
         checkpoint, sort, failed = plans[category] = category_plan(
             checkpoints.get(category),alternate.get(category),requested_sort)
         if complete_listing(checkpoint):
-            state = 'already_read'
+            failed_recently = any(terminal_failure(candidate)
+                                  and (age := evidence_age(candidate['start'])) is not None
+                                  and 0 <= age < UNVERSIONED_RESUME_SECONDS
+                                  for candidate in (checkpoints.get(category),alternate.get(category)))
+            state = 'refreshable' if price_refresh_due(checkpoint) and not failed_recently else 'already_read'
         elif terminal_failure(checkpoint):
             state = 'unresolved'
         elif checkpoint_to_resume(checkpoint,SNAPSHOT_SORTS[sort]):
@@ -91,8 +107,12 @@ def select_categories(nodes, checkpoints, alternate, requested_sort, limit):
             state = 'restartable' if checkpoint else 'not_read'
         # Preserve open cursors first, then recover a rejected order before new sections.
         queues[state].append((bool(node['child_ids']), (checkpoint or {}).get('start',''), category))
-    selected = [entry[2] for state in ('resumable','recoverable','not_read','restartable')
-                for entry in sorted(queues[state])][:limit]
+    open_work = sorted(queues['resumable']) + sorted(queues['recoverable'])
+    discovery = sorted(queues['not_read']) + sorted(queues['restartable'])
+    refreshable = sorted(queues['refreshable'],key=lambda item:(item[1],item[2]))
+    if open_work or discovery:
+        refreshable = refreshable[:1] if not queues['resumable'] and limit>1 else []
+    selected = [entry[2] for entry in (open_work + refreshable + discovery)[:limit]]
     return selected, {state:len(queue) for state, queue in queues.items()}, plans
 
 
@@ -186,7 +206,8 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
 
         for category in requested:
             checkpoint, sort, recovering = plans[category]
-            if complete_listing(checkpoint):
+            refreshing = bool(automatic and complete_listing(checkpoint) and price_refresh_due(checkpoint))
+            if complete_listing(checkpoint) and not refreshing:
                 result['categories'].append(category_readout(category, 'already_read', checkpoint))
                 result['pending_category_ids'].remove(category)
                 save_batch_progress(result)
@@ -226,6 +247,8 @@ async def scan_category_batch(reader, depth, request, candidates, deadline):
             readout = category_readout(category,state,snapshot,previous,reason or unresolved)
             if recovering:
                 readout['retry_of_snapshot_id'] = recovering['id']
+            if refreshing:
+                readout['refresh_of_snapshot_id'] = checkpoint['id']
             continue_batch = automatic and reason in ORDER_FAILURES and order_failure(snapshot)
             if continue_batch and not recovering and not terminal_failure(alternate.get(category)):
                 readout['alternate_sort_pending'] = alternate_sort(sort)

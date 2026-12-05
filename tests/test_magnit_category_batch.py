@@ -217,6 +217,58 @@ async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(
     assert not resumed['full_assortment_verified'] and not resumed['physical_shelf_verified']
 
 
+@pytest.mark.asyncio
+async def test_automatic_batch_refreshes_one_expired_listing_and_also_reads_a_new_category(tmp_path, monkeypatch):
+    from grocery import magnit_category_batch
+
+    async with scan_client(tmp_path, MagnitBatchAPI()) as client:
+        initial = await submit_snapshot(client,batch_body(MILK_ID))
+    old, = initial['categories']
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3',read_only=True)
+    original_page = snapshots.page(old['snapshot_id'],0)
+    evidence_age = magnit_category_batch.evidence_age
+    monkeypatch.setattr(magnit_category_batch,'evidence_age',
+                        lambda stamp: 86401 if stamp==old['first_observed_at'] else evidence_age(stamp))
+
+    class Publisher(MagnitBatchAPI):
+        async def read(self, url, *, method='GET', params=None, json=None, **options):
+            page = await super().read(url,method=method,params=params,json=json,**options)
+            if json and json.get('categories')==[MILK_ID]:
+                for row in page['items']:
+                    row['price'] = 9200
+            return page
+
+    async with scan_client(tmp_path,Publisher()) as client:
+        refreshed = await submit_snapshot(client,automatic_body(2) | {'max_pages':2})
+    assert refreshed['selected_category_ids']==[MILK_ID,EGGS_ID]
+    assert refreshed['category_candidates']['refreshable']==1
+    updated, new_category = refreshed['categories']
+    assert updated['state']=='read' and updated['refresh_of_snapshot_id']==old['snapshot_id']
+    assert updated['snapshot_id']!=old['snapshot_id'] and new_category['category_id']==EGGS_ID
+    assert snapshots.page(old['snapshot_id'],0)==original_page
+    assert snapshots.page(updated['snapshot_id'],0)!=original_page
+    assert refreshed['menu_reconfirmed']
+
+
+def test_refresh_selection_uses_the_newer_sort_and_preserves_a_partly_refreshed_listing():
+    from grocery.magnit_category_batch import select_categories
+
+    clock = datetime.now(timezone.utc)
+    old = (clock-timedelta(hours=25)).isoformat()
+    recent = (clock-timedelta(minutes=2)).isoformat()
+    verified = {'declared_count_matched':True,'head_variants_rechecked':True}
+    old_price = {'id':'old','start':old,'end':old,'first_observed_at':old,'category_listing':verified}
+    new_popularity = {'id':'new','start':recent,'end':recent,'first_observed_at':recent,'category_listing':verified}
+    nodes = {MILK_ID:{'child_ids':[]}}
+    selected, counts, _ = select_categories(nodes,{MILK_ID:old_price},{MILK_ID:new_popularity},'price',2)
+    assert selected==[] and counts['already_read']==1
+
+    partial = {'id':'partial','start':recent,'end':recent,'sort':SORT,'next_unread_offset':40}
+    selected, counts, plans = select_categories(nodes,{MILK_ID:partial},{MILK_ID:old_price},'price',2)
+    assert selected==[MILK_ID] and counts['resumable']==1
+    assert plans[MILK_ID][0]['id']=='partial'
+
+
 @pytest.mark.parametrize('changed_menu',[False,True])
 @pytest.mark.asyncio
 async def test_batch_uses_saved_card_only_after_the_menu_is_reconfirmed(tmp_path, changed_menu):
