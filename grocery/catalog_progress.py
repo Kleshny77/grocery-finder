@@ -32,23 +32,25 @@ def card_observed_time(value):
         return None
 
 
-def bristol_category_fields(row):
-    from .product_media import image_url
+def bristol_category_fields(row, photos):
+    from .bristol_photos import category_targets, working_category_photos
 
     cards = row.get('sku_card_observations', {})
     ids = set(row.get('ids', ()))
     ids_with_cards = ids & cards.keys()
     reported_total = row.get('total') if (row.get('starts_at_zero') and not row.get('total_changed')
                                            and not row.get('duplicate_or_invalid_ids')) else None
+    targets = category_targets(row)
     fields = catalog_field_coverage(ids, reported_total=reported_total, price=row.get('sku_prices'),
-        exact_name=(sku for sku, card in cards.items() if card.get('package_unit') in ('g','ml','piece')))
+        exact_name=(sku for sku, card in cards.items() if card.get('package_unit') in ('g','ml','piece')),
+        working_photo=working_category_photos(targets, photos))
     fields['published_name'] = {'confirmed':len(ids_with_cards), 'total':len(ids)}
     fields['published_stock_indicator'] = {
         'confirmed':sum('published_stock_indicator_segments' in cards[sku] for sku in ids_with_cards),
         'total':len(ids),
     }
     fields['published_photo_links'] = {
-        'confirmed':sum(image_url('bristol',cards[sku].get('photo_candidate')) is not None for sku in ids_with_cards),
+        'confirmed':len(targets),
         'total':len(ids),
     }
     return fields
@@ -1018,6 +1020,7 @@ class CatalogProgress:
 
     def bristol_menu_progress(self, store_id, *, now=None):
         """Summarize the latest observed food menu and its category passes for one Bristol branch."""
+        from .bristol_photos import BristolPhotos, category_targets
         from .ranking import normalized_address
 
         def category_identity(category, id_field='id'):
@@ -1079,6 +1082,8 @@ class CatalogProgress:
                 continue
             passes[identity] = row
 
+        photos = BristolPhotos(self.path.parent).read(
+            {target for row in passes.values() for target in category_targets(row).values()}, stamp)
         counts, memberships, priced = Counter(), Counter(), set()
         groups = []
         for item in menu['categories']:
@@ -1099,7 +1104,7 @@ class CatalogProgress:
                      'with_saved_price_evidence':len(prices),
                      'declared_sku_total':None if row.get('total_changed') else row.get('total')}
             if 'sku_card_observations' in row:
-                group['catalog_field_coverage'] = bristol_category_fields(row)
+                group['catalog_field_coverage'] = bristol_category_fields(row, photos)
             groups.append(group)
 
         return {'store':menu_row['store'], 'observed_at':menu['observed_at'], 'fingerprint':fingerprint,
@@ -1116,6 +1121,7 @@ class CatalogProgress:
                 }, 'full_assortment_verified':False}
 
     def rows(self):
+        from .bristol_photos import BristolPhotos, category_targets as bristol_photo_targets
         from .deep_catalog import branch_card_freshness
         from .dixy_progress import addressed_pass, pass_field_coverage as dixy_field_coverage
         from .edadeal import PUBLISHED_WINDOW_LIMIT
@@ -1174,6 +1180,8 @@ class CatalogProgress:
                 fields.setdefault(key,{})[sku] = json.loads(data)
         now=time.time()
         clock = datetime.fromtimestamp(now, timezone.utc)
+        bristol_photos = BristolPhotos(self.path.parent).read(
+            {target for row in rows for target in bristol_photo_targets(row).values()}, now)
         magnolia_fields = category_field_index(rows,fields,now)
         dixy_fields = dixy_field_coverage(self.path.parent,rows,now)
         globus_packages = read_package_labels(self.path.parent) if any(r['source']=='globus' for r in rows) else {}
@@ -1206,7 +1214,7 @@ class CatalogProgress:
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
             if r['source']=='bristol' and r.get('scope')=='published_product_category':
-                r['catalog_field_coverage'] = bristol_category_fields(r)
+                r['catalog_field_coverage'] = bristol_category_fields(r, bristol_photos)
                 r.pop('sku_card_observations',None)
                 r['physical_shelf_verified'] = False
             if r['source']=='ozon_fresh' and r['channel']=='delivery_catalog' and r.get('scope')=='delivery_search':
