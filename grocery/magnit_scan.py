@@ -433,8 +433,10 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     attempted = 0
     stop = None
     verify_photos = getattr(request,'snapshot_verify_photos',False)
+    automatic = getattr(request,'snapshot_automatic_details',False)
     target = getattr(request,'snapshot_gallery_photo',None)
     target_result = None
+    scheduled_retries = ()
     if target:
         listing = snapshots.latest_listing(ident,target.sku)
         if (not listing or listing[1]['price_state']=='excluded_adult' or not listing[1].get('name')
@@ -446,15 +448,20 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
     else:
         quantity_skus = {row['sku'] for page in snapshots.pages(ident) for row in page['rows']
                          if row['price_state'] == 'quantity_required'}
-        candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
-                                                 verify_photos=verify_photos, quantity_skus=quantity_skus)
-        if request.snapshot_quantity_prices_only:
-            candidates = {sku:name for sku,name in candidates.items() if sku in quantity_skus}
         saved_details = snapshots.details(ident) if verify_photos else {}
-        if not request.snapshot_retry_details:
-            from .magnit_listing_fields import prioritize_listing_details
+        if automatic:
+            from .magnit_field_jobs import scheduled_card_candidates
 
-            candidates = prioritize_listing_details(snapshots, ident, candidates, quantity_skus, verify_photos)
+            candidates, scheduled_retries = await asyncio.to_thread(scheduled_card_candidates,snapshots,ident)
+        else:
+            candidates = snapshots.detail_candidates(ident, retry=request.snapshot_retry_details,
+                                                     verify_photos=verify_photos, quantity_skus=quantity_skus)
+            if request.snapshot_quantity_prices_only:
+                candidates = {sku:name for sku,name in candidates.items() if sku in quantity_skus}
+            if not request.snapshot_retry_details:
+                from .magnit_listing_fields import prioritize_listing_details
+
+                candidates = prioritize_listing_details(snapshots, ident, candidates, quantity_skus, verify_photos)
     quantity_to_check = {sku for sku in quantity_skus if request.snapshot_retry_details
                          or not saved_details.get(sku,{}).get('conditional_price_checked_at')}
     eligible = ((sku,name) for sku, name in candidates.items()
@@ -471,7 +478,7 @@ async def enrich_snapshot(reader, snapshots, generations, ident, store, store_ty
         matched_at = (identity or {}).get('matched_again_at')
         reuse_photo = not request.snapshot_retry_details
         check_quantity = sku in quantity_to_check
-        if (detail and not assorted and not check_quantity
+        if (detail and not assorted and not check_quantity and sku not in scheduled_retries
                 and not (request.snapshot_retry_details and detail_needs_card_retry(detail))):
             gallery = saved_photo_gallery(detail,name)
             if (target and gallery and len(gallery['urls'])>=target.position
@@ -606,6 +613,11 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
             if request.snapshot_gallery_batch:
                 return await scan_saved_gallery_batch(reader,snapshots,generations,ident,
                                                       request.snapshot_gallery_batch,deadline)
+            if request.snapshot_automatic_details:
+                from .magnit_field_jobs import current_field_checkpoint
+
+                if not await asyncio.to_thread(current_field_checkpoint,snapshots,selected,category,menu,ident):
+                    raise ValueError('field_snapshot_no_longer_current')
             if request.snapshot_detail_limit or getattr(request,'snapshot_gallery_photo',None):
                 return await enrich_snapshot(reader,snapshots,generations,ident,store,store_type,request,deadline)
             manifest = snapshots.manifest(ident)

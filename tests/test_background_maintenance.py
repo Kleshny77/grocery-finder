@@ -281,6 +281,53 @@ def test_magnit_tree_does_not_discover_or_start_during_durable_retailer_pause(tm
     assert state['magnit_tree_next_at']==until and 'active_magnit_tree' not in state
 
 
+def test_magnit_tree_drains_cards_even_after_branch_listing_is_deferred(tmp_path, monkeypatch):
+    import grocery.background_maintenance as maintenance
+    import grocery.magnit_field_jobs as field_jobs
+
+    clock = time.time()
+    monkeypatch.setattr(maintenance.time,'time',lambda:clock)
+    branch = {'source':'magnit','id':'501','address':'Филиал 501','latitude':55.8,'longitude':37.7,
+              'distance_m':200,'identity_status':'source_record','policy':{'connection_required':True}}
+    target = {'snapshot_id':'a'*32,'snapshot_category_id':8,'snapshot_sort':'price'}
+    pending = [{**target},None]
+    def choose(runtime, chosen):
+        assert runtime==tmp_path and chosen['id']=='501'
+        return pending.pop(0)
+    monkeypatch.setattr(field_jobs,'next_magnit_field_job',choose)
+    posts = []
+
+    def handle(request):
+        path = request.url.path
+        if path=='/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'magnit':{
+                'endpoint':'/api/promotion-scan-jobs/start','request_field':'snapshot_next_categories',
+                'max_batch_categories':8,'field_audit_mode':'snapshot_automatic_details'}}})
+        if path=='/api/coverage':
+            return httpx.Response(200,json={'stores':[branch,dict(branch,id='502',distance_m=400)],
+                                             'mandatory_progress':{'closed_exclusions':[]}})
+        assert request.method=='POST' and path=='/api/promotion-scan-jobs/start'
+        selection = json.loads(request.content)
+        posts.append(selection)
+        if selection.get('snapshot_automatic_details'):
+            return httpx.Response(200,json={'status':'complete','job_id':'cards','details_attempted':8,
+                                            'snapshot':{'field_coverage':{'working_photo':{'confirmed':5,'total':8}}}})
+        return httpx.Response(200,json={'status':'complete','job_id':'listing','menu_reconfirmed':True,
+                                        'categories':[{'state':'read'}],'pending_category_ids':[]})
+
+    state={'magnit_tree_store':'501','magnit_tree_fields_due':True,'magnit_tree_deferred':{'501':clock+3600},
+           'last_magnit_tree':{'job_id':'previous'},'last_magnit_scan':{'job_id':'promotions'}}
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        maintenance.scan_magnit_tree_tick(tmp_path,client,state)
+        assert state['last_magnit_tree']['job_id']=='previous'
+        assert state['last_magnit_fields']['attempted_cards']==8
+        assert state['magnit_tree_fields_due'] and state['magnit_tree_next_at']==clock+maintenance.INTERVAL_SECONDS
+        maintenance.scan_magnit_tree_tick(tmp_path,client,state)
+    assert posts[0]['snapshot_verify_photos'] and posts[0]['snapshot_id']==target['snapshot_id']
+    assert posts[0]['store_ids']==['501'] and posts[1]['store_ids']==['502']
+    assert state['last_magnit_tree']['job_id']=='listing' and state['last_magnit_scan']['job_id']=='promotions'
+
+
 def test_empty_publisher_result_keeps_retail_failure():
     import asyncio
     from grocery.eda import MultiCatalog

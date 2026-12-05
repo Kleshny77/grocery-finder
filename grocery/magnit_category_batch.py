@@ -9,7 +9,7 @@ from .budget import Budget, BudgetExceeded, current_budget
 from .deep_catalog import CatalogSnapshots
 from .magnit_scan import (SNAPSHOT_SORTS, UNVERSIONED_RESUME_SECONDS, read_category_menu,
                           scan_snapshot)
-from .magnit_tree_evidence import batch_checkpoints
+from .magnit_tree_evidence import batch_checkpoints, complete_listing
 from .offer_state import evidence_age
 from .progress import current_progress, save_progress
 from .transport import NetworkBlocked
@@ -19,14 +19,6 @@ def batch_paused(runtime, store_id):
     state = read_status(runtime)
     return max(state.get('source_paused_until', {}).get('magnit', 0),
                state.get('branch_paused_until', {}).get('magnit:' + store_id, 0)) > time.time()
-
-
-def complete_listing(snapshot):
-    snapshot = snapshot or {}
-    listing = snapshot.get('category_listing') or {}
-    decision = snapshot.get('snapshot_decision') or {}
-    return (decision.get('status') != 'quarantined' and listing.get('declared_count_matched') is True
-            and listing.get('head_variants_rechecked') is True)
 
 
 def checkpoint_to_resume(checkpoint, sort):

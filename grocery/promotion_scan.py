@@ -51,6 +51,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_next_categories: int = Field(default=0, ge=0, le=8, strict=True)
     snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
+    snapshot_automatic_details: bool = False
     snapshot_retry_details: bool = False
     snapshot_verify_photos: bool = False
     snapshot_quantity_prices_only: bool = False
@@ -67,6 +68,8 @@ class PromotionScanRequest(SearchRequest):
             data.pop('snapshot_category_batch', None)
         if not self.snapshot_next_categories:
             data.pop('snapshot_next_categories', None)
+        if not self.snapshot_automatic_details:
+            data.pop('snapshot_automatic_details', None)
         if not self.snapshot_quantity_prices_only:
             data.pop('snapshot_quantity_prices_only', None)
         if not self.snapshot_gallery_batch:
@@ -92,6 +95,9 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Для продолжения укажи сохранённый снимок')
         if self.snapshot_detail_limit and (not self.snapshot_id or self.page_offset):
             raise ValueError('Для чтения карточек укажи сохранённый снимок без смещения страницы')
+        if self.snapshot_automatic_details and (self.snapshot_category_id is None or not self.snapshot_detail_limit
+                or not self.snapshot_verify_photos or self.snapshot_retry_details or self.snapshot_quantity_prices_only):
+            raise ValueError('Фоновая проверка карточек требует сохранённый раздел и проверку фотографий')
         if self.snapshot_retry_details and not self.snapshot_detail_limit:
             raise ValueError('Для повтора карточек укажи их лимит')
         if self.snapshot_verify_photos and not self.snapshot_detail_limit:

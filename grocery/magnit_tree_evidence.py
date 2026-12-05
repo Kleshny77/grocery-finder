@@ -20,6 +20,14 @@ MENU_SCOPE = 'published_category_tree'
 PRICE_OPTION_FIELDS = ('fresh_comparable_prices', 'fresh_quantity_quotes', 'without_fresh_price')
 
 
+def complete_listing(snapshot):
+    snapshot = snapshot or {}
+    listing = snapshot.get('category_listing') or {}
+    decision = snapshot.get('snapshot_decision') or {}
+    return (decision.get('status') != 'quarantined' and listing.get('declared_count_matched') is True
+            and listing.get('head_variants_rechecked') is True)
+
+
 def validated_tree(nodes):
     if not isinstance(nodes, list) or not nodes:
         raise ValueError('catalog_tree_invalid')
