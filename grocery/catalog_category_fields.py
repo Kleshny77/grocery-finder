@@ -198,7 +198,7 @@ def reused_category_fields(snapshots, child, context, target_rows, local_details
 
 
 def snapshot_field_evidence(snapshots, ident, context, rows, details, clock):
-    from .magnit_listing_fields import reused_listing_fields
+    from .magnit_listing_fields import automatic_listing_fields, reused_listing_fields
 
     parent, fields = reused_category_fields(snapshots, ident, context, rows, details, clock)
     if parent:
@@ -206,7 +206,7 @@ def snapshot_field_evidence(snapshots, ident, context, rows, details, clock):
     donor, fields = reused_listing_fields(snapshots, ident, context, rows, details, clock)
     if donor:
         return {'donor_snapshot_id': donor}, fields
-    return {}, fields
+    return automatic_listing_fields(snapshots,ident,context,rows,details,clock)
 
 
 def reuse_summary(provenance, reused):
