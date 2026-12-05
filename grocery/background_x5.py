@@ -35,15 +35,33 @@ class BackgroundX5(PyaterochkaScoped):
 
     async def operation(self, request, callback):
         async with catalog_slot(self.t.runtime, self.t.background_catalog_lock):
-            return await self.search_with_worker(request, callback)
+            try:
+                return await self.search_with_worker(request, callback)
+            except httpx.HTTPStatusError as error:
+                failure = x5_access_failure(error,'detail')
+                if failure is None:
+                    raise
+                from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
+
+                queue = CatalogQueue(self.t.runtime)
+                retry_after = max(time.time()+CURSOR_FAILURE_COOLDOWN,failure.get('retry_after',0))
+                queue.pause_source(self.id,retry_after)
+                return SourceResult(source=self.id,status='network_blocked',read_method='access_check',
+                    error_code=failure['code'],browser_evidence={'failure_scope':'source','read_failure':failure,
+                                                                 'retry_after':queue.source_retry_after(self.id)},
+                    message='Пятёрочка отложила чтение карточек филиалов.')
 
     async def search_with_worker(self, request, callback=None):
         from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
 
         self.failed_stores = {}
         runtime = getattr(self.t, "runtime", None)
-        if runtime is not None and (runtime / 'catalog-queue.sqlite3').is_file():
-            retry_after = CatalogQueue(runtime).source_retry_after(self.id)
+        if runtime is not None:
+            from .background_maintenance import read_status
+
+            retry_after = read_status(runtime).get('source_paused_until',{}).get(self.id,0)
+            if (runtime/'catalog-queue.sqlite3').is_file():
+                retry_after = max(retry_after,CatalogQueue(runtime).source_retry_after(self.id))
             if retry_after > time.time():
                 return SourceResult(source=self.id, status="network_blocked", error_code="backoff",
                     read_method="access_check", browser_evidence={"failure_scope":"source", "retry_after":retry_after},
@@ -69,7 +87,7 @@ class BackgroundX5(PyaterochkaScoped):
             with os.fdopen(fd, "ab") as log:
                 started = time.monotonic()
                 self.process = await asyncio.create_subprocess_exec(str(python),
-                    str(Path(__file__).resolve().parents[1] / "background-x5-worker.py"), str(browser),
+                    str(Path(__file__).resolve().parents[1] / "background-x5-worker.py"), str(browser), str(runtime.resolve()),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                     env=env, start_new_session=True, limit=16 * 1024 * 1024)
                 try:

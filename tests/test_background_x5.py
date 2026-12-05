@@ -80,10 +80,15 @@ async def test_x5_worker_preserves_retry_after_without_exposing_other_headers(tm
 
 
 @pytest.mark.asyncio
-async def test_x5_source_pause_stops_fresh_search_and_selected_read(tmp_path):
-    queue = CatalogQueue(tmp_path)
+@pytest.mark.parametrize('storage',['queue','scheduler'])
+async def test_x5_source_pause_stops_fresh_search_and_selected_read(tmp_path,storage):
+    from grocery.background_maintenance import save_status
+
     retry_after = time.time() + 600
-    queue.pause_source("pyaterochka", retry_after)
+    if storage=='queue':
+        CatalogQueue(tmp_path).pause_source('pyaterochka',retry_after)
+    else:
+        save_status(tmp_path,{'source_paused_until':{'pyaterochka':retry_after}})
 
     async def untouched(*args, **kwargs):
         pytest.fail("No network calls before the source pause expires")
@@ -105,6 +110,7 @@ def configured_x5_fixture(tmp_path, monkeypatch, packet, *, installed=True):
     launched = []
 
     async def launch(*args, **kwargs):
+        assert args[3] == str(tmp_path.resolve())
         launched.append(True)
         return SimpleNamespace(returncode=0)
 
@@ -241,3 +247,88 @@ async def test_multicatalog_saves_addressed_x5_index_without_offers(tmp_path):
         assert summary["records"][0]["detail_observed_at"] is None
     finally:
         await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply',['price','availability_only','limit_only','access_refused'])
+async def test_due_x5_wishlist_keeps_exact_branch_and_publisher_pause(tmp_path,monkeypatch,reply):
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+
+    from fastapi import FastAPI
+    from grocery.budget import consume
+    from grocery.wishlist import install, key_of
+
+    clock = datetime.now(timezone.utc)
+    observed = (clock-timedelta(hours=30)).isoformat()
+    details = json.loads((Path(__file__).parent/'fixtures/x5_selected_detail.json').read_text())
+    store = Store(id='37PB',name='Пятёрочка',address='Москва, Тестовая улица, 9',latitude=55.8,longitude=37.75)
+    old = Offer(id='3634908',source='pyaterochka',catalog_product_id='3634908',sales_channel='direct',
+        name='Творог Лебедяньмолоко 9% БЗМЖ 300г',amount=300,amount_unit='g',price_rub=149.99,
+        store=store,store_context_verified=True,fulfillment='pickup',observed_at=observed).model_dump()
+    requests = []
+
+    async def stores(_reader,request):
+        consume()
+        requests.append(('store',request.pyaterochka_store))
+        return {}
+
+    async def product(_reader,url,**params):
+        consume()
+        requests.append(('product',url))
+        assert params=={'mode':'store','include_restrict':'true'}
+        if reply=='access_refused':
+            httpx.Response(503,headers={'Retry-After':'1800'},request=httpx.Request('GET',url)).raise_for_status()
+        data = dict(details)
+        if reply!='price':
+            for field in ('prices','is_available','stock'):
+                data.pop(field,None)
+            if reply=='availability_only':
+                data['stock'] = 7
+            if reply=='limit_only':
+                data['stock_limit'] = 15
+        return data
+
+    monkeypatch.setattr(BackgroundX5,'store_payload',stores)
+    monkeypatch.setattr(BackgroundX5,'parse_stores',lambda *args:([store],[]))
+    monkeypatch.setattr(BackgroundX5,'get',product)
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    wishlist = app.state.wishlist
+    saved = [old]
+    if reply=='access_refused':
+        saved.append(old | {'id':'3634909','catalog_product_id':'3634909'})
+    token = wishlist.register('x5-due',saved,'Проверка')
+    wishlist.import_selection('x5-due',token,[key_of(row) for row in saved],1)
+    headers = {'Idempotency-Key':'fixture-x5-due-card'}
+    try:
+        async with httpx.AsyncClient(base_url='http://test',transport=httpx.ASGITransport(app=app)) as client:
+            started = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            done = (await client.get('/api/wishlist/jobs/'+started['job_id'])).raise_for_status().json()
+            repeated = (await client.post('/api/wishlist/refresh-due-prices',headers=headers)).raise_for_status().json()
+            view = (await client.get('/api/wishlist')).raise_for_status().json()
+            if reply=='access_refused':
+                paused = (await client.post('/api/wishlist/refresh-due-prices',headers={
+                    'Idempotency-Key':'fixture-x5-shared-pause'})).raise_for_status().json()
+                assert paused['status']=='backoff' and paused['retry_after']>=clock.timestamp()+1800
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+    assert started['job_id']==repeated['job_id'] and done['request_budget']['used']==2
+    assert requests==[('store',store.id),('product','https://5d.5ka.ru/api/catalog/v2/stores/37PB/products/3634908')]
+    assert view['counts']['wishlist']==len(saved)
+    row = next(item for item in view['items'] if item['key']==key_of(old))
+    observation = row['observation']
+    assert done['check_summary']['price_read'] == int(reply=='price')
+    if reply=='price':
+        assert observation['price_observed_at']>observed and observation['price_observation_fresh']
+    else:
+        assert observation['price_observed_at']==observed and not observation['price_observation_fresh']
+        assert done['check_summary']['availability_read']==int(reply=='availability_only')
+        assert observation['availability_observation']['state']==('available' if reply=='availability_only' else 'unknown')
+    if reply=='access_refused':
+        assert row['check_status']=='network_blocked'
+        assert engine.catalog_queue.source_retry_after('pyaterochka')>=clock.timestamp()+1800
+    assert not observation['physical_stock_guaranteed']

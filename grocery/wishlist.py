@@ -19,7 +19,8 @@ from .jobs import AttemptKey, SearchJobs
 from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .normalize import assorted_product
-from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant, magnit_store_type
+from .selected_refresh import (REFRESH_SOURCES, context_equal, has_saved_x5_identity, magnit_store_type,
+                               refresh, same_variant)
 from .offer_state import (PRICE_MAX_AGE_SECONDS, STOCK_MAX_AGE_SECONDS, availability_observation, catalog_order_unavailable,
                           evidence_age, fresh_observation, observation, price_refresh_due_at)
 from .discounts import legacy_globus_weight_price
@@ -34,6 +35,7 @@ STOCK_ONLY_BATCH_SIZE = 2
 WISHLIST_RETAIL_STOCK = {
     ('magnit','magnit_in_store'): {'magnit_branch_search','magnit_branch_detail'},
     ('perekrestok','direct'): {'perekrestok_retail_feed_balance_state'},
+    ('pyaterochka','direct'): {'x5_store_search','x5_store_detail'},
     ('magnolia','direct'): {'magnolia_pickup_card_unavailable'},
     ('magnolia','magnolia_online_pickup'): {'magnolia_pickup_card_unavailable'},
 }
@@ -110,6 +112,9 @@ def due_wishlist_offers(selected, clock, pauses):
                 continue
         elif offer.source=='perekrestok':
             if not has_saved_retail_identity(offer):
+                continue
+        elif offer.source=='pyaterochka':
+            if not has_saved_x5_identity(offer):
                 continue
         elif not has_saved_pickup_identity(offer):
             continue

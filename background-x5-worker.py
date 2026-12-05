@@ -25,7 +25,7 @@ def send(data):
 
 async def main():
     os.umask(0o077)
-    runtime = Path(__file__).resolve().parent / '.runtime'
+    runtime = Path(sys.argv[2]).expanduser().resolve() if len(sys.argv)>2 else Path(__file__).resolve().parent / '.runtime'
     identity = runtime / 'background-x5-options.json'
     if identity.is_file():
         options = json.loads(identity.read_text())
@@ -37,6 +37,7 @@ async def main():
         options['env'] = {k: v for k, v in options.get('env', {}).items() if k.startswith('CAMOU_CONFIG_')}
         identity.write_text(json.dumps(options, default=str))
         identity.chmod(0o600)
+    options['user_data_dir'] = str(runtime / 'profiles/x5-background')
     options['headless'] = True
     options['executable_path'] = sys.argv[1]
     options['env'] = {**os.environ, **options.get('env', {})}

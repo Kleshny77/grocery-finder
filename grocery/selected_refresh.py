@@ -2,6 +2,7 @@
 import asyncio
 import re
 import time
+from math import isfinite
 from urllib.parse import urlsplit,parse_qs,urlencode
 
 import httpx
@@ -12,7 +13,8 @@ from .market import variant_name_tokens
 from .shopping import allowed,reference_key
 from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
 from .background_x5 import BackgroundX5
-from .x5 import ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,package_title
+from .x5 import (ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,
+                 package_title,stock_signal,x5_access_failure)
 from .background_ozon import BackgroundOzon,selected_address,fresh_page
 from .ozon_fresh import BASE as OZON_BASE,parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
@@ -73,8 +75,14 @@ async def read_kb(reader,client,old):
     return shop_offer(product,rows[0],old.store,code,now()) if len(rows)==1 else None
 
 
+def has_saved_x5_identity(offer):
+    return (offer.sales_channel=='direct' and offer.store_context_verified and offer.store is not None
+            and re.fullmatch(r'[A-Za-z0-9]{4}',offer.store.id) is not None
+            and offer.id.isascii() and offer.id.isdecimal() and offer.catalog_product_id in (None,offer.id))
+
+
 async def read_x5(reader,old,request,stores_by_id=None):
-    if not old.store or old.sales_channel!='direct' or not old.id.isdigit():return None
+    if not old.store or old.sales_channel!='direct' or not old.id.isascii() or not old.id.isdecimal():return None
     if stores_by_id is None:
         stores_by_id = {}
     if old.store.id not in stores_by_id:
@@ -93,11 +101,12 @@ async def read_x5(reader,old,request,stores_by_id=None):
     if not name:return None
     name=package_title(name,data)
     if name is None:return None
-    stock=number(data.get('stock'));available=data.get('is_available')
-    price=ordinary_price(data.get('prices'))
-    explicitly_unavailable = available is False or stock == 0
-    stock_known = explicitly_unavailable or available is True or (stock is not None and stock > 0)
-    if not price and not explicitly_unavailable:
+    stock, availability = stock_signal(data)
+    stock_known = availability!='unknown'
+    price = ordinary_price(data.get('prices'))
+    if price is None or not isfinite(price) or price<=0:
+        price = None
+    if price is None and not stock_known:
         return None
     ingredients=clean(data.get('composition') or data.get('ingredients')) or None
     attributes={clean(obj.get('name')).casefold():clean(obj.get('value'))
@@ -108,11 +117,12 @@ async def read_x5(reader,old,request,stores_by_id=None):
         'live_catalog_url':live_pyaterochka_url(old.id, selected.id) if old.source == 'pyaterochka' else old.live_catalog_url,
         'amount':None,'amount_unit':'unknown','price_rub':price or old.price_rub,
         'price_is_reference_only':not bool(price),
-        'regular_price_rub':single_item_sale(data.get('prices'))[1] if single_item_sale(data.get('prices')) else None,
-        'requires_loyalty':False,'applied_min_quantity':None,'quantity_promotion':quantity_promotion(data.get('prices')),
+        'regular_price_rub':sale[1] if price and (sale:=single_item_sale(data.get('prices'))) else None,
+        'requires_loyalty':False,'applied_min_quantity':None,
+        'quantity_promotion':quantity_promotion(data.get('prices')) if price else None,
         'price_valid_until':None,'single_price_rub':None,'single_requires_loyalty':None,
         'store':selected,'store_context_verified':True,'stock':stock,
-        'availability':'unavailable' if explicitly_unavailable else 'confirmed' if stock_known else 'unknown',
+        'availability':availability,
         'stock_observed_at':stamp if stock_known else None, 'stock_evidence':'x5_store_detail' if stock_known else None,
         'nutrition':native_nutrition(data),'ingredients':ingredients,'ingredients_observed_at':stamp if ingredients else None,
         'brand':attributes.get('бренд') or old.brand,
@@ -495,7 +505,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
                             try:
                                 results[i] = (await read_x5(reader, o, request, stores) if allowed(o) else None, 'unconfirmed')
                             except httpx.HTTPStatusError as error:
-                                if error.response.status_code in {401, 403, 429}:
+                                if x5_access_failure(error,'detail') is not None:
                                     raise
                                 results[i] = (None, 'unconfirmed' if error.response.status_code == 404 else 'error')
                             except (ValueError, httpx.TransportError):
@@ -631,7 +641,7 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,
             else:
                 if new.availability == 'unavailable' or catalog_order_unavailable(catalog_availability_observation(new.model_dump())):
                     status = 'unavailable'
-                elif new.source == 'perekrestok' and new.stock_evidence and new.price_is_reference_only:
+                elif new.source in {'perekrestok','pyaterochka'} and new.stock_evidence and new.price_is_reference_only:
                     status = 'availability_only'
                 else:
                     status = 'refreshed'
