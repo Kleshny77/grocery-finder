@@ -1,7 +1,10 @@
 """Durable X5 detail coverage, independent of price and the search cursor."""
 from copy import deepcopy
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -11,7 +14,7 @@ from grocery.engine import Engine
 from grocery.jobs import SearchJobs
 from grocery.models import Location, SearchRequest
 from grocery.shopping_api import install
-from grocery.x5 import PyaterochkaScoped
+from grocery.x5 import PyaterochkaScoped, x5_detail_identity
 
 
 class NativeDetails:
@@ -106,6 +109,68 @@ async def test_x5_thirteen_index_skus_twelve_details_survive_restart_without_req
         assert [(offer.id,offer.price_rub,offer.observed_at) for offer in result.offers]==prices
     finally:
         await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_x5_previous_day_fields_remain_visible_after_zero_page_failure(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    native = NativeDetails()
+    engine.transport.x5_json = native.get
+    try:
+        req = request()
+        result = await PyaterochkaScoped(engine.transport).search(req)
+        engine._save_snapshot(req, [result])
+        queue = engine.catalog_queue
+        cursor, = queue.rows()
+        selected = queue.select_x5_details(cursor['id'], 1)
+        record, = selected['records']
+        observed_at = datetime.fromtimestamp(cursor['state']['read_at'], ZoneInfo('Europe/Moscow'))
+        detail = {'identity':list(x5_detail_identity(record['anchor'])), 'state':'verified', 'verified_name':record['name'],
+                  'source_url':f"https://5d.5ka.ru/api/catalog/v2/stores/T001/products/{record['sku']}",
+                  'observed_at':observed_at.isoformat(), 'fields_checked':True,
+                  'nutrition':{'basis':'100g','kcal':80,'protein':0,'fat':0,'carbs':20},
+                  'photo':{'state':'working','url':'https://catalog-images.x5static.net/product/1000013.jpeg',
+                           'mime':'image/jpeg','sha256':'a'*64,'checked_at':observed_at.isoformat()}}
+        assert queue.save_x5_detail(cursor['id'], selected['generation'], record, detail)
+        midnight = observed_at.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        later = midnight.timestamp() + 1
+        monkeypatch.setattr('grocery.catalog_queue.time', SimpleNamespace(time=lambda: later))
+
+        before, = (await progress(engine))['x5_details']
+        assert (before['index_skus'], before['usable_anchors'], before['verified_details']) == (13, 13, 13)
+        assert before['day'] == cursor['read_day'] and before['historical'] is True
+        assert before['full_kbju'] == 13 and before['working_photo'] == 1
+        archived = next(value for value in before['records'] if value['sku'] == record['sku'])
+        assert archived['detail_observed_at'] == detail['observed_at']
+        assert before['field_pending'] == before['field_ready'] == 0
+        assert all(value['field_ready_at'] is None for value in before['records'])
+        assert queue.select_x5_details(cursor['id'], 1)['status'] == 'index_day_changed'
+        assert not queue.save_x5_detail(cursor['id'], selected['generation'], record, detail)
+
+        failure = {'stage':'index', 'code':'http_forbidden', 'http_status':403}
+        failed = {**cursor['state'], 'read_at':later, 'read_failure':failure}
+        queue.record(req, failed, advance=True, pages_read=0, error=failure['code'])
+        after, = (await progress(engine))['x5_details']
+        assert after == before
+        paused = queue.get(cursor['id'])
+        assert paused['status'] == 'paused' and paused['last_error'] == failure['code']
+        assert paused['state']['read_at'] == cursor['state']['read_at']
+        assert paused['state']['read_failure'] == failure and paused['last_attempt'] == later
+        assert queue.source_retry_after('pyaterochka') > later
+
+        repeated = result.model_copy(deep=True)
+        page, = repeated.browser_evidence['pagination']
+        page['read_at'] = later
+        repeated_at = midnight.isoformat()
+        for value in page['x5_detail_anchors'].values():
+            value['listed_at'] = repeated_at
+        for value in page['x5_detail_observations'].values():
+            value['observed_at'] = repeated_at
+        queue.record(req, page, catalog_result=repeated)
+        repeated_progress, = (await progress(engine))['x5_details']
+        assert repeated_progress == before
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

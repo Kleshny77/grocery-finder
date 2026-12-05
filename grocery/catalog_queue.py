@@ -1461,6 +1461,8 @@ class CatalogQueue:
 
     def x5_detail_progress(self, rows=None, *, include_records=False):
         rows = self.rows() if rows is None else rows
+        clock = time.time()
+        today = observation_day(clock)
         result = []
         with closing(sqlite3.connect(self.path)) as db:
             pause = db.execute('SELECT retry_after FROM catalog_source_pauses WHERE source=?',('pyaterochka',)).fetchone()
@@ -1468,8 +1470,16 @@ class CatalogQueue:
             for row in rows:
                 if row['source'] != 'pyaterochka' or cursor_channel(row['state']) != 'direct':
                     continue
-                active = self._active_x5_details(db,row)
                 generation = row.get('x5_detail_generation')
+                historical = row.get('read_day') != today
+                if historical and generation:
+                    # The scheduler's view hides old index rows. The report can still show their dated fields.
+                    saved = db.execute('SELECT data FROM cursors WHERE id=?',(row['id'],)).fetchone()
+                    if saved:
+                        archived = json.loads(saved[0])
+                        if archived.get('x5_detail_generation') == generation and archived.get('read_day') == row.get('read_day'):
+                            row = archived
+                active = self._active_x5_details(db,row)
                 indexed = set(row.get('seen_ids',[]))
                 verified = sum(bool(value['detail'] and value['detail']['state']=='verified') for value in active.values())
                 from .deep_catalog import kbju_complete
@@ -1480,18 +1490,22 @@ class CatalogQueue:
                 photos = [photo for detail in details if (photo:=verified_photo('pyaterochka',detail.get('photo')))]
                 photo_hashes = Counter(photo['sha256'] for photo in photos)
                 photo_urls = Counter(photo['url'] for photo in photos)
-                field_due = [due for value in active.values() if (due:=x5_field_due(value)) is not None]
+                field_due = [] if historical else [due for value in active.values() if (due:=x5_field_due(value)) is not None]
                 summary = {'queue_id':row['id'],'store':row['state'].get('store'),'query':row['state']['query'],
                     'day':row.get('read_day'),'generation':generation,'scope':'addressed_search_index',
+                    'historical':historical,
                     'index_skus':len(indexed),'usable_anchors':len(active),'verified_details':verified,
                     'pending':len(active)-verified,'index_without_anchor':len(indexed)-len(active),
                     'full_kbju':sum(kbju_complete(detail.get('nutrition')) for detail in details),
                     'working_photo':sum(photo_hashes[photo['sha256']]==1 and photo_urls[photo['url']]==1 for photo in photos),
                     'field_pending':len(field_due),
-                    'field_ready':sum(max(due,source_pause)<=time.time() for due in field_due),
+                    'field_ready':sum(max(due,source_pause)<=clock for due in field_due),
                     'assortment_total':None,'full_assortment_verified':False}
                 if include_records:
                     summary['records'] = [self._x5_detail_record(sku,value) for sku,value in sorted(active.items())]
+                    if historical:
+                        for record in summary['records']:
+                            record['field_ready_at'] = None
                 result.append(summary)
         return result
 
@@ -2259,6 +2273,15 @@ class CatalogQueue:
             old_store=old.get('state',{}).get('store') or {}
             store=state.get('store') or {}
             same_address=normalized_address(old_store.get('address'))==normalized_address(store.get('address'))
+            if old and same_address and state['source']=='pyaterochka' and cursor_channel(state)=='direct' and not pages_read and error and not restart_index:
+                # An access failure advances cooldown, without replacing an accepted address window.
+                saved_state = {key:value for key,value in old['state'].items() if key != 'read_failure'}
+                if failure := state.get('read_failure'):
+                    saved_state['read_failure'] = failure
+                retry_after = max(old.get('retry_after',0), stamp+CURSOR_FAILURE_COOLDOWN, x5_pause)
+                old.update(state=saved_state, status='paused', last_error=error, last_attempt=stamp, retry_after=retry_after)
+                db.execute('UPDATE cursors SET data=?,updated=? WHERE id=?',(json.dumps(old,ensure_ascii=False),stamp,old['id']))
+                return old
             unresolved=unresolved_days(old) if same_address else {}
             reasons=unresolved_reasons(old, unresolved)
             saved_dixy = old if same_address else {}
@@ -2283,8 +2306,8 @@ class CatalogQueue:
                 new_city_pass = bool(city_depth and city_depth['complete'] and
                                      (not old_city.get('complete') or old_city.get('ids') != city_depth['ids']))
                 if not (new_menu_pass or new_city_pass) and (old.get('status')!='complete' or stamp-old.get('last_attempt',0)<86400):
-                    if state['source']=='pyaterochka' and x5_rows:
-                        self._record_x5_details(db,key,x5_generation,x5_rows,set(old.get('seen_ids',[])))
+                    if state['source']=='pyaterochka' and x5_rows and same_address and old.get('read_day')==day:
+                        self._record_x5_details(db,old['id'],x5_generation,x5_rows,set(old.get('seen_ids',[])))
                         old['x5_detail_generation'] = x5_generation
                         db.execute('UPDATE cursors SET data=? WHERE id=?',(json.dumps(old,ensure_ascii=False),old['id']))
                     return

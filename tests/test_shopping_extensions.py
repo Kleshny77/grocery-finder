@@ -82,7 +82,7 @@ async def test_continuation_preserves_query_old_times_and_rejects_repeated_page(
     finally:await e.transport.close()
 
 
-def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offset=0):
+def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offset=0, response_override=None):
     """One exact SAP, an old window and mutable native search responses."""
     from grocery.budget import consume
 
@@ -113,6 +113,8 @@ def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offse
                     'address':'Москва, другой адрес, 2' if mutation == 'address' else old.store.address,
                     'lat':old.store.latitude,'lon':old.store.longitude}
         if url.endswith('/search'):
+            if response_override is not None and params['offset'] == response_override[0]:
+                return response_override[1]
             if refusal is not None and params['offset'] == refusal_offset:
                 response = httpx.Response(refusal,request=httpx.Request('GET',url))
                 response.raise_for_status()
@@ -238,6 +240,45 @@ async def test_pyaterochka_new_window_with_foreign_row_cannot_commit_ids(tmp_pat
         assert saved['state']['next_offset'] == 10 and saved['unique_products_read'] == 10
         assert saved['state']['processed_product_ids'] == case.ids[:10]
         assert saved['state']['read_failure']['stage'] == 'index'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offset',[0,10])
+@pytest.mark.parametrize('bad_page',[
+    {'data':{'error':'unreadable'}},
+    {'success':False,'products':[]},
+    {'products':[None,'unexpected row']},
+    {'products':[{'plu':'1000011'},{'id':1000011}]},
+    {'products':[{'name':'Товар без артикула'}]},
+])
+async def test_pyaterochka_malformed_windows_do_not_complete_or_replace_the_catalog(tmp_path,offset,bad_page):
+    case = x5_boundary_snapshot(tmp_path,response_override=(offset,bad_page))
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert result['status'] == ('pagination_unverified' if offset==0 else 'catalog_read_failed')
+        assert result['pages_read'] == 0
+        assert not any('/products/' in url for url,_ in case.calls)
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['state']['next_offset'] == 10 and saved['unique_products_read'] == 10
+        assert saved['state']['processed_product_ids'] == case.ids[:10]
+        assert saved['status'] == 'paused'
+        original, = case.engine._get_snapshot(case.search_id).results[0].offers
+        assert original.price_rub == 91 and original.observed_at == '2026-12-03T12:00:00+00:00'
+    finally:
+        await case.engine.transport.close()
+
+
+@pytest.mark.asyncio
+async def test_pyaterochka_only_a_valid_wrapped_empty_window_ends_the_cursor(tmp_path):
+    case = x5_boundary_snapshot(tmp_path,response_override=(10,{'data':{'products':[]}}))
+    try:
+        result = await more(case.engine,case.search_id,ContinueRequest(source='pyaterochka',store_id='T001'))
+        assert result['continuation']['pages_read'] == 1
+        saved = case.engine.catalog_queue.get(case.cursor_id)
+        assert saved['state']['next_offset'] is None and saved['unique_products_read'] == 10
+        assert saved['status'] == 'complete'
     finally:
         await case.engine.transport.close()
 

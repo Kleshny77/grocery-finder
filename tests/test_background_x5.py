@@ -127,6 +127,40 @@ def configured_x5_fixture(tmp_path, monkeypatch, packet, *, installed=True):
 
 
 @pytest.mark.asyncio
+async def test_x5_first_listing_preserves_publisher_pause_after_successful_startup(tmp_path,monkeypatch):
+    launched = configured_x5_fixture(tmp_path,monkeypatch,{'ready':True})
+    engine = Engine(tmp_path)
+    calls = []
+
+    async def get(self,url,**params):
+        calls.append(url)
+        if '/cita/v1/stores/' in url:
+            return {'sap_code':'T001','address':'Москва, Тестовая улица, д. 2','lat':55.8,'lon':37.7}
+        assert url.endswith('/search')
+        response = httpx.Response(429,request=httpx.Request('GET',url),headers={'Retry-After':'3600'})
+        response.raise_for_status()
+
+    monkeypatch.setattr(BackgroundX5,'get',get)
+    request = SearchRequest(query='кола',pyaterochka_store='T001',refresh=True,
+        location={'address':'Москва, Тестовая улица, д. 1','latitude':55.8,'longitude':37.7})
+    try:
+        reader = BackgroundX5(engine.transport)
+        before = time.time()
+        denied = await reader.search(request)
+        saved_pause = engine.catalog_queue.source_retry_after('pyaterochka')
+        assert before + 3600 <= saved_pause <= time.time()+3600
+        assert (denied.status,denied.read_method,denied.error_code) == ('network_blocked','access_check','rate_limited')
+        assert denied.browser_evidence['read_failure'] == {
+            'stage':'index','code':'rate_limited','http_status':429,'retry_after':saved_pause}
+        assert denied.browser_evidence['branches'][0]['state'] == 'unavailable'
+        assert not denied.offers
+        assert (await BackgroundX5(engine.transport).search(request)).error_code == 'backoff'
+        assert len(calls) == 2 and launched == [True]
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("packet","status","code","cooldown"), [
     ({"error":"access_blocked","http_status":403}, "network_blocked", "http_forbidden", CURSOR_FAILURE_COOLDOWN),
     ({"error":"access_blocked","http_status":401}, "network_blocked", "needs_login", CURSOR_FAILURE_COOLDOWN),

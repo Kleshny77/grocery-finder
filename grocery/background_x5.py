@@ -52,7 +52,7 @@ class BackgroundX5(PyaterochkaScoped):
                     message='Пятёрочка отложила чтение карточек филиалов.')
 
     async def search_with_worker(self, request, callback=None):
-        from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue, x5_access_retry_after
 
         self.failed_stores = {}
         runtime = getattr(self.t, "runtime", None)
@@ -132,18 +132,28 @@ class BackgroundX5(PyaterochkaScoped):
                 if callback:return await callback(self)
                 req = request.model_copy(update={"pyaterochka_store": None}) if request.pyaterochka_store == "nearby" else request
                 result = await super().search(req)
-                result.read_method = "native_browser"
-                result.browser_evidence["transport"] = "headless_camoufox_api"
+                if result.read_method != 'access_check':
+                    result.read_method = "native_browser"
+                evidence = result.browser_evidence
+                evidence["transport"] = "headless_camoufox_api"
+                retry_until = x5_access_retry_after({'source':self.id,'read_failure':evidence.get('read_failure')},
+                                                    result.error_code,time.time())
+                if retry_until:
+                    queue = CatalogQueue(runtime)
+                    queue.pause_source(self.id,retry_until)
+                    evidence['retry_after'] = queue.source_retry_after(self.id)
                 if self.failed_stores and req.pyaterochka_store in self.failed_stores:
-                    if result.browser_evidence.get('failure_scope') != 'source':
-                        result.browser_evidence['failure_scope'] = 'branch'
-                    result.error_code = self.failed_stores[req.pyaterochka_store]
+                    if evidence.get('failure_scope') != 'source':
+                        evidence['failure_scope'] = 'branch'
+                        result.error_code = self.failed_stores[req.pyaterochka_store]
                 rejected_boundary = (bool(result.error_code)
-                    and isinstance(result.browser_evidence.get('read_failure'),dict)
-                    and result.browser_evidence['read_failure'].get('stage') in {'boundary','index'})
+                    and not evidence.get('pagination') and isinstance(evidence.get('read_failure'),dict)
+                    and evidence['read_failure'].get('stage') in {'boundary','index'})
+                unreadable_stores = set(evidence.get('unreadable_store_ids',()))
                 result.browser_evidence["branches"] = [
                     {"store_id": store.id, "address": store.address, "distance_m": store.distance_m,
-                     "state": "unavailable" if store.id in self.failed_stores or rejected_boundary else
+                     "state": "unavailable" if store.id in self.failed_stores or store.id in unreadable_stores
+                              or rejected_boundary else
                               "offers" if any(o.store and o.store.id == store.id for o in result.offers) else "no_matches",
                      "matched": sum(bool(o.store and o.store.id == store.id) for o in result.offers),
                      "sales_channel": "direct"} for store in result.stores

@@ -62,6 +62,24 @@ def rows(value, keys=("items", "stores", "shops", "products", "results", "data")
     return []
 
 
+def store_search_page(payload, store_id):
+    """Distinguish a valid empty listing from a missing or damaged X5 page."""
+    verified = True
+    while isinstance(payload, dict):
+        if payload.get('error') or payload.get('errors') or payload.get('success') is False:
+            return None, False
+        verified = verified and not conflicting_store(payload,store_id)
+        payload = next((payload[key] for key in ('products','items','results','data')
+                        if isinstance(payload.get(key),(list,dict))),None)
+    if not isinstance(payload,list) or any(not isinstance(row,dict) for row in payload):
+        return None, False
+    ids = [row.get('plu') or row.get('id') for row in payload]
+    if (any(type(sku) not in (int,str) or not re.fullmatch(r'[0-9]+',str(sku)) for sku in ids)
+            or len(set(map(str,ids))) != len(ids)):
+        return None, False
+    return payload, verified and not any(conflicting_store(row,store_id) for row in payload)
+
+
 def ordinary_price(value):
     if isinstance(value, dict):
         sale = single_item_sale(value)
@@ -323,11 +341,12 @@ class ScopedX5Catalog(X5Read):
                 message += " Идентификаторы карты не сопоставлены с каталогом; остатки по ним не запрашиваются."
             return SourceResult(source=self.id, status="partial", stores=stores[:10], message=message, truncated=bool(unmapped))
         semaphore = asyncio.Semaphore(1 if self.id == "pyaterochka" else 2)
-        detail_failure = None
+        access_failure = None
         detail_anchors, detail_observations, stock_observations = {}, {}, {}
         price_evidence = []
         offers = []
         failures = []
+        unreadable_stores = []
         access_errors = []
         truncated = bool(unmapped)
 
@@ -354,7 +373,7 @@ class ScopedX5Catalog(X5Read):
             stock_observations.setdefault(anchor['store_id'],{}).setdefault(sku,{})[scope] = proof
 
         async def product(value, store, search_url, search_verified, search_time, search_identity, read_label=True):
-            nonlocal detail_failure
+            nonlocal access_failure
             prices = value.get("prices") or {}
             # These scoped X5 endpoints use labelled ruble prices. Unknown price
             # shapes, personal discounts and an unspecified promotion are not
@@ -397,14 +416,14 @@ class ScopedX5Catalog(X5Read):
                 return result
             try:
                 async with semaphore:
-                    if detail_failure is not None:
+                    if access_failure is not None:
                         result.warnings.append("Подробные карточки «Пятёрочки» временно недоступны. Показаны данные адресной выдачи.")
                         return result
                     try:
                         detail = await self.get(detail_url, mode="store", include_restrict="true")
                     except (httpx.HTTPStatusError, NetworkBlocked, NeedsLogin) as error:
                         if self.id == "pyaterochka":
-                            detail_failure = x5_access_failure(error, "detail")
+                            access_failure = x5_access_failure(error, "detail")
                             observed_detail(store.id,product_id,'read_failed',now())
                         raise
                 detail_observed_at = now()
@@ -523,7 +542,7 @@ class ScopedX5Catalog(X5Read):
                 return boundary_stop('context_unverified')
             if (budget := current_budget.get()) and budget.remaining() < 2:
                 return boundary_stop('request_budget')
-        for store in nearby:
+        for index, store in enumerate(nearby):
             search_url = f"{self.catalog_base}/catalog/v3/stores/{store.id}/search"
             if boundary is not None:
                 try:
@@ -534,13 +553,15 @@ class ScopedX5Catalog(X5Read):
                 except httpx.HTTPStatusError as error:
                     failure = x5_access_failure(error, 'boundary')
                     return boundary_stop(failure['code'] if failure else 'catalog_read_failed', access_failure=failure)
-                except (NetworkBlocked, NeedsLogin, httpx.RequestError, TimeoutError):
+                except (NetworkBlocked, NeedsLogin) as error:
+                    failure = x5_access_failure(error, 'boundary')
+                    return boundary_stop(failure['code'],access_failure=failure)
+                except (httpx.RequestError, TimeoutError):
                     return boundary_stop('catalog_read_failed')
-                if (not isinstance(anchor,list) and not (isinstance(anchor,dict)
-                        and any(isinstance(anchor.get(key),(list,dict)) for key in ('products','items','results','data')))):
+                anchor_rows, verified = store_search_page(anchor,store.id)
+                if anchor_rows is None:
                     return boundary_stop('pagination_unverified')
-                anchor_rows = rows(anchor, ('products','items','results','data'))
-                if conflicting_store(anchor,store.id) or any(conflicting_store(row,store.id) for row in anchor_rows):
+                if not verified:
                     return boundary_stop('context_unverified')
                 if [str(row.get('plu') or row.get('id')) for row in anchor_rows] != prior_ids:
                     return boundary_stop('page_changed',restart=True)
@@ -551,18 +572,18 @@ class ScopedX5Catalog(X5Read):
                     return boundary_stop('request_budget',stage='index')
                 failures.append(store.id)
                 continue
-            except (NetworkBlocked, NeedsLogin) as error:
+            except (httpx.HTTPStatusError, NetworkBlocked, NeedsLogin) as error:
+                failure = x5_access_failure(error,'index')
                 if boundary is not None:
-                    return boundary_stop('catalog_read_failed',stage='index')
-                failures.append(store.id)
-                access_errors.append(error)
-                continue
-            except httpx.HTTPStatusError as error:
-                if boundary is not None:
-                    failure = x5_access_failure(error, 'index')
                     return boundary_stop(failure['code'] if failure else 'catalog_read_failed',
                                          stage='index', access_failure=failure)
-                if error.response.status_code in (401, 403):
+                if self.id == 'pyaterochka' and failure:
+                    access_failure = failure
+                    remaining = [item.id for item in nearby[index:]]
+                    unreadable_stores.extend(remaining)
+                    failures.extend(remaining)
+                    break
+                if failure:
                     access_errors.append(error)
                 failures.append(store.id)
                 continue
@@ -570,14 +591,22 @@ class ScopedX5Catalog(X5Read):
                 failures.append(store.id)
                 continue
             search_time = now()
-            if not isinstance(data, list) and not (isinstance(data, dict) and any(isinstance(data.get(k), (list, dict)) for k in ("products", "items", "results", "data"))):
-                failures.append(store.id)
-                continue
-            found = rows(data, ("products", "items", "results", "data"))
+            if self.id == 'pyaterochka':
+                found, verified = store_search_page(data,store.id)
+                if found is None:
+                    if boundary is not None:
+                        return boundary_stop('catalog_read_failed',stage='index')
+                    failures.append(store.id)
+                    unreadable_stores.append(store.id)
+                    continue
+            else:
+                if not isinstance(data,list) and not (isinstance(data,dict)
+                        and any(isinstance(data.get(key),(list,dict)) for key in ('products','items','results','data'))):
+                    failures.append(store.id)
+                    continue
+                found = rows(data, ("products", "items", "results", "data"))
+                verified = not conflicting_store(data, store.id)
             truncated |= len(found) >= request.per_source_limit
-            verified = not conflicting_store(data, store.id)
-            if self.id == 'pyaterochka' and any(conflicting_store(row,store.id) for row in found):
-                verified = False
             if boundary is not None and not verified:
                 return boundary_stop('context_unverified',stage='index')
             if verified:
@@ -602,11 +631,17 @@ class ScopedX5Catalog(X5Read):
             for value in found[:request.per_source_limit]:
                 pending.append(product(value, store, search_url, verified, search_time, search_identity,
                                        read_label=len(pending) < 12))
-        if len(failures) == len(nearby):
+        if len(failures) == len(nearby) and access_failure is None:
             if access_errors:
                 result = self.failure(access_errors[0])
                 result.stores = nearby
                 return result
+            if unreadable_stores:
+                return SourceResult(source=self.id,status='error',error_code='catalog_read_failed',
+                    stores=nearby,read_method='access_check',
+                    browser_evidence={'unreadable_store_ids':unreadable_stores,
+                                      'read_failure':{'stage':'index','code':'catalog_read_failed'}},
+                    message='Ответ адресного поиска «Пятёрочки» не содержит проверяемого списка товаров.')
             return SourceResult(source=self.id, status="error", read_method="access_check", stores=nearby,
                 message="X5 вернул карточку точки, но не удалось прочитать её поисковую выдачу.")
         offers = [offer for offer in await asyncio.gather(*pending) if offer]
@@ -618,23 +653,29 @@ class ScopedX5Catalog(X5Read):
                 window['x5_stock_observations'] = stock_observations.get(store_id,{})
         messages = []
         evidence = {"pagination": pagination}
-        if detail_failure is not None:
-            code = detail_failure["code"]
+        if unreadable_stores:
+            evidence['unreadable_store_ids'] = unreadable_stores
+        if access_failure is not None:
+            code = access_failure["code"]
             for window in pagination:
-                window.update(stop_reason=code, read_failure=detail_failure)
-            evidence.update(read_failure=detail_failure, failure_scope="source")
-            messages.append("Чтение подробных карточек остановлено после отказа доступа. Полученные адресные цены сохранены.")
+                window.update(stop_reason=code, read_failure=access_failure)
+            evidence.update(read_failure=access_failure, failure_scope="source")
+            messages.append("Чтение остановлено после отказа доступа. Полученные адресные цены сохранены.")
         if failures:
             messages.append(f"Не ответили {len(failures)} из {len(nearby)} найденных магазинов.")
         if unmapped:
             messages.append("Часть идентификаторов карты не удалось подтвердить для каталога.")
         if not offers:
             messages.append("Сопоставимых предложений с понятной обычной ценой не получено; неизвестные форматы не интерпретируются как цена.")
-        return SourceResult(source=self.id,
-                            status="partial" if failures or unmapped or not offers or detail_failure else "ok",
-                            error_code=detail_failure["code"] if detail_failure else None, offers=offers, stores=nearby,
+        blocked = access_failure is not None and not pagination
+        status = "partial" if failures or unmapped or not offers or access_failure else "ok"
+        if blocked:
+            status = "needs_login" if access_failure["code"] == "needs_login" else "network_blocked"
+        return SourceResult(source=self.id,status=status,
+                            read_method="access_check" if blocked else "api",
+                            error_code=access_failure["code"] if access_failure else None, offers=offers, stores=nearby,
                             catalog_price_evidence=price_evidence,
-                            truncated=truncated or bool(detail_failure), browser_evidence=evidence, message=" ".join(messages))
+                            truncated=truncated or bool(access_failure), browser_evidence=evidence, message=" ".join(messages))
 
 
 class PyaterochkaScoped(ScopedX5Catalog):
