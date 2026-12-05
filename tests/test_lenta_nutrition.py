@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
@@ -10,8 +11,8 @@ from grocery.budget import BudgetClient
 from grocery.catalog_labels import verified_label_origin
 from grocery.engine import Engine
 from grocery.lenta import NUTRITION_MISSING_WARNING
-from grocery.lenta_nutrition import LentaNutritionEvidence
-from grocery.lenta_photos import LentaPhotos
+from grocery.lenta_nutrition import LentaNutritionEvidence, PUBLIC_CARD_SCOPE
+from grocery.lenta_photos import LentaPhotos, offer_target
 from grocery.list_workflow import nutrition_summary, verified_nutrition
 from grocery.models import Nutrition, SearchRequest
 from grocery.ranking import rank
@@ -373,3 +374,49 @@ async def test_lenta_nutrition_in_saved_product_api_is_local_and_branch_scoped(t
         assert engine._get_snapshot(search_id).results[0].offers == [other_branch, original]
     finally:
         await engine.transport.close()
+
+
+def test_public_card_can_complete_exact_pack_without_counting_a_package_photo(tmp_path):
+    title = 'Яйцо куриное С1 ЛЕНТА FRESH, 10шт'
+    original = listed_offer().model_copy(update={
+        'name':title,'amount':10,'amount_unit':'piece','price_basis':'package','metrics':{}})
+    target = replace(offer_target(original),amount=10)
+    original = original.model_copy(update={'amount':10.0})
+    assert target.identity() != offer_target(original).identity()
+    reference = published(PICTURED) | {'published_name':title}
+    ledger = LentaNutritionEvidence(tmp_path)
+    assert ledger.record_public_card(target,reference)['inserted']
+    assert not ledger.record_public_card(target,reference)['inserted']
+    assert not (tmp_path/'lenta-photos.sqlite3').exists()
+    wrong_variant = original.model_copy(update={'name':title.replace('10шт','20шт'),'amount':20})
+    other_branch = original.model_copy(update={'store':STORE.model_copy(update={'id':'327'})})
+    enriched, wrong, other = ledger.apply_offers([original,wrong_variant,other_branch])
+    assert wrong is wrong_variant
+    assert enriched.nutrition.protein == other.nutrition.protein == 24
+    assert verified_label_origin(enriched) == {
+        'scope':PUBLIC_CARD_SCOPE,'source_url':reference['source_url'],'observed_at':reference['read_at'],
+        'cache_hit':True,'archived':False}
+    assert enriched.model_dump(exclude={'nutrition','metrics','warnings'}) == original.model_dump(exclude={'nutrition','metrics','warnings'})
+    with pytest.raises(ValueError,match='размер упаковки'):
+        ledger.record_public_card(offer_target(wrong_variant),reference)
+    with pytest.raises(ValueError,match='все четыре'):
+        ledger.record_public_card(target,reference | {'values':{'basis':'100g','protein':24}})
+    with pytest.raises(ValueError,match='артикул'):
+        ledger.record_public_card(target,reference | {'source_url':reference['source_url'].replace(SKU,'999999')})
+
+
+def test_public_card_conflict_removes_previously_projected_label(tmp_path):
+    title = 'Яйцо куриное С1 ЛЕНТА FRESH, 10шт'
+    original = listed_offer().model_copy(update={
+        'name':title,'amount':10,'amount_unit':'piece','price_basis':'package','metrics':{}})
+    target = offer_target(original)
+    ledger = LentaNutritionEvidence(tmp_path)
+    reference = published(PICTURED) | {'published_name':title}
+    assert ledger.record_public_card(target,reference)['inserted']
+    enriched, = ledger.apply_offers([original])
+    assert ledger.record_public_card(target,reference | {'values':PICTURED | {'fat':21}})['inserted']
+    conflict, = ledger.apply_offers([enriched])
+    assert conflict.nutrition.basis=='unknown'
+    assert conflict.metrics['nutrition_evidence']['state']=='conflicting'
+    assert conflict.metrics['nutrition_evidence']['different_fields']==['fat']
+    assert verified_label_origin(conflict) is None

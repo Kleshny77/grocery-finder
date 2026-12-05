@@ -247,6 +247,8 @@ async def test_exact_lenta_photo_survives_without_price_and_reuses_bound_proof(t
     ({"storeId": 327}, "context_unverified"),
     ({"name": TITLE.replace("50%", "45%")}, "context_unverified"),
     ({"isWeight": False}, "context_unverified"),
+    ({"images": []}, "photo_not_published"),
+    ({"images": [{"pathLarge": IMAGE.replace(SKU,"123456")}]}, "photo_url_unverified"),
     ({"images": [{"pathLarge": IMAGE.replace("package.png", "new.png")}]}, "photo_set_changed"),
 ])
 async def test_lenta_photo_mismatched_exact_card_never_fetches_cdn(tmp_path, changes, state):
