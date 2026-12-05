@@ -81,6 +81,107 @@ def test_stale_branch_probe_uses_home_coordinates_and_skips_recent_attempts():
     assert oldest_branch(branches, {}, {'magnit'}, now=now) is None
 
 
+@pytest.mark.parametrize('upstream_ok', [True, False])
+def test_branch_price_expiry_reuses_lost_start_and_preserves_previous_quote(tmp_path, monkeypatch, upstream_ok):
+    import grocery.background_maintenance as maintenance
+    import grocery.coverage_journal as coverage_journal
+    from grocery.coverage import coverage_inventory
+    from grocery.models import Offer, SearchRequest, SourceResult, Store
+    from grocery.zones import location_for
+
+    def stamp(seconds):
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+
+    expires = time.time()-120
+    clock = expires-1
+    monkeypatch.setattr(maintenance.time, 'time', lambda: clock)
+    home = location_for()
+    store = Store(id='996661',name='Магнит',address='Москва, Тестовая улица, 9',
+                  latitude=home.latitude,longitude=home.longitude)
+    unpriced = {'source': 'dixy', 'store_id': '1660',
+                'store': store.model_dump(), 'probe_kind': 'first_address_price'}
+    monkeypatch.setattr(maintenance,'unpriced_branch',lambda _coverage, _state, *, now:
+                        unpriced if now>=expires else None)
+    request = SearchRequest(query='Молоко 900 мл')
+    previous = Offer(id='milk',source='magnit',name=request.query,price_rub=79,fulfillment='pickup',
+                     sales_channel='magnit_in_store',store=store,store_context_verified=True,
+                     observed_at=stamp(expires-900),price_valid_until=stamp(expires))
+    current_price_is_valid = coverage_journal.price_is_current
+    journal = coverage_journal.CoverageJournal(tmp_path)
+    branch_row = store.model_dump() | {'source': 'magnit', 'evidence': 'official_locator', 'distance_m': 0}
+    (tmp_path/'coverage-home-3km.json').write_text(json.dumps({
+        'stores': [branch_row], 'generated_at': stamp(expires-900), 'inventory_complete': False,
+        'latitude':home.latitude, 'longitude':home.longitude, 'radius_m':home.radius_m}))
+    with monkeypatch.context() as seed:
+        seed.setattr(coverage_journal,'price_is_current',lambda value: current_price_is_valid(
+            value,datetime.fromtimestamp(clock,timezone.utc)))
+        journal.record(request, SourceResult(source='magnit',status='ok',offers=[previous],stores=[store],
+                                             observed_at=previous.observed_at))
+
+    new = previous.model_copy(update={'observed_at':stamp(expires+2),'price_valid_until':None,'price_rub':109})
+    seen = []
+    new_jobs = {}
+    compared = []
+
+    class PriceLedger:
+        def compare(self, offers, _wishes, *, check_wishes):
+            assert not check_wishes
+            compared.extend(row['price_rub'] for row in offers)
+
+    def inventory():
+        return coverage_inventory(observations=journal.data,runtime=tmp_path)
+
+    def handle(http_request):
+        nonlocal clock
+        path = http_request.url.path
+        if path=='/api/coverage':
+            return httpx.Response(200,json=inventory())
+        if path=='/api/search-jobs/start':
+            key = http_request.headers['Idempotency-Key']
+            seen.append((key,json.loads(http_request.content)))
+            if key not in new_jobs:
+                clock = expires+3
+                status = 'ok' if upstream_ok else 'network_blocked'
+                journal.record(request, SourceResult(source='magnit',status=status,stores=[store],
+                    observed_at=stamp(clock),offers=[new] if upstream_ok else []))
+                new_jobs[key] = {'status':'complete','job_id':'saved','search_id':'lookup',
+                                 'sources':[{'source':'magnit','status':status}]}
+                raise httpx.ReadTimeout('response lost after starting',request=http_request)
+            return httpx.Response(200,json=new_jobs[key])
+        if path=='/api/search/lookup/catalog-prices':
+            rows = [previous.model_dump()]
+            if upstream_ok:
+                rows.append(new.model_dump())
+            return httpx.Response(200,json={'offers':rows})
+        assert path=='/api/wishlist'
+        return httpx.Response(200,json={'items':[]})
+
+    ledger = PriceLedger()
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        maintenance.refresh_branch(tmp_path,client,{},ledger)
+        assert not seen
+        clock = expires+1
+        with pytest.raises(httpx.ReadTimeout):
+            maintenance.refresh_branch(tmp_path,client,{},ledger)
+        restored = read_status(tmp_path)
+        maintenance.refresh_branch(tmp_path,client,restored,ledger)
+        assert not restored.get('active_branch_refresh')
+        coverage = client.get('/api/coverage').json()
+        branch = next(row for row in coverage['stores'] if row['id']==store.id)
+
+    assert len(new_jobs)==1 and len(seen)==2 and seen[0]==seen[1]
+    assert seen[0][1]['query']==previous.name
+    assert seen[0][1]['sources']==['magnit']
+    assert restored['last_branch_refresh']['unconfirmed_price_rows']==1
+    assert restored['last_branch_refresh']['price_rows']==int(upstream_ok)
+    assert compared==([109] if upstream_ok else [])
+    price = branch['price_evidence_by_scope']['branch_catalog']
+    expected = new if upstream_ok else previous
+    assert price['observed_at']==expected.observed_at and price['price_rub']==expected.price_rub
+    assert price['validity']==('unknown' if upstream_ok else 'expired')
+    assert coverage['mandatory_progress']['with_branch_catalog_price_within_24h']==int(upstream_ok)
+
+
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     now = time.time()
     exact = {'id':'1660', 'source':'dixy', 'identity_status':'source_record',
