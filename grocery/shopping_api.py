@@ -286,6 +286,7 @@ def install(app,engine,jobs):
                 'note':'Автоматическая загрузка ресурсов страницы изолированным браузером не входит в счётчик HTTP/API-запросов адаптера'},
             'catalog_category_queue':{'magnit':{'endpoint':'/api/promotion-scan-jobs/start',
                                                'request_field':'snapshot_next_categories',
+                                               'field_audit_mode':'snapshot_automatic_details',
                                                'max_batch_categories':8},
                                       'pyaterochka':{'endpoint':'/api/catalog-queue/continue',
                                                      'field_audit_limit':'x5_field_limit',

@@ -64,6 +64,7 @@ BRANCH_REFRESH_INTERVAL = 15 * 60
 BRANCH_PROBE_COOLDOWN = 6 * 3600
 MAGNIT_SCAN_INTERVAL = 15 * 60
 MAGNIT_TREE_BATCH_SIZE = 4
+MAGNIT_FIELD_BATCH_SIZE = 8
 MAGNIT_SCAN_JOBS = '/api/promotion-scan-jobs/'
 GLOBUS_DISCOVERY_INTERVAL = 24 * 3600
 RETAILER_BLOCKS = {'access_check', 'captcha', 'http_forbidden', 'rate_limited', 'network_blocked', 'needs_login',
@@ -809,7 +810,7 @@ def scan_magnit_tick(runtime, client, state, ledger):
     state['status'] = 'magnit_catalog_checked'
 
 
-def magnit_tree_branch(coverage, state, *, clock):
+def magnit_tree_branch(coverage, state, *, clock, for_fields=False):
     closed = {str(row['store_id']) for row in coverage['mandatory_progress']['closed_exclusions'] if row['source']=='magnit'}
     preferred = state.get('magnit_tree_store')
     deferred = state.get('magnit_tree_deferred', {})
@@ -817,7 +818,8 @@ def magnit_tree_branch(coverage, state, *, clock):
     candidates = []
     for (source, store_id), group in branch_groups(coverage['stores']).items():
         if (source != 'magnit' or not re.fullmatch(r'[0-9]{1,14}',store_id) or store_id in closed
-                or max(deferred.get(store_id,0),paused.get('magnit:'+store_id,0)) > clock):
+                or paused.get('magnit:'+store_id,0)>clock
+                or deferred.get(store_id,0)>clock and not (for_fields and store_id==preferred)):
             continue
         row = next(item for item in group if str(item['id'])==store_id)
         if (row.get('identity_status') != 'source_record' or row.get('identity_conflict') or row.get('canonical_store_id')
@@ -827,6 +829,30 @@ def magnit_tree_branch(coverage, state, *, clock):
         metres = row.get('distance_m')
         candidates.append(((store_id!=preferred, metres is None, metres or 0, store_id),row))
     return min(candidates,key=lambda item:item[0],default=(None,None))[1]
+
+
+def finish_magnit_fields(state, active, result, *, clock, pause):
+    branch = active['store_id']
+    reason = result.get('stop_reason') or result.get('error_code')
+    fields_only = state.get('magnit_tree_deferred',{}).get(branch,0)>clock
+    if reason in {'field_snapshot_no_longer_current','snapshot_context_changed','category_context_mismatch','catalog_tree_changed'}:
+        state.get('magnit_tree_deferred',{}).pop(branch,None)
+        fields_only = False
+    interrupted = reason=='process_interrupted'
+    attempted = result.get('details_attempted',0)
+    state['magnit_tree_fields_due'] = interrupted or pause>clock or (fields_only and attempted>0 and not reason)
+    delay = INTERVAL_SECONDS if state['magnit_tree_fields_due'] else MAGNIT_SCAN_INTERVAL-INTERVAL_SECONDS
+    state['magnit_tree_next_at'] = max(pause,clock+delay)
+    snapshot = result.get('snapshot') or {}
+    state['last_magnit_fields'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,
+                                   'snapshot_id':active['request']['snapshot_id'],
+                                   'category_id':active['request']['snapshot_category_id'],
+                                   'status':result.get('status'),'stop_reason':reason,'attempted_cards':attempted,
+                                   'field_coverage':snapshot.get('field_coverage'),
+                                   'nutrition_evidence':snapshot.get('nutrition_evidence')}
+    if pause>clock:
+        state['last_magnit_fields']['retry_after'] = pause
+    state['status'] = 'magnit_fields_checked'
 
 
 def scan_magnit_tree_tick(runtime, client, state):
@@ -843,34 +869,59 @@ def scan_magnit_tree_tick(runtime, client, state):
                 or type(capability.get('max_batch_categories')) is not int or capability['max_batch_categories'] < MAGNIT_TREE_BATCH_SIZE):
             state['status'] = 'magnit_tree_unsupported'
             return
-        branch = magnit_tree_branch(get(client,'/api/coverage'),state,clock=clock)
+        coverage = get(client,'/api/coverage')
+        field_request = None
+        if (state.get('magnit_tree_fields_due') is True
+                and capability.get('field_audit_mode')=='snapshot_automatic_details'):
+            from .magnit_field_jobs import next_magnit_field_job
+
+            branch = magnit_tree_branch(coverage,state,clock=clock,for_fields=True)
+            if branch:
+                field_request = next_magnit_field_job(runtime,branch)
+        if not field_request:
+            state['magnit_tree_fields_due'] = False
+            branch = magnit_tree_branch(coverage,state,clock=clock)
         if not branch:
             state['status'] = 'magnit_tree_no_branch'
             return
-        active = {'store_id':str(branch['id']),'attempt_key':'magnit-tree-'+uuid.uuid4().hex,
-                  'request':{'source':'magnit','store_ids':[str(branch['id'])],'record_snapshot':True,
-                             'snapshot_next_categories':MAGNIT_TREE_BATCH_SIZE,'max_pages':4,
-                             'budget_seconds':60,'max_requests':36,
-                             'location':{'latitude':branch['latitude'],'longitude':branch['longitude'],
-                                         'address':branch['address'],'radius_m':100}}}
+        request = {'source':'magnit','store_ids':[str(branch['id'])],'record_snapshot':True,
+                   'budget_seconds':60,'max_requests':36,
+                   'location':{'latitude':branch['latitude'],'longitude':branch['longitude'],
+                               'address':branch['address'],'radius_m':100}}
+        if field_request:
+            request.update(field_request,snapshot_detail_limit=MAGNIT_FIELD_BATCH_SIZE,
+                           snapshot_verify_photos=True,snapshot_automatic_details=True,max_pages=1)
+        else:
+            request.update(snapshot_next_categories=MAGNIT_TREE_BATCH_SIZE,max_pages=4)
+        active = {'store_id':str(branch['id']),'attempt_key':'magnit-tree-'+uuid.uuid4().hex,'request':request}
         state['active_magnit_tree'] = active
-        state['status'] = 'magnit_tree_running'
+        state['status'] = 'magnit_fields_running' if field_request else 'magnit_tree_running'
         save_status(runtime,state)
-    start = start_magnit_job(runtime,client,state,active,'magnit_tree_running')
+    field_job = active['request'].get('snapshot_automatic_details') is True
+    running = 'magnit_fields_running' if field_job else 'magnit_tree_running'
+    start = start_magnit_job(runtime,client,state,active,running)
     if start.get('status') == 'busy':
         return
     result = wait_job(client,start,MAGNIT_SCAN_JOBS,75)
+    clock = time.time()
+    pause = CatalogQueue(runtime).source_retry_after('magnit')
+    if pause>clock:
+        paused = state.setdefault('source_paused_until',{})
+        paused['magnit'] = max(paused.get('magnit',0),pause)
+    if field_job:
+        finish_magnit_fields(state,active,result,clock=clock,pause=pause)
+        state.pop('active_magnit_tree')
+        save_status(runtime,state)
+        return
     interrupted = result.get('stop_reason')=='process_interrupted'
     progress = result.get('partial') if interrupted else result
     categories = (progress or {}).get('categories',[])
-    clock = time.time()
     menu_reconfirmed = result.get('menu_reconfirmed') is True
     completed = sum(row.get('state')=='read' for row in categories) if menu_reconfirmed else 0
     resumable = any(type(row.get('next_unread_offset')) is int and row['next_unread_offset']>0
                     for row in categories if row.get('state')=='partial')
     reason = result.get('stop_reason') or result.get('error_code')
     branch = active['store_id']
-    pause = CatalogQueue(runtime).source_retry_after('magnit')
     deferred = {key:until for key,until in state.get('magnit_tree_deferred',{}).items() if until>clock}
     if pause<=clock and reason!='source_paused' and not (resumable or completed or interrupted):
         # A saturated or unverified branch must not take every future slot.
@@ -878,15 +929,15 @@ def scan_magnit_tree_tick(runtime, client, state):
                                   or result.get('selected_category_ids')==[] else JOB_FAILURE_COOLDOWN)
     state['magnit_tree_deferred'] = deferred
     state['magnit_tree_store'] = branch
-    state['magnit_tree_next_at'] = max(pause,clock+(INTERVAL_SECONDS if resumable or interrupted else MAGNIT_SCAN_INTERVAL))
+    state['magnit_tree_fields_due'] = menu_reconfirmed and not resumable and not interrupted
+    early = resumable or interrupted or state['magnit_tree_fields_due']
+    state['magnit_tree_next_at'] = max(pause,clock+(INTERVAL_SECONDS if early else MAGNIT_SCAN_INTERVAL))
     state['last_magnit_tree'] = {'store_id':branch,'job_id':active.get('job_id'),'finished_at':clock,'status':result.get('status'),
                                  'stop_reason':reason,'completed_categories':completed,
                                  'pending_categories':len((progress or {}).get('pending_category_ids',[])),
                                  'menu_reconfirmed':menu_reconfirmed}
     if pause>clock:
         state['last_magnit_tree']['retry_after'] = pause
-        paused = state.setdefault('source_paused_until',{})
-        paused['magnit'] = max(paused.get('magnit',0),pause)
     state.pop('active_magnit_tree')
     state['status'] = 'magnit_tree_checked'
     save_status(runtime,state)

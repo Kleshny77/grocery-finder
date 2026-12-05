@@ -7,6 +7,7 @@ import pytest
 
 from grocery.budget import consume
 from grocery.deep_catalog import CatalogSnapshots
+from grocery.magnit_field_jobs import next_magnit_field_job, scheduled_card_candidates
 from grocery.magnit_scan import SORT
 from grocery.promotion_scan import PromotionScanRequest
 from tests.test_magnit_category_snapshot import (
@@ -16,9 +17,11 @@ from tests.test_magnit_category_snapshot import (
     MILK,
     STORE,
     MagnitCategoryAPI,
+    native_label,
     scan_client,
     submit_snapshot,
 )
+from tests.test_product_media import png
 
 
 EGGS_ID = EGGS['id']
@@ -114,6 +117,66 @@ def snapshot_url(ident):
 
 def category_call(category, offset=0):
     return 'category', category, offset
+
+
+@pytest.mark.asyncio
+async def test_scheduled_cards_drain_exact_details_and_stop_if_menu_changes(tmp_path):
+    class Publisher(MagnitBatchAPI):
+        async def read(self, url, *, method='GET', **kwargs):
+            path = urlsplit(url).path
+            if '/goods/' in path and '/stores/' in path:
+                consume()
+                sku = path.split('/')[-3]
+                self.calls.append(('detail',sku))
+                return {'id':sku,'name':f'Молоко {sku} 500 мл','storeCode':STORE.id,'quantity':7,
+                        'pageUrl':f'https://magnit.ru/product/{sku}?shopCode={STORE.id}&shopType=1&catalogType=1',
+                        'gallery':[{'type':'IMAGE','url':f'https://images-foodtech.magnit.ru/fixture/{sku}.png'}],
+                        'details':[native_label(('ккал',50),('белки',3),('жиры',2),('углеводы',5))]}
+            return await super().read(url,method=method,**kwargs)
+
+    pictures = []
+    def serve_image(request):
+        consume()
+        pictures.append(request.url.path)
+        scanline = b'\0\xff\xff\xff' if request.url.path.endswith('2001.png') else b'\0\x00\x00\x00'
+        return httpx.Response(200,headers={'Content-Type':'image/png'},content=png(scanline))
+
+    publisher = Publisher()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve_image)) as images:
+        async with scan_client(tmp_path,publisher,http=images) as client:
+            initial = await submit_snapshot(client,batch_body(MILK_ID))
+            sid = initial['categories'][0]['snapshot_id']
+            request = {**BODY,**next_magnit_field_job(tmp_path,STORE.model_dump()),'snapshot_detail_limit':1,
+                       'snapshot_automatic_details':True,'snapshot_verify_photos':True}
+            assert request['snapshot_id']==sid
+            archive = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3',read_only=True)
+            before = archive.pages(sid)
+            first = await submit_snapshot(client,request)
+            second = await submit_snapshot(client,request)
+            assert first['details_attempted']==second['details_attempted']==1
+            assert (await submit_snapshot(client,request))['details_attempted']==0
+            assert next_magnit_field_job(tmp_path,STORE.model_dump()) is None
+            assert second['snapshot']['field_coverage']['complete_card']['confirmed']==2
+            assert archive.pages(sid)==before
+            publisher.add_child = True
+            refused = await submit_snapshot(client,request)
+            assert refused['stop_reason']=='field_snapshot_no_longer_current'
+    assert [call for call in publisher.calls if call[0]=='detail']==[('detail','2001'),('detail','2002')]
+    assert pictures==['/fixture/2001.png','/fixture/2002.png']
+
+
+@pytest.mark.asyncio
+async def test_scheduled_cards_retry_only_transient_failures_after_cooldown(tmp_path):
+    async with scan_client(tmp_path,MagnitBatchAPI()) as client:
+        initial = await submit_snapshot(client,batch_body(MILK_ID))
+    ident = initial['categories'][0]['snapshot_id']
+    snapshots = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3')
+    clock = datetime.now(timezone.utc)
+    snapshots.record_detail(ident,'2001',{'state':'card_read_failed'},clock.isoformat())
+    snapshots.record_detail(ident,'2002',{'state':'card_not_found'},clock.isoformat())
+    assert not scheduled_card_candidates(snapshots,ident,clock=clock)[0]
+    pending, retry = scheduled_card_candidates(snapshots,ident,clock=clock+timedelta(hours=1))
+    assert set(pending)==set(retry)=={'2001'}
 
 
 def test_batch_categories_are_omitted_only_from_ordinary_request_fingerprints():
