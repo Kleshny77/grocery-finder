@@ -32,6 +32,9 @@ ANCESTRY = [
 ]
 HEAD = tuple(range(101, 111))
 TAIL = (111, 112)
+EMPTY_SECTION = ('<div class="m-catalog__empty m-empty"><div class="m-empty__title">Здесь пока пусто</div>'
+                 '<p class="m-empty__text">В вашем магазине сейчас нет товаров из этого раздела. '
+                 'Загляните в соседние разделы или выберите другой адрес.</p></div>')
 
 
 def category_menu(*, extra_links=''):
@@ -82,6 +85,29 @@ def test_magnolia_count_belongs_to_the_matching_category_heading():
     page = category_page(range(1, 5), price=91, navigation='') + unrelated
     with pytest.raises(ValueError, match='^category_pagination_unverified$'):
         validate_category_window(page, url=BASE + CATEGORY, path=CATEGORY, title=CATEGORY_TITLE, page=1)
+
+
+@pytest.mark.parametrize(('page_number','ids','count','native_id','navigation'), [
+    (2, (), None, 394, ''),
+    (1, (101,), None, 394, ''),
+    (1, (), '1 товар', 394, ''),
+    (1, (), None, None, ''),
+    (1, (), None, 394, f'<link rel="next" href="{CATEGORY}?PAGEN_1=2">'),
+])
+def test_published_empty_section_rejects_conflicting_signals(page_number, ids, count, native_id, navigation):
+    html = category_page(ids, price=91, count=count, native_id=native_id, navigation=navigation + EMPTY_SECTION)
+    url = BASE + CATEGORY + ('?PAGEN_1=2' if page_number == 2 else '')
+
+    with pytest.raises(ValueError, match='^category_pagination_context_changed$'):
+        validate_category_window(html, url=url, path=CATEGORY, title=CATEGORY_TITLE, page=page_number)
+
+
+def test_generic_empty_page_without_the_store_statement_is_still_unknown():
+    html = category_page((), price=91, native_id=394, navigation=EMPTY_SECTION.replace(
+        'В вашем магазине сейчас нет товаров из этого раздела.', 'Результаты временно не отображаются.'))
+
+    with pytest.raises(ValueError, match='^category_pagination_unverified$'):
+        validate_category_window(html, url=BASE + CATEGORY, path=CATEGORY, title=CATEGORY_TITLE, page=1)
 
 
 def category_context_response(request, *, menu_html=None):

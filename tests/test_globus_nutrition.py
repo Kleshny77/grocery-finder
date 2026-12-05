@@ -260,12 +260,25 @@ async def test_package_separator_preserves_decimal_range_and_original_returned_n
     ("Камбала жареная 150-400г", "Камбала жареная с чесноком, 150-400г", {}),
     ("Камбала жареная 150-400г", "Камбала жареная, 150-400г", {"id": "000000000000743915_ST"}),
     ("Камбала жареная 150-400г", "Камбала жареная, 150-400г", {"url": "/products/another-743914_ST/"}),
+    ("Напиток Глобус Содовая сильногазированный , 0,33л", "Напиток Глобус Содовая сильногазированный, 0,34л", {}),
 ])
 def test_separator_normalization_cannot_change_variant_sku_or_url(name, returned_name, change):
     sku, path = "000000000000743914_ST", "/products/weighted-fixture-743914_ST/"
     product = {"id": sku, "url": path, "name": returned_name, "food_energy": ENERGY} | change
     result = labels.product_label_evidence(product, sku, name, path, CATEGORY_STAMP)
     assert result["status"] == "identity_unverified" and "nutrition" not in result
+
+
+def test_separator_spacing_matches_the_same_drink_variant():
+    sku = "000000000000644368_ST"
+    path = "/products/napitok-globus-sodovaya-silnogazirovannyj--033l-644368_ST/"
+    listing = "Напиток Глобус Содовая сильногазированный , 0,33л"
+    title = "Напиток Глобус Содовая сильногазированный, 0,33л"
+    product = {"id": sku, "url": path, "name": title, "food_energy": ENERGY}
+
+    result = labels.product_label_evidence(product, sku, listing, path, CATEGORY_STAMP)
+
+    assert result["status"] == "observed" and result["returned_name"] == title
 
 
 @pytest.mark.asyncio

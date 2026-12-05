@@ -27,7 +27,7 @@ ENERGY_FIELDS = {"energy": "kcal", "protein": "protein", "fat": "fat", "carbohyd
 DECIMAL = r"[0-9]{1,6}(?:[.,][0-9]{1,6})?"
 AMOUNT = re.compile(rf"({DECIMAL})(?:\s*[-–—]\s*({DECIMAL}))?")
 LABEL_FIELDS = (*ENERGY_FIELDS.values(), "fiber")
-PACKAGE_SEPARATOR = re.compile(r", (?=[0-9][0-9.,-]*\s*(?:кг|г|мл|л|шт)\b)")
+PACKAGE_SEPARATOR = re.compile(r" ?, (?=[0-9][0-9.,-]*\s*(?:кг|г|мл|л|шт)\b)")
 
 
 def parse_nutrition(product):
@@ -74,7 +74,7 @@ def complete_nutrition(label):
 
 
 def label_title(value):
-    # The same weighted SKU can include a comma before its weight in the detail title.
+    # Listing and detail titles can space the separator before the package size differently.
     # Decimal commas and the actual quantity or range are part of the variant.
     return PACKAGE_SEPARATOR.sub(" ", clean(value).casefold())
 
