@@ -21,6 +21,8 @@ PRICE_CONTEXT = {
     'dixy_http_store':('direct','dixy_http_address_card'),
     'dixy_web_store':('dixy_web_store','native_store_directory_and_product_address'),
 }
+PRICE_GAPS = ('price_hidden', 'numeric_price_missing', 'weighted_price_unverified')
+LATEST_PRICE_STATES = ('confirmed', *PRICE_GAPS, 'conflicting', 'unverified')
 
 
 def addressed_pass(row):
@@ -141,6 +143,34 @@ def pass_field_coverage(runtime, rows, read_at):
     return summaries
 
 
+def latest_price_observation(anchors):
+    prices, cards = defaultdict(set), defaultdict(set)
+    for anchor in anchors:
+        if (observed := card_observed_time(anchor.get('price_observed_at'))) is not None:
+            prices[observed].add((anchor['price_rub'], anchor['requires_loyalty']))
+        if (observed := card_observed_time(anchor.get('address_observed_at'))) is not None:
+            cards[observed].add(anchor.get('price_gap') or 'unverified')
+    latest = max(prices.keys() | cards.keys())
+    quotes = prices.get(latest,set())
+    states = cards.get(latest,set()) - {'unverified'}
+    if len(quotes) + len(states) > 1:
+        return 'conflicting', latest
+    if quotes:
+        return 'confirmed', latest
+    return next(iter(states),'unverified'), latest
+
+
+def price_read_summary(keys, observations, cutoff):
+    counts = Counter()
+    recent_confirmed = 0
+    for key in keys:
+        state, stamp = observations[key]
+        counts[state] += 1
+        recent_confirmed += state == 'confirmed' and stamp >= cutoff
+    return {'total':len(keys), 'confirmed_last_24h':recent_confirmed,
+            'states':{state:counts[state] for state in LATEST_PRICE_STATES}}
+
+
 def branch_field_coverage(runtime, rows, read_at):
     """Union exact variants from the saved search passes of each branch/channel."""
     recent_cutoff = read_at-86400
@@ -160,15 +190,21 @@ def branch_field_coverage(runtime, rows, read_at):
             for article, anchor in address_field_anchors(row,as_of=read_at).items():
                 if key := product_key(article,anchor['product_id'],anchor['title'],anchor['url']):
                     card = cards[article] if 'address_observed_at' in anchor else {}
+                    if 'price_observed_at' in anchor:
+                        anchor['requires_loyalty'] = row['sku_prices'][article].get('requires_loyalty') is True
+                    reason = card.get('price_gap') or row.get('sku_price_gaps',{}).get(article)
+                    if reason in PRICE_GAPS and card:
+                        anchor['price_gap'] = reason
                     evidence[key].append((anchor,card))
         reusable = DixyProductFields(runtime).lookup_observations(evidence,read_at)
-        prices, labels, photos = {}, {}, {}
+        prices, latest_prices, labels, photos = {}, {}, {}, {}
         website, recent_website = Counter(), Counter()
         categories = defaultdict(set)
         category_names = defaultdict(set)
         conflicting_categories = 0
         for key, observations in evidence.items():
             anchors = [anchor for anchor,_ in observations]
+            latest_prices[key] = latest_price_observation(anchors)
             times = [card_observed_time(anchor['price_observed_at']) for anchor in anchors if 'price_observed_at' in anchor]
             if times:
                 prices[key] = max(times)
@@ -213,6 +249,7 @@ def branch_field_coverage(runtime, rows, read_at):
             'catalog_field_coverage':catalog_field_coverage(evidence,price=prices,exact_name=evidence,
                 nutrition=labels,working_photo=working_photos),
             'dated_price_last_24h':{'confirmed':len(recent_prices),'total':len(evidence)},
+            'latest_price_observation':price_read_summary(evidence,latest_prices,recent_cutoff),
             'latest_dated_price_at':datetime.fromtimestamp(max(prices.values()),timezone.utc).isoformat() if prices else None,
             'website_buyability':{key:website[key] for key in website_names.values()},
             'website_buyability_last_24h':{key:recent_website[key] for key in website_names.values()},
@@ -221,7 +258,8 @@ def branch_field_coverage(runtime, rows, read_at):
                  **({'category_name':next(iter(category_names[category]))} if len(category_names[category]) == 1 else {}),
                  'catalog_field_coverage':catalog_field_coverage(keys,price=prices,exact_name=keys,
                     nutrition={key:labels[key] for key in keys & labels.keys()}, working_photo=working_photos),
-                 'dated_price_last_24h':{'confirmed':len(keys & recent_prices),'total':len(keys)}}
+                 'dated_price_last_24h':{'confirmed':len(keys & recent_prices),'total':len(keys)},
+                 'latest_price_observation':price_read_summary(keys,latest_prices,recent_cutoff)}
                 for category,keys in sorted(categories.items())
             ],
             'category_membership':{'with_category':with_category,'missing_category':len(evidence)-with_category-conflicting_categories,

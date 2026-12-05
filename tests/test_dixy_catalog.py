@@ -133,6 +133,7 @@ async def test_dixy_search_and_journal_distinguish_index_from_address_cards(tmp_
         assert check['state']==source['readiness']==journal['last_attempt']['state']=='prices_unverified'
         assert 'last_catalog_read' not in journal and 'last_price_example' not in journal
         assert len(page['dixy_card_observations'])==(10 if mode=='all_hidden' else 0)
+        assert all(card['price_gap']=='price_hidden' for card in page['dixy_card_observations'].values())
         assert source['readiness_label'].startswith('Адресные карточки' if mode=='all_hidden' else 'Индекс сети')
         gap = next(row for row in result['comparison_gaps']['sources'] if row['source']=='dixy')
         assert gap['branches'][0]['state']=='prices_unverified'

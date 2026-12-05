@@ -119,6 +119,44 @@ async def test_dixy_branch_coverage_combines_exact_variants_and_preserves_channe
 
 
 @pytest.mark.asyncio
+async def test_dixy_latest_address_price_distinguishes_hidden_weighted_and_unknown_from_history(tmp_path):
+    clock = datetime.now(timezone.utc)
+    old = clock - timedelta(hours=25)
+    recent = clock - timedelta(minutes=5)
+    latest = clock - timedelta(minutes=1)
+    progress = CatalogProgress(tmp_path)
+    hidden, missing, weighted, unknown, conflicted, current, stale = [
+        variant(str(article), 180) | {'category_id':'12'} for article in range(100,107)
+    ]
+    history = [hidden, missing, weighted, unknown, conflicted]
+    save_pass(progress, 'исходная проверка', recent, cards=history, prices=[(card,recent) for card in history])
+    save_pass(progress, 'проверка карточек', latest, cards=[
+        hidden | {'price_gap':'price_hidden'}, missing | {'price_gap':'numeric_price_missing'},
+        weighted | {'price_gap':'weighted_price_unverified'}, unknown,
+        conflicted | {'price_gap':'price_hidden'}, current,
+    ], prices=[(current,latest)])
+    save_pass(progress, 'противоречащая карточка', latest, cards=[conflicted], prices=[(conflicted,latest)])
+    save_pass(progress, 'давняя цена', old, cards=[stale], prices=[(stale,old)])
+    save_pass(progress, 'прежнее окно прямого канала', recent, cards=[hidden], prices=[(hidden,recent)], channel=WEB)
+
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            response = (await api.get('/api/catalog-progress?dixy_store_id=1604')).raise_for_status().json()
+    finally:
+        await engine.transport.close()
+
+    http, web = sorted(response['dixy_branch_coverage'],key=lambda row:row['channel'])
+    assert http['dated_price_last_24h']=={'confirmed':6,'total':7}
+    assert http['latest_price_observation']=={'confirmed_last_24h':1,'total':7,'states':{
+        'confirmed':2,'price_hidden':1,'numeric_price_missing':1,
+        'weighted_price_unverified':1,'unverified':1,'conflicting':1}}
+    category, = http['published_categories']
+    assert category['latest_price_observation']==http['latest_price_observation']
+    assert web['latest_price_observation']['confirmed_last_24h']==1
+
+
+@pytest.mark.asyncio
 async def test_dixy_photo_coverage_respects_each_address_card_and_latest_branch_photo(tmp_path):
     clock = datetime.now(timezone.utc)
     older = clock - timedelta(minutes=10)

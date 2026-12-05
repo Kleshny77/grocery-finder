@@ -196,6 +196,16 @@ def card_nutrition(row):
     return None
 
 
+def card_price_gap(row):
+    if row.get('hidePrice') is True:
+        return 'price_hidden'
+    if (number(row.get('priceSimple')) or 0) <= 0:
+        return 'numeric_price_missing'
+    if weighted_card(row):
+        return 'weighted_price_unverified'
+    return None
+
+
 def addressed_card_observations(store, products):
     """Keep independent fields even if the price is hidden or its unit is ambiguous."""
     from .dixy_detail_fields import dixy_photo_urls
@@ -217,6 +227,8 @@ def addressed_card_observations(store, products):
             card['category_id'] = category
             if label := category_name(row.get('section')):
                 card['category_name'] = label
+        if reason := card_price_gap(row):
+            card['price_gap'] = reason
         if step := card_order_step(row):
             card['order_step'] = step
         if nutrition := card_nutrition(row):
@@ -266,13 +278,7 @@ def article_failure(rows, exact, candidate, store):
     row, = exact
     if not same_address(card_store_address(row), store.address):
         return 'store_context_unverified'
-    if row.get('hidePrice') is True:
-        return 'price_hidden'
-    if (number(row.get('priceSimple')) or 0) <= 0:
-        return 'numeric_price_missing'
-    if weighted_card(row):
-        return 'weighted_price_unverified'
-    return 'card_unverified'
+    return card_price_gap(row) or 'card_unverified'
 
 
 def price_retry_evidence(discovery, attempted, unresolved, reasons, failed, *, card_observations=None):
