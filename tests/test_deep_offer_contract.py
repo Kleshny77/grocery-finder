@@ -213,3 +213,26 @@ def test_shareable_acceptance_keeps_unknown_counts_and_omits_raw_metadata():
     assert 'С сопоставимой ценой: 1 / ?' in report and '0 / 40 (страница не запрошена)' in report
     assert 'Полнота опубликованного каталога подтверждена: нет' in report
     assert '0 / 2' in report and '13:00:00 МСК' in report
+
+    from grocery.catalog_fields import catalog_field_coverage
+
+    coverage = catalog_field_coverage(['1'],price=['1'],availability=['1'],nutrition={'1':'100g'},
+                                      exact_name=['1'],working_photo=['1'])
+    reconciled = {'confirmed':0,'total':1,'bases':{'100g':0,'100ml':0},
+                  'complete_card':{'confirmed':0,'total':1},'note':'private-conflict'}
+    verified = manifest | {'field_coverage':coverage,'nutrition_evidence':reconciled}
+    for export in (render,render_shared):
+        complete = export([verified],journal,basket,baseline)
+        assert 'Точное название варианта · 1 / 1' in complete
+        assert 'Рабочее фото · 1 / 1' in complete
+        assert 'Полное КБЖУ · 0 / 1' in complete
+        assert 'Все пять полей · 0 / 1' in complete
+        for field, value, reason in (
+            ('price',{'confirmed':1,'total':2},'field_coverage_total'),
+            ('nutrition',{'confirmed':1,'total':1,'bases':{'100g':1,'100ml':1}},'nutrition_bases'),
+            ('complete_card',{'confirmed':0,'total':1},'complete_card_count'),
+        ):
+            broken = verified | {'field_coverage':coverage | {field:value}}
+            with pytest.raises(ValueError,match=reason):
+                export([broken],journal,basket,baseline)
+    assert 'private-' not in render_shared([verified],journal,basket,baseline)

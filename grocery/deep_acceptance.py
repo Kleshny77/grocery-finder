@@ -17,6 +17,74 @@ def fraction(count, total):
     return f'{count:,} / {total:,}'.replace(',', ' ') if total is not None else f'{count} / ?'
 
 
+PROVEN_PRODUCT_FIELDS = {
+    'price':'Сопоставимая цена',
+    'availability':'Наблюдаемое наличие в каталоге',
+    'nutrition':'Полное КБЖУ',
+    'exact_name':'Точное название варианта',
+    'working_photo':'Рабочее фото',
+    'complete_card':'Все пять полей',
+}
+
+
+def proven_product_fields(manifest):
+    declared = manifest.get('field_coverage')
+    if declared is None:
+        return None
+    size = count(manifest['unique_skus'])
+
+    def measure(entry):
+        if not isinstance(entry,dict) or count(entry.get('total')) != size:
+            raise ValueError('inconsistent_field_coverage_total')
+        confirmed = count(entry.get('confirmed'))
+        if confirmed > size:
+            raise ValueError('inconsistent_field_coverage_count')
+        return {'confirmed':confirmed,'total':size}
+
+    def nutrition(entry):
+        result = measure(entry)
+        bases = entry.get('bases')
+        if not isinstance(bases,dict) or bases.keys() != {'100g','100ml'}:
+            raise ValueError('invalid_field_nutrition_bases')
+        result['bases'] = {basis:count(bases[basis]) for basis in ('100g','100ml')}
+        if sum(result['bases'].values()) != result['confirmed']:
+            raise ValueError('inconsistent_field_nutrition_bases')
+        return result
+
+    def complete_card_matches(fields):
+        complete = fields['complete_card']['confirmed']
+        measurements = [entry['confirmed'] for name, entry in fields.items() if name != 'complete_card']
+        minimum = max(0, sum(measurements) - (len(measurements) - 1) * size)
+        if not minimum <= complete <= min(measurements):
+            raise ValueError('inconsistent_field_complete_card_count')
+
+    if not isinstance(declared,dict):
+        raise ValueError('invalid_field_coverage')
+    fields = {field:measure(declared.get(field)) for field in PROVEN_PRODUCT_FIELDS}
+    fields['nutrition'] = nutrition(declared['nutrition'])
+    complete_card_matches(fields)
+    if (reconciled := manifest.get('nutrition_evidence')) is not None:
+        fields['nutrition'] = nutrition(reconciled)
+        fields['complete_card'] = measure(reconciled.get('complete_card'))
+        complete_card_matches(fields)
+    return fields
+
+
+def product_fields_lines(manifest):
+    fields = proven_product_fields(manifest)
+    if fields is None:
+        return ['- Счётчики точного варианта, фото и полного КБЖУ для этого снимка отсутствуют.']
+    lines = []
+    for field, label in PROVEN_PRODUCT_FIELDS.items():
+        measurement = fields[field]
+        line = f"- {label} · {ratio(measurement['confirmed'], measurement['total'])}."
+        if field == 'nutrition':
+            bases = measurement['bases']
+            line += f" На 100 г — {bases['100g']}, на 100 мл — {bases['100ml']}."
+        lines.append(line)
+    return lines
+
+
 def validate_manifest(m):
     total, unique = m['reported_total'], m['unique_skus']
     counts = m['price_states']
@@ -37,6 +105,7 @@ def validate_manifest(m):
         raise ValueError(f"{m['id']} inconsistent completeness claim")
     if m['shelf_assortment_complete']:
         raise ValueError(f"{m['id']} shelf reconciliation is not supported by this manifest")
+    proven_product_fields(m)
 
 
 def verify_evidence(manifests, journal, basket):
@@ -68,8 +137,8 @@ def render(manifests, journal, basket, baseline):
     lines = [
         '# Приёмка глубокого покрытия · два филиала «Магнита»', '',
         'Время в отчёте указано по Москве. Источник данных — сохранённые снимки и журнал артикулов.',
-        'Доли ассортимента считаются от числа позиций, объявленного онлайн-каталогом филиала.', '',
-        '| Филиал и канал | Начало → конец (МСК) | Уникальные SKU | С сопоставимой ценой | С наблюдением наличия | С КБЖУ | Страницы |',
+        'В таблице знаменатель берётся из каталога филиала. В проверке полей знаменатель равен числу прочитанных SKU.', '',
+        '| Филиал и канал | Начало → конец (МСК) | Уникальные SKU | С сопоставимой ценой | С наблюдением наличия | С данными КБЖУ в ленте | Страницы |',
         '|---|---|---:|---:|---:|---:|---:|',
     ]
     for m in manifests:
@@ -93,6 +162,7 @@ def render(manifests, journal, basket, baseline):
             f"Полнота полки подтверждена — {'да' if m['shelf_assortment_complete'] else 'нет'}.",
             '  Состояния цен · ' + ', '.join(f'`{kind}` — {count}' for kind, count in sorted(m['price_states'].items())) + '.',
         ]
+        lines.extend(product_fields_lines(m))
     lines += ['', '## Контрольные примеры', '',
               f"Одинаковый SKU с сопоставимой ценой в обоих филиалах найден для **{matched} из {len(cases)}** запросов контрольной корзины.",
               '', '| Запрос | Совпадений двух филиалов | Пример |', '|---|---:|---|']
@@ -150,6 +220,7 @@ def render_shared(manifests, journal, basket, baseline):
     gap_names = {'source_short_page':'короткая страница источника', 'not_requested':'страница не запрошена'}
     lines = ['# Сводка приёмки покрытия каталога', '',
              'Время указано по Москве. Номера филиалов, каналов и категорий действуют в пределах этого отчёта.', '',
+             'В сводке ассортимента знаменатель берётся из каталога филиала. В проверке полей он равен числу прочитанных SKU.', '',
              f"Контрольные запросы с сопоставимыми ценами в обоих филиалах: **{ratio(matched, len(basket['cases']))}**.",
              f"Наблюдений в журнале: **{len(journal)}**.", '']
     for index, m in enumerate(manifests, 1):
@@ -162,7 +233,7 @@ def render_shared(manifests, journal, basket, baseline):
                   f"- SKU: {ratio(m['unique_skus'], total)}, страниц: {count(m['pages'])}, повторов: {count(m['duplicate_rows'])}.",
                   f"- С сопоставимой ценой: {ratio(m['verified_priced_skus'], total) if 'verified_priced_skus' in m else 'не измерено'}.",
                   f"- С наблюдением наличия: {ratio(m['availability_observed_skus'], total)}. "
-                  f"С наблюдением КБЖУ: {ratio(m['nutrition_observed_skus'], total)}.",
+                  f"С данными КБЖУ в ленте: {ratio(m['nutrition_observed_skus'], total)}.",
                   f"- SKU без категории в ленте: {count(m['missing_category_count'])}. "
                   f"Дерево категорий получено: {indicator(m['category_tree_observed'])}.",
                   f"- Есть ревизия источника: {indicator(bool(m['source_revision']))}. "
@@ -174,6 +245,7 @@ def render_shared(manifests, journal, basket, baseline):
             lines.append(f"- Пропуск на смещении {count(gap['offset'])}: {ratio(gap['received'], gap['expected'])} ({reason}).")
         for category_index, category in enumerate(m.get('categories', []), 1):
             lines.append(f"- Категория {category_index}: {ratio(category['observed_unique_skus'], category['expected'])}.")
+        lines.extend(product_fields_lines(m))
         details = m.get('detail_observations') or {}
         if details.get('attempted_skus'):
             lines += [
