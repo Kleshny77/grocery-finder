@@ -217,6 +217,8 @@ async def test_worker_tracks_startup_stages_without_extending_deadline(tmp_path,
     operated = []
 
     async def create_process(*args, **kwargs):
+        assert args[1].endswith('/background-bristol-worker.py')
+        assert args[2:] == (str(executable), str(tmp_path.resolve()))
         return SimpleNamespace(returncode=0)
 
     async def receive(timeout):
