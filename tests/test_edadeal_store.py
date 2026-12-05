@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from grocery.edadeal import Edadeal, RETAILER, SHOPS
 from grocery.models import SearchRequest
+from tests.retail_requests import retail_search_request
 
 
 def dated_offer_row(**period):
@@ -84,7 +85,7 @@ def test_crossed_out_price_with_unknown_promotion_is_never_current_price():
 @pytest.mark.parametrize("mismatch", ["card", "shopping_filter", "brand_filter", None])
 async def test_exact_shop_filter_and_identity(mismatch):
     shop, address = SHOPS["37PB"]
-    req = SearchRequest(query="творог", pyaterochka_store="37PB")
+    req = retail_search_request(query="творог", pyaterochka_store="37PB")
     class Reader(Edadeal):
         async def get(self, path, params, req):
             if path.startswith("shops/"):

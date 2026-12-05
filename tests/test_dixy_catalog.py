@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 import httpx
 import pytest
-from tests.dixy_requests import dixy_search_request
+from tests.retail_requests import retail_search_request
 from grocery.dixy import Dixy,index_page,matches_article,article_failure
 from grocery.dixy_native import DixyNative
 from grocery.models import SourceResult,Store
@@ -97,7 +97,7 @@ def connect(monkeypatch,mode=None,*,failed_article=None):
 @pytest.mark.asyncio
 async def test_all_index_articles_are_read_with_real_prices_and_pagination(monkeypatch):
     calls=connect(monkeypatch)
-    r=await Dixy(None).search(dixy_search_request(query='творог',per_source_limit=10))
+    r=await Dixy(None).search(retail_search_request(query='творог',per_source_limit=10))
     assert len(r.offers)==10 and all(o.price_rub==79.99 and o.store_context_verified for o in r.offers)
     p=r.browser_evidence['pagination'][0]
     assert p['next_offset']==10 and p['total_index_hits']==30 and p['unresolved_product_ids']==[]
@@ -114,7 +114,7 @@ async def test_dixy_search_and_journal_distinguish_index_from_address_cards(tmp_
     connect(monkeypatch,mode)
     engine = Engine(tmp_path)
     engine.providers['dixy'] = Dixy(engine.transport)
-    request = dixy_search_request(query='творог',sources=['dixy'],dixy_store_id='1',location={
+    request = retail_search_request(query='творог',sources=['dixy'],dixy_store_id='1',location={
         'latitude':55.8084,'longitude':37.7601,'radius_m':100})
     try:
         result = await engine.search(request)
@@ -178,7 +178,7 @@ async def test_http_exact_dixy_store_uses_only_the_official_requested_context(tm
 
     monkeypatch.setattr(Dixy,'_client',lambda self:httpx.AsyncClient(base_url='https://dixy.ru',transport=httpx.MockTransport(handler)))
     queue = CatalogQueue(tmp_path)
-    req = dixy_search_request(query='творог', sources=['dixy'], dixy_store_id=requested, location={
+    req = retail_search_request(query='творог', sources=['dixy'], dixy_store_id=requested, location={
         'latitude':55.7605, 'longitude':37.645, 'radius_m':2000,
     })
     result = await Dixy(SimpleNamespace(runtime=tmp_path)).search(req)
@@ -206,7 +206,7 @@ async def test_http_exact_dixy_store_uses_only_the_official_requested_context(tm
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode',['wrong_article','wrong_store','missing','budget','hidden_price','conflicting_prices','conflicting_article','weighted_budget'])
 async def test_unconfirmed_rows_and_budget_keep_honest_partial_page(monkeypatch,mode):
-    connect(monkeypatch,mode);r=await Dixy(None).search(dixy_search_request(query='творог',per_source_limit=10))
+    connect(monkeypatch,mode);r=await Dixy(None).search(retail_search_request(query='творог',per_source_limit=10))
     p=r.browser_evidence['pagination'][0]
     if mode=='wrong_article':assert r.offers==[] and len(p['unresolved_product_ids'])==10
     if mode=='wrong_store':
@@ -253,14 +253,14 @@ def test_nonstandard_store_field_cannot_verify_a_price_or_category(raw_store):
                  _observed_at='2026-12-03T13:00:00Z',_evidence='https://dixy.ru/ajax/json.php')
     assert article_failure([product],[product],candidate,store)=='store_context_unverified'
     offers,wrong,_,unresolved,categories,evidence=Dixy.article_page_offers(
-        store,dixy_search_request(query='творог'),[product],['100'])
+        store,retail_search_request(query='творог'),[product],['100'])
     assert wrong==1 and not any(offer.store_context_verified for offer in offers)
     assert unresolved==['100'] and categories=={} and evidence==[]
 
 
 @pytest.mark.asyncio
 async def test_continuation_adds_same_branch_page_without_relabeling_old_time(tmp_path,monkeypatch):
-    connect(monkeypatch);e=Engine(tmp_path);req=dixy_search_request(query='творог',per_source_limit=10)
+    connect(monkeypatch);e=Engine(tmp_path);req=retail_search_request(query='творог',per_source_limit=10)
     try:
         first=await Dixy(e.transport).search(req);sid=e._save_snapshot(req,[first]);stamp=first.offers[0].observed_at
         result=await more(e,sid,ContinueRequest(source='dixy',store_id='1'))
@@ -282,7 +282,7 @@ async def test_addressed_prices_outside_query_are_kept_in_history_but_not_in_res
         return SourceResult(source='dixy',status='partial')
 
     engine.providers['dixy'] = MultiCatalog('dixy',Dixy(engine.transport),None,SimpleNamespace(search=no_promotions))
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     try:
         first = await engine.run_source('dixy',req)
         assert [o.id for o in first.catalog_price_evidence] == ['10108']
@@ -324,7 +324,7 @@ async def test_index_categories_survive_without_a_usable_price_across_pages(tmp_
 
     connect(monkeypatch, 'category_membership')
     engine = Engine(tmp_path)
-    request = dixy_search_request(query='творог',per_source_limit=10)
+    request = retail_search_request(query='творог',per_source_limit=10)
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app,engine,jobs)
@@ -407,7 +407,7 @@ def test_dixy_depth_distinguishes_legacy_rows_from_numeric_price_evidence(tmp_pa
 async def test_http_dixy_continues_immediately_after_a_saved_budget_checkpoint(tmp_path, monkeypatch):
     connect(monkeypatch, 'budget')
     engine = Engine(tmp_path)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     try:
         first = await Dixy(engine.transport).search(req)
         sid = engine._save_snapshot(req, [first])
@@ -458,7 +458,7 @@ async def test_dixy_queue_pauses_at_unread_article_and_persists_safe_cause(tmp_p
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app,engine,jobs)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     failed_article = 110 + successful_articles
     try:
         first = await Dixy(engine.transport).search(req)
@@ -520,7 +520,7 @@ async def test_dixy_queue_pauses_at_unread_article_and_persists_safe_cause(tmp_p
 async def test_http_dixy_restarts_before_reading_prices_from_a_changed_index(tmp_path, monkeypatch, mode, last_offset, next_total):
     calls = connect(monkeypatch, mode)
     engine = Engine(tmp_path)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     try:
         first = await Dixy(engine.transport).search(req)
         sid = engine._save_snapshot(req, [first])
@@ -557,7 +557,7 @@ async def test_http_dixy_restarts_before_reading_prices_from_a_changed_index(tmp
 async def test_http_dixy_does_not_finish_todays_index_on_yesterdays_tail(tmp_path, monkeypatch):
     calls = connect(monkeypatch)
     engine = Engine(tmp_path)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     try:
         first = await Dixy(engine.transport).search(req)
         cursor = first.browser_evidence['pagination'][0]
@@ -580,7 +580,7 @@ async def test_http_dixy_only_retries_unresolved_articles_and_keeps_catalog_curs
 
     calls = connect(monkeypatch, 'missing')
     engine = Engine(tmp_path)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     state = {'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_http_store',
              'query':req.query,'offset':0,'next_offset':2,'limit':10,'total_index_hits':3,
@@ -688,7 +688,7 @@ async def test_http_dixy_repairs_only_missing_amounts_of_successful_index_articl
 
     calls = connect(monkeypatch,'repair')
     engine = Engine(tmp_path)
-    req = dixy_search_request(query='творог',per_source_limit=10)
+    req = retail_search_request(query='творог',per_source_limit=10)
     store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     prior_day = time.time()-86400
     state = dict(source='dixy',store=store.model_dump(),sales_channel='dixy_http_store',
@@ -783,7 +783,7 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
     state={'source':'dixy','next_offset':10}
     class Reader:
         async def search(self,req):return SourceResult(source='dixy',status='partial',browser_evidence={'pagination':[state]})
-    r=await MultiCatalog('dixy',Reader(),None,Reader()).search(dixy_search_request(query='творог'))
+    r=await MultiCatalog('dixy',Reader(),None,Reader()).search(retail_search_request(query='творог'))
     assert r.browser_evidence['pagination']==[state]
 
 
@@ -791,7 +791,7 @@ async def test_empty_first_page_preserves_continuation_in_multichannel():
 @pytest.mark.parametrize('scenario', ['ok', 'blocked', 'changed_total', 'foreground_waiter', 'budget_checkpoint'])
 async def test_dixy_multi_page_job_opens_one_worker_and_keeps_correct_cursor(tmp_path, monkeypatch, scenario):
     e=Engine(tmp_path)
-    req=dixy_search_request(query='творог')
+    req=retail_search_request(query='творог')
     store=Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     state={'source':'dixy','store':store.model_dump(),'sales_channel':'dixy_web_store','query':req.query,
            'scope':'network_index_then_store_article_prices',
@@ -870,7 +870,7 @@ async def test_http_capabilities_and_continuation_sources_agree(tmp_path):
     from grocery.shopping_api import install
     from grocery.jobs import SearchJobs
     e=Engine(tmp_path);app=FastAPI();jobs=SearchJobs(e.search);install(app,e,jobs)
-    sid=e._save_snapshot(dixy_search_request(query='творог'),[])
+    sid=e._save_snapshot(retail_search_request(query='творог'),[])
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as c:
             caps=(await c.get('/api/shopping-capabilities')).json()
@@ -892,7 +892,7 @@ async def test_progress_uses_price_timestamp_from_each_dixy_cursor_channel(tmp_p
     app = FastAPI()
     jobs = SearchJobs(engine.search)
     install(app,engine,jobs)
-    req = dixy_search_request(query='творог')
+    req = retail_search_request(query='творог')
     store = Store(id='1',name='Дикси',address=ADDRESS,latitude=55.8084,longitude=37.7601)
     quotes = [('dixy_http_store','direct','2026-12-03T10:00:00+00:00'),
               ('dixy_web_store','dixy_web_store','2026-12-03T10:01:00+00:00')]

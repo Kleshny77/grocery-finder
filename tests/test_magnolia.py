@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import httpx
 
 from grocery.models import Offer, SearchRequest, Store, now
+from tests.retail_requests import retail_search_request
 from grocery.magnolia import (BASE, Cards, Magnolia, native_shops, parse_card, parse_category_card_fields,
                               parse_selected_product, read_catalog_page, validate_context)
 from grocery.selected_refresh import refresh
@@ -12,7 +13,7 @@ from grocery.budget import BudgetExceeded
 
 def test_official_locator_and_retailer_selected_context():
     raw={'ID':185,'ACTIVE':'Y','ADDRESS':'Открытое шоссе, 18А к3','POINT':['55.817042','37.746260']}
-    req=SearchRequest(query='творог');req.location.radius_m=3000
+    req=retail_search_request(query='творог');req.location.radius_m=3000
     s,=native_shops('"STORES":'+json.dumps([raw]),req)
     def state(id=185,pickup=True):return '<script id="mgnl-state">'+json.dumps({'hasStore':True,'store':{'id':id},'pickup':pickup})+'</script>'
     validate_context(state(),s)

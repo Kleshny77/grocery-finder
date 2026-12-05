@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from grocery.models import SearchRequest
+from tests.retail_requests import retail_search_request
 from grocery.offer_state import availability_observation
 from grocery.ranking import rank
 from grocery.transport import NetworkBlocked
@@ -298,7 +299,7 @@ async def test_selected_tagilskaya_branch_uses_official_sap_and_checks_coordinat
             return await super().json(url, params=params)
 
     result = await PyaterochkaScoped(NativeTransport()).search(
-        SearchRequest(query='творог', pyaterochka_store='3B98'))
+        retail_search_request(query='творог', pyaterochka_store='3B98'))
     assert bool(result.offers) is (not moved)
     if result.offers:
         assert result.offers[0].store.id == '3B98'
@@ -438,6 +439,6 @@ async def test_exact_store_never_uses_delivery_or_other_corpus(card_code, card_a
 
     transport = StoreCard()
     transport.search_store_override = search_store
-    req = SearchRequest(query="творог", pyaterochka_store="37PB", verified_only=False)
+    req = retail_search_request(query="творог", pyaterochka_store="37PB", verified_only=False)
     result = await MultiCatalog("pyaterochka", PyaterochkaScoped(transport), NoDelivery()).search(req)
     assert bool(rank(result.offers, req)["winners"]["price"]) == success

@@ -6,6 +6,7 @@ from grocery.background_worker import CatalogAccessBlocked
 from grocery.budget import BudgetExceeded
 from grocery.models import SearchRequest
 from grocery.promotion_scan import PromotionScanRequest
+from tests.retail_requests import RETAIL_TEST_LOCATION, retail_search_request
 
 
 def test_hidden_upper_bound_and_personal_discount_are_not_package_price():
@@ -31,7 +32,7 @@ async def test_search_requires_official_branch_card_and_rejects_candy(card_id,co
         return {'promo_products':[{'id':1,'name':'Напиток Кола 1,5л','prices':{'regular_price':75}},
                                   {'id':2,'name':'Конфеты со вкусом колы 200г','prices':{'regular_price':25}}]}
     provider.api=api
-    result=await provider.read_catalog(SearchRequest(query='кола'))
+    result=await provider.read_catalog(retail_search_request(query='кола'))
     assert len(result.offers)==count
     if count:
         offer=result.offers[0]
@@ -65,7 +66,7 @@ async def test_next_page_keeps_branch_scope_and_retains_prices(reason):
             {'id':i, 'name':f'Напиток Кола {i} 1л', 'prices':{'regular_price':75}}
             for i in ids]}
     provider.api = api
-    result = await provider.read_catalog(SearchRequest(query='кола'))
+    result = await provider.read_catalog(retail_search_request(query='кола'))
     assert pages == [1, 2]
     assert len(result.offers) == (26 if reason == 'end' else 24)
     assert len({o.id for o in result.offers}) == len(result.offers)
@@ -124,7 +125,7 @@ async def test_promotion_feeds_are_branch_scoped_and_read_food_and_household_wit
             'promo_products':[{'id':i,'name':f'Продукт {i}', 'prices':{'regular_price':100,'promo_price':45,
                 'type':'two_prices_yellow'}} for i in ids]}
     provider.api = api
-    result = await provider.read_catalog(PromotionScanRequest(source='bristol', max_pages=3))
+    result = await provider.read_catalog(PromotionScanRequest(source='bristol', max_pages=3, location=RETAIL_TEST_LOCATION))
     assert len(result.offers) == (24 if mismatch else 27)
     scan = result.browser_evidence['branches'][0]['scan']
     assert scan['complete'] is (not mismatch)

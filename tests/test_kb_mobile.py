@@ -10,6 +10,7 @@ import pytest
 from grocery.budget import BudgetExceeded
 from grocery.kb_mobile import KBMobile, shop_offer, CatalogError
 from grocery.models import SearchRequest, Store
+from tests.retail_requests import retail_search_request
 
 
 STORE = Store(id='3743488', name='К&Б', address='ул. Амурская, 1А, к. 2',
@@ -45,7 +46,7 @@ async def test_public_directories_are_joined_and_hidden_prices_stay_separate(tmp
                     assert params == {'shop_ids[0]':'21126'}
                     return dict(PRODUCT, shops=[SHOP], measure=32988)  # Retailer's broken where_buy measure.
                 return dict(product_id=10, name='Мороженое без раскрытой цены', shops=[dict(SHOP, price=None,hidden_price=True)])
-        result = await Reader(SimpleNamespace(runtime=tmp_path, http=http)).read_catalog(None, SearchRequest(query='мороженое'))
+        result = await Reader(SimpleNamespace(runtime=tmp_path, http=http)).read_catalog(None, retail_search_request(query='мороженое'))
     assert len(result.offers) == 1 and result.offers[0].amount == 100
     assert result.offers[0].store.id == STORE.id and result.read_method == 'api'
     evidence = result.browser_evidence
@@ -65,7 +66,7 @@ async def test_later_failure_keeps_prior_confirmed_prices_without_inventing_rest
                 if stopped_by_budget:
                     raise BudgetExceeded('catalog request limit')
                 raise CatalogError('read refused')
-        result = await Reader(SimpleNamespace(runtime=tmp_path, http=http)).read_catalog(None, SearchRequest(query='мороженое'))
+        result = await Reader(SimpleNamespace(runtime=tmp_path, http=http)).read_catalog(None, retail_search_request(query='мороженое'))
     assert result.status == 'partial' and len(result.offers) == 1
     assert result.offers[0].store.id == 'mobile:21126'
     if stopped_by_budget:

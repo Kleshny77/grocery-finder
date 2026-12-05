@@ -2,7 +2,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
-from tests.dixy_requests import dixy_search_request
+from tests.retail_requests import retail_search_request
 
 from grocery.dixy import Dixy
 from grocery.ranking import access_group
@@ -54,11 +54,11 @@ async def test_every_nearby_store_has_isolated_context_and_readback(monkeypatch)
         seen.append((id, request.url.params["searchQuery"]))
         return httpx.Response(200, json={"products": [product(addresses[id])]})
     provider = connect(monkeypatch, handler)
-    result = await provider.search(dixy_search_request(query="творог"))
+    result = await provider.search(retail_search_request(query="творог"))
     assert sorted(selected) == ["1", "2"] and sorted(id for id, _ in seen) == ["1", "2"]
     assert len(result.offers) == 2 and all(o.store_context_verified for o in result.offers)
-    assert all(access_group(o, dixy_search_request(query="творог")) == "nearby_catalog" for o in result.offers)
-    assert all(access_group(o, dixy_search_request(query="творог", catalog_only=False)) == "nearby_unconfirmed" for o in result.offers)
+    assert all(access_group(o, retail_search_request(query="творог")) == "nearby_catalog" for o in result.offers)
+    assert all(access_group(o, retail_search_request(query="творог", catalog_only=False)) == "nearby_unconfirmed" for o in result.offers)
     assert result.status == "partial" and result.truncated and "4 товаров" in result.message
     offer = result.offers[0]
     assert offer.amount == 200 and offer.unit_price == 624.95
@@ -81,7 +81,7 @@ async def test_wrong_store_and_nonboolean_can_buy_cannot_confirm_stock(monkeypat
             product(address, id="out", canBuy=False, section_id='11', section='Творог'),
             product(address, id="dessert", title="Сырок творожный 40 г")
         ]})
-    result = await connect(monkeypatch, handler).search(dixy_search_request(query="творог"))
+    result = await connect(monkeypatch, handler).search(retail_search_request(query="творог"))
     assert len(result.offers) == 3
     assert not result.offers[0].store_context_verified and result.offers[0].availability == "unknown"
     assert result.offers[1].availability == "unknown"
@@ -101,7 +101,7 @@ async def test_locator_alias_outside_radius_cannot_prove_dixy_branch_price(monke
         assert parse_qs(request.content.decode())['action'] == ['getSelfPoints']
         return httpx.Response(200, json=[point('1', address)])
     result = await connect(monkeypatch, handler, map_rows=[point('2','Москва, ул. Тестовая, 1',lat=55.85)]).search(
-        dixy_search_request(query='творог'))
+        retail_search_request(query='творог'))
     assert not result.offers and [s.id for s in result.stores] == ['1']
     assert result.error_code == 'store_context_unverified'
     assert result.browser_evidence['branches'][0]['state'] == 'context_mismatch'
@@ -122,7 +122,7 @@ async def test_official_map_branch_is_checked_before_using_delivery_candidate(mo
             return httpx.Response(200)
         return httpx.Response(200, json={'products':[product(address)]})
 
-    req = dixy_search_request(query='творог')
+    req = retail_search_request(query='творог')
     result = await connect(monkeypatch, handler, map_rows=[point('1', address)]).search(req)
     offer, = result.offers
     assert offer.store.id == '1' and offer.store_context_verified
@@ -144,8 +144,8 @@ async def test_each_search_is_live_and_loyalty_price_is_explicit(monkeypatch):
         queries.append(request.url.params["searchQuery"])
         return httpx.Response(200, json={"products": [product(address, priceSimple=str(50 + len(queries)), badges=[{"title": "-20% по карте"}])]})
     provider = connect(monkeypatch, handler)
-    first = await provider.search(dixy_search_request(query="творог"))
-    second = await provider.search(dixy_search_request(query="творог"))
+    first = await provider.search(retail_search_request(query="творог"))
+    second = await provider.search(retail_search_request(query="творог"))
     assert queries == ["творог", "творог"]
     assert first.offers[0].price_rub == 51 and second.offers[0].price_rub == 52
     assert second.offers[0].requires_loyalty and not second.offers[0].cache_hit
@@ -163,15 +163,15 @@ async def test_nearest_delivery_store_does_not_verify_recipient_address(monkeypa
                 return httpx.Response(200, json=[point("1", address, lat=55.9)])
             if body["action"] == ["getNearestStore"]:
                 return httpx.Response(200, json={"ID": "1", "ADDRESS": address})
-            assert body["address"] == [dixy_search_request(query="творог").location.address]
+            assert body["address"] == [retail_search_request(query="творог").location.address]
             return httpx.Response(200, text=" ")
         return httpx.Response(200, json={"products": [product(address)]})
-    result = await connect(monkeypatch, handler).search(dixy_search_request(query="творог"))
+    result = await connect(monkeypatch, handler).search(retail_search_request(query="творог"))
     offer = result.offers[0]
     assert offer.store_context_verified
     assert offer.fulfillment == "delivery_candidate" and not offer.delivery_address_verified
-    assert access_group(offer, dixy_search_request(query="творог")) == "catalog_only"
-    assert access_group(offer, dixy_search_request(query="творог", catalog_only=False)) == "delivery_unconfirmed"
+    assert access_group(offer, retail_search_request(query="творог")) == "catalog_only"
+    assert access_group(offer, retail_search_request(query="творог", catalog_only=False)) == "delivery_unconfirmed"
     assert offer.delivery_fee_rub is None and offer.minimum_order_rub is None
 
 
@@ -185,5 +185,5 @@ async def test_unverified_weighted_price_is_skipped(monkeypatch):
             body = parse_qs(request.content.decode())
             return httpx.Response(200, json=[point("1", address)]) if body["action"] == ["getSelfPoints"] else httpx.Response(200, text=" ")
         return httpx.Response(200, json={"products": [product(address, title="Бананы весовые", symbol="кг")]})
-    result = await connect(monkeypatch, handler).search(dixy_search_request(query="бананы"))
+    result = await connect(monkeypatch, handler).search(retail_search_request(query="бананы"))
     assert result.offers == [] and "Весовые" in result.message and result.truncated

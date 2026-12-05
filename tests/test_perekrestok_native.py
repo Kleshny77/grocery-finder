@@ -2,6 +2,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import pytest
 from grocery.models import SearchRequest, Store
+from tests.retail_requests import retail_search_request
 from grocery.perekrestok import Perekrestok, parse_product, verify_selection, selected_store
 from grocery.perekrestok_continuation import PerekrestokContinuation
 
@@ -71,7 +72,7 @@ async def test_bad_price_row_does_not_hide_weighted_offer_or_look_like_missing_s
     reader = Perekrestok(SimpleNamespace())
     reader.rpc = rpc
     reader.access_blocked = False
-    request = SearchRequest(query='бананы')
+    request = retail_search_request(query='бананы')
     initial = await reader.read_catalog(request)
     offer, = initial.offers
     assert offer.catalog_product_id == '3757'
@@ -193,7 +194,7 @@ async def test_wrong_shop_in_feed_discards_prices():
             if route.startswith('delivery/'):return SELECTION
             if route=='user/current':return SELECTION
             return {'sapId':'OTHER','paginator':{'current':1},'items':[ROW]}
-    result=await Reader().read_catalog(SearchRequest(query='кола'))
+    result=await Reader().read_catalog(retail_search_request(query='кола'))
     assert result.offers==[] and result.browser_evidence['branches'][0]['state']=='unavailable'
     assert 'initial_search_counts' not in result.browser_evidence['branches'][0]
 
@@ -219,7 +220,7 @@ async def test_search_depth_counts_unique_skus_across_overlapping_pages():
                 'items': [ROW, {}] if page == 1 else [repeated, unpriced],
             }
 
-    result = await Reader().read_catalog(SearchRequest(query='кола'))
+    result = await Reader().read_catalog(retail_search_request(query='кола'))
     branch = result.browser_evidence['branches'][0]
     assert branch['rows_read'] == 4
     assert len(result.offers) == 1
@@ -374,7 +375,7 @@ async def test_all_ten_branches_get_first_page_before_deeper_pages_with_bounded_
                 return {'mode':'catalog','shop':{'id':self.selected,'sapId':str(self.selected),'address':'Москва, дом '+str(self.selected)}}
             assert route=='catalog/product/feed'  # No redundant shop/user calls.
             return {'sapId':str(self.selected),'paginator':{'current':body['page'],'nextPageExists':True},'items':[ROW]}
-    reader=Reader();result=await reader.read_catalog(SearchRequest(query='кола'))
+    reader=Reader();result=await reader.read_catalog(retail_search_request(query='кола'))
     assert {o.store.id for o in result.offers}=={str(i)for i in range(1,11)}
     pages=[body['page']for route,body in reader.calls if route=='catalog/product/feed']
     assert pages[:10]==[1]*10

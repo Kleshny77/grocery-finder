@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from grocery.models import Offer, SearchRequest, Store
+from tests.retail_requests import retail_search_request
 from grocery.vkusvill_retail import (POLICY, STOCK_MAP, MINI_FILTER, mini_ids, native_product, policy_products,
                                     retail_offers, reviewed_store_location)
 
@@ -61,7 +62,7 @@ async def test_branch_prices_require_fresh_stock_identity_exclude_mini_and_keep_
                     latitude=55.80835, longitude=37.76008, distance_m=1) for s in ['home','mini','moved']]
     candidate = Offer(id='173', source='vkusvill', name='Молоко 1 л', price_rub=999, amount=1000, amount_unit='ml')
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        offers, proof = await retail_offers(http, SearchRequest(query='молоко'), [candidate], stores)
+        offers, proof = await retail_offers(http, retail_search_request(query='молоко'), [candidate], stores)
     assert len(offers) == 1 and offers[0].store.id == 'home'
     assert offers[0].price_rub == 93 and offers[0].unit_price == 93
     assert offers[0].store_context_verified and offers[0].price_context_method

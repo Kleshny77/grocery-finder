@@ -1,6 +1,7 @@
 import json
 import pytest
 from grocery.models import SearchRequest
+from tests.retail_requests import retail_search_request
 from grocery.yarche import YarcheRetail, SHOP, RETAILER, ADDRESS
 
 
@@ -26,7 +27,7 @@ class Reader(YarcheRetail):
 @pytest.mark.asyncio
 async def test_local_promotion_enters_catalog_comparison_with_honest_scope():
     from grocery.ranking import rank
-    req=SearchRequest(query='макароны',sources=['yarche'],mode='price')
+    req=retail_search_request(query='макароны',sources=['yarche'],mode='price')
     result=await Reader().search(req);offer,=result.offers
     assert (offer.source,offer.store.id,offer.sales_channel)==('yarche','2789','edadeal')
     assert offer.price_rub==49.98 and offer.unit_price==99.96
@@ -36,14 +37,14 @@ async def test_local_promotion_enters_catalog_comparison_with_honest_scope():
 
 @pytest.mark.asyncio
 async def test_response_from_other_branch_is_rejected():
-    result=await Reader(wrong_shop=True).search(SearchRequest(query='макароны'))
+    result=await Reader(wrong_shop=True).search(retail_search_request(query='макароны'))
     assert not result.offers and result.status=='error'
     assert result.browser_evidence['branches'][0]['state']=='unavailable'
 
 
 @pytest.mark.asyncio
 async def test_empty_promotions_do_not_claim_no_stock():
-    result=await Reader(empty=True).search(SearchRequest(query='кола'))
+    result=await Reader(empty=True).search(retail_search_request(query='кола'))
     assert result.offers==[] and 'не означает, что товара нет' in result.message
 
 
