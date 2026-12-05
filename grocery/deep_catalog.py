@@ -203,6 +203,7 @@ def branch_card_freshness(skus, prices, cards, clock):
 
 
 NUTRITION_FIELDS = ('kcal','protein','fat','carbs')
+NATIVE_NUTRITION_CHECK_STATES = ('not_published', 'unreadable', 'partial', 'complete', 'conflicting')
 
 
 def kbju_complete(nutrition):
@@ -238,6 +239,17 @@ def detail_field_matches_variant(detail, field_observed_at):
         return True
     matched_at = identity.get('matched_again_at')
     return bool(matched_at and isinstance(field_observed_at,str) and field_observed_at >= matched_at)
+
+
+def native_nutrition_check(row, detail):
+    check = detail.get('native_nutrition_check') or {}
+    title = detail.get('verified_name')
+    if (check.get('state') in NATIVE_NUTRITION_CHECK_STATES and isinstance(check.get('observed_at'), str)
+            and isinstance(title, str) and row.get('name') and row.get('price_state') != 'excluded_adult'
+            and canonical_text(title) == canonical_text(row['name'])
+            and detail_field_matches_variant(detail, check['observed_at'])):
+        return check
+    return {'state': 'unknown'}
 
 
 def unresolved_assortment_variant(source, row, detail):
@@ -624,6 +636,7 @@ class CatalogSnapshots:
             payload = dict(evidence, last_attempt_state=state)
             observation = payload.pop('stock_observation',None)
             conditional_price = payload.pop('conditional_price_observation', None)
+            native_nutrition_state = payload.pop('native_nutrition_state', None)
             conflicts = dict(previous.get('last_conflicts') or {})
             if found and previous.get('last_attempt_state') in DETAIL_IDENTITY_REJECTIONS:
                 conflicts.setdefault('identity', {'observed_at':found[0], 'state':previous['last_attempt_state']})
@@ -669,6 +682,8 @@ class CatalogSnapshots:
                                 conflicts[field] = conflicts[field] | {'matched_again_at':stamp}
             if state=='verified' and isinstance(evidence.get('verified_name'),str):
                 payload.update(verified_name=evidence['verified_name'],name_observed_at=stamp)
+                if native_nutrition_state in NATIVE_NUTRITION_CHECK_STATES:
+                    payload['native_nutrition_check'] = {'state': native_nutrition_state, 'observed_at': stamp}
                 if 'conditional_price_observation' in evidence:
                     payload['conditional_price_checked_at'] = stamp
                     if conditional_price is None:
@@ -798,6 +813,7 @@ class CatalogSnapshots:
         priced, stock, exact_names, photos = set(), set(), set(), set()
         nutrition_bases = {}
         nutrition_states, resolved_nutrition = Counter(), {}
+        native_nutrition_checks = Counter()
         package_labels = self.package_labels(ident)
         package_comparisons = Counter()
         package_conflicts = 0
@@ -819,6 +835,8 @@ class CatalogSnapshots:
             catalog_availability[fields['stock']['availability']] += 1
             if sku in assorted_skus:
                 continue
+            if context['source'] == 'magnit' and row.get('name') and row.get('price_state') != 'excluded_adult':
+                native_nutrition_checks[native_nutrition_check(row, detail)['state']] += 1
             package = pictured_package_evidence(context['source'],row,detail,package_labels.get(sku))
             package_identities += int('pictured_package_identity' in package)
             package_identity_conflicts += int('conflicting_package_identities' in package)
@@ -882,6 +900,9 @@ class CatalogSnapshots:
                 'complete_card':{'confirmed':len(resolved_nutrition.keys() & priced & stock & exact_names & photos),
                                  'total':len(ids)},
             },
+            **({'native_nutrition_checks': {state: native_nutrition_checks[state]
+                                           for state in (*NATIVE_NUTRITION_CHECK_STATES, 'unknown')}}
+               if context['source'] == 'magnit' else {}),
             **({'reused_variant_evidence': reuse_summary(provenance, reused)} if provenance else {}),
             'pictured_package_identity_coverage':{'confirmed':package_identities,'total':len(ids),
                 'total_basis':'observed_skus','conflicting_skus':package_identity_conflicts},
@@ -950,11 +971,13 @@ class CatalogSnapshots:
                     if not assorted else {'state':'unknown'})
         if assorted and detail:
             variant_fields = {'verified_name','name_observed_at','nutrition','nutrition_observed_at',
-                              'photo_observation','photo_gallery','photo_gallery_observations'}
+                              'native_nutrition_check','photo_observation','photo_gallery','photo_gallery_observations'}
             detail = {key: value for key, value in detail.items() if key not in variant_fields}
             if 'last_conflicts' in detail:
                 detail['last_conflicts'] = {key: value for key, value in detail['last_conflicts'].items()
                                             if key not in {'nutrition','nutrition_blocks'}}
+        elif detail and context['source'] == 'magnit':
+            detail = detail | {'native_nutrition_check': native_nutrition_check(row, detail)}
         return {'snapshot_id':ident,'sku':sku,'source_offset':page['offset'],'observed_at':page['observed_at'],
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),

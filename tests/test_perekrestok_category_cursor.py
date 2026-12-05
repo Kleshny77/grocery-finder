@@ -1,6 +1,8 @@
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +67,56 @@ def mock_category_read(monkeypatch, opening, response, *, from_start=False):
     monkeypatch.setattr(catalog, "inspect_catalog", inspect_category)
     monkeypatch.setattr(catalog.Perekrestok, "with_worker", forbid_worker)
     return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('status', 'reason'), [(503, 'catalog_layout_unverified'), (403, 'http_forbidden')])
+async def test_menu_job_keeps_safe_startup_evidence_and_respects_pause(tmp_path, monkeypatch, status, reason):
+    (tmp_path/'background-x5.json').write_text(json.dumps({
+        'enabled': True, 'python': 'fixture-python', 'browser': 'fixture-browser',
+    }))
+    launches = []
+
+    async def spawn(*args, **kwargs):
+        launches.append(args)
+        return SimpleNamespace()
+
+    async def receive(self, timeout):
+        return {'ready': False, 'error': 'bootstrap_incomplete', 'navigation_status': 200,
+                'bootstrap_status': [200, 'private-fixture-sentinel', status, 700, False],
+                'headers': {'auth': 'private-fixture-sentinel'}}
+
+    async def close(self):
+        pass
+
+    monkeypatch.setattr(catalog.Perekrestok, 'receive', receive)
+    monkeypatch.setattr(catalog.Perekrestok, 'close', close)
+    monkeypatch.setattr('grocery.perekrestok.asyncio.create_subprocess_exec', spawn)
+    engine = Engine(tmp_path)
+    try:
+        async with category_api(engine) as api:
+            async def submit(seconds):
+                reply = (await api.post('/api/catalog-queue/continue', json={
+                    'perekrestok_menu': {'store_id': STORE_ID}, 'max_requests': 5, 'budget_seconds': seconds,
+                })).raise_for_status().json()
+                async with asyncio.timeout(10):
+                    while reply.get('status') == 'running':
+                        reply = (await api.get(f"/api/catalog-queue/jobs/{reply['job_id']}")).raise_for_status().json()
+                return reply
+
+            failure = await submit(45)
+            retry = await submit(46)
+            assert failure['status'] == reason and failure['failure_scope'] == 'source'
+            assert failure['startup'] == {'error': 'bootstrap_incomplete', 'navigation_status': 200,
+                                          'bootstrap_status': [200, status]}
+            assert failure.get('http_status') == (403 if status == 403 else None)
+            assert failure['request_budget']['used'] == 0
+            assert 'private-fixture-sentinel' not in json.dumps(failure)
+            assert retry['status'] == 'backoff' and retry['retry_after'] >= failure['retry_after']
+            assert len(launches) == 1
+            assert engine.catalog_queue.perekrestok_menu(STORE_ID) is None
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

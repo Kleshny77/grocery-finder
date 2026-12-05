@@ -9,6 +9,7 @@ import re
 import time
 
 from .background_x5 import BackgroundX5
+from .background_worker import response_http_status
 from .models import Nutrition, Offer, QuantityPromotion, SourceResult, Store, WeightPromotion, now
 from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
 from .ranking import normalized_address, relevance
@@ -311,6 +312,17 @@ def perekrestok_access_retry_after(runtime):
     return until if type(until) in {int,float} and 0 < until < float('inf') else 0
 
 
+def startup_evidence(report):
+    """Keep only recognized startup failures and HTTP status codes."""
+    error = report.get('error')
+    if error not in ('bootstrap_incomplete', 'access_blocked', 'worker_failed'):
+        return None
+    statuses = report.get('bootstrap_status')
+    return {'error':error,'navigation_status':response_http_status(report.get('navigation_status')),
+            'bootstrap_status':[status for value in statuses[-8:] if (status := response_http_status(value))]
+                               if isinstance(statuses,list) else []}
+
+
 class Perekrestok(BackgroundX5):
     id,name='perekrestok','Перекрёсток'
     async def rpc(self,route,method='GET',body=None):
@@ -355,6 +367,7 @@ class Perekrestok(BackgroundX5):
         self.access_http_status=None
         self.access_scope='source'
         startup_issue=None
+        startup=None
         self.search_deadline=time.monotonic()+85
         cooldown=runtime/'background-perekrestok-cooldown.json'
         until=perekrestok_access_retry_after(runtime)
@@ -378,20 +391,19 @@ class Perekrestok(BackgroundX5):
                 finally:add_worker_time('worker_startup_seconds', started)
                 if not ready.get('ready'):
                     self.access_blocked=True
+                    startup = startup_evidence(ready)
                     startup_issue='catalog_layout_unverified' if ready.get('error')=='bootstrap_incomplete' else 'access_check'
-                    statuses = [ready.get('navigation_status'), *(ready.get('bootstrap_status') or [])]
+                    statuses = [startup['navigation_status'], *startup['bootstrap_status']] if startup else ()
                     self.access_http_status=next((status for status in statuses if status in {401,403,429}), None)
-                    reason=('страница не инициализировала каталог' if ready.get('error')=='bootstrap_incomplete'
-                        else 'сайт отклонил доступ' if ready.get('error')=='access_blocked' else 'фоновая сессия не открылась')
-                    raise NetworkBlocked('Перекрёсток: '+reason+'. HTTP страницы: '+str(ready.get('navigation_status','не определён'))+
-                        '; ответы каталога: '+str(ready.get('bootstrap_status',[])))
+                    raise NetworkBlocked('Не удалось запустить фоновое чтение «Перекрёстка».')
                 return await operation()
         except (NetworkBlocked, ValueError, asyncio.TimeoutError, OSError) as error:
             code = (access_code(self.access_http_status, startup_issue or 'access_check') if self.access_blocked else
                     'timeout' if isinstance(error, asyncio.TimeoutError) else
                     'context_unverified' if isinstance(error, ValueError) else 'network_blocked')
             return SourceResult(source=self.id, status='network_blocked', error_code=code,
-                browser_evidence={'failure_scope':self.access_scope, 'http_status':self.access_http_status},
+                browser_evidence={'failure_scope':self.access_scope, 'http_status':self.access_http_status,
+                                  **({'startup':startup} if startup else {})},
                 message='Прямой каталог Перекрёстка не прочитан.')
         finally:
             if self.access_blocked and self.access_scope=='source':
