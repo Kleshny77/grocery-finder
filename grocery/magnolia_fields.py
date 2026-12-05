@@ -156,6 +156,7 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
     from .catalog_queue import CURSOR_FAILURE_COOLDOWN, magnolia_cursor_scope
     from .continuation import same_branch
     from .magnolia import Magnolia, access_reason, category_http_failure, read_directory, select_pickup
+    from .magnolia_field_store import reusable_category_fields
     from .preferences import sales_scope_allowed
     from .progress import current_progress, save_progress
 
@@ -196,11 +197,27 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
 
         loop = asyncio.get_running_loop()
         next_request = 0
+        fields_changed = False
 
         async def pace(_):
             nonlocal next_request
             await asyncio.sleep(max(0,next_request-loop.time()))
             next_request = loop.time()+REQUEST_INTERVAL
+
+        def save_fields(sku, anchor, fields):
+            nonlocal fields_changed
+            _save(progress,target,sku,anchor,fields)
+            fields_changed = True
+
+        def report(status=None, **extra):
+            if fields_changed and target['reused_fields']:
+                clock = time.time()
+                index = progress.magnolia_field_index(store.id,clock)
+                target['reused_fields'] = reusable_category_fields(target,index,clock)
+            summary = field_summary(target)
+            if status is None:
+                status = 'field_audit_pending' if summary['field_audit']['pending'] else 'field_audit_complete'
+            return {'status':status,**extra,**summary}
 
         extra = {}
         try:
@@ -209,16 +226,16 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
                 client.event_hooks['request'].insert(0,pace)
                 matches = [item for item in await read_directory(client,request) if same_branch(item,store)]
                 if len(matches) != 1:
-                    return {'status':'context_unverified',**field_summary(target)}
+                    return report('context_unverified')
                 region = await select_pickup(client,matches[0])
                 for sku in pending[:limit]:
                     anchor = anchors[sku]
                     fields = target.get('sku_fields',{}).get(sku)
                     if fields is None or fields['detail_status']=='pending':
                         fields = await _detail(client,anchor,store,region)
-                        _save(progress,target,sku,anchor,fields)
+                        save_fields(sku,anchor,fields)
                         if fields['detail_status']=='pending':
-                            return {'status':'field_audit_pending','stop_reason':'category_detail_unavailable',**field_summary(target)}
+                            return report('field_audit_pending',stop_reason='category_detail_unavailable')
                     while _pending(fields):
                         position = fields['photo']['position']
                         urls = fields['photo_candidates']
@@ -227,14 +244,13 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
                         except httpx.TimeoutException:
                             photo = {'state':'unverified','checked_at':now()}
                         if photo['state']=='unverified':
-                            _save(progress,target,sku,anchor,dict(fields,retry_attempt_at=photo['checked_at']))
-                            return {'status':'field_audit_pending','stop_reason':'photo_read_unverified',**field_summary(target)}
+                            save_fields(sku,anchor,dict(fields,retry_attempt_at=photo['checked_at']))
+                            return report('field_audit_pending',stop_reason='photo_read_unverified')
                         if photo['state']!='working' and position+1<len(urls):
                             photo = {'state':'pending','position':position+1}
                         fields = dict(fields,photo=photo)
-                        _save(progress,target,sku,anchor,fields)
-            if field_summary(target)['field_audit']['pending']:
-                status = 'field_audit_pending'
+                        save_fields(sku,anchor,fields)
+            status = None
         except BudgetExceeded:
             status, extra = 'field_audit_pending', {'stop_reason':'request_budget'}
         except GenerationChanged:
@@ -249,4 +265,4 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
             status = 'category_detail_unavailable'
         except ValueError:
             status = 'context_unverified'
-        return {'status':status,**extra,**field_summary(target)}
+        return report(status,**extra)
