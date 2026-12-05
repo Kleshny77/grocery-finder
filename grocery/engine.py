@@ -542,7 +542,8 @@ class Engine:
         snapshot = self._get_snapshot(search_id)
         from .field_feedback import FieldFeedback
         offers = [offer for result in snapshot.results if result.source not in EXCLUDED_SOURCES
-                  for offer in (result.offers + result.catalog_price_evidence if result.source == 'globus' else result.offers)
+                  for offer in (result.offers + result.catalog_price_evidence
+                                if result.source in {'globus','pyaterochka'} else result.offers)
                   if offer.sales_channel not in EXCLUDED_SALES_CHANNELS]
         FieldFeedback(self.transport.runtime).decorate(offers)
         return {"search_id": search_id, "request": snapshot.request.model_dump(),

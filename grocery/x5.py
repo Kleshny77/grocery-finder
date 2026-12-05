@@ -308,6 +308,7 @@ class ScopedX5Catalog(X5Read):
         semaphore = asyncio.Semaphore(1 if self.id == "pyaterochka" else 2)
         detail_failure = None
         detail_anchors, detail_observations = {}, {}
+        price_evidence = []
         offers = []
         failures = []
         access_errors = []
@@ -352,7 +353,15 @@ class ScopedX5Catalog(X5Read):
                            observed_at=search_time)
             result = finalize_offer(result)
             attach_photo(result,product_id,result.name,x5_image_urls(value),search_time)
+            anchor = detail_anchors.get(store.id,{}).get(product_id)
+            if (self.id == 'pyaterochka' and verified and value.get('uom') == 'шт' and anchor
+                    and (result.amount,result.amount_unit) == (anchor['amount'],anchor['amount_unit'])):
+                result.price_context_method = 'x5_selected_store_search'
             if not relevance(result, request):
+                if self.id == 'pyaterochka' and result.price_context_method == 'x5_selected_store_search':
+                    # Preserve a payable address price without expanding the query's visible results or PDP reads.
+                    price_evidence.append(result.model_copy(deep=True,update={
+                        'stock':None,'availability':'unknown','stock_observed_at':None,'stock_evidence':None}))
                 return None
             if not read_label:
                 result.warnings.append("Подробная карточка этой позиции не прочитана: за поиск проверяется до 12 карточек. КБЖУ и условия дополнительных ценовых акций неизвестны.")
@@ -377,6 +386,7 @@ class ScopedX5Catalog(X5Read):
                 if str(detail_id) != product_id or envelope_conflicts or conflicting_store(detail, store.id):
                     observed_detail(store.id,product_id,'context_unverified',detail_observed_at)
                     result.store_context_verified = False
+                    result.price_context_method = None
                     result.warnings.append("Подробная карточка вернула другой товар или магазин.")
                 else:
                     title = package_title(result.name, detail)
@@ -405,11 +415,15 @@ class ScopedX5Catalog(X5Read):
                         else:
                             observed_detail(store.id,product_id,'variant_unverified',detail_observed_at)
                     latest_price = ordinary_price(detail.get("prices"))
+                    if self.id == 'pyaterochka' and detail_event is None:
+                        result.price_context_method = None
                     if latest_price is not None and latest_price > 0:
                         result.price_rub = latest_price
                         result.observed_at = detail_observed_at
                         sale = single_item_sale(detail.get('prices'))
                         result.regular_price_rub = sale[1] if sale else None
+                        if self.id == 'pyaterochka' and detail_event is not None:
+                            result.price_context_method = 'x5_selected_store_product_detail'
                     elif isinstance(detail.get('prices'), list):
                         # An explicit, unrecognised condition must not inherit a cheap list price.
                         return None
@@ -585,6 +599,7 @@ class ScopedX5Catalog(X5Read):
         return SourceResult(source=self.id,
                             status="partial" if failures or unmapped or not offers or detail_failure else "ok",
                             error_code=detail_failure["code"] if detail_failure else None, offers=offers, stores=nearby,
+                            catalog_price_evidence=price_evidence,
                             truncated=truncated or bool(detail_failure), browser_evidence=evidence, message=" ".join(messages))
 
 
