@@ -8,7 +8,7 @@ from .normalize import clean, number
 
 
 _TAG = re.compile(r'([1-9]\d?)\s*\+\s*([1-9]\d?) по карте', re.IGNORECASE)
-_MINIMUM_TAG = re.compile(r'от ([2-9]|[1-9]\d) шт\.? по карте', re.IGNORECASE)
+_MINIMUM_TAG = re.compile(r'(?:скидка )?от ([2-9]|[1-9]\d) шт\.?( по карте)?', re.IGNORECASE)
 _NUMBERS = {2: 'два', 3: 'три', 4: 'четыре', 5: 'пять', 6: 'шесть'}
 
 
@@ -24,7 +24,7 @@ def published_minimum_price(data):
         return None
     text, match = minimums[0]
     minimum = int(match[1])
-    return {'condition':text, 'minimum_quantity':minimum, 'requires_loyalty':True,
+    return {'condition':text, 'minimum_quantity':minimum, 'requires_loyalty':True if match[2] else None,
             'advertised_price_rub':price/100, 'minimum_total_rub':price*minimum/100}
 
 

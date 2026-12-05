@@ -168,9 +168,10 @@ def snapshot_conditional_price(row, context, detail, clock, maximum_age):
             or canonical_text(name) != canonical_text(row['name'])):
         return None
     valid_until = quote.get('valid_until')
+    loyalty = quote.get('requires_loyalty', False)
     if (evidence_age(valid_until, as_of=clock) is None
             or type(quote.get('minimum_quantity')) is not int or quote['minimum_quantity'] < 2
-            or quote.get('requires_loyalty') is not True
+            or (loyalty is not True and loyalty is not None)
             or not isinstance(quote.get('condition'), str) or not quote['condition']
             or any(type(value) not in (int, float) or not isfinite(value) or value <= 0
                    for value in (quote.get('advertised_price_rub'), quote.get('minimum_total_rub')))):
@@ -985,6 +986,7 @@ class CatalogSnapshots:
         fresh = {'price': Counter(), 'stock': Counter()}
         catalog_availability = Counter()
         conditional_prices = Counter()
+        quantity_prices_unknown_loyalty = Counter()
         priced, stock, exact_names = set(), set(), set()
         nutrition_bases = {}
         nutrition_states, resolved_nutrition = Counter(), {}
@@ -1006,7 +1008,8 @@ class CatalogSnapshots:
                 stock.add(sku)
             detail = details.get(sku) or {}
             if quote := snapshot_conditional_price(row, context, detail, clock, price_max_age_seconds):
-                conditional_prices[quote['freshness']['state']] += 1
+                prices = quantity_prices_unknown_loyalty if quote['requires_loyalty'] is None else conditional_prices
+                prices[quote['freshness']['state']] += 1
             fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
             for field in fresh:
                 fresh[field][fields[field]['state']] += 1
@@ -1059,6 +1062,8 @@ class CatalogSnapshots:
             'price_states':dict(counts), 'verified_priced_skus':len(priced),
             'conditional_price_coverage':{'confirmed':conditional_prices['fresh'], 'total':counts['quantity_required'],
                                           'stale':conditional_prices['stale'], 'expired':conditional_prices['expired']},
+            'quantity_prices_unknown_loyalty': {state:quantity_prices_unknown_loyalty[state]
+                                                for state in ('fresh','stale','expired')},
             'field_coverage':catalog_field_coverage(ids,reported_total=listing['reported_total'],price=priced,availability=stock,
                 nutrition=nutrition_bases,exact_name=exact_names,working_photo=photos),
             **({'exact_photo_evidence':{state:photo_states[state] for state in ('cross_sku_shared_photo','variant_conflict')}}
@@ -1135,6 +1140,8 @@ class CatalogSnapshots:
             self.package_labels(ident,sku,variant_conflicts=variant_conflicts).get(sku))
         fields = row_freshness(page,row,context,clock,price_max_age_seconds,stock_max_age_seconds,detail=detail)
         conditional = snapshot_conditional_price(row, context, detail or {}, clock, price_max_age_seconds)
+        conditional_key = ('quantity_price_unknown_loyalty' if conditional and conditional['requires_loyalty'] is None
+                           else 'verified_quantity_price')
         verified_price = price_matches_snapshot(row, context)
         search_match = None
         if query and verified_price:
@@ -1166,7 +1173,7 @@ class CatalogSnapshots:
                 'listing_category_ids':row.get('category_ids') or [],
                 **({'category_listing':page['category_echo']} if page.get('category_echo') else {}),
                 **({'published_quantity_price':row['published_quantity_price']} if row.get('published_quantity_price') else {}),
-                **({'verified_quantity_price':conditional} if conditional else {}),
+                **({conditional_key:conditional} if conditional else {}),
                 **package_projection,
                 'nutrition_evidence':resolved,
                 **({'reused_variant_evidence': (provenance | reused[sku])}
