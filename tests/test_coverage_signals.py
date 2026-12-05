@@ -184,7 +184,7 @@ async def test_magnit_incomplete_category_tail_does_not_replace_baseline_or_repo
 
 @pytest.mark.asyncio
 async def test_dixy_section_denial_keeps_addressed_cards_and_category_depth_independent(tmp_path):
-    from grocery.dixy_category_access import record_category_denial
+    from grocery.dixy_category_access import record_category_attempt
     from grocery.engine import Engine
     from tests.test_magnolia_category import category_api
 
@@ -206,17 +206,29 @@ async def test_dixy_section_denial_keeps_addressed_cards_and_category_depth_inde
     initial = progress.record('dixy', store, 'dixy_http_store', 'творог', ['200'],
                               scope='network_index_then_store_article_prices', total=3, next_offset=1)
     with pytest.raises(ValueError, match='dixy_category_context_unverified'):
-        record_category_denial(tmp_path, evidence | {'control': {'returned_exact_articles': 1, 'matching_address': 0}})
+        record_category_attempt(tmp_path, evidence | {'control': {'returned_exact_articles': 1, 'matching_address': 0}})
     with pytest.raises(ValueError, match='dixy_category_access_unverified'):
-        record_category_denial(tmp_path, evidence | {'requests': evidence['requests'][:-1]})
-    record_category_denial(tmp_path, evidence)
-    record_category_denial(tmp_path, evidence)
+        record_category_attempt(tmp_path, evidence | {'requests': evidence['requests'][:-1]})
+    record_category_attempt(tmp_path, evidence)
+    record_category_attempt(tmp_path, evidence)
     assert progress.saved_pass('dixy', '1291', 'dixy_http_store', 'творог') == initial
+    newer = evidence | {
+        'ended_at':(checked + timedelta(minutes=5)).isoformat(),
+        'status':'category_listing_context_not_published', 'category_initializers':0,
+        'category_initializer_mentions':0, 'category_links':0, 'requests':evidence['requests'][:-1],
+    }
+    for wrong in ({'category_links':1}, {'category_initializer_mentions':1}, {'category_initializers':False},
+                  {'requests':evidence['requests']}):
+        with pytest.raises(ValueError,match='dixy_category_access_unverified'):
+            record_category_attempt(tmp_path,newer | wrong)
     engine = Engine(tmp_path)
     try:
         async with category_api(engine) as api:
             response = (await api.get('/api/catalog-progress?dixy_store_id=1291')).raise_for_status().json()
             other = (await api.get('/api/catalog-progress?dixy_store_id=1604')).raise_for_status().json()
+            record_category_attempt(tmp_path,newer)
+            record_category_attempt(tmp_path,evidence)
+            latest = (await api.get('/api/catalog-progress?dixy_store_id=1291')).raise_for_status().json()
     finally:
         await engine.transport.close()
     denial, = response['dixy_category_access']
@@ -229,3 +241,12 @@ async def test_dixy_section_denial_keeps_addressed_cards_and_category_depth_inde
     assert other['dixy_category_access'] == []
     search_pass, = response['passes']
     assert search_pass['unique_products_read'] == 1 and not search_pass['full_assortment_verified']
+    current, = latest['dixy_category_access']
+    assert current['id']==denial['id'] and current['opened_at']==denial['opened_at']
+    assert current['reason']=='category_listing_context_not_published'
+    assert current['last_observed_at']==newer['ended_at']
+    assert current['details']=={k:v for k,v in denial['details'].items() if k!='list_http_status'}
+    latest_pass, = latest['passes']
+    for key in ('key','unique_products_read','total','scope','full_assortment_verified','catalog_field_coverage'):
+        assert latest_pass[key]==search_pass[key]
+    assert progress.saved_pass('dixy','1291','dixy_http_store','творог')==initial

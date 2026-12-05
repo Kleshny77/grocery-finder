@@ -294,10 +294,13 @@ function dixyProgress(coverage, access){
  }).join('');
  const attempts=access.map(signal=>{
   const details=signal.details;
+  const reading=signal.reason==='category_listing_context_not_published'
+   ? 'В ответе страницы отсутствует список товаров.'
+   : 'Чтение списка остановилось (HTTP '+esc(details.list_http_status)+').';
   return '<li><a href="'+esc(details.category_url)+'">Страница раздела</a> · '+esc(details.store_address)
    +' · '+esc(time(Date.parse(signal.last_observed_at)/1000))
    +'<small>Страница открылась (HTTP '+esc(details.category_page_http_status)
-   +'). Чтение списка остановилось (HTTP '+esc(details.list_http_status)+'). Размер раздела неизвестен.</small></li>';
+   +'). '+reading+' Размер раздела неизвестен.</small></li>';
  }).join('');
  if(!observed&&!attempts)return '';
  return (observed?'<h2>Разделы по карточкам «Дикси»</h2><p>Размер разделов неизвестен.</p>'+observed:'')
