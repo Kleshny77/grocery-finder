@@ -46,9 +46,10 @@ def reconcile_category(snapshots, request):
             raise ValueError('snapshot_unknown')
     contexts = [snapshots.context(ident) for ident in ids]
     parent, final_parent = contexts[0], contexts[-1]
-    identity = ('source','channel','zone','schema','source_revision','sort','page_size')
+    identity = ('source','channel','zone','schema','source_revision','sort','page_size',
+                'menu_sha256','menu_first_observed_at')
     if any(context['scope']!=CATEGORY_SCOPE or not branch_matches(context['store'],parent['store'])
-           or any(context[key]!=parent[key] for key in identity) for context in contexts):
+           or any(context.get(key)!=parent.get(key) for key in identity) for context in contexts):
         raise ValueError('snapshot_context_mismatch')
 
     navigation = parent['category']

@@ -1,0 +1,238 @@
+"""Published Magnit category coverage for an observed store menu."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+
+from .catalog_category_fields import listing_variant
+from .coverage_signals import stamp
+from .deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, branch_matches, checked_category, encoded
+from .normalize import assorted_product, clean
+
+
+SOURCE = 'magnit'
+CHANNEL = 'magnit_in_store'
+MENU_SCOPE = 'published_category_tree'
+
+
+def validated_tree(nodes):
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError('catalog_tree_invalid')
+    categories = [checked_category(node) for node in nodes]
+    by_id = {node['id']: node for node in categories}
+    if len(categories) != len(by_id) or any('child_ids' not in node for node in categories):
+        raise ValueError('catalog_tree_invalid')
+
+    children = defaultdict(list)
+    for node in categories:
+        path = node['path']
+        if len(path) == 1:
+            continue
+        parent = by_id.get(path[-2]['id'])
+        if parent is None or parent['path'] != path[:-1]:
+            raise ValueError('catalog_tree_invalid')
+        children[parent['id']].append(node['id'])
+    if any(node['child_ids'] != sorted(children[node['id']]) for node in categories):
+        raise ValueError('catalog_tree_invalid')
+    return sorted(categories, key=lambda node: node['id'])
+
+
+def record_menu(snapshots, store, store_type, nodes, observed_at):
+    """Keep the latest addressed tree and start a new window when it changes."""
+    observed = stamp(observed_at)
+    if (observed is None or not branch_matches(store, store)
+            or not re.fullmatch(r'[0-9]{1,14}', str(store['id']))
+            or not isinstance(store_type, str) or not re.fullmatch(r'[1-9][0-9]?', store_type)):
+        raise ValueError('catalog_tree_context_unverified')
+    categories = validated_tree(nodes)
+    payload = encoded({'store_type': store_type, 'nodes': categories})
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    branch = {key: store[key] for key in ('id', 'address', 'latitude', 'longitude')}
+    branch['id'] = str(branch['id'])
+    if isinstance(store.get('name'), str) and store['name']:
+        branch['name'] = store['name']
+    identity = branch['id'], CHANNEL
+    observation_time = observed.isoformat()
+    with closing(snapshots.connect()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('''CREATE TABLE IF NOT EXISTS deep_magnit_menus(
+            store_id TEXT NOT NULL, channel TEXT NOT NULL, store TEXT NOT NULL,
+            menu TEXT NOT NULL, menu_sha256 TEXT NOT NULL,
+            first_observed_at TEXT NOT NULL, last_observed_at TEXT NOT NULL,
+            PRIMARY KEY(store_id, channel))''')
+        previous = db.execute('''SELECT store,menu_sha256,first_observed_at,last_observed_at
+            FROM deep_magnit_menus WHERE store_id=? AND channel=?''', identity).fetchone()
+        is_same_menu = previous and digest == previous[1] and branch_matches(branch, json.loads(previous[0]))
+        if previous is not None and observed <= stamp(previous[3]):
+            prior_first = stamp(previous[2])
+            if is_same_menu and observed >= prior_first:
+                return digest, previous[2]
+            if not is_same_menu and observed >= prior_first and previous[2] != previous[3]:
+                # The latest menu remains current, but an intervening different
+                # menu disproves continuity between its earlier observations.
+                db.execute('''UPDATE deep_magnit_menus SET first_observed_at=last_observed_at
+                    WHERE store_id=? AND channel=?''', identity)
+            return digest, observation_time
+        if is_same_menu:
+            db.execute('''UPDATE deep_magnit_menus SET store=?,last_observed_at=?
+                WHERE store_id=? AND channel=?''', (encoded(branch), observation_time, *identity))
+            return digest, previous[2]
+        db.execute('''INSERT INTO deep_magnit_menus VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(store_id,channel) DO UPDATE SET store=excluded.store,menu=excluded.menu,
+            menu_sha256=excluded.menu_sha256,first_observed_at=excluded.first_observed_at,
+            last_observed_at=excluded.last_observed_at''',
+            (*identity, encoded(branch), payload, digest, observation_time, observation_time))
+    return digest, observation_time
+
+
+class _ReportConnection:
+    """Let snapshot methods borrow one pinned read transaction."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, *args):
+        return self.connection.execute(*args)
+
+    def close(self):
+        pass
+
+
+class _ReportSnapshots(CatalogSnapshots):
+    def __init__(self, path, connection):
+        super().__init__(path, read_only=True)
+        self._connection = _ReportConnection(connection)
+
+    def connect(self):
+        return self._connection
+
+
+def latest_observations(db, store, digest, first_observed_at, nodes):
+    candidates = db.execute('''SELECT s.id,s.context,s.started_at,json_group_array(p.recorded_at)
+        FROM deep_snapshots s JOIN deep_pages p ON p.snapshot_id=s.id
+        WHERE json_extract(s.context,'$.source')=?
+        AND json_extract(s.context,'$.channel')=?
+        AND json_extract(s.context,'$.scope')=?
+        AND CAST(json_extract(s.context,'$.store.id') AS TEXT)=?
+        AND json_extract(s.context,'$.menu_sha256')=?
+        GROUP BY s.id''', (SOURCE, CHANNEL, CATEGORY_SCOPE, store['id'], digest))
+    selected = {}
+    for ident, raw_context, started_at, times in candidates:
+        context = json.loads(raw_context)
+        category = context.get('category') or {}
+        category_id = category.get('id')
+        if category != nodes.get(category_id) or not branch_matches(store, context.get('store')):
+            continue
+        start = stamp(started_at)
+        menu_time = stamp(context.get('menu_observed_at', started_at))
+        menu_first = context.get('menu_first_observed_at')
+        if start is None or menu_time is None or not first_observed_at <= menu_time <= start:
+            continue
+        if menu_first is not None and stamp(menu_first) != first_observed_at:
+            continue
+        page_times = [stamp(value) for value in json.loads(times)]
+        if not page_times or any(value is None or value < start for value in page_times):
+            continue
+        observed = max(page_times), start, ident
+        if category_id not in selected or observed > selected[category_id]:
+            selected[category_id] = observed
+    return {category: observation[2] for category, observation in selected.items()}
+
+
+def observed_category(node, manifest):
+    if manifest is None:
+        return node | {'state': 'not_read', 'snapshot_id': None, 'source_expected_count': None,
+                       'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None}
+    category = manifest['category_listing']
+    complete = category['declared_count_matched'] and category['head_variants_rechecked']
+    return node | {
+        'state': 'declared_count_matched' if complete else 'partial',
+        'snapshot_id': manifest['id'], 'source_expected_count': manifest['reported_total'],
+        'observed_unique_skus': manifest['unique_skus'], 'first_observed_at': manifest['first_observed_at'],
+        'last_observed_at': manifest['end'], 'source_revision': manifest['source_revision'],
+        'field_coverage': manifest['field_coverage'], 'nutrition_evidence': manifest['nutrition_evidence'],
+        'freshness': manifest['freshness'], 'next_unread_offset': manifest['next_unread_offset'],
+    }
+
+
+def missing_fields(categories):
+    observed_rows = 0
+    missing = dict.fromkeys(('price', 'availability', 'exact_name', 'working_photo', 'nutrition'), 0)
+    for node in categories:
+        fields = node['field_coverage']
+        if fields is None:
+            continue
+        observed_rows += node['observed_unique_skus']
+        for field in missing:
+            count = node['nutrition_evidence'] if field == 'nutrition' else fields[field]
+            missing[field] += count['total'] - count['confirmed']
+    return {'scope': 'category_observations', 'observed_rows': observed_rows, 'missing': missing}
+
+
+def menu_coverage(reader, db, store_id, clock):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='deep_magnit_menus'").fetchone():
+        return None
+    row = db.execute('''SELECT store,menu,menu_sha256,first_observed_at,last_observed_at
+        FROM deep_magnit_menus WHERE store_id=? AND channel=?''', (str(store_id), CHANNEL)).fetchone()
+    if row is None:
+        return None
+    raw_store, raw_menu, digest, first, last = row
+    store = json.loads(raw_store)
+    menu = json.loads(raw_menu)
+    nodes = {node['id']: node for node in menu['nodes']}
+    selected = latest_observations(db, store, digest, stamp(first), nodes)
+    observed = []
+    memberships = defaultdict(set)
+    variants = defaultdict(set)
+    listing_names = defaultdict(set)
+    unknown_variants = set()
+    for category_id, node in nodes.items():
+        ident = selected.get(category_id)
+        manifest = reader.manifest(ident, clock=clock) if ident else None
+        observed.append(observed_category(node, manifest))
+        if ident is None:
+            continue
+        for page in reader.pages(ident):
+            for listing in page['rows']:
+                sku = listing['sku']
+                memberships[sku].add(category_id)
+                name = clean(listing.get('name')).casefold()
+                if name and not assorted_product(name) and listing['price_state'] != 'excluded_adult':
+                    listing_names[sku].add(name)
+                if variant := listing_variant(listing):
+                    variants[sku].add(variant[1:])
+                else:
+                    unknown_variants.add(sku)
+    counts = Counter(node['state'] for node in observed)
+    return {
+        'source': SOURCE, 'store_id': store['id'], 'store': store, 'store_type': menu['store_type'],
+        'channel': CHANNEL, 'scope': MENU_SCOPE, 'menu_sha256': digest,
+        'listing_filters': {'include_adult_goods': False},
+        'menu_first_observed_at': first, 'menu_observed_at': last,
+        'category_counts': {'total': len(nodes), 'read': len(selected),
+                            **{state: counts[state] for state in ('declared_count_matched', 'partial', 'not_read')}},
+        'categories': observed,
+        'observed_unique_skus': len(memberships),
+        'observed_unique_variants': sum(map(len, variants.values())),
+        'overlapping_category_skus': sum(len(categories) > 1 for categories in memberships.values()),
+        'conflicting_variant_skus': sum(len(keys) > 1 for keys in listing_names.values()),
+        'unknown_variant_skus': len(unknown_variants),
+        'category_field_unknowns': missing_fields(observed),
+        'independent_assortment_total': None,
+        'full_assortment_verified': False,
+        'physical_shelf_verified': False,
+    }
+
+
+def tree_progress(snapshots, store_id):
+    """Report one menu and its category witnesses from a consistent read-only view."""
+    path = Path(snapshots.path)
+    if not path.is_file():
+        return None
+    ledger = CatalogSnapshots(path, read_only=True)
+    clock = datetime.now(timezone.utc)
+    with closing(ledger.connect()) as db, db:
+        db.execute('BEGIN')
+        return menu_coverage(_ReportSnapshots(path, db), db, str(store_id), clock)

@@ -39,6 +39,8 @@ def stamp(seconds):
     ('early_child', 'inconclusive', 'snapshots_outside_observation_window'),
     ('short_child', 'inconclusive', 'snapshot_listing_incomplete'),
     ('foreign_store', None, None),
+    ('other_menu', None, None),
+    ('other_menu_epoch', None, None),
 ])
 async def test_magnit_category_audit_compares_bracketed_child_union(tmp_path, monkeypatch, case,
                                                                  expected_status, expected_reason):
@@ -49,7 +51,14 @@ async def test_magnit_category_audit_compares_bracketed_child_union(tmp_path, mo
         monkeypatch.setattr('grocery.deep_catalog.now', lambda: stamp(started))
         category = {**node, 'path': [PARENT] if node == PARENT else [PARENT, node],
                     'child_ids': [EGGS['id'], MILK['id']] if node == PARENT else []}
-        ident = snapshots.start('magnit', store, 'magnit_in_store', {}, 40, scope=CATEGORY_SCOPE, category=category)
+        menu = {}
+        if case == 'other_menu':
+            menu['menu_sha256'] = 'a' * 64 if node == MILK else 'b' * 64
+        elif case == 'other_menu_epoch':
+            menu = {'menu_sha256':'a' * 64, 'menu_observed_at':stamp(started),
+                    'menu_first_observed_at':stamp(39 if node == MILK else -1)}
+        ident = snapshots.start('magnit', store, 'magnit_in_store', {}, 40, scope=CATEGORY_SCOPE,
+                                category=category, **menu)
         rows = [{'sku': sku, 'name': f'Товар {sku}', 'offer': None, 'price_state': 'price_missing'} for sku in skus]
         if case == 'variant_differs' and node == MILK:
             rows[-1]['name'] += ' 200 г'
@@ -83,7 +92,7 @@ async def test_magnit_category_audit_compares_bracketed_child_union(tmp_path, mo
         await jobs.close()
     assert path.read_bytes() == before
 
-    if case == 'foreign_store':
+    if case in {'foreign_store', 'other_menu', 'other_menu_epoch'}:
         assert response.status_code == 422
         return
 
