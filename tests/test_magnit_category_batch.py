@@ -27,11 +27,12 @@ MENU = ('menu',)
 
 
 class MagnitBatchAPI(MagnitCategoryAPI):
-    def __init__(self, *, replace_menu=False, refused_status=None, short_tail=False):
+    def __init__(self, *, replace_menu=False, refused_status=None, short_tail=False, bad_first_eggs=False):
         super().__init__(short_suffix='reordered' if short_tail else None)
         self.calls = []
         self.replace_menu = replace_menu
         self.refused_status = refused_status
+        self.bad_first_eggs = bad_first_eggs
 
     async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
         path = urlsplit(url).path
@@ -45,7 +46,7 @@ class MagnitBatchAPI(MagnitCategoryAPI):
             category, = json['categories']
             offset = json['pagination']['offset']
             self.calls.append(('category', category, offset))
-            if category == MILK_ID:
+            if category in (MILK_ID, DAIRY_ID):
                 consume()
                 assert json['storeCode'] == STORE.id
                 assert json['storeType'] == json['catalogType'] == '1'
@@ -54,8 +55,11 @@ class MagnitBatchAPI(MagnitCategoryAPI):
                 products = [{'id': str(sku), 'name': f'Молоко {sku} 500 мл', 'price': 8500,
                              'quantity': 4, 'storeCode': STORE.id, 'catalogType': '1'}
                             for sku in (2001, 2002)]
-                return {'category': MILK, 'items': products, 'pagination': {
+                return {'category': MILK if category == MILK_ID else DAIRY, 'items': products, 'pagination': {
                     **json['pagination'], 'hasMore': False, 'nextOffset': None, 'totalCount': 2}}
+            if category == EGGS_ID and self.bad_first_eggs:
+                consume()
+                return {'category': EGGS, 'items': []}
             if category == EGGS_ID and self.refused_status is not None:
                 consume()
                 request = httpx.Request(method, url)
@@ -70,6 +74,12 @@ def batch_body(*categories, max_requests=12):
     return {**request, 'snapshot_category_batch': list(categories), 'max_requests': max_requests}
 
 
+def automatic_body(limit):
+    request = batch_body()
+    request.pop('snapshot_category_batch')
+    return request | {'snapshot_next_categories':limit}
+
+
 def snapshot_url(ident):
     return '/api/catalog-snapshots/' + ident
 
@@ -82,7 +92,61 @@ def test_batch_categories_are_omitted_only_from_ordinary_request_fingerprints():
     ordinary = PromotionScanRequest.model_validate(BODY).model_dump(mode='json')
     batch = PromotionScanRequest.model_validate(batch_body(MILK_ID, EGGS_ID)).model_dump(mode='json')
     assert 'snapshot_category_batch' not in ordinary
+    assert 'snapshot_next_categories' not in ordinary
     assert batch['snapshot_category_batch'] == [MILK_ID, EGGS_ID]
+    assert PromotionScanRequest.model_validate(automatic_body(2)).model_dump()['snapshot_next_categories'] == 2
+    with pytest.raises(ValueError):
+        PromotionScanRequest.model_validate(batch_body(MILK_ID) | {'snapshot_next_categories':2})
+
+
+@pytest.mark.asyncio
+async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(tmp_path):
+    initial_upstream = MagnitBatchAPI()
+    async with scan_client(tmp_path, initial_upstream) as client:
+        initial = await submit_snapshot(client, automatic_body(1))
+    assert initial['selected_category_ids'] == [EGGS_ID]
+    assert initial['category_candidates']['not_read'] == 3
+    partial, = initial['categories']
+    assert partial['next_unread_offset'] == 40
+    saved = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3', read_only=True)
+    original_page = saved.page(partial['snapshot_id'], 0)
+
+    resumed_upstream = MagnitBatchAPI()
+    async with scan_client(tmp_path, resumed_upstream) as client:
+        resumed = await submit_snapshot(client, automatic_body(2))
+    assert resumed_upstream.calls == [LOCATOR, MENU, category_call(EGGS_ID), category_call(EGGS_ID,40),
+                                     category_call(EGGS_ID), category_call(MILK_ID), category_call(MILK_ID), MENU]
+    assert resumed['selected_category_ids'] == [EGGS_ID, MILK_ID]
+    assert resumed['category_candidates']['resumable'] == 1
+    assert resumed['status'] == 'complete'
+    assert resumed['categories'][0]['snapshot_id'] == partial['snapshot_id']
+    assert resumed['categories'][0]['resumed_from_offset'] == 40
+    assert saved.page(partial['snapshot_id'], 0) == original_page
+    assert not resumed['full_assortment_verified'] and not resumed['physical_shelf_verified']
+
+
+@pytest.mark.asyncio
+async def test_automatic_batch_moves_past_a_rejected_first_window_without_counting_it(tmp_path):
+    initial_upstream = MagnitBatchAPI(bad_first_eggs=True)
+    async with scan_client(tmp_path, initial_upstream) as client:
+        failed = await submit_snapshot(client, automatic_body(2))
+    assert failed['stop_reason'] == 'catalog_schema_invalid'
+    assert failed['categories'][0]['state'] == 'unresolved'
+    assert failed['categories'][0]['observed_unique_skus'] == 0
+
+    next_upstream = MagnitBatchAPI(bad_first_eggs=True)
+    async with scan_client(tmp_path, next_upstream) as client:
+        continued = await submit_snapshot(client, automatic_body(2))
+        idle = await submit_snapshot(client, automatic_body(2))
+        tree = (await client.get(f'/api/catalog-tree-coverage/magnit/{STORE.id}')).raise_for_status().json()
+    assert continued['selected_category_ids'] == [MILK_ID, DAIRY_ID]
+    assert continued['category_candidates']['unresolved'] == 1
+    assert category_call(EGGS_ID) not in next_upstream.calls
+    assert idle['selected_category_ids'] == []
+    assert idle['stop_reason'] == 'category_gaps_require_review'
+    assert idle['status'] == 'partial'
+    assert tree['category_counts'] == {'total':3,'read':2,'partial':0,'not_read':1,'declared_count_matched':2}
+    assert next(row for row in tree['categories'] if row['id'] == EGGS_ID)['snapshot_id'] is None
 
 
 @pytest.mark.asyncio

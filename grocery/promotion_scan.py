@@ -48,6 +48,7 @@ class PromotionScanRequest(SearchRequest):
     snapshot_sort: Literal['price', 'popularity'] = 'price'
     snapshot_category_id: int | None = Field(default=None, gt=0, strict=True)
     snapshot_category_batch: list[Annotated[int, Field(gt=0, strict=True)]] = Field(default_factory=list, max_length=8)
+    snapshot_next_categories: int = Field(default=0, ge=0, le=8, strict=True)
     snapshot_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     snapshot_detail_limit: int = Field(default=0, ge=0, le=20)
     snapshot_retry_details: bool = False
@@ -64,6 +65,8 @@ class PromotionScanRequest(SearchRequest):
         data = handler(self)
         if not self.snapshot_category_batch:
             data.pop('snapshot_category_batch', None)
+        if not self.snapshot_next_categories:
+            data.pop('snapshot_next_categories', None)
         if not self.snapshot_quantity_prices_only:
             data.pop('snapshot_quantity_prices_only', None)
         if not self.snapshot_gallery_batch:
@@ -76,11 +79,12 @@ class PromotionScanRequest(SearchRequest):
             raise ValueError('Снимок поддерживается для одного точного магазина Магнита')
         if self.snapshot_category_id is not None and not self.record_snapshot:
             raise ValueError('Категория доступна только при записи снимка Магнита')
-        if self.snapshot_category_batch and (
+        if (self.snapshot_category_batch or self.snapshot_next_categories) and (
                 not self.record_snapshot or self.snapshot_category_id is not None or self.snapshot_id
                 or self.page_offset or self.snapshot_detail_limit or self.snapshot_gallery_photo or self.snapshot_gallery_batch
+                or (self.snapshot_category_batch and self.snapshot_next_categories)
                 or len(self.snapshot_category_batch) != len(set(self.snapshot_category_batch))):
-            raise ValueError('Для партии Магнита укажи уникальные ID категорий без отдельного снимка или смещения')
+            raise ValueError('Для партии Магнита укажи либо уникальные ID категорий, либо число следующих разделов без снимка или смещения')
         if self.snapshot_sort != 'price' and not self.record_snapshot:
             raise ValueError('Сортировка популярности доступна только для снимка')
         if ((self.snapshot_id and not self.record_snapshot)
