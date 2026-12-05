@@ -559,7 +559,8 @@ class Wishlist:
             if key not in selected_keys:
                 continue
             status=recovered.get(key,attempted.get(key,'not_checked'))
-            if status=='selection_changed' or row['version']!=versions[key] and row['disposition']=='wishlist':
+            if status=='selection_changed' or (row['version']!=versions[key]
+                    and (row['disposition']=='wishlist' or status=='reused_recent')):
                 status='selection_changed'
             elif status=='reused_recent' and not recent_unchanged_magnit_check(row,datetime.now(timezone.utc)):
                 status='unconfirmed'

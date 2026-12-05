@@ -227,6 +227,18 @@ async def test_daily_wishlist_reuses_unchanged_exact_price_but_checks_changed_of
             _, manual = await check('/api/wishlist/refresh','manual')
             assert calls==['1011','1012','1010','1012']
             assert manual['check_summary']['outcomes']=={unchanged:'refreshed',unknown_stock:'refreshed'}
+
+            async def exact_card_after_deselection(url, *, params):
+                response = await client.patch('/api/wishlist/choice',json={
+                    'key':unchanged,'version':latest[unchanged]['version'],'disposition':'archive','reason':'not_today'})
+                response.raise_for_status()
+                return await exact_card(url,params=params)
+
+            monkeypatch.setattr(engine.transport,'json',exact_card_after_deselection)
+            _, concurrent = await check(daily,'after-deselection')
+            assert calls==['1011','1012','1010','1012','1012']
+            assert concurrent['check_summary']['outcomes'][unchanged]=='selection_changed'
+            assert concurrent['check_summary']['reused_recent']==0
     finally:
         await jobs.close()
         await engine.transport.close()
