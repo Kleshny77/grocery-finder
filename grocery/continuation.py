@@ -10,6 +10,7 @@ from .background_ozon import BackgroundOzon
 from .dixy import Dixy, read_failure_details
 from .dixy_native import DixyNative
 from .lenta import Lenta
+from .lenta_catalog import category_id as lenta_category_id
 from .magnolia import Magnolia
 from .bristol import Bristol
 from .winelab import WinelabNative
@@ -61,6 +62,8 @@ def same_cursor(a,b):
             value += (state['am_category'],)
         if state['source']=='fixprice':
             value += fixprice_cursor_scope(state)
+        if (lenta_category := lenta_category_id(state)) is not None:
+            value += (lenta_category,)
         return value + bristol_cursor_scope(state) + magnolia_cursor_scope(state) + globus_cursor_scope(state) + perekrestok_cursor_scope(state)
     return identity(a)==identity(b)
 
@@ -282,9 +285,10 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
         dixy_addressed=request.source=='dixy' and cursor_channel(state) in DIXY_STORE_CHANNELS
         native_dixy=dixy_addressed and cursor_channel(state)=='dixy_web_store'
         lenta=request.source=='lenta'
+        lenta_category=lenta_category_id(state)
         magnolia=request.source=='magnolia'
         magnolia_category=bool(magnolia_cursor_scope(state))
-        if magnolia or dixy_addressed:
+        if magnolia or dixy_addressed or lenta_category is not None:
             pause=engine.catalog_queue.source_retry_after(request.source)
             if pause>time.time():
                 return {'status':'backoff','retry_after':pause,'pages_read':0,'search_id':search_id}
@@ -406,6 +410,12 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
                         raise
                     reason='request_budget'
                     break
+                if lenta_category is not None and (details := result.browser_evidence.get('read_failure')):
+                    from .catalog_queue import CURSOR_FAILURE_COOLDOWN
+                    failure_scope='source'
+                    pause=max(time.time()+CURSOR_FAILURE_COOLDOWN,details.get('retry_after',0))
+                    engine.catalog_queue.pause_source('lenta',pause)
+                    state={**state,'read_failure':details}
                 if dixy_addressed:
                     details = result.browser_evidence.get('read_failure') or next(
                         (part.get('read_failure') for part in result.browser_evidence.get('pagination',())
@@ -440,7 +450,7 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
                     pages.clear()
                     reason = 'index_restarted'
                     restarted = True
-                    if request.source=='pyaterochka':
+                    if request.source=='pyaterochka' or lenta_category is not None:
                         # A changed generation starts in a later bounded job;
                         # this one must not read or replace any further prices.
                         break
@@ -681,7 +691,8 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
         finished_label_stop = (fixprice and pages and cursor_position(state,following=True) is None
                                and reason==state.get('fp_label_error'))
         if (reason and (not pages or reason!=state.get('stop_reason')) and not finished_label_stop
-                and not ((kb or bristol or packet_reader or magnolia_category) and reason in local_budget_stops)):
+                and not ((kb or bristol or packet_reader or magnolia_category or lenta_category is not None)
+                         and reason in local_budget_stops)):
             engine.catalog_queue.record(snapshot.request,state,advance=True,pages_read=0,error=reason)
         if not pages:
             x5_pause = (engine.catalog_queue.source_retry_after('pyaterochka')

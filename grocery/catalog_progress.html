@@ -158,8 +158,9 @@ function amwineSlots(x){
 }
 function addressedFields(x,fields=x.catalog_field_coverage){
  const isBristol=x.source==='bristol'&&x.scope==='published_product_category';
+ const isLenta=x.source==='lenta'&&x.scope==='published_product_category';
  const isAmwine=x.source==='amwine';
- const isCategory=x.scope==='selected_store_category_feed'||isBristol||
+ const isCategory=x.scope==='selected_store_category_feed'||isBristol||isLenta||
   (isAmwine&&x.scope==='category_then_branch_cards');
  if((x.source!=='dixy'&&!isCategory&&!isAmwine)||!fields)return '';
  const count=key=>esc(fields[key]?.confirmed??'?')+'/'+esc(fields[key]?.total??'?');

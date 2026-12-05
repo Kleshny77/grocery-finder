@@ -1234,6 +1234,13 @@ class CatalogProgress:
                 r['catalog_availability_counts']['unknown'] = len(r['ids']) - len(cards)
                 r['physical_shelf_verified'] = False
                 r['single_retailer_revision_verified'] = False
+            if r['source']=='lenta' and r.get('scope')=='published_product_category':
+                anchors = r.pop('variant_anchors',{})
+                r['catalog_field_coverage'] = catalog_field_coverage(r['ids'],
+                    reported_total=r['total'] if r['starts_at_zero'] and not r.get('total_changed') else None,
+                    price=r.get('sku_prices',{}),exact_name=(sku for sku,anchor in anchors.items() if anchor['exact_name']))
+                r['physical_shelf_verified'] = False
+                r['single_retailer_revision_verified'] = False
             if r['source']=='dixy' and (cards := r.pop('sku_card_observations',None)) is not None:
                 buyable = sum(card.get('website_buyable') is True for card in cards.values())
                 not_buyable = sum(card.get('website_buyable') is False for card in cards.values())
