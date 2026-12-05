@@ -255,7 +255,7 @@ async def more_globus(engine, snapshot, search_id, request, state):
     return response
 
 
-async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_magnolia=False):
+async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_magnolia=False,magnolia_reader=None):
     async with engine.search_lock:
         snapshot=engine._get_snapshot(search_id)
         if request.source not in SUPPORTED_SOURCES:return {'status':'not_supported','source':request.source,
@@ -638,8 +638,11 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
             elif request.source=='ozon_fresh':
                 worker=BackgroundOzon(engine.transport)
         if magnolia:
-            async with Magnolia(engine.transport).client() as client:
-                await read_pages(Magnolia(engine.transport, continuation_client=client))
+            if magnolia_reader is not None:
+                await read_pages(magnolia_reader)
+            else:
+                async with Magnolia(engine.transport).client() as client:
+                    await read_pages(Magnolia(engine.transport, continuation_client=client))
         elif kb:
             reader=KBMobile(engine.transport)
             try:
@@ -686,6 +689,11 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
                     **({'retry_after':x5_pause} if x5_pause else {}),
                     **({'listing_pages_read':listing_pages_read} if amwine and state.get('am_category') else {}),
+                    **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
+        if magnolia_reader is not None:
+            return {'status':reason or 'category_page_read','pages_read':len(pages),
+                    'next_position':cursor_position(state,following=True),
+                    'failure_scope':failure_scope,'yielded_after_page':yielded,
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
         original=next(r for r in snapshot.results if r.source==request.source)
         if kb:

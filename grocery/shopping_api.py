@@ -127,9 +127,16 @@ class PerekrestokCategoryStart(PerekrestokMenuRead):
         return result
 
 
+class MagnoliaBatchCursor(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    queue_id:str=Field(pattern=r'^[a-f0-9]{24}$')
+    expected_last_attempt:float=Field(gt=0,allow_inf_nan=False)
+
+
 class QueueRequest(BaseModel):
     queue_id:str|None=None
     magnolia_categories:MagnoliaCategoryPlan|None=None
+    magnolia_batch:list[MagnoliaBatchCursor]|None=Field(default=None,min_length=2,max_length=3)
     globus_categories:GlobusCategoryPlan|None=None
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
@@ -157,6 +164,14 @@ class QueueRequest(BaseModel):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
                        self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None)
+        if self.magnolia_batch is not None:
+            if (self.queue_id is not None or self.expected_last_attempt is not None
+                    or self.magnolia_categories or self.globus_categories or self.globus_discovery
+                    or self.perekrestok_category or self.perekrestok_menu or any(field_modes)
+                    or self.retry_prices or self.repair_price_evidence or self.max_pages!=1 or self.max_requests<1
+                    or len({entry.queue_id for entry in self.magnolia_batch})!=len(self.magnolia_batch)):
+                raise ValueError('Укажите разные позиции «Магнолии» и бюджет одного пакета.')
+            self.max_requests = min(self.max_requests,10)
         if (self.perekrestok_category or self.perekrestok_menu) and (
                 self.perekrestok_category and self.perekrestok_menu
                 or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -201,6 +216,8 @@ class QueueRequest(BaseModel):
             payload.pop('repair_price_evidence',None)
         if self.magnolia_categories is None:
             payload.pop('magnolia_categories',None)
+        if self.magnolia_batch is None:
+            payload.pop('magnolia_batch',None)
         if self.globus_categories is None:
             payload.pop('globus_categories',None)
         if self.perekrestok_category is None:
@@ -273,6 +290,7 @@ def install(app,engine,jobs):
                                                 'nutrition_audit_limit':'amwine_nutrition_limit'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'all_published_field':'all_published',
+                                                   'category_batch':'magnolia_batch','max_batch_categories':3,
                                                    'field_audit_limit':'magnolia_field_limit'},
                                       'globus':{'endpoint':'/api/catalog-queue/continue','request_field':'globus_categories',
                                                 'discovery_field':'globus_discovery',
@@ -521,6 +539,9 @@ def install(app,engine,jobs):
     async def run_cursor(request):
         from .continuation import retry_prices
         from .progress import current_progress
+        if request.magnolia_batch:
+            from .magnolia_batch import read_category_batch
+            return await read_category_batch(engine,request.magnolia_batch,request.budget_seconds)
         if request.perekrestok_category:
             from .perekrestok_progress import start_category
             return await start_category(engine,request.perekrestok_category,request.budget_seconds)

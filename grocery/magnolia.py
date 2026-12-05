@@ -478,6 +478,7 @@ class Magnolia:
         self.verify_boundary=True
         self.pickup=None
         self.category=None
+        self.category_menu=None
 
     def client(self):return BudgetClient(base_url=BASE,timeout=15,follow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
 
@@ -507,11 +508,15 @@ class Magnolia:
         following = state['next_page']
         category = state.get('magnolia_category')
         try:
+            if self.pickup is not None and not same_branch(self.pickup[0], expected):
+                return self.failure('context_unverified')
             if category is not None:
-                if self.category is None:
-                    self.category = await read_published_category(client, category['path'])
-                if self.category != category:
+                if self.category_menu is None:
+                    self.category_menu = await read_published_category_menu(client)
+                current = category_target(category['path'],self.category_menu)
+                if current != category:
                     return self.failure('category_context_changed')
+                self.category = current
             if self.pickup is None:
                 matches = [s for s in await read_directory(client, req) if same_branch(s, expected)]
                 if len(matches) != 1:
