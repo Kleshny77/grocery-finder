@@ -142,6 +142,7 @@ class QueueRequest(BaseModel):
     perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False
     magnolia_field_limit:int|None=Field(default=None,ge=1,le=12)
+    magnolia_field_sku:str|None=Field(default=None,pattern=r'^[0-9]{1,24}$')
     globus_field_limit:int|None=Field(default=None,ge=1,le=4)
     globus_field_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{32}$')
     x5_field_limit:int|None=Field(default=None,ge=1,le=4)
@@ -192,6 +193,12 @@ class QueueRequest(BaseModel):
             raise ValueError('Укажите либо категории «Магнолии», либо продолжение или проверку цен.')
         if any(field_modes) and (sum(field_modes)>1 or not self.queue_id or self.retry_prices or self.repair_price_evidence):
             raise ValueError('Для проверки полей укажите позицию очереди и одну сеть.')
+        if self.magnolia_field_sku is not None:
+            if (self.magnolia_field_limit != 1 or self.expected_last_attempt is None
+                    or not isfinite(self.expected_last_attempt) or self.expected_last_attempt <= 0
+                    or self.max_pages != 1 or self.max_requests < 1):
+                raise ValueError('Для точной карточки «Магнолии» укажите версию позиции очереди и лимит одной карточки.')
+            self.max_requests = min(self.max_requests,8)
         if self.globus_field_generation is not None and self.globus_field_limit is None:
             raise ValueError('Поколение каталога указывается при проверке полей «Глобуса».')
         if (self.x5_field_limit is None) != (self.x5_field_generation is None):
@@ -228,6 +235,8 @@ class QueueRequest(BaseModel):
             payload.pop('globus_discovery',None)
         if self.magnolia_field_limit is None:
             payload.pop('magnolia_field_limit',None)
+        if self.magnolia_field_sku is None:
+            payload.pop('magnolia_field_sku',None)
         if self.globus_field_limit is None:
             payload.pop('globus_field_limit',None)
         if self.globus_field_generation is None:
@@ -558,7 +567,8 @@ def install(app,engine,jobs):
         if request.magnolia_field_limit is not None:
             from .magnolia_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,
-                                      expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
+                expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only,
+                target_sku=request.magnolia_field_sku)
         if request.globus_field_limit is not None:
             from .globus_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.globus_field_limit,

@@ -151,7 +151,7 @@ async def _detail(client, anchor, store, region):
                 photo={'state':'pending','position':0} if candidates else {'state':'not_published'})
 
 
-async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, idle_only=False):
+async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, idle_only=False, target_sku=None):
     from .catalog_progress import CatalogProgress
     from .catalog_queue import CURSOR_FAILURE_COOLDOWN, magnolia_cursor_scope
     from .continuation import same_branch
@@ -188,6 +188,13 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
                 save()
         anchors = field_anchors(target)
         pending = pending_field_skus(target)
+        if target_sku is not None:
+            if target_sku not in anchors or target_sku not in target['ids']:
+                return {'status':'magnolia_field_sku_unknown','target_sku':target_sku}
+            if target_sku not in pending:
+                return {'status':'magnolia_field_sku_already_checked','target_sku':target_sku,
+                        'target_pending':False,**field_summary(target)}
+            pending = [target_sku]
         status = 'field_audit_complete' if anchors else 'field_audit_unavailable'
         if not pending:
             return {'status':status,**field_summary(target)}
@@ -217,6 +224,9 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt=None, i
             summary = field_summary(target)
             if status is None:
                 status = 'field_audit_pending' if summary['field_audit']['pending'] else 'field_audit_complete'
+            if target_sku is not None:
+                extra['target_sku'] = target_sku
+                extra['target_pending'] = target_sku in pending_field_skus(target)
             return {'status':status,**extra,**summary}
 
         extra = {}

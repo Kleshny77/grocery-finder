@@ -13,9 +13,9 @@ import httpx
 
 from .models import SourceResult
 from .transport import NetworkBlocked, NeedsLogin
-from .x5 import PyaterochkaScoped
+from .x5 import PyaterochkaScoped, x5_access_failure
 from .worker_limit import add_worker_time, catalog_slot
-from .background_worker import access_code
+from .background_worker import access_code, response_http_status
 
 
 class BackgroundX5(PyaterochkaScoped):
@@ -38,10 +38,11 @@ class BackgroundX5(PyaterochkaScoped):
             return await self.search_with_worker(request, callback)
 
     async def search_with_worker(self, request, callback=None):
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
+
         self.failed_stores = {}
         runtime = getattr(self.t, "runtime", None)
         if runtime is not None and (runtime / 'catalog-queue.sqlite3').is_file():
-            from .catalog_queue import CatalogQueue
             retry_after = CatalogQueue(runtime).source_retry_after(self.id)
             if retry_after > time.time():
                 return SourceResult(source=self.id, status="network_blocked", error_code="backoff",
@@ -77,16 +78,38 @@ class BackgroundX5(PyaterochkaScoped):
                     add_worker_time('worker_startup_seconds', started)
                 if not ready.get("ready"):
                     reason = ready.get("error")
-                    status = ready.get("http_status")
+                    status = response_http_status(ready.get("http_status"))
+                    redirected = ready.get("redirected_from_catalog") is True
+                    fallback = reason if reason in ("captcha", "catalog_layout_unverified") else "access_check"
+                    failure = {"stage":"startup", "code":access_code(status, fallback)}
+                    if status is not None:
+                        failure["http_status"] = status
+                        retry = ready.get("retry_after")
+                        headers = ({"Retry-After":retry} if isinstance(retry,str) and len(retry) <= 64
+                                   and retry.isascii() and retry.isprintable() else {})
+                        response = httpx.Response(status, headers=headers,
+                                                  request=httpx.Request("GET", "https://5ka.ru/catalog/"))
+                        error = httpx.HTTPStatusError("X5 catalog startup", request=response.request, response=response)
+                        typed = x5_access_failure(error, "startup")
+                        if typed is not None and (status in {401,403,429} or "retry_after" in typed):
+                            failure = typed
+                    evidence = {"failure_scope":"source", "read_failure":failure}
+                    if status is not None:
+                        evidence["http_status"] = status
+                    if (status in {401,403,429} or "retry_after" in failure
+                            or reason in ("access_blocked","captcha") or redirected):
+                        queue = CatalogQueue(runtime)
+                        pause = max(time.time() + CURSOR_FAILURE_COOLDOWN, failure.get("retry_after", 0))
+                        queue.pause_source(self.id, pause)
+                        evidence["retry_after"] = queue.source_retry_after(self.id)
                     message = "Пятёрочка: фоновая сессия не открыла каталог."
-                    if ready.get("redirected_from_catalog"):
+                    if redirected:
                         message += " Сайт перенаправил запрос за пределы страницы каталога."
-                    elif type(status) is int and 100 <= status <= 599:
+                    elif status is not None:
                         message += f" HTTP {status}."
                     return SourceResult(source=self.id,
                         status="needs_login" if reason=="captcha" else "network_blocked",
-                        error_code=access_code(status, reason if reason in {"captcha","catalog_layout_unverified"} else "access_check"),
-                        browser_evidence={'failure_scope':'source', 'http_status':status},
+                        error_code=failure["code"], browser_evidence=evidence,
                         read_method="access_check", message=message)
                 if callback:return await callback(self)
                 req = request.model_copy(update={"pyaterochka_store": None}) if request.pyaterochka_store == "nearby" else request

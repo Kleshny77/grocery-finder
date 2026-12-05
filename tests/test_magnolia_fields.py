@@ -1,13 +1,16 @@
 import asyncio
 import json
 import sqlite3
+import time
 
 import httpx
 import pytest
 
 from grocery.budget import BudgetClient
+from grocery.catalog_progress import CatalogProgress
 from grocery.engine import Engine
 from grocery.magnolia import BASE, SELECTOR, Magnolia
+from grocery.magnolia_fields import catalogue_field_target, pending_field_skus
 from grocery.models import SearchRequest
 from tests.test_magnolia_category import (CATEGORY, category_api, category_context_response,
                                         category_page, category_request, continue_category, stored_prices)
@@ -123,6 +126,57 @@ def assert_coverage(value, *, names, nutrition=1, photos=1):
         'exact_name':{'confirmed':names,'total':2},'working_photo':{'confirmed':photos,'total':2},
         'complete_card':{'confirmed':0,'total':2},
     }
+
+
+@pytest.mark.asyncio
+async def test_magnolia_field_sku_selects_the_second_card_and_guards_against_unverified_work(tmp_path,monkeypatch):
+    source = FieldSource()
+    install_source(monkeypatch,source)
+    engine = await new_engine(tmp_path,source)
+    endpoint = '/api/catalog-queue/continue'
+    try:
+        await engine.search(category_request(CATEGORY))
+        cursor, = engine.catalog_queue.rows()
+        target = catalogue_field_target(CatalogProgress(tmp_path),cursor['state'],CATEGORY)
+        assert pending_field_skus(target) == [FIRST,SECOND]
+        prices, listing = stored_prices(engine),pass_prices(engine)
+        position = cursor_position(cursor)
+        body = {'queue_id':cursor['id'],'magnolia_field_limit':1,'magnolia_field_sku':SECOND,
+                'expected_last_attempt':cursor['last_attempt'],'max_requests':4,'idle_only':True}
+        source.calls.clear()
+
+        async with category_api(engine) as api:
+            async def submit(**changes):
+                result = (await api.post(endpoint,json={**body,**changes})).raise_for_status().json()
+                while result.get('status') == 'running':
+                    result = (await api.get('/api/catalog-queue/jobs/'+result['job_id'])).raise_for_status().json()
+                return result
+
+            missing_version = {key:value for key,value in body.items() if key != 'expected_last_attempt'}
+            assert (await api.post(endpoint,json=missing_version)).status_code == 422
+            assert (await api.post(endpoint,json={**body,'magnolia_field_limit':2})).status_code == 422
+            assert (await submit(expected_last_attempt=cursor['last_attempt']-1))['status'] == 'cursor_already_advanced'
+            assert (await submit(magnolia_field_sku='999'))['status'] == 'magnolia_field_sku_unknown'
+            assert source.calls == []
+
+            second = await submit()
+            assert second['status'] == 'field_audit_pending'
+            assert second['target_sku'] == SECOND and second['target_pending'] is False
+            assert second['field_audit']['details_verified'] == second['field_audit']['pending'] == 1
+            assert_coverage(second['field_coverage'],names=2,nutrition=0,photos=0)
+            assert source.calls == [('POST',SELECTOR+'delivery.php'),('POST',SELECTOR+'regionality.php'),
+                                    ('GET','/catalog/moloko_102/')]
+
+            calls = list(source.calls)
+            assert (await submit())['status'] == 'magnolia_field_sku_already_checked'
+            engine.catalog_queue.pause_source('magnolia',time.time()+3600)
+            assert (await submit(magnolia_field_sku=FIRST))['status'] == 'backoff'
+            assert source.calls == calls
+
+        assert stored_prices(engine) == prices and pass_prices(engine) == listing
+        assert cursor_position(engine.catalog_queue.get(cursor['id'])) == position
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

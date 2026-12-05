@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 import time
 
@@ -5,7 +6,7 @@ import httpx
 import pytest
 
 from grocery.background_x5 import BackgroundX5
-from grocery.catalog_queue import CatalogQueue
+from grocery.catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
 from grocery.eda import MultiCatalog
 from grocery.engine import Engine
 from grocery.models import SearchRequest, SourceResult, Offer, Store, now
@@ -92,6 +93,111 @@ async def test_x5_source_pause_stops_fresh_search_and_selected_read(tmp_path):
     for result in (await reader.search(request), await reader.operation(request, untouched)):
         assert result.error_code == "backoff" and not result.offers
         assert result.browser_evidence["retry_after"] == retry_after
+
+
+def configured_x5_fixture(tmp_path, monkeypatch, packet, *, installed=True):
+    executable = tmp_path / "fake-worker"
+    if installed:
+        executable.touch()
+    (tmp_path / "background-x5.json").write_text(json.dumps({
+        "enabled": True, "python": str(executable), "browser": str(executable),
+    }))
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(True)
+        return SimpleNamespace(returncode=0)
+
+    async def reply(self, timeout=20):
+        return {"ready":False, **packet}
+
+    async def forbidden_http(*args, **kwargs):
+        pytest.fail("The startup case uses only a local worker fixture")
+
+    monkeypatch.setattr("grocery.background_x5.asyncio.create_subprocess_exec",launch)
+    monkeypatch.setattr(BackgroundX5,"receive",reply)
+    monkeypatch.setattr(httpx.AsyncClient,"send",forbidden_http)
+    return launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("packet","status","code","cooldown"), [
+    ({"error":"access_blocked","http_status":403}, "network_blocked", "http_forbidden", CURSOR_FAILURE_COOLDOWN),
+    ({"error":"access_blocked","http_status":401}, "network_blocked", "needs_login", CURSOR_FAILURE_COOLDOWN),
+    ({"error":"access_blocked","http_status":429,"retry_after":"1800"}, "network_blocked", "rate_limited", 1800),
+    ({"error":"access_blocked","redirected_from_catalog":True}, "network_blocked", "access_check", CURSOR_FAILURE_COOLDOWN),
+    ({"error":"captcha"}, "needs_login", "captcha", CURSOR_FAILURE_COOLDOWN),
+])
+async def test_x5_startup_denial_holds_same_source_across_new_engine(tmp_path, monkeypatch, packet, status, code, cooldown):
+    launched = configured_x5_fixture(tmp_path,monkeypatch,packet | {
+        "private_body":"private-marker",
+        "bootstrap_responses":[{"path":"private-marker","status":packet.get("http_status")}],
+    })
+    request = SearchRequest(query="творог", sources=["pyaterochka"], pyaterochka_store="37PB", refresh=True)
+    first = Engine(tmp_path)
+    before = time.time()
+    try:
+        denied = await BackgroundX5(first.transport).search(request)
+        queue = first.catalog_queue
+        deadline = queue.source_retry_after("pyaterochka")
+        assert before + cooldown <= deadline <= time.time() + cooldown
+        assert queue.source_retry_after("dixy") == 0
+        assert (denied.status,denied.error_code,denied.read_method) == (status,code,"access_check")
+        assert not denied.offers
+        details = denied.browser_evidence["read_failure"]
+        expected = {"stage":"startup","code":code}
+        if "http_status" in packet:
+            expected["http_status"] = packet["http_status"]
+        if packet.get("retry_after"):
+            expected["retry_after"] = deadline
+        assert details == expected
+        assert denied.browser_evidence["retry_after"] == deadline
+        assert denied.browser_evidence["failure_scope"] == "source"
+        assert "private-marker" not in denied.model_dump_json()
+    finally:
+        await first.transport.close()
+
+    reopened = Engine(tmp_path)
+
+    async def forbidden_callback(*args):
+        pytest.fail("The paused source must not start a selected product read")
+
+    try:
+        reader = BackgroundX5(reopened.transport)
+        for paused in (await reader.search(request), await reader.operation(request,forbidden_callback)):
+            assert (paused.status,paused.error_code,paused.read_method) == ("network_blocked","backoff","access_check")
+            assert paused.browser_evidence["retry_after"] == deadline and not paused.offers
+        other = Channel(SourceResult(source="dixy",status="ok"))
+        reopened.providers["dixy"] = other
+        other_request = SearchRequest(query="творог",sources=["dixy"],refresh=True)
+        assert (await reopened._fetch_source("dixy",other_request)).status == "ok"
+        assert other.requests == [other_request]
+        assert launched == [True]
+    finally:
+        await reopened.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("packet","installed","status","code"), [
+    ({"error":"catalog_layout_unverified","http_status":200,"retry_after":"private-marker"}, True,
+     "network_blocked","catalog_layout_unverified"),
+    ({"error":"worker_failed","http_status":True}, True,"network_blocked","access_check"),
+    ({}, False,"disabled",None),
+])
+async def test_x5_unconfigured_or_unverified_startup_does_not_invent_denial_pause(tmp_path,monkeypatch,
+                                                                              packet,installed,status,code):
+    launched = configured_x5_fixture(tmp_path,monkeypatch,packet,installed=installed)
+    request = SearchRequest(query="творог",pyaterochka_store="37PB")
+    engine = Engine(tmp_path)
+    try:
+        failure = await BackgroundX5(engine.transport).search(request)
+        assert (failure.status,failure.error_code) == (status,code)
+        assert engine.catalog_queue.source_retry_after("pyaterochka") == 0
+        assert "retry_after" not in failure.browser_evidence and not failure.offers
+        assert "private-marker" not in failure.model_dump_json()
+        assert len(launched) == int(installed)
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio
