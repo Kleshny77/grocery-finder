@@ -48,6 +48,7 @@ jobs:
           tests/test_x5_detail_store.py tests/test_x5_fields.py tests/test_background_x5.py
           tests/test_perekrestok_weighted_fields.py
           tests/test_background_ozon.py tests/test_ozon_fresh.py tests/test_ozon_selected_refresh.py
+          tests/test_ozon_catalog_fields.py
           tests/test_lenta.py tests/test_lenta_native.py tests/test_auchan_scanner.py
           tests/test_lenta_photos.py tests/test_lenta_nutrition.py
           tests/test_vkusvill_retail.py tests/test_vkusvill_provider_auth.py tests/test_vkusvill_auth.py

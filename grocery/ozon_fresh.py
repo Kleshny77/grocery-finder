@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from .access import access_failure
 from .models import Nutrition, Offer, SearchRequest, SourceResult, now
-from .normalize import amount_from_name, clean, finalize_offer, number, nutrition_from_text
+from .normalize import amount_from_name, assorted_product, clean, finalize_offer, number, nutrition_from_text
 from .product_media import image_url
 from .ranking import relevance
 
@@ -23,6 +23,12 @@ from .ranking import relevance
 BASE = "https://www.ozon.ru"
 FRESH_URL = BASE + "/category/supermarket-25000/?miniapp=supermarket"
 COMPOSER = BASE + "/api/composer-api.bx/page/json/v2?url="
+NUTRIENT_RANGE = re.compile(r"\d+(?:[.,]\d+)?\s*[-–—]\s*\d+(?:[.,]\d+)?(?:\s*(?:г|g|ккал))?", re.I)
+LABELED_NUTRIENT_RANGE = re.compile(
+    rf"\b(?:бел(?:ки|ков|ок)|жир(?:ы|ов)?|углевод(?:ы|ов)|клетчатк[аи]|пищев(?:ые|ых)\s+волокн[аы])"
+    rf"\s*[:=–—-]?\s*{NUTRIENT_RANGE.pattern}|{NUTRIENT_RANGE.pattern}\s*ккал\b", re.I,
+)
+NUTRIENT_BASIS = re.compile(r"\b100\s*(г(?:рамм(?:ах|ов|а)?)?|гр|g|мл|ml)\b", re.I)
 
 
 class OzonFreshAccess:
@@ -141,10 +147,7 @@ def parse_tiles(data: dict) -> list[dict]:
     return found
 
 
-def label_nutrition(characteristics: list[tuple[str, str]], preferred_unit: str = "g") -> Nutrition:
-    """Keep explicit per-100 characteristic rows separate by denominator."""
-    groups: dict[str, dict] = {"100g": {}, "100ml": {}}
-    evidence: dict[str, list] = {"100g": [], "100ml": []}
+def _characteristic_nutrients(characteristics):
     for title, value in characteristics:
         label = clean(title).lower()
         row = nutrition_from_text(title + ": " + value)
@@ -158,13 +161,26 @@ def label_nutrition(characteristics: list[tuple[str, str]], preferred_unit: str 
             ("protein", r"\bбел(?:ки|ков|ок)\b"), ("fat", r"\bжир(?:ы|ов)?\b"),
             ("carbs", r"\bуглевод(?:ы|ов)\b"), ("fiber", r"клетчатк|пищев.{0,5}волокн"),
             ("kcal", r"ккал")) if re.search(pattern, label)), None)
-        if field and re.fullmatch(r"\s*\d+(?:[.,]\d+)?\s*(?:г|g|ккал)?\s*", clean(value), re.I):
-            numeric = number(value)
-            if numeric is not None and numeric >= 0:
-                values[field] = numeric
+        interval = bool(row.ranges or LABELED_NUTRIENT_RANGE.search(value))
+        if field:
+            raw = clean(value)
+            if NUTRIENT_RANGE.fullmatch(raw):
+                interval = True
+            elif re.fullmatch(r"\s*\d+(?:[.,]\d+)?\s*(?:г|g|ккал)?\s*", raw, re.I):
+                numeric = number(value)
+                if numeric is not None and numeric >= 0:
+                    values[field] = numeric
+        yield basis, values, title + ": " + value, interval
+
+
+def label_nutrition(characteristics: list[tuple[str, str]], preferred_unit: str = "g") -> Nutrition:
+    """Keep explicit per-100 characteristic rows separate by denominator."""
+    groups: dict[str, dict] = {"100g": {}, "100ml": {}}
+    evidence: dict[str, list] = {"100g": [], "100ml": []}
+    for basis, values, text, _ in _characteristic_nutrients(characteristics):
         if values:
             groups[basis].update(values)
-            evidence[basis].append(title + ": " + value)
+            evidence[basis].append(text)
     preference = ("100ml", "100g") if preferred_unit == "ml" else ("100g", "100ml")
     for basis in preference:
         if groups[basis]:
@@ -172,32 +188,75 @@ def label_nutrition(characteristics: list[tuple[str, str]], preferred_unit: str 
     return Nutrition()
 
 
-def widget_nutrition(data: dict) -> Nutrition:
-    """Read the native nutrition block only with its explicit 100 g/ml subtitle."""
+def _widget_nutrients(data):
     for state in widgets(data, "webNutritionInfo"):
         subtitle = clean(state.get("valuesSubtitle"))
         basis = nutrition_from_text(subtitle).basis
         if basis == "unknown" or re.search(r"(?:1|одн\w*)\s+порци", subtitle, re.I):
             continue
-        values, evidence = {}, []
+        values, evidence = [], []
+        interval = False
         for entry in state.get("values") or []:
             if not isinstance(entry, dict):
                 continue
             label = clean(entry.get("label")).lower()
             raw = clean(entry.get("value"))
-            if not re.fullmatch(r"\d+(?:[.,]\d+)?(?:\s*(?:г|g|ккал))?", raw, re.I):
-                continue
             field = next((key for key, pattern in (
                 ("protein", r"белки|protein"), ("fat", r"жиры|^fat$"),
                 ("carbs", r"углеводы|carbohydrate"), ("fiber", r"клетчатк|пищев.{0,5}волокн|fiber"),
                 ("kcal", r"ккал|calorie")) if re.search(pattern, label)), None)
-            numeric = number(raw)
-            if field and numeric is not None and numeric >= 0:
-                values[field] = numeric
-                evidence.append(clean(entry.get("label")) + ": " + raw)
+            if field is None:
+                continue
+            if NUTRIENT_RANGE.fullmatch(raw):
+                interval = True
+            elif re.fullmatch(r"\d+(?:[.,]\d+)?(?:\s*(?:г|g|ккал))?", raw, re.I):
+                numeric = number(raw)
+                if numeric is not None and numeric >= 0:
+                    values.append((field, numeric))
+                    evidence.append(clean(entry.get("label")) + ": " + raw)
+        yield basis, values, "; ".join([subtitle, *evidence]), interval
+
+
+def widget_nutrition(data: dict) -> Nutrition:
+    """Read the native nutrition block only with its explicit 100 g/ml subtitle."""
+    for basis, values, evidence, _ in _widget_nutrients(data):
         if values:
-            return Nutrition(basis=basis, evidence=subtitle + "; " + "; ".join(evidence), **values)
+            return Nutrition(basis=basis, evidence=evidence, **dict(values))
     return Nutrition()
+
+
+def _exact_nutrition(data, characteristic_groups, preferred_unit):
+    seen = {}
+    candidates = []
+
+    def agrees(basis, values, evidence, interval):
+        bases = {"100ml" if unit.lower() in {"мл", "ml"} else "100g" for unit in NUTRIENT_BASIS.findall(evidence)}
+        return not interval and (not values or bases == {basis}) and all(
+            seen.setdefault((basis, field), value) == value for field, value in values)
+
+    for basis, values, evidence, interval in _widget_nutrients(data):
+        if not agrees(basis, values, evidence, interval):
+            return Nutrition()
+        if values:
+            candidates.append(Nutrition(basis=basis, evidence=evidence, **dict(values)))
+
+    for group in characteristic_groups:
+        values_by_basis, evidence_by_basis = {}, {}
+        for basis, values, evidence, interval in _characteristic_nutrients(group):
+            if not agrees(basis, values.items(), evidence, interval):
+                return Nutrition()
+            if values:
+                values_by_basis.setdefault(basis, {}).update(values)
+                evidence_by_basis.setdefault(basis, []).append(evidence)
+        for basis, values in values_by_basis.items():
+            evidence = "; ".join(evidence_by_basis[basis])[:2000]
+            candidates.append(Nutrition(basis=basis, evidence=evidence, **values))
+
+    preferred_basis = "100ml" if preferred_unit == "ml" else "100g"
+    return max(candidates, key=lambda row: (
+        sum(getattr(row, field) is not None for field in ("kcal", "protein", "fat", "carbs")),
+        row.basis == preferred_basis,
+    ), default=Nutrition())
 
 
 def product_images(data, expected_id):
@@ -213,8 +272,7 @@ def product_images(data, expected_id):
     return list(dict.fromkeys(url for value in images if (url := image_url("ozon_fresh", value))))[:10]
 
 
-def parse_product(data: dict, expected_id: str) -> dict | None:
-    """Use explicit ordinary-bank price and availability from a matching SKU."""
+def _product_fields(data: dict, expected_id: str, *, require_name: bool) -> dict | None:
     declared = set()
     for state in widgets(data, "webDetailSKU"):
         for node in walk(state):
@@ -225,6 +283,50 @@ def parse_product(data: dict, expected_id: str) -> dict | None:
                     declared.add(match[1])
     if declared != {str(expected_id)}:
         return None
+    titles = {title.casefold(): title for heading in widgets(data, "webProductHeading")
+              if isinstance(raw_title := heading.get("title"), str) and (title := clean(raw_title))}
+    if len(titles) > 1 or require_name and not titles:
+        return None
+    characteristic_groups = []
+    ingredients = None
+    for state in widgets(data, "webShortCharacteristics"):
+        group = []
+        for characteristic in state.get("characteristics") or []:
+            if not isinstance(characteristic, dict):
+                continue
+            title = atom_text(characteristic.get("title"))
+            values = [atom_text(value) for value in characteristic.get("values") or []]
+            if ingredients is None and title.lower().strip() == "состав":
+                ingredients = ", ".join(values) or None
+            if not require_name:
+                values = [", ".join(values)]
+            if title and values:
+                group.extend((title, value) for value in values if value)
+        characteristic_groups.append(group)
+    name = next(iter(titles.values()), "")
+    _, unit = amount_from_name(name)
+    if require_name:
+        nutrition = _exact_nutrition(data, characteristic_groups, unit)
+    else:
+        nutrition = widget_nutrition(data)
+        if nutrition.basis == "unknown":
+            nutrition = label_nutrition([row for group in characteristic_groups for row in group], unit)
+    return {"id": str(expected_id), "name": name,
+            "ingredients": ingredients,
+            "images": product_images(data, str(expected_id)),
+            "nutrition": nutrition}
+
+
+def parse_product_fields(data: dict, expected_id: str) -> dict | None:
+    """Read exact PDP name, photos and label independently of the price widgets."""
+    if any(widget.get("isFresh") is False for widget in widgets(data, "webDetailSKU")):
+        return None
+    fields = _product_fields(data, expected_id, require_name=True)
+    return fields if fields and not assorted_product(fields["name"]) else None
+
+
+def parse_product_price(data: dict) -> dict | None:
+    """Read the native price breakdown after the caller has matched the SKU."""
     prices = set()
     for state in widgets(data, "webPrice"):
         ordinary = money(state.get("price"))
@@ -237,31 +339,15 @@ def parse_product(data: dict, expected_id: str) -> dict | None:
         return None
     ordinary, card, regular, availability = prices.pop()
     # No fallback to the highlighted tile price: it may be a bank-card offer.
-    price = ordinary or card
-    titles = {title.casefold(): title for heading in widgets(data, "webProductHeading")
-              if isinstance(raw_title := heading.get("title"), str) and (title := clean(raw_title))}
-    if len(titles) > 1:
-        return None
-    characteristics = []
-    for state in widgets(data, "webShortCharacteristics"):
-        for characteristic in state.get("characteristics") or []:
-            if not isinstance(characteristic, dict):
-                continue
-            title = atom_text(characteristic.get("title"))
-            values = ", ".join(atom_text(value) for value in characteristic.get("values") or [])
-            if title and values:
-                characteristics.append((title, values))
-    name = next(iter(titles.values()), "")
-    _, unit = amount_from_name(name)
-    nutrition = widget_nutrition(data)
-    if nutrition.basis == "unknown":
-        nutrition = label_nutrition(characteristics, unit)
-    return {"id": str(expected_id), "name": name, "price": price,
-            "bank_price_rub": card, 'ingredients': next((v for k,v in characteristics if k.lower().strip() == 'состав'), None),
-            "regular_price": regular, "requires_loyalty": ordinary is None,
-            "available": availability,
-            "images": product_images(data, str(expected_id)),
-            "nutrition": nutrition}
+    return {"price": ordinary or card, "bank_price_rub": card, "regular_price": regular,
+            "requires_loyalty": ordinary is None, "available": availability}
+
+
+def parse_product(data: dict, expected_id: str) -> dict | None:
+    """Use explicit ordinary-bank price and availability from a matching SKU."""
+    if (price := parse_product_price(data)) and (fields := _product_fields(data, expected_id, require_name=False)):
+        return fields | price
+    return None
 
 
 def fresh_search_path(url: str, query: str) -> str | None:

@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from .budget import BudgetExceeded
 from .models import Offer, SourceResult, now
 from .normalize import amount_from_name, clean, finalize_offer
-from .ozon_fresh import BASE, COMPOSER, parse_product, parse_tiles, widgets
+from .ozon_fresh import BASE, COMPOSER, parse_product, parse_product_fields, parse_product_price, parse_tiles, widgets
 from .product_media import attach_photo
 from .ranking import normalized_address, relevance
 from .transport import NetworkBlocked
@@ -150,6 +150,7 @@ class BackgroundOzon(BackgroundCatalogWorker):
                 browser_evidence={'pagination_restart_address':address},
                 message='Порядок карточек изменился; продолжение остановлено, прежние цены сохранены.')
         offers, unresolved, processed = [], [], []
+        catalog_prices, card_fields = [], {}
         failure = None
         cap = min(req.per_source_limit, 20)
         observed = now()
@@ -191,12 +192,22 @@ class BackgroundOzon(BackgroundCatalogWorker):
             if not fresh_page(raw, sku=tile['id']):
                 unresolved.append(tile['id'])
                 continue
-            detail = parse_product(raw, tile['id'])
+            stamp = now()
+            fields = parse_product_fields(raw, tile['id'])
+            if fields:
+                card_fields[tile['id']] = {
+                    'sku': tile['id'], 'name': fields['name'], 'url': BASE + detail_path,
+                    'observed_at': stamp, 'selected_address': address,
+                    'nutrition': fields['nutrition'].model_dump(mode='json'), 'photo_candidates': fields['images'],
+                }
+                price = parse_product_price(raw)
+                detail = fields | price if price else None
+            else:
+                detail = parse_product(raw, tile['id'])
             if not detail:
                 unresolved.append(tile['id'])
                 continue
             amount, unit = amount_from_name(detail['name'] or tile['name'])
-            stamp = now()
             offer = finalize_offer(Offer(id=tile['id'], catalog_product_id=tile['id'], source=self.id,
                 name=detail['name'] or tile['name'], price_rub=detail['price'],
                 regular_price_rub=detail['regular_price'], requires_loyalty=detail['requires_loyalty'],
@@ -212,6 +223,8 @@ class BackgroundOzon(BackgroundCatalogWorker):
                 attach_photo(offer, tile['id'], detail['name'], detail['images'], stamp)
             if relevance(offer, req):
                 offers.append(offer)
+            elif fields:
+                catalog_prices.append(offer)
         following_page, boundary = page_boundary(data, req.query, page_number)
         next_detail = detail_offset + len(processed)
         if next_detail < len(tiles):
@@ -228,11 +241,13 @@ class BackgroundOzon(BackgroundCatalogWorker):
         if failure:
             cursor.update(stop_reason=failure['code'], read_failure=failure)
         return SourceResult(source=self.id, status='ok' if offers and not failure else 'partial', offers=offers,
+            catalog_price_evidence=catalog_prices,
             error_code=failure['code'] if failure else None,
             observed_at=observed, read_method='native_browser', truncated=True,
             browser_evidence={'transport': 'headless_camoufox_api', 'selected_address': address,
                               'scope': 'delivery_search', 'warehouse_context': 'unknown',
                               'pagination':[cursor],
+                              'ozon_card_fields': card_fields,
                               'query_pagination_boundary': boundary,
                               **({'failure_scope':'branch', 'read_failure':failure} if failure else {}),
                               'tiles_received': len(tiles), 'detail_failures': len(unresolved)

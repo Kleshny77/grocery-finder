@@ -22,6 +22,7 @@ from .magnolia_categories import (BASE as MAGNOLIA_BASE, CATEGORY_SCOPE as MAGNO
 from .preferences import sales_scope_allowed, source_policy
 from .ranking import normalized_address
 from .normalize import assorted_product, clean, distance
+from .ozon_card_fields import delivery_batch as ozon_delivery_batch
 from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CANDIDATE,
                                    SOURCE as PEREKRESTOK, SCOPE as PEREKRESTOK_CATEGORY_SCOPE,
                                    category_cursor_scope as perekrestok_cursor_scope, category_request,
@@ -2083,6 +2084,8 @@ class CatalogQueue:
         if state['source']=='pyaterochka' and cursor_channel(state)=='direct' and pages_read:
             branch_prices = x5_window_prices(state,observation[1] if observation else catalog_result,x5_rows)
         branch_cards = None
+        ozon_delivery = (state['source']=='ozon_fresh' and cursor_channel(state)=='delivery_catalog'
+                         and not state.get('store') and bool(state.get('selected_address')))
         listing_batch = None
         city_depth = None
         if state['source']=='krasnoe_beloe' and not advance:
@@ -2131,6 +2134,15 @@ class CatalogQueue:
             if error in {'request_budget','time_limit'}:
                 error = None
             accepted_ids = {id(offer) for offer in accepted}
+            offers = [offer for offer in offers if id(offer) in accepted_ids]
+            if observation:
+                safe = result.model_copy(update={
+                    'offers': [offer for offer in result.offers if id(offer) in accepted_ids],
+                    'catalog_price_evidence': [offer for offer in result.catalog_price_evidence if id(offer) in accepted_ids]})
+                observation = observation[0], safe
+        if ozon_delivery and pages_read:
+            result = observation[1] if observation else catalog_result
+            branch_cards, branch_prices, accepted_ids = ozon_delivery_batch(request, state, result, observed_at)
             offers = [offer for offer in offers if id(offer) in accepted_ids]
             if observation:
                 safe = result.model_copy(update={
@@ -2235,7 +2247,7 @@ class CatalogQueue:
                                 reasons[sku] = page_reasons[sku]
                             else:
                                 reasons.pop(sku,None)
-            total=state.get('total_index_hits')
+            total=None if ozon_delivery else state.get('total_index_hits')
             remaining=max(0,total-following) if isinstance(total,int) and isinstance(following,int) else None
             if (magnolia_category or globus_category) and total is not None:
                 remaining = max(0, total - len(ids))
@@ -2324,6 +2336,8 @@ class CatalogQueue:
                     depth.update(total=None,pass_context=state.get('am_internal_id'),sku_card_observations=branch_cards)
                 if state['source'] == 'winelab' and branch_cards is not None:
                     depth['sku_card_observations'] = branch_cards
+                if ozon_delivery:
+                    depth['sku_card_observations'] = branch_cards
                 if state['source'] == 'fixprice':
                     depth['pass_context'] = json.dumps(fixprice_cursor_scope(state))
                     if scope == FIXPRICE_CATEGORY_SCOPE:
@@ -2361,7 +2375,7 @@ class CatalogQueue:
                 if branch_prices is not None:
                     depth['sku_prices'] = branch_prices
                     depth['sku_price_gaps'] = (dict.fromkeys(set(processed)-branch_prices.keys(),'price_evidence_missing')
-                        if state['source']=='pyaterochka' else state['unresolved_reasons'])
+                        if state['source']=='pyaterochka' or ozon_delivery else state['unresolved_reasons'])
                 if (pages_read and state['source']=='dixy' and depth['channel'] in DIXY_STORE_CHANNELS
                         and 'unresolved_product_ids' in state):
                     result = observation[1] if observation else catalog_result
