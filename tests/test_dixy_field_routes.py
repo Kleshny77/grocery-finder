@@ -304,3 +304,15 @@ async def test_dixy_new_product_fields_appear_in_existing_snapshot_and_wishlist(
     finally:
         await jobs.close()
         await engine.transport.close()
+
+
+def test_dixy_new_published_range_survives_reload_and_displaces_older_scalar(tmp_path):
+    original = original_offer()
+    assert publish(tmp_path, original, days=2)[0] == 1
+    ranged = Nutrition(basis='100g',kcal=121,protein=16,carbs=3,ranges={'fat':[2,5]})
+    saved, label_stamp, _ = publish(tmp_path, original, nutrition=ranged)
+    assert saved == 1
+    reopened, = DixyProductFields(tmp_path).apply_offers([original])
+    assert reopened.nutrition == ranged and reopened.nutrition.fat is None
+    assert reopened.metrics['nutrition_observation']['observed_at'] == label_stamp
+    assert_trade_unchanged(reopened, original)

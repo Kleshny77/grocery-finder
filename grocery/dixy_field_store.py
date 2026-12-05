@@ -62,10 +62,16 @@ def explicit_label(values):
         return None
     keys = ('kcal','protein','fat','carbs','fiber')
     nutrients = {key:values[key] for key in keys if values.get(key) is not None}
-    if not nutrients or any(type(value) not in (int,float) or not isfinite(value) or value<0
-                            for value in nutrients.values()):
+    ranges = values.get('ranges',{})
+    if (not isinstance(ranges,dict) or not (nutrients or ranges)
+            or any(type(value) not in (int,float) or not isfinite(value) or value<0 for value in nutrients.values())):
         return None
-    return Nutrition(basis=values['basis'],**nutrients)
+    for key, bounds in ranges.items():
+        if (key not in keys or key in nutrients or not isinstance(bounds,list) or len(bounds)!=2
+                or any(type(value) not in (int,float) or not isfinite(value) or value<0 for value in bounds)
+                or bounds[0]>=bounds[1]):
+            return None
+    return Nutrition(basis=values['basis'],ranges=ranges,**nutrients)
 
 
 def audited_fields(article, anchor, observation, read_at):

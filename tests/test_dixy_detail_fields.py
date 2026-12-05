@@ -121,3 +121,12 @@ def test_dixy_public_fields_normalizes_article_alias_in_official_product_url():
     result = dixy_public_fields(card(xml_id='ЦТ0047040', url='/product/tvorog-test-tst0047040/'),
                                 article='ЦТ0047040', product_id=PRODUCT_ID, title=TITLE, observed_at=STAMP)
     assert result['status'] == 'verified' and result['nutrition']['protein'] == 16
+
+
+def test_dixy_preserves_published_ranges_without_using_them_as_scalar_values():
+    block = nutrition_block(fat='3,4–4,5 г').replace('>121<', '>61-84 ккал<')
+    label = read(card(renderedProps=block * 2))['nutrition']
+    assert label == {'basis':'100g','protein':16,'carbs':3,
+                     'ranges':{'kcal':[61,84],'fat':[3.4,4.5]}}
+    assert read(card(renderedProps=block + block.replace('61-84','61-74')))['nutrition'] is None
+    assert 'fat' not in read(card(renderedProps=nutrition_block(fat='4,5–3,4 г')))['nutrition']
