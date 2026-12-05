@@ -43,8 +43,11 @@ def address_field_anchors(row, *, as_of=None):
         price = evidence.get('price_rub')
         context = (evidence.get('sales_channel'),evidence.get('price_context_method'))
         stamp = card_observed_time(evidence.get('observed_at'))
+        # Older address quotes remain evidence of what the selected catalog displayed.
+        catalog_quote = (row['channel'] == 'dixy_web_store' and 'price_audience' not in evidence
+                         and evidence.get('legacy_address_quote') is True)
         if (context != PRICE_CONTEXT[row['channel']] or evidence.get('price_basis') != 'package'
-                or evidence.get('price_audience') != 'public' or type(price) not in (int,float)
+                or not (evidence.get('price_audience') == 'public' or catalog_quote) or type(price) not in (int,float)
                 or not isfinite(price) or price <= 0 or stamp is None or as_of is not None and stamp > as_of
                 or not re.fullmatch(r'[0-9]+',str(evidence.get('id','')))
                 or not isinstance(evidence.get('name'),str) or not evidence['name'].strip()

@@ -1231,6 +1231,7 @@ class CatalogQueue:
     def __init__(self,runtime):
         self.path=runtime/'catalog-queue.sqlite3'
         self._dixy_categories_recovered = False
+        self._dixy_legacy_prices_recovered = False
         with closing(sqlite3.connect(self.path)) as db,db:
             db.execute('CREATE TABLE IF NOT EXISTS cursors(id TEXT PRIMARY KEY,data TEXT,updated REAL)')
             db.execute('''CREATE TABLE IF NOT EXISTS catalog_batches(
@@ -2048,7 +2049,8 @@ class CatalogQueue:
 
     def project_depth(self, limit=32):
         batches = self.batches(pending='depth', limit=limit)
-        progress = CatalogProgress(self.path.parent) if batches or not self._dixy_categories_recovered else None
+        migrations_pending = not (self._dixy_categories_recovered and self._dixy_legacy_prices_recovered)
+        progress = CatalogProgress(self.path.parent) if batches or migrations_pending else None
         if batches:
             for batch in batches:
                 depth = batch['depth']
@@ -2065,6 +2067,10 @@ class CatalogQueue:
                 self.acknowledge_batch(batch['id'], 'depth')
         if not self._dixy_categories_recovered:
             self._dixy_categories_recovered = progress.recover_dixy_card_categories(self._dixy_category_batches)
+        if not self._dixy_legacy_prices_recovered:
+            from .dixy_legacy_prices import recover
+
+            self._dixy_legacy_prices_recovered = recover(progress.path, self.path)
 
     def project_observations(self, limit=32):
         from .coverage_journal import CoverageJournal
