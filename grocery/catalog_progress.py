@@ -1,6 +1,7 @@
 """Per-pass, per-channel depth. Historical rows never become fresh coverage."""
 from collections import Counter, defaultdict
 import hashlib,json,sqlite3,time,math
+from uuid import UUID
 from contextlib import closing
 from datetime import datetime, timezone
 from .catalog_fields import catalog_field_coverage
@@ -222,6 +223,15 @@ class CatalogProgress:
                 PRIMARY KEY(pass_key,generation))''')
             db.execute('''CREATE INDEX IF NOT EXISTS perekrestok_category_archives_date
                 ON perekrestok_category_archives(pass_key,replaced_at)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS magnolia_category_refreshes (
+                pass_key TEXT NOT NULL, generation TEXT NOT NULL, from_started_at REAL NOT NULL,
+                snapshot TEXT, state TEXT NOT NULL,
+                PRIMARY KEY(pass_key,generation))''')
+            db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS magnolia_pending_refresh
+                ON magnolia_category_refreshes(pass_key) WHERE state='pending' ''')
+            db.execute('''CREATE TABLE IF NOT EXISTS magnolia_category_archives (
+                pass_key TEXT NOT NULL, started_at REAL NOT NULL, replaced_at REAL NOT NULL,
+                snapshot TEXT NOT NULL, PRIMARY KEY(pass_key,started_at))''')
             db.execute('''CREATE TABLE IF NOT EXISTS amwine_photo_audit_receipts (
                 job_id TEXT PRIMARY KEY, result TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS dixy_previous_passes (
@@ -233,6 +243,21 @@ class CatalogProgress:
         with closing(sqlite3.connect(self.path)) as db:
             found = db.execute('SELECT data FROM passes WHERE key=?',
                                (pass_key(source,store_id,channel,query,context),)).fetchone()
+        return json.loads(found[0]) if found else None
+
+    def saved_magnolia_refresh(self, store_id, query, path, generation=None):
+        key = pass_key('magnolia',store_id,'direct',query,path)
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('''SELECT snapshot FROM magnolia_category_refreshes
+                WHERE pass_key=? AND state='pending' AND (? IS NULL OR generation=?)''',
+                (key,generation,generation)).fetchone()
+        return json.loads(found[0]) if found else None
+
+    def archived_magnolia_pass(self, store_id, query, path, started_at):
+        key = pass_key('magnolia',store_id,'direct',query,path)
+        with closing(sqlite3.connect(self.path)) as db:
+            found = db.execute('''SELECT snapshot FROM magnolia_category_archives
+                WHERE pass_key=? AND started_at=?''',(key,started_at)).fetchone()
         return json.loads(found[0]) if found else None
 
     def amwine_photo_audit_receipt(self, job_id):
@@ -356,7 +381,8 @@ class CatalogProgress:
                complete=False,error=None,elapsed=None,pages_read=1,observed_at=None,scope=None,batch_id=None,
                page_gaps=None,sku_categories=None,sku_prices=None,sku_price_gaps=None,pass_context=None,
                sku_card_observations=None,published_category=None,variant_anchors=None,perekrestok_refresh_from=None,
-               amwine_listing_slots=None,amwine_card_slots=None,amwine_unidentified_manifest_rows=None):
+               amwine_listing_slots=None,amwine_card_slots=None,amwine_unidentified_manifest_rows=None,
+               magnolia_refresh=None):
         from .ranking import normalized_address
         from .edadeal import PUBLISHED_WINDOW_LIMIT
         raw_ids=list(ids)
@@ -365,6 +391,21 @@ class CatalogProgress:
         day=observation_day(stamp)
         starts_at_zero=offset in (0,[0,0])
         scope=scope or ('published_promotions' if channel=='edadeal' else 'search_results' if query else 'published_catalog')
+        if magnolia_refresh is not None:
+            try:
+                generation = magnolia_refresh['generation']
+                valid_generation = isinstance(generation,str) and UUID(hex=generation).version == 4 and UUID(hex=generation).hex == generation
+                prior_start = magnolia_refresh['from_started_at']
+                valid_start = type(prior_start) in (float,int) and math.isfinite(prior_start) and prior_start > 0
+            except (KeyError,TypeError,ValueError,AttributeError):
+                valid_generation = valid_start = False
+            if (not valid_generation or not valid_start or source!='magnolia' or channel!='direct'
+                    or scope!='published_product_category' or perekrestok_refresh_from is not None
+                    or type(pages_read) is not int or pages_read < 0
+                    or total is not None and (type(total) is not int or total < 0)
+                    or not isinstance(published_category,dict) or pass_context != published_category.get('path')):
+                raise ValueError('magnolia_refresh_unverified')
+            magnolia_refresh = {'from_started_at':float(prior_start),'generation':generation}
         slot_key = None
         if amwine_listing_slots is not None or amwine_card_slots is not None:
             listing = amwine_listing_slots is not None
@@ -397,6 +438,50 @@ class CatalogProgress:
             if old.get('last_attempt_at',0)>stamp:
                 return old
             previous_live = None
+            previous_magnolia = None
+            if magnolia_refresh is not None:
+                from .deep_catalog import branch_matches
+
+                previous_magnolia = old
+                previous_category = old.get('published_category') or {}
+                if (old.get('source')!='magnolia' or old.get('channel')!='direct'
+                        or old.get('scope')!='published_product_category'
+                        or old.get('started_at') != magnolia_refresh['from_started_at']
+                        or not old.get('end_reached') or not old.get('starts_at_zero')
+                        or old.get('duplicate_or_invalid_ids') or old.get('total_changed') or old.get('page_gaps')
+                        or old.get('total') is not None and old['total'] != len(old.get('ids',()))
+                        or not branch_matches(old.get('store'),store) or stamp <= old['last_attempt_at']
+                        or not previous_category.get('path') or not previous_category.get('path_titles')
+                        or any(previous_category.get(key)!=published_category.get(key) for key in ('path','title','path_titles'))
+                        or previous_category.get('native_category_id') is not None
+                           and published_category.get('native_category_id') is not None
+                           and previous_category['native_category_id'] != published_category['native_category_id']):
+                    return old
+                known = db.execute('''SELECT state FROM magnolia_category_refreshes
+                    WHERE pass_key=? AND generation=?''',(k,generation)).fetchone()
+                if known and known[0]!='pending':
+                    return previous_magnolia
+                pending = db.execute('''SELECT generation,snapshot FROM magnolia_category_refreshes
+                    WHERE pass_key=? AND state='pending' ''',(k,)).fetchone()
+                old = json.loads(pending[1]) if pending else {}
+                if old and stamp <= old.get('last_attempt_at',0):
+                    return previous_magnolia
+                if pending and pending[0]!=generation:
+                    if not starts_at_zero:
+                        return previous_magnolia
+                    old = {}
+                elif not starts_at_zero:
+                    if not old or old.get('next_offset')!=offset or old.get('day')!=day:
+                        return previous_magnolia
+                    staged_category = old.get('published_category') or {}
+                    if (staged_category.get('native_category_id') is not None
+                            and staged_category.get('native_category_id') != published_category.get('native_category_id')):
+                        return previous_magnolia
+                elif old.get('pages',0) and pages_read:
+                    # A replayed opening window is not an explicit generation reset.
+                    return previous_magnolia
+                if pages_read==0 and (not starts_at_zero or raw_ids or complete):
+                    return previous_magnolia
             if perekrestok_refresh_from:
                 from .deep_catalog import branch_matches
 
@@ -448,6 +533,10 @@ class CatalogProgress:
                     verified = bool(menu and (starts_at_zero and pages_read > 0
                                               or not reset and previous_category.get('menu_verified_from_start')))
                     r['published_category']['menu_verified_from_start'] = verified
+            if magnolia_refresh is not None:
+                r['magnolia_refresh'] = magnolia_refresh
+                if not reset and pages_read and total != old.get('total'):
+                    r['total_changed'] = True
             if not reset and offset != r.get('next_offset'):r['starts_at_zero']=False
             if total is not None and r.get('total') not in (None,total):r['total_changed']=True
             r['total']=total if total is not None else r.get('total')
@@ -507,7 +596,21 @@ class CatalogProgress:
                                       or slot_progress and slot_progress['rows_without_article'])
             r['complete']=bool(r['end_reached'] and r['starts_at_zero'] and not r.get('total_changed')
                 and not r.get('duplicate_or_invalid_ids') and not capped and not unidentified_slots and r['total']==len(r['ids']))
+            if previous_magnolia is not None:
+                r['complete'] = bool(r['complete'] and not r.get('page_gaps') and r['pages'] > 0)
             if r['complete']:r['last_complete_at']=stamp
+            if previous_magnolia is not None:
+                db.execute('''UPDATE magnolia_category_refreshes SET state='superseded',snapshot=NULL
+                    WHERE pass_key=? AND state='pending' AND generation<>?''',(k,generation))
+                db.execute('''INSERT INTO magnolia_category_refreshes
+                    VALUES(?,?,?,?,?) ON CONFLICT(pass_key,generation) DO UPDATE SET
+                    snapshot=excluded.snapshot,state=excluded.state''',
+                    (k,generation,magnolia_refresh['from_started_at'],
+                     None if r['complete'] else json.dumps(r,ensure_ascii=False),'published' if r['complete'] else 'pending'))
+                if not r['complete']:
+                    return r
+                db.execute('INSERT OR IGNORE INTO magnolia_category_archives VALUES(?,?,?,?)',
+                    (k,previous_magnolia['started_at'],stamp,json.dumps(previous_magnolia,ensure_ascii=False)))
             if previous_live is not None:
                 if not (r['end_reached'] and r['starts_at_zero'] and not r.get('duplicate_or_invalid_ids')):
                     db.execute('INSERT OR REPLACE INTO perekrestok_category_refreshes VALUES (?,?)',
@@ -1027,6 +1130,16 @@ class CatalogProgress:
                     'observed_at':pending.get('last_observed_at'),'observed_skus':len(pending['ids']),
                     'next_offset':pending.get('next_offset'),
                 }
+            pending_magnolia = {}
+            for key, generation, prior_start, raw in db.execute('''
+                SELECT pass_key,generation,from_started_at,snapshot FROM magnolia_category_refreshes
+                WHERE state='pending' '''):
+                pending = json.loads(raw)
+                pending_magnolia[key] = {
+                    'generation':generation,'from_started_at':prior_start,
+                    'observed_at':pending.get('last_observed_at'),'observed_skus':len(pending['ids']),
+                    'next_offset':pending.get('next_offset'),
+                }
             previous_perekrestok = {}
             for key, generation, replaced_at, raw in db.execute('''
                 SELECT a.pass_key, a.generation, a.replaced_at, a.snapshot
@@ -1088,6 +1201,8 @@ class CatalogProgress:
                 r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),
                     r.get('sku_card_observations',{}),clock)
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
+                if (pending := pending_magnolia.get(r['key'])) and pending['from_started_at']==r['started_at']:
+                    r['refresh_pending'] = pending
                 r['sku_fields'] = fields.get(r['key'],{})
                 r['reused_fields'] = reusable_category_fields(r,magnolia_fields,now)
                 r.update(field_summary(r))

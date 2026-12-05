@@ -185,12 +185,18 @@ function previousDixyPass(x){
 }
 function fieldFreshness(x){
  const age=x.freshness;
- if(!age?.price||!age?.stock)return '';
  const observed=esc(x.unique_products_read);
- return '<small>Свежие цены за '+esc(age.price_max_age_seconds/3600)+' ч · '+esc(age.price.fresh)+'/'+observed
-  +' · онлайн-статусы за '+esc(age.stock_max_age_seconds/60)+' мин · '+esc(age.stock.fresh)+'/'+observed+'</small>'
-  +(x.refresh_pending?'<small>Идёт обновление раздела · проверено '+esc(x.refresh_pending.observed_skus)
-    +' SKU · показан последний опубликованный снимок</small>':'');
+ const freshness=age?.price&&age?.stock
+  ?'<small>Свежие цены за '+esc(age.price_max_age_seconds/3600)+' ч · '+esc(age.price.fresh)+'/'+observed
+   +' · онлайн-статусы за '+esc(age.stock_max_age_seconds/60)+' мин · '+esc(age.stock.fresh)+'/'+observed+'</small>'
+  :'';
+ const refresh=x.refresh_pending;
+ if(!refresh)return freshness;
+ const status=refresh.ended_without_publication
+  ?'Обновление завершилось без подтверждения полноты'
+  :'Идёт обновление раздела';
+ return freshness+'<small>'+status+' · проверено '+esc(refresh.observed_skus)
+  +' SKU · показан последний опубликованный снимок</small>';
 }
 function globusObservedTime(value){
  if(value==null||value==='')return 'время не указано';
