@@ -228,15 +228,22 @@ class Media:
         self.root=engine.transport.runtime/'product-media'
         self.root.mkdir(exist_ok=True)
 
-    def key(self,o):
+    @staticmethod
+    def verified_cache_photo(o):
         from .globus_gallery import PROJECTION_KEY
+        from .lenta import PICKUP_CHANNEL
         from .product_media import saved_photo
+
+        if PROJECTION_KEY in o.metrics or (o.source=='lenta' and o.sales_channel==PICKUP_CHANNEL):
+            return (saved_photo(o) or {}).get('verification')
+        return None
+
+    def key(self,o):
         from .ranking import normalized_address
 
         identity = [o.source,o.id,o.name,o.amount,o.amount_unit]
-        if PROJECTION_KEY in o.metrics and o.store and (photo := saved_photo(o)):
-            if proof := photo.get('verification'):
-                identity.extend([o.store.id,normalized_address(o.store.address),proof['url'],proof['sha256']])
+        if o.store and (proof := self.verified_cache_photo(o)):
+            identity.extend([o.store.id,normalized_address(o.store.address),proof['url'],proof['sha256']])
         return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
     def cached(self,o):
@@ -271,8 +278,11 @@ class Media:
 
     async def download(self,o,url):
         from .globus_gallery import PROJECTION_KEY
-        from .product_media import image_url,saved_photo
+        from .product_media import image_url
         if not image_url(o.source,url):
+            return None
+        proof = self.verified_cache_photo(o)
+        if (PROJECTION_KEY in o.metrics and not proof) or (proof and proof['url']!=url):
             return None
         signatures={'image/jpeg':('.jpg',(b'\xff\xd8\xff',)),
                     'image/png':('.png',(b'\x89PNG\r\n\x1a\n',)),
@@ -291,10 +301,8 @@ class Media:
             ext,magic=signatures[mime]
             if not content.startswith(magic) or (mime=='image/webp' and content[8:12]!=b'WEBP'):
                 return None
-            if PROJECTION_KEY in o.metrics:
-                proof = (saved_photo(o) or {}).get('verification')
-                if not proof or proof['url'] != url or hashlib.sha256(content).hexdigest() != proof['sha256']:
-                    return None
+            if proof and hashlib.sha256(content).hexdigest()!=proof['sha256']:
+                return None
             filename=self.key(o)+ext
             self.write_file(filename,content)
             return {'cached_image':filename,'mime':mime}
