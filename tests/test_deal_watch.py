@@ -312,7 +312,8 @@ def test_cold_start_survives_the_previous_twelve_second_limit(monkeypatch):
     assert 18. <= clock[0] < proxy.STARTUP_SECONDS
 
 
-def test_daily_run_saves_report_separately_from_unread_events(tmp_path, monkeypatch):
+@pytest.mark.parametrize('existing_format', [None,'manual','compact','original'])
+def test_daily_run_saves_report_separately_from_unread_events(tmp_path, monkeypatch, existing_format):
     import json
     from grocery import deal_watch, proxy
 
@@ -322,11 +323,18 @@ def test_daily_run_saves_report_separately_from_unread_events(tmp_path, monkeypa
     incoming = offer('incoming', name='Сыр 100г')
     Ledger(runtime).compare([earlier], {'items':[]})
     calls = []
+    wishlist_starts = []
 
     def request(req):
         calls.append((req.method, req.url.path))
         if req.url.path == '/api/wishlist/refresh':
             assert 'preserve_choices' not in req.url.params
+            query = str(req.url.params)
+            wishlist_starts.append((query,req.headers['Idempotency-Key']))
+            if existing_format in {'compact','original'} and 'reuse_recent_checks' in req.url.params:
+                return httpx.Response(409)
+            if existing_format=='original' and 'compact' in req.url.params:
+                return httpx.Response(409)
             return httpx.Response(200, json={'status':'running','job_id':'wishes'})
         if req.url.path == '/api/wishlist/jobs/wishes':
             if calls.count(('GET',req.url.path)) == 1:
@@ -344,7 +352,7 @@ def test_daily_run_saves_report_separately_from_unread_events(tmp_path, monkeypa
     monkeypatch.setattr(deal_watch.time, 'sleep', lambda _: None)
     monkeypatch.setattr(deal_watch, 'plan', lambda _: [])
     monkeypatch.setattr(deal_watch, 'promotion_plan', lambda *_: [{'source':'magnit'}])
-    run(runtime)
+    run(runtime,scheduled=existing_format!='manual')
 
     saved = json.loads((runtime / 'deal-watch-latest.json').read_text())
     assert saved['last_run']['status'] == 'complete'
@@ -352,7 +360,13 @@ def test_daily_run_saves_report_separately_from_unread_events(tmp_path, monkeypa
     new, = (o for o in saved['new_deals'] if o['event_id'] in saved['new_deals_this_check'])
     assert new['id'] == 'incoming'
     assert (tmp_path / saved['new_deals_report'].lstrip('/')).is_file()
-    assert calls.count(('POST','/api/wishlist/refresh')) == 1
+    requested = ['compact=true&reuse_recent_checks=true'] if existing_format!='manual' else ['compact=true']
+    if existing_format in {'compact','original'}:
+        requested.append('compact=true')
+    if existing_format=='original':
+        requested.append('')
+    assert [query for query,_ in wishlist_starts]==requested
+    assert len({key for _,key in wishlist_starts})==1
 
 
 def test_manual_wishlist_run_keeps_its_counts_and_the_scheduled_miss(tmp_path, monkeypatch):

@@ -155,6 +155,84 @@ async def test_due_wishlist_prices_use_exact_cards_and_resume_existing_job(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_daily_wishlist_reuses_unchanged_exact_price_but_checks_changed_offer(tmp_path,monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+    from fastapi import FastAPI
+    from grocery.engine import Engine
+    from grocery.models import Offer, Store
+    from grocery.wishlist import install
+
+    clock = datetime.now(timezone.utc)
+    store = Store(id='56123',name='Магнит',address='Москва, Тестовая улица, 9',latitude=55.8,longitude=37.75)
+    rows = [Offer(source='magnit',id=sku,name=f'Сыр контрольный {sku} 200 г',
+                  sales_channel='magnit_in_store',store=store,store_context_verified=True,
+                  amount=200,amount_unit='g',price_rub=90,regular_price_rub=120,
+                  observed_at=(clock-timedelta(days=2)).isoformat(),
+                  evidence_urls=[f'https://magnit.ru/webgate/v2/goods/{sku}/stores/{store.id}?storetype=1&catalogtype=1']
+                  ).model_dump() for sku in ('1010','1011','1012')]
+    unchanged, changed, unknown_stock = map(key_of, rows)
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app,engine)
+    state = app.state.wishlist
+    token = state.register('wishlist-parity',rows,'Проверка')
+    state.import_selection('wishlist-parity',token,[unchanged,changed,unknown_stock],1)
+    calls = []
+
+    async def exact_card(url, *, params):
+        sku = url.split('/')[-3]
+        assert url.endswith(f'/{sku}/stores/{store.id}') and params=={'storetype':'1','catalogtype':'1'}
+        calls.append(sku)
+        card = {'storeCode':store.id,'id':sku,'name':f'Сыр контрольный {sku} 200 г',
+                'price':10900 if sku=='1011' else 9000,'promotion':{'oldPrice':12000}}
+        if sku!='1012':
+            card['quantity'] = 4
+        return card
+
+    monkeypatch.setattr(engine.transport,'json',exact_card)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as client:
+            async def check(path, key):
+                start = (await client.post(path,headers={'Idempotency-Key':f'wishlist-parity:{key}'})).raise_for_status().json()
+                result = (await client.get('/api/wishlist/jobs/'+start['job_id'])).raise_for_status().json()
+                return start['job_id'],result
+
+            _, before = await check('/api/wishlist/refresh-due-prices','background')
+            assert calls==['1010','1011','1012'] and before['counts']['wishlist']==3
+            old = next(row for row in before['items'] if row['key']==unchanged)
+            calls.clear()
+
+            daily = '/api/wishlist/refresh?compact=true&reuse_recent_checks=true'
+            job_id, after = await check(daily,'daily')
+            same_id, _ = await check(daily,'daily')
+            assert same_id==job_id and calls==['1011','1012']
+            assert after['check_summary']['outcomes']=={
+                unchanged:'reused_recent',changed:'archived_terms_changed',unknown_stock:'refreshed'}
+            assert after['check_summary']['reused_recent']==1 and after['check_summary']['unverified']==0
+            raw = (await client.get('/api/wishlist')).raise_for_status().json()
+            latest = {row['key']:row for row in raw['items']}
+            assert latest[unchanged]['disposition']=='wishlist' and latest[changed]['disposition']=='archive'
+            assert latest[unchanged]['current']==old['current'] and latest[unchanged]['checked_at']==old['checked_at']
+            assert latest[unchanged]['observation']['price_fresh']
+            assert latest[unchanged]['observation']['availability_observation']['state']=='available'
+            assert latest[unknown_stock]['observation']['availability_observation']['state']=='unknown'
+            with closing(sqlite3.connect(state.path)) as db:
+                events = [json.loads(row[0]) for row in db.execute('SELECT event FROM removed_deals')]
+            assert [(event['key'],event['reason']) for event in events]==[(changed,'terms_changed')]
+
+            _, manual = await check('/api/wishlist/refresh','manual')
+            assert calls==['1011','1012','1010','1012']
+            assert manual['check_summary']['outcomes']=={unchanged:'refreshed',unknown_stock:'refreshed'}
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('quantity,state', [(7,'available'), (0,'unavailable')])
 async def test_due_stock_uses_same_queue_and_preserves_independent_price(tmp_path,monkeypatch,quantity,state):
     from datetime import datetime, timedelta, timezone

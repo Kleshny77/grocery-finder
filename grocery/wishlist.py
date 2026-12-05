@@ -169,6 +169,18 @@ def matches_selected_deal(selected, offer):
             and deal_terms(selected) == deal_terms(offer))
 
 
+def recent_unchanged_magnit_check(row, clock):
+    current = row.get('current')
+    if not (current and row['check_status']=='refreshed' and current.get('source')=='magnit'
+            and current.get('sales_channel')=='magnit_in_store' and key_of(current)==row['key']
+            and matches_selected_deal(row.get('selected_offer') or row['original'],current)):
+        return False
+    stock = wishlist_stock(row,current,as_of=clock)
+    return (stock['state']=='available' and stock['evidence']=='magnit_branch_detail'
+            and stock['observed_at']==current.get('observed_at')
+            and observation(current,'refreshed',as_of=clock,stock=stock)['price_fresh'])
+
+
 def selected_promotion(offer):
     return bool(not offer.get('price_is_reference_only') and not legacy_globus_weight_price(offer) and (
         (offer.get('regular_price_rub') or 0) > offer['price_rub']
@@ -470,7 +482,8 @@ class Wishlist:
             db.execute('UPDATE products SET data=? WHERE key=?',(json.dumps(row,ensure_ascii=False),key))
             return ('archived_unavailable' if unavailable else 'archived_terms_changed') if archived else status
 
-    async def check(self, engine, *, preserve_choices=False, keys=None, compact=False, due_prices=False):
+    async def check(self, engine, *, preserve_choices=False, keys=None, compact=False, due_prices=False,
+                    reuse_recent_checks=False):
         selected = [row for row in self.selected() if keys is None or row['key'] in keys]
         progress=current_progress.get()
         if due_prices and 'wishlist_checkpoint' not in (progress or {}):
@@ -499,17 +512,26 @@ class Wishlist:
         deadline=time.monotonic()+min(280,(progress or {}).get('deadline',time.time()+300)-time.time()-2)
         if progress is not None:
             progress['phase']='wishlist_check'
+        if reuse_recent_checks:
+            clock = datetime.now(timezone.utc)
+            for row in selected:
+                key = row['key']
+                if key not in attempted and row['version']==versions.get(key) and recent_unchanged_magnit_check(row,clock):
+                    attempted[key] = 'reused_recent'
         if save:=save_progress.get():
             save()
         await self._check_rows(engine,[row for row in selected if row['version']==versions.get(row['key'])
                                        and row['key'] not in attempted],deadline,preserve_choices,
                                attempted=attempted,due_prices=due_prices)
         recovery_rows = []
+        clock = datetime.now(timezone.utc)
         for row in self.selected():
             status = attempted.get(row['key'])
             if row['version'] != versions.get(row['key']) or not status:
                 continue
             if status in {'error','budget_exhausted','not_checked_budget'}:
+                recovery_rows.append(row)
+            elif status=='reused_recent' and not recent_unchanged_magnit_check(row,clock):
                 recovery_rows.append(row)
             elif (status in {'refreshed','unavailable'} and
                     observation(row['current'], status)['state'] == 'stale'):
@@ -539,13 +561,17 @@ class Wishlist:
             status=recovered.get(key,attempted.get(key,'not_checked'))
             if status=='selection_changed' or row['version']!=versions[key] and row['disposition']=='wishlist':
                 status='selection_changed'
+            elif status=='reused_recent' and not recent_unchanged_magnit_check(row,datetime.now(timezone.utc)):
+                status='unconfirmed'
             elif status in {'refreshed','unavailable'} and row['observation']['state'] not in {'fresh','no_discount','unavailable'}:
                 status='unconfirmed'
             outcomes[key]=status
         archived=sum(value in {'archived_unavailable','archived_terms_changed'} for value in outcomes.values())
-        read=archived+sum(value in {'refreshed','unavailable'} for value in outcomes.values())
+        read=archived+sum(value in {'refreshed','unavailable','reused_recent'} for value in outcomes.values())
         summary={'selected_at_start':len(versions),'read':read,'unverified':len(versions)-read,
                  'archived':archived,'outcomes':outcomes}
+        if reuse_recent_checks:
+            summary['reused_recent'] = sum(value=='reused_recent' for value in outcomes.values())
         if due_prices:
             summary.update(price_read=0, availability_read=0)
             for row in view['items']:
@@ -641,6 +667,7 @@ class WishlistRefreshRequest(SearchRequest):
     keys: tuple[str, ...] | None = None
     compact: bool = Field(default=False,exclude_if=lambda value: not value)
     due_prices: bool = Field(default=False,exclude_if=lambda value: not value)
+    reuse_recent_checks: bool = Field(default=False,exclude_if=lambda value: not value)
 
 
 class WishlistRefreshScope(BaseModel):
@@ -650,7 +677,8 @@ class WishlistRefreshScope(BaseModel):
 def install(app,engine):
     state=Wishlist(engine.transport.runtime)
     jobs=SearchJobs(lambda request:state.check(engine, preserve_choices=request.preserve_choices,
-                                               keys=request.keys, compact=request.compact,due_prices=request.due_prices),
+                                               keys=request.keys, compact=request.compact,due_prices=request.due_prices,
+                                               reuse_recent_checks=request.reuse_recent_checks),
                     capacity=1,ttl_seconds=900,storage_path=engine.transport.runtime/'wishlist-jobs.sqlite3',
                     resume_model=WishlistRefreshRequest,diagnostics_path=engine.transport.runtime/'wishlist-job-errors.json')
     app.state.wishlist=state
@@ -712,10 +740,11 @@ def install(app,engine):
         except ValueError as e:raise HTTPException(409,str(e)) from None
 
     @app.post('/api/wishlist/refresh')
-    async def start(preserve_choices: bool = False, compact:bool=False, scope: WishlistRefreshScope | None = None, attempt_key:AttemptKey=None):
+    async def start(preserve_choices: bool = False, compact:bool=False, reuse_recent_checks:bool=False,
+                    scope: WishlistRefreshScope | None = None, attempt_key:AttemptKey=None):
         request = WishlistRefreshRequest(query='Желаемое', budget_seconds=300, max_requests=1000,
                                          preserve_choices=preserve_choices, keys=tuple(sorted(scope.keys)) if scope else None,
-                                         compact=compact)
+                                         compact=compact,reuse_recent_checks=reuse_recent_checks)
         return await jobs.start_http(request, attempt_key=attempt_key)
 
     # Keep the existing request and attempt fingerprint while refreshing both observations.

@@ -657,7 +657,7 @@ def run(runtime, *, sleep_guard='not_requested', wishlist_only=False, scheduled=
     scope='wishlist_only' if wishlist_only else 'daily'
     run_id = ledger.start_run(scope, scheduled=scheduled)
     try:
-        _run(runtime, ledger, run_id, sleep_guard, scope=scope)
+        _run(runtime, ledger, run_id, sleep_guard, scope=scope, scheduled=scheduled)
     except Exception as error:
         with closing(sqlite3.connect(ledger.path)) as db:
             saved, = db.execute('SELECT summary FROM runs WHERE id=?', (run_id,)).fetchone()
@@ -668,7 +668,7 @@ def run(runtime, *, sleep_guard='not_requested', wishlist_only=False, scheduled=
         raise
 
 
-def _run(runtime, ledger, run_id, sleep_guard, *, scope):
+def _run(runtime, ledger, run_id, sleep_guard, *, scope, scheduled):
     from .proxy import ensure_server
     ensure_server()
     ledger.mark_phase(run_id, 'wishlist')
@@ -678,15 +678,18 @@ def _run(runtime, ledger, run_id, sleep_guard, *, scope):
             nonlocal live_wishes
             wish_error = None
             try:
-                try:
-                    _, wishes = watched_job(client, '/api/wishlist/refresh?compact=true', '/api/wishlist/jobs/', 330,
-                                            attempt_key=f'{run_id}:wishlist')
-                except httpx.HTTPStatusError as error:
-                    if error.response.status_code != 409:
-                        raise
-                    # Resume a daily run created before compact results were available.
-                    _, wishes = watched_job(client, '/api/wishlist/refresh', '/api/wishlist/jobs/', 330,
-                                            attempt_key=f'{run_id}:wishlist')
+                path = '/api/wishlist/refresh'
+                formats = (['?compact=true&reuse_recent_checks=true'] if scheduled and scope=='daily' else [])
+                formats += ['?compact=true', '']
+                for version in formats:
+                    try:
+                        _, wishes = watched_job(client, path+version, '/api/wishlist/jobs/', 330,
+                                                attempt_key=f'{run_id}:wishlist')
+                        break
+                    except httpx.HTTPStatusError as error:
+                        if error.response.status_code != 409 or not version:
+                            raise
+                        # The same daily attempt may have started before this request format.
                 if wishes.get('status') != 'complete' or 'items' not in wishes:
                     raise RuntimeError('Проверка желаемого не завершилась')
                 wish_status = 'partial' if wishes.get('check_summary',{}).get('unverified',0) else 'complete'
