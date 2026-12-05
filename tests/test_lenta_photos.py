@@ -222,6 +222,50 @@ async def test_product_route_reuses_only_verified_pickup_availability(tmp_path, 
         assert 'catalog_availability' not in result
 
 
+@pytest.mark.asyncio
+async def test_product_recovers_only_a_working_gallery_bound_to_the_exact_pickup_card(tmp_path):
+    import time
+    from fastapi import FastAPI
+    from grocery.lenta_photos import LentaPhotos, offer_target
+    from tests.test_globus_label_routes import install_search_product_route
+
+    clock = time.time()
+    def stamp(seconds):
+        return datetime.fromtimestamp(clock-seconds,timezone.utc).isoformat()
+
+    original = listed_offer(stamp=stamp(120)).model_copy(update={'metrics':{}})
+    peer = original.model_copy(update={'store':STORE.model_copy(update={'id':'327'})})
+    target = offer_target(original)
+    photo = {'state':'working','url':IMAGE,'mime':'image/png','sha256':sha256(png()).hexdigest(),
+             'checked_at':stamp(25)}
+    store = LentaPhotos(tmp_path)
+    assert store.record_target(target,photo,stamp(30),[IMAGE])
+    # A verified image alone and a card older than the listing both lack the current branch association.
+    assert store.apply_offers([original]) == [original]
+    store.record_category_card(offer_target(original.model_copy(update={'observed_at':stamp(180)})),exact_card(),stamp(150))
+    assert store.apply_offers([original]) == [original]
+    store.record_category_card(target,exact_card(),stamp(30))
+
+    def upstream(request):
+        pytest.fail(f'Reading saved gallery evidence contacted {request.url.host}')
+
+    async with local_api(tmp_path,upstream) as (engine,_):
+        _,search_id,_ = save_search(engine,original,peer)
+        app = FastAPI()
+        install_search_product_route(app,engine)
+        async with httpx.AsyncClient(base_url='http://local',transport=httpx.ASGITransport(app=app)) as api:
+            path = f'/api/search/{search_id}/product'
+            product = (await api.get(path,params=reference(original))).raise_for_status().json()['product']
+            other = (await api.get(path,params=reference(peer))).raise_for_status().json()['product']
+    assert 'product_photo' not in other['metrics']
+    assert product['metrics']['product_photo']['verification'] == photo
+    assert product['observed_at'] == original.observed_at and product['price_rub'] == original.price_rub
+
+    previously_projected, = store.apply_offers([original])
+    store.record_category_card(target,exact_card(image=IMAGE.replace('package.png','replacement.png')),stamp(10))
+    assert store.apply_offers([previously_projected]) == [original]
+
+
 @asynccontextmanager
 async def local_api(runtime, upstream):
     engine = Engine(runtime)

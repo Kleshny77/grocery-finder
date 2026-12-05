@@ -19,12 +19,13 @@ from .magnolia import category_http_failure
 from .market import canonical_text
 from .models import Store, now
 from .normalize import amount_from_name, assorted_product, clean
-from .product_media import image_url, saved_photo, verified_photo, verify_photo
+from .product_media import image_url, photo_binding, saved_photo, verified_photo, verify_photo
 from .ranking import normalized_address
 
 
 PHOTO_MAX_AGE = 30 * 24 * 3600
 PHOTO_PAUSE = 'lenta_photo'
+CATEGORY_GALLERY_EVIDENCE = 'lenta_exact_category_gallery'
 MAX_AUDIT_ITEMS = 4
 MAX_GALLERY_ITEMS = 2
 MAX_GALLERY_PHOTOS = 3
@@ -82,9 +83,10 @@ def offer_target(offer):
     if (offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL or not offer.store_context_verified
             or offer.fulfillment != 'pickup' or not offer.store or offer.catalog_product_id != offer.id):
         return None
-    urls = (saved_photo(offer) or {}).get('images',())
+    binding = saved_photo(offer)
+    urls = tuple(binding['images']) if binding else None
     return PhotoTarget(offer.store, offer.id, offer.name, offer.price_basis, offer.amount, offer.amount_unit,
-                       tuple(urls), card_observed_time(offer.observed_at))
+                       urls, card_observed_time(offer.observed_at))
 
 
 def photo_identity(offer):
@@ -335,6 +337,7 @@ class LentaPhotos:
         return found
 
     def apply_offers(self, offers):
+        offers = [self.without_projected_gallery(offer) for offer in offers]
         targets = [offer_target(offer) for offer in offers]
         keys = [target.identity() if target else None for target in targets]
         clock = time.time()
@@ -357,8 +360,34 @@ class LentaPhotos:
                         borrowed = target.matching_shared_proofs(shared[key],card['images'])
                         proofs = [*borrowed,*proofs]
                     offer = self.apply_pickup_availability(offer,card,checked)
+                    if target.images is None:
+                        offer = self.apply_category_gallery(offer,target,card,proofs)
             result.append(self.apply_photo(offer,proofs))
         return result
+
+    @staticmethod
+    def without_projected_gallery(offer):
+        photo = offer.metrics.get('product_photo')
+        if (offer.source!='lenta' or not isinstance(photo,dict)
+                or photo.get('evidence')!=CATEGORY_GALLERY_EVIDENCE):
+            return offer
+        metrics = offer.metrics.copy()
+        metrics.pop('product_photo',None)
+        return offer.model_copy(update={'metrics':metrics})
+
+    @staticmethod
+    def apply_category_gallery(offer, target, card, proofs):
+        images = [url for url in card.get('images',()) if exact_photo_url(target.id,url)]
+        verified = {proof['url'] for proof in target.relevant_proofs(proofs,card_images=images)}
+        ordered = [url for url in images if url in verified]
+        if not ordered:
+            return offer
+        ordered.extend(url for url in images if url not in verified)
+        binding = photo_binding(offer,target.id,target.name,ordered,card['observed_at'])
+        if binding is None:
+            return offer
+        binding['evidence'] = CATEGORY_GALLERY_EVIDENCE
+        return offer.model_copy(update={'metrics':offer.metrics | {'product_photo':binding}})
 
     @staticmethod
     def apply_pickup_availability(offer, card, checked):
