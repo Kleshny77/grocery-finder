@@ -461,8 +461,22 @@ def test_wishlist_backoff_delays_only_its_own_slot(tmp_path):
     assert saved['branch_refresh_at'] == 7 and saved['last_magnit_scan_at'] == 8
 
 
-def test_maintenance_runs_wishlist_once_when_idle_and_keeps_magnit_pause(tmp_path, monkeypatch):
-    from grocery import selected_refresh
+def test_wishlist_single_source_pause_does_not_delay_other_sources(tmp_path):
+    until = time.time() + 24 * 3600
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+        'status': 'backoff', 'retry_after': until, 'paused_sources': ['lenta'],
+    }))
+    state = {}
+    with httpx.Client(base_url='http://testserver', transport=transport) as client:
+        background_maintenance.refresh_due_wishlist_prices(tmp_path, client, state)
+    checked = state['last_wishlist_price_refresh']['finished_at']
+    assert state['wishlist_price_next_at'] == checked + background_maintenance.WISHLIST_PRICE_INTERVAL
+    assert state['wishlist_price_next_at'] < until
+
+
+@pytest.mark.parametrize('publisher', ['magnit', 'lenta'])
+def test_maintenance_runs_wishlist_once_when_idle_and_keeps_publisher_pause(tmp_path, monkeypatch, publisher):
+    from grocery import publisher_backoff
 
     now = time.time()
     paused_until = now + 30 * 60
@@ -482,7 +496,9 @@ def test_maintenance_runs_wishlist_once_when_idle_and_keeps_magnit_pause(tmp_pat
                         client(transport=httpx.MockTransport(handle), **kwargs))
     monkeypatch.setattr(background_maintenance,'ensure_server',lambda:None)
     monkeypatch.setattr(background_maintenance,'scheduled_run_due',lambda *_args, **_kwargs:False)
-    monkeypatch.setattr(selected_refresh,'magnit_retry_after',lambda runtime:paused_until)
+    monkeypatch.setattr(publisher_backoff, 'publisher_retry_after',
+                        lambda runtime, source: paused_until if source == publisher else 0)
+    background_maintenance.save_status(tmp_path, {'last_magnit_scan_at': now})
 
     background_maintenance.tick(tmp_path)
     assert not posts
@@ -491,7 +507,7 @@ def test_maintenance_runs_wishlist_once_when_idle_and_keeps_magnit_pause(tmp_pat
     background_maintenance.tick(tmp_path)
     saved = read_status(tmp_path)
     assert len(posts) == 1
-    assert saved['source_paused_until']['magnit'] == paused_until
+    assert saved['source_paused_until'][publisher] == paused_until
     assert saved['wishlist_price_next_at'] == paused_until
     assert saved['last_wishlist_price_refresh']['status'] == 'backoff'
 
