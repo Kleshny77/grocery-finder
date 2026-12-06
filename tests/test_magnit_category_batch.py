@@ -230,6 +230,55 @@ async def test_automatic_batch_uses_live_menu_and_resumes_partial_before_unread(
 
 
 @pytest.mark.asyncio
+async def test_automatic_batch_spreads_unread_leaves_and_preserves_filtered_listing_evidence(tmp_path):
+    root = 4
+    age_only = {category:{'id':category,'title':f'Проверочный раздел {category}'} for category in (5, 6, 7)}
+    other = {'id':8,'title':'Контрольный безалкогольный раздел'}
+
+    class Publisher(MagnitBatchAPI):
+        async def read(self, url, *, method='GET', params=None, json=None, **options):
+            category = ((json or {}).get('categories') or [None])[0]
+            if category in (*age_only, other['id']):
+                consume()
+                offset = json['pagination']['offset']
+                self.calls.append(category_call(category,offset))
+                node = age_only.get(category) or other
+                row = {'id':str(70100+category), 'name':'Контрольный товар 500 мл', 'price':9900,
+                       'quantity':4, 'storeCode':STORE.id, 'catalogType':'1', 'isForAdults':category in age_only}
+                return {'category':node, 'items':[row], 'pagination':{
+                    **json['pagination'],'hasMore':False,'nextOffset':None,'totalCount':1}}
+            result = await super().read(url,method=method,params=params,json=json,**options)
+            if urlsplit(url).path == f'/webgate/v3/categories/store/{STORE.id}':
+                result['items'].append({'id':root,'name':'Проверочная ветка','catalogType':'1','children':[
+                    {'id':row['id'],'name':row['title'],'catalogType':'1'} for row in (*age_only.values(),other)]})
+            return result
+
+    async with scan_client(tmp_path,Publisher()) as client:
+        initial = await submit_snapshot(client,automatic_body(3) | {'max_pages':2})
+    assert initial['selected_category_ids'] == [5, EGGS_ID, 6]
+    assert initial['menu_reconfirmed'] and initial['pending_category_ids'] == [5, 6]
+    for row in initial['categories'][::2]:
+        assert row['state'] == 'unresolved' and row['stop_reason'] == 'variants_excluded_by_age_filter'
+        assert row['excluded_adult_skus'] == row['source_expected_count'] == 1
+    archive = CatalogSnapshots(tmp_path/'catalog-progress.sqlite3',read_only=True)
+    pages = {row['snapshot_id']:archive.pages(row['snapshot_id']) for row in initial['categories']}
+    followup = Publisher()
+    async with scan_client(tmp_path,followup) as client:
+        next_batch = await submit_snapshot(client,automatic_body(3) | {'max_pages':2})
+        tree = (await client.get(f'/api/catalog-tree-coverage/magnit/{STORE.id}')).raise_for_status().json()
+    assert next_batch['selected_category_ids'] == [MILK_ID, 7, 8]
+    assert not any(call in followup.calls for call in (category_call(5), category_call(6)))
+    assert any(row['category_id']==8 and row['state']=='read' for row in next_batch['categories'])
+    for node in tree['categories']:
+        if node['id'] in age_only:
+            assert node['state'] == 'partial' and node['listing_gap'] == 'variants_excluded_by_age_filter'
+            assert node['excluded_adult_skus'] == 1 and node['field_coverage']['complete_card']['confirmed'] == 0
+    assert tree['category_counts']['declared_count_matched'] == 3
+    assert not tree['full_assortment_verified'] and not tree['physical_shelf_verified']
+    assert all(archive.pages(ident)==saved for ident,saved in pages.items())
+
+
+@pytest.mark.asyncio
 async def test_automatic_batch_refreshes_one_expired_listing_and_also_reads_a_new_category(tmp_path, monkeypatch):
     from grocery import magnit_category_batch
 
@@ -307,7 +356,7 @@ async def test_batch_rechecks_unchanged_sections_after_menu_change_and_continues
 def test_recheck_reserves_space_for_unread_sections():
     from grocery.magnit_category_batch import select_categories
 
-    nodes = {index:{'child_ids':[]} for index in range(1,5)}
+    nodes = {index:{'child_ids':[], 'path':[{'id':index}]} for index in range(1,5)}
     saved = {index:f'archived-{index}' for index in range(1,4)}
     selected, counts, _ = select_categories(nodes,{}, {},'price',3,previous_menu=saved)
     assert selected==[1,2,4] and counts['recheck_previous_menu']==3
@@ -315,6 +364,21 @@ def test_recheck_reserves_space_for_unread_sections():
     assert selected==[4]
     selected, _, _ = select_categories({1:nodes[1]}, {}, {},'price',1,previous_menu=saved)
     assert selected==[1]
+
+
+def test_discovery_rotates_menu_branches_using_saved_checkpoint_dates():
+    from grocery.magnit_category_batch import select_categories
+
+    nodes = {category:{'child_ids':[], 'path':[{'id':root}]} for root in range(1,7)
+             for category in (root*10+1,root*10+2)}
+    selected, _, _ = select_categories(nodes, {}, {}, 'price', 4)
+    assert selected == [11,21,31,41]
+    seen_at = datetime.now(timezone.utc).isoformat()
+    checkpoint = {'id':'first','start':seen_at,'end':seen_at,'first_observed_at':seen_at,
+                  'category_listing':{'declared_count_matched':True,'head_variants_rechecked':True}}
+    saved = {category:checkpoint.copy() for category in selected}
+    after_reopen, _, _ = select_categories(nodes, saved, {}, 'price', 4)
+    assert after_reopen == [51,61,12,22]
 
 
 def test_refresh_selection_uses_the_newer_sort_and_preserves_a_partly_refreshed_listing():
@@ -326,7 +390,7 @@ def test_refresh_selection_uses_the_newer_sort_and_preserves_a_partly_refreshed_
     verified = {'declared_count_matched':True,'head_variants_rechecked':True}
     old_price = {'id':'old','start':old,'end':old,'first_observed_at':old,'category_listing':verified}
     new_popularity = {'id':'new','start':recent,'end':recent,'first_observed_at':recent,'category_listing':verified}
-    nodes = {MILK_ID:{'child_ids':[]}}
+    nodes = {MILK_ID:{'child_ids':[], 'path':[{'id':MILK_ID}]}}
     selected, counts, _ = select_categories(nodes,{MILK_ID:old_price},{MILK_ID:new_popularity},'price',2)
     assert selected==[] and counts['already_read']==1
 

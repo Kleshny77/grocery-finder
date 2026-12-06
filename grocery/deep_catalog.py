@@ -114,7 +114,9 @@ def snapshot_listing_manifest(context, pages):
         echo = {'id':category['id'],'title':category['title']}
         reader_verified = bool(pages) and all(page.get('category_echo')==echo for page in pages)
         replay = (pages[-1].get('category_head_replay') or {}) if reached_tail else {}
+        excluded = {row['sku'] for row in rows if row.get('price_state') == 'excluded_adult'}
         evidence['category_listing'] = {**category,'reported_total':total,'observed_unique_skus':len(ids),
+            'excluded_adult_skus':len(excluded),
             'category_echo_verified_for_all_windows':reader_verified,'head_rechecked':bool(replay),
             'head_rechecked_at':replay.get('observed_at'),'head_variants_rechecked':'ordered_variants_sha256' in replay,
             'declared_count_matched':bool(reader_verified and replay and full_positions and consistency and not limited)}

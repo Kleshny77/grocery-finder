@@ -378,8 +378,11 @@ def test_magnit_background_resume_uses_the_same_scan_request_and_limits(tmp_path
     assert ledger.scan_position('magnit')['pages']==[{'id':'1','offset':39}]
 
 
+@pytest.mark.parametrize(('published_limit','chosen_limit'),[(4,4),(8,8),(10,8)])
 @pytest.mark.parametrize('menu_reconfirmed',[True,False])
-def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_expires(tmp_path, monkeypatch, menu_reconfirmed):
+def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_expires(
+    tmp_path, monkeypatch, menu_reconfirmed, published_limit, chosen_limit,
+):
     import grocery.background_maintenance as maintenance
 
     clock = time.time()
@@ -395,7 +398,7 @@ def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_exp
         path = request.url.path
         if path=='/api/shopping-capabilities':
             return httpx.Response(200,json={'catalog_category_queue':{'magnit':{
-                'endpoint':'/api/promotion-scan-jobs/start','request_field':'snapshot_next_categories','max_batch_categories':8}}})
+                'endpoint':'/api/promotion-scan-jobs/start','request_field':'snapshot_next_categories','max_batch_categories':published_limit}}})
         if path=='/api/coverage':
             return httpx.Response(200,json={'stores':registry,'mandatory_progress':{'closed_exclusions':[{'source':'magnit','store_id':'503'}]}})
         if request.method=='POST':
@@ -420,7 +423,8 @@ def test_magnit_tree_background_preserves_job_and_rechecks_partial_before_it_exp
         assert state['active_magnit_tree']['job_id']=='saved-magnit-tree'
         maintenance.scan_magnit_tree_tick(tmp_path,client,state)
     assert len(observed)==2 and observed[0]==observed[1]
-    assert observed[0][1]['store_ids']==['501'] and observed[0][1]['snapshot_next_categories']==4
+    assert observed[0][1]['store_ids']==['501'] and observed[0][1]['snapshot_next_categories']==chosen_limit
+    assert observed[0][1]['max_requests']==36 and observed[0][1]['max_pages']==4
     assert len(polls)==2 and state['last_magnit_tree']['completed_categories']==int(menu_reconfirmed)
     assert state['last_magnit_tree']['pending_categories']==2
     assert state['last_magnit_tree']['continue_before']==clock+2*maintenance.INTERVAL_SECONDS
@@ -443,7 +447,8 @@ def test_magnit_tree_does_not_discover_or_start_during_durable_retailer_pause(tm
     assert state['magnit_tree_next_at']==until and 'active_magnit_tree' not in state
 
 
-def test_magnit_tree_rotates_after_each_completed_listing_batch(tmp_path):
+@pytest.mark.parametrize('age_filtered',[False,True])
+def test_magnit_tree_rotates_after_each_reconfirmed_listing_batch(tmp_path, age_filtered):
     import grocery.background_maintenance as maintenance
 
     branch = {'source':'magnit','id':'501','address':'Филиал 501','latitude':55.8,'longitude':37.7,
@@ -463,8 +468,10 @@ def test_magnit_tree_rotates_after_each_completed_listing_batch(tmp_path):
         selection = json.loads(request.content)
         store, = selection['store_ids']
         started.append(store)
-        return httpx.Response(200,json={'status':'complete','job_id':f'batch-{len(started)}',
-                                       'menu_reconfirmed':True,'categories':[{'state':'read'}]})
+        row = ({'state':'unresolved','stop_reason':'variants_excluded_by_age_filter'}
+               if age_filtered else {'state':'read'})
+        return httpx.Response(200,json={'status':'partial' if age_filtered else 'complete',
+                                       'job_id':f'batch-{len(started)}','menu_reconfirmed':True,'categories':[row]})
 
     state = {'branch_paused_until':{'magnit:503':time.time()+900}}
     with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
@@ -473,6 +480,9 @@ def test_magnit_tree_rotates_after_each_completed_listing_batch(tmp_path):
             state = read_status(tmp_path)
     assert started == ['501','502','504','501']
     assert state['last_magnit_tree']['continue_before'] == 0
+    assert state['last_magnit_tree']['completed_categories'] == int(not age_filtered)
+    assert state['last_magnit_tree']['age_filtered_categories'] == int(age_filtered)
+    assert not state['magnit_tree_deferred']
 
 
 def test_magnit_tree_retains_affinity_only_while_partial_snapshot_is_open():

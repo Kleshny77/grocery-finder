@@ -1,6 +1,8 @@
 """Resume several addressed category reads against one observed Magnit menu."""
 import asyncio
+from collections import defaultdict
 from datetime import datetime, timezone
+from itertools import zip_longest
 import time
 
 import httpx
@@ -11,7 +13,7 @@ from .deep_catalog import CatalogSnapshots, PRICE_MAX_AGE_SECONDS
 from .magnit_listing_fields import link_automatic_listing_fields
 from .magnit_scan import (SNAPSHOT_SORTS, UNVERSIONED_RESUME_SECONDS, read_category_menu,
                           scan_snapshot)
-from .magnit_tree_evidence import batch_checkpoints, complete_listing, previous_category_checkpoints
+from .magnit_tree_evidence import age_filtered_listing, batch_checkpoints, complete_listing, previous_category_checkpoints
 from .offer_state import evidence_age
 from .progress import current_progress, save_progress
 from .transport import NetworkBlocked
@@ -42,6 +44,8 @@ def terminal_failure(snapshot):
     decision = snapshot.get('snapshot_decision') or {}
     reason = decision.get('reason')
     if snapshot.get('reached_tail'):
+        if age_filtered_listing(snapshot):
+            return 'variants_excluded_by_age_filter'
         return 'snapshot_listing_incomplete'
     if decision.get('status') == 'quarantined' and reason != 'unversioned_continuation_expired':
         return reason or 'snapshot_quarantined'
@@ -84,19 +88,38 @@ def category_plan(primary, secondary, requested_sort):
     return primary, requested_sort, None
 
 
+def discovery_order(entries, nodes, last_attempt_by_root):
+    # Keep leaves ahead of parents. Give each top-level menu branch a slot
+    # before reading a second new category from any one branch.
+    groups = {False: defaultdict(list), True: defaultdict(list)}
+    for entry in sorted(entries):
+        has_children, _, category = entry
+        groups[has_children][nodes[category]['path'][0]['id']].append(entry)
+    result = []
+    for group in groups.values():
+        order = sorted(group,key=lambda root:(last_attempt_by_root[root],group[root][0]))
+        result.extend(entry for wave in zip_longest(*(group[root] for root in order))
+                      for entry in wave if entry is not None)
+    return result
+
+
 def select_categories(nodes, checkpoints, alternate, requested_sort, limit, *, previous_menu=None):
     queues = {state:[] for state in ('resumable','recoverable','not_read','restartable','unresolved',
                                      'already_read','refreshable','recheck_previous_menu')}
     previous_menu = previous_menu or {}
     plans = {}
+    last_attempt_by_root = defaultdict(str)
     for category, node in nodes.items():
-        checkpoint, sort, failed = plans[category] = category_plan(
-            checkpoints.get(category),alternate.get(category),requested_sort)
+        primary, secondary = checkpoints.get(category), alternate.get(category)
+        checkpoint, sort, failed = plans[category] = category_plan(primary,secondary,requested_sort)
+        root = node['path'][0]['id']
+        last_attempt_by_root[root] = max(last_attempt_by_root[root],
+                                         (primary or {}).get('start',''), (secondary or {}).get('start',''))
         if complete_listing(checkpoint):
             failed_recently = any(terminal_failure(candidate)
                                   and (age := evidence_age(candidate['start'])) is not None
                                   and 0 <= age < UNVERSIONED_RESUME_SECONDS
-                                  for candidate in (checkpoints.get(category),alternate.get(category)))
+                                  for candidate in (primary,secondary))
             state = 'refreshable' if price_refresh_due(checkpoint) and not failed_recently else 'already_read'
         elif terminal_failure(checkpoint):
             state = 'unresolved'
@@ -111,7 +134,8 @@ def select_categories(nodes, checkpoints, alternate, requested_sort, limit, *, p
         # Preserve open cursors first, then recover a rejected order before new sections.
         queues[state].append((bool(node['child_ids']), (checkpoint or {}).get('start',''), category))
     open_work = sorted(queues['resumable']) + sorted(queues['recoverable'])
-    discovery = sorted(queues['not_read']) + sorted(queues['restartable'])
+    discovery = (discovery_order(queues['not_read'], nodes, last_attempt_by_root)
+                 + discovery_order(queues['restartable'], nodes, last_attempt_by_root))
     refreshable = sorted(queues['refreshable'],key=lambda item:(item[1],item[2]))
     rechecks = sorted(queues['recheck_previous_menu'])
     if open_work or discovery:
@@ -128,7 +152,8 @@ def category_readout(category, status, snapshot=None, previous=None, reason=None
     if snapshot is not None:
         result.update(snapshot_id=snapshot['id'], sort=snapshot['sort']['type'], next_unread_offset=snapshot['next_unread_offset'],
                       source_expected_count=snapshot['reported_total'], observed_unique_skus=snapshot['unique_skus'],
-                      first_observed_at=snapshot['first_observed_at'], last_observed_at=snapshot['end'])
+                      first_observed_at=snapshot['first_observed_at'], last_observed_at=snapshot['end'],
+                      excluded_adult_skus=(snapshot.get('category_listing') or {}).get('excluded_adult_skus', 0))
     if previous:
         result['resumed_from_offset'] = previous['next_unread_offset']
     return result

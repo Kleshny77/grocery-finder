@@ -29,6 +29,16 @@ def complete_listing(snapshot):
             and listing.get('head_variants_rechecked') is True)
 
 
+def age_filtered_listing(snapshot):
+    snapshot = snapshot or {}
+    listing = snapshot.get('category_listing') or {}
+    decision = snapshot.get('snapshot_decision') or {}
+    count = listing.get('excluded_adult_skus', 0)
+    return (decision.get('status') != 'quarantined' and count > 0 and count == listing.get('observed_unique_skus')
+            and listing.get('declared_count_matched') is True
+            and listing.get('head_variants_rechecked') is False)
+
+
 def validated_tree(nodes):
     if not isinstance(nodes, list) or not nodes:
         raise ValueError('catalog_tree_invalid')
@@ -175,7 +185,7 @@ def latest_observations(db, store, digest, first_observed_at, nodes, *, sort=Non
 def observed_category(node, manifest):
     if manifest is None:
         return node | {'state': 'not_read', 'snapshot_id': None, 'source_expected_count': None,
-                       'observed_unique_skus': 0, 'field_coverage': None, 'freshness': None,
+                       'observed_unique_skus': 0, 'excluded_adult_skus': None, 'field_coverage': None, 'freshness': None,
                        'manufacturer_unspecified_skus': None,
                        'conditional_price_coverage': None, 'quantity_prices_unknown_loyalty': None,
                        'price_options': None, 'exact_photo_evidence': None}
@@ -189,6 +199,8 @@ def observed_category(node, manifest):
         'snapshot_id': manifest['id'], 'source_expected_count': manifest['reported_total'],
         'observed_unique_skus': manifest['unique_skus'], 'first_observed_at': manifest['first_observed_at'],
         'last_observed_at': manifest['end'], 'source_revision': manifest['source_revision'],
+        'excluded_adult_skus': category.get('excluded_adult_skus', 0),
+        **({'listing_gap': 'variants_excluded_by_age_filter'} if age_filtered_listing(manifest) else {}),
         'field_coverage': manifest['field_coverage'], 'nutrition_evidence': manifest['nutrition_evidence'],
         'exact_photo_evidence': manifest['exact_photo_evidence'],
         'manufacturer_unspecified_skus': manifest['manufacturer_unspecified_skus'],
