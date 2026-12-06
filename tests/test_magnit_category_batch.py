@@ -336,9 +336,9 @@ def test_refresh_selection_uses_the_newer_sort_and_preserves_a_partly_refreshed_
     assert plans[MILK_ID][0]['id']=='partial'
 
 
-@pytest.mark.parametrize('scenario',['batch','changed_menu','single','changed_head'])
+@pytest.mark.parametrize('scenario',['batch','changed_menu','single','changed_head','whole_catalog'])
 @pytest.mark.asyncio
-async def test_saved_card_reuse_requires_a_confirmed_category_listing(tmp_path, scenario):
+async def test_saved_card_reuse_requires_valid_listing_windows(tmp_path, scenario):
     source = 'magnit'
     channel = 'magnit_in_store'
     sku = '2001'
@@ -351,6 +351,9 @@ async def test_saved_card_reuse_requires_a_confirmed_category_listing(tmp_path, 
 
     class Publisher(MagnitBatchAPI):
         async def read(self, url, *, method='GET', params=None, json=None, **kwargs):
+            if scenario=='whole_catalog' and urlsplit(url).path=='/webgate/v2/goods/search':
+                assert not json.get('categories')
+                json = json | {'categories':[MILK_ID]}
             page = await super().read(url,method=method,params=params,json=json,**kwargs)
             if json and json.get('categories')==[MILK_ID]:
                 page['items'][0]['gallery'] = [{'type':'IMAGE','url':small_url}]
@@ -383,6 +386,13 @@ async def test_saved_card_reuse_requires_a_confirmed_category_listing(tmp_path, 
             sid = milk['snapshot_id']
             assert batch['menu_reconfirmed'] == (scenario=='batch')
             assert publisher.calls[-1]==MENU
+        elif scenario=='whole_catalog':
+            body = {key:value for key,value in BODY.items() if key!='snapshot_category_id'}
+            job = await submit_snapshot(client,body)
+            sid = job['snapshot']['id']
+            assert publisher.calls==[LOCATOR,category_call(MILK_ID)]
+            assert job['snapshot']['reached_tail'] and not job['snapshot']['published_catalog_complete']
+            assert job['snapshot']['snapshot_decision']['reason']=='source_revision_missing'
         else:
             job = await submit_snapshot(client,BODY|{'snapshot_category_id':MILK_ID})
             sid = job['snapshot']['id']
@@ -391,11 +401,11 @@ async def test_saved_card_reuse_requires_a_confirmed_category_listing(tmp_path, 
             assert job['stop_reason']==('snapshot_boundary_changed' if scenario=='changed_head' else None)
         manifest = (await client.get(snapshot_url(sid))).raise_for_status().json()
         trace = (await client.get(snapshot_url(sid),params={'sku':sku})).raise_for_status().json()
-        if scenario in {'single','changed_head'}:
+        if scenario in {'single','changed_head','whole_catalog'}:
             assert manifest['field_coverage']==job['snapshot']['field_coverage']
     assert snapshots.details(sid)=={}
     assert manifest['field_coverage']['price']['confirmed']==(0 if scenario=='changed_head' else 2)
-    reused = scenario in {'batch','single'}
+    reused = scenario in {'batch','single','whole_catalog'}
     assert manifest['field_coverage']['complete_card']['confirmed']==int(reused)
     if not reused:
         assert 'reused_variant_evidence' not in trace

@@ -789,7 +789,12 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
         generations.finish_snapshot(ident, error)
     publication = generations.status(ident)
     # Batch scans link fields after reconfirming the menu for the whole batch.
-    if category is not None and observed_menu is None and error is None and complete_listing(manifest | publication):
+    if category is None:
+        decision = publication['snapshot_decision'] or {}
+        can_link_fields = manifest['reached_tail'] and decision.get('status') != 'quarantined'
+    else:
+        can_link_fields = complete_listing(manifest | publication)
+    if observed_menu is None and error is None and can_link_fields:
         if await asyncio.to_thread(
             link_automatic_listing_fields, snapshots, ident, datetime.now(timezone.utc)
         ):

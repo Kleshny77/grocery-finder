@@ -13,7 +13,7 @@ from .product_media import verified_photo
 
 
 MAX_AGE = timedelta(hours=24)
-AUTOMATIC_DONOR_SCOPES = (CATEGORY_SCOPE, 'published_catalog')
+AUTOMATIC_SNAPSHOT_SCOPES = (CATEGORY_SCOPE, 'published_catalog')
 ASSET = re.compile(
     r'https://images-foodtech\.magnit\.ru/[A-Za-z0-9_-]{43}/rs:fit:[0-9]{2,4}:[0-9]{2,4}'
     r'/plain/s3://img-dostavka/(?:catalog/)?'
@@ -30,10 +30,10 @@ def preview_assets(row):
     return [image_asset(url) for url in row.get('listing_photo_urls', ())]
 
 
-def compatible_context(target, donor, *, donor_scopes=(CATEGORY_SCOPE,)):
+def compatible_context(target, donor, *, scopes=(CATEGORY_SCOPE,)):
     return (target['source'] == donor['source'] == 'magnit'
             and target['channel'] == donor['channel'] == 'magnit_in_store'
-            and target['scope'] == CATEGORY_SCOPE and donor['scope'] in donor_scopes
+            and target['scope'] in scopes and donor['scope'] in scopes
             and target['schema'] == donor['schema']
             and branch_matches(target['store'], donor['store']))
 
@@ -74,12 +74,16 @@ def linked_donor(snapshots, target):
 
 
 def prioritize_listing_details(snapshots, ident, candidates, quantity_skus, verify_photos):
-    if not candidates or not linked_donor(snapshots, ident):
+    if not candidates:
         return candidates
+    manual = linked_donor(snapshots, ident)
+    if not manual and not automatic_links(snapshots, ident):
+        return candidates
+    field_evidence = reused_listing_fields if manual else automatic_listing_fields
     rows = {row['sku']: row for page in snapshots.pages(ident) for row in page['rows']
             if row['sku'] in candidates}
-    _, linked = reused_listing_fields(snapshots, ident, snapshots.context(ident), rows, snapshots.details(ident),
-                                      datetime.now(timezone.utc))
+    _, linked = field_evidence(snapshots, ident, snapshots.context(ident), rows, snapshots.details(ident),
+                               datetime.now(timezone.utc))
 
     def priority(sku):
         evidence = linked.get(sku, {})
@@ -180,13 +184,13 @@ def automatic_donor_ids(snapshots, context, target, skus, clock):
             AND COALESCE(json_extract(q.data,'$.status'),'')<>'quarantined'
             AND json_extract(d.data,'$.state')='verified'
             AND julianday(d.observed_at)>=julianday(?) AND d.sku IN (SELECT value FROM json_each(?))
-            ORDER BY s.id''',(target,*AUTOMATIC_DONOR_SCOPES,str(context['store']['id']),
+            ORDER BY s.id''',(target,*AUTOMATIC_SNAPSHOT_SCOPES,str(context['store']['id']),
                 (clock-MAX_AGE).isoformat(),encoded(list(skus))))]
 
 
 def link_automatic_listing_fields(snapshots, target, clock):
     context = snapshots.context(target)
-    if (context['source']!='magnit' or context['scope']!=CATEGORY_SCOPE
+    if (context['source']!='magnit' or context['scope'] not in AUTOMATIC_SNAPSHOT_SCOPES
             or linked_donor(snapshots,target) or linked_windows(snapshots,target)):
         return 0
     target_rows = {row['sku']: row for page in snapshots.pages(target) for row in page['rows']}
@@ -195,7 +199,7 @@ def link_automatic_listing_fields(snapshots, target, clock):
     relevant = {sku for sku,urls in assets[0].items() if urls and urls[0] and assets[1][urls[0]]==1}
     contributors = []
     for donor in automatic_donor_ids(snapshots,context,target,relevant,clock):
-        if not compatible_context(context,snapshots.context(donor),donor_scopes=AUTOMATIC_DONOR_SCOPES):
+        if not compatible_context(context,snapshots.context(donor),scopes=AUTOMATIC_SNAPSHOT_SCOPES):
             continue
         fields, _ = donor_field_evidence(snapshots,donor,context,target_rows,details,clock,assets)
         if fields:
@@ -235,7 +239,7 @@ def automatic_links(snapshots, target):
 
 
 def automatic_listing_fields(snapshots, target, context, rows, details, clock):
-    if context['source']!='magnit' or context['scope']!=CATEGORY_SCOPE:
+    if context['source']!='magnit' or context['scope'] not in AUTOMATIC_SNAPSHOT_SCOPES:
         return {}, {}
     donors = automatic_links(snapshots,target)
     if not donors:
@@ -244,7 +248,7 @@ def automatic_listing_fields(snapshots, target, context, rows, details, clock):
     evidence = {}
     labels = snapshots.package_labels(target)
     for donor in donors:
-        if not compatible_context(context,snapshots.context(donor),donor_scopes=AUTOMATIC_DONOR_SCOPES):
+        if not compatible_context(context,snapshots.context(donor),scopes=AUTOMATIC_SNAPSHOT_SCOPES):
             continue
         fields, witnesses = donor_field_evidence(snapshots,donor,context,rows,details,clock,assets,identities_required=True)
         for sku, product in fields.items():

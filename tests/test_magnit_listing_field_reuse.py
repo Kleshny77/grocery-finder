@@ -10,7 +10,7 @@ from grocery.catalog_generations import CatalogGenerations
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots
 from grocery.magnit_field_jobs import scheduled_card_candidates
-from grocery.magnit_listing_fields import link_automatic_listing_fields, link_listing_fields
+from grocery.magnit_listing_fields import link_automatic_listing_fields, link_listing_fields, prioritize_listing_details
 from grocery.promotion_scan import install
 from tests.test_catalog_category_audit import MILK, OTHER_STORE, PARENT, STORE
 from tests.test_product_media import WEBP
@@ -30,7 +30,7 @@ def publisher_url(*, size=1600, image='a'*32, catalog=True):
             f's3://img-dostavka/{directory}pim/goods/{SKU}/image/{image}.jpeg@webp')
 
 
-def saved_snapshots(tmp_path, case, *, donor_scope=CATEGORY_SCOPE):
+def saved_snapshots(tmp_path, case, *, donor_scope=CATEGORY_SCOPE, target_scope=CATEGORY_SCOPE):
     clock = datetime.now(timezone.utc)
     target_at = (clock - timedelta(minutes=1)).isoformat()
     donor_at = (clock - (timedelta(days=2) if case == 'expired' else timedelta(minutes=4))).isoformat()
@@ -70,7 +70,8 @@ def saved_snapshots(tmp_path, case, *, donor_scope=CATEGORY_SCOPE):
     target_name = 'Йогурт натуральный 260 г' if case=='different-variant' else NAME
     target_gtin = {'different-gtin':'4600000000015','unknown-target-gtin':None}.get(case,'4600000000008')
     donor = save(PARENT,donor_at,STORE,NAME,219.99,'available','4600000000008',scope=donor_scope)
-    target = save(MILK,target_at,target_store,target_name,49.99,'unavailable',target_gtin,urls=target_urls)
+    target = save(MILK,target_at,target_store,target_name,49.99,'unavailable',target_gtin,
+                  urls=target_urls,scope=target_scope)
     photo = {'url':donor_url,'mime':'image/webp','sha256':sha256(WEBP).hexdigest(),
              'checked_at':checked_at,'state':'working'}
     snapshots.record_detail(donor,SKU,{
@@ -122,8 +123,9 @@ def test_automatic_lookup_skips_only_fresh_exact_proof(tmp_path,case):
 
 
 @pytest.mark.parametrize('case',['matching-object','different-branch','different-variant','expired','quarantined'])
-def test_category_job_reuses_exact_fields_from_same_branch_listing(tmp_path,case):
-    snapshots,target,donor,_,detail_at = saved_snapshots(tmp_path,case,donor_scope='published_catalog')
+@pytest.mark.parametrize('target_scope,donor_scope',[(CATEGORY_SCOPE,'published_catalog'),('published_catalog',CATEGORY_SCOPE)])
+def test_link_between_catalog_and_category_reuses_exact_fields_from_same_branch(tmp_path,case,target_scope,donor_scope):
+    snapshots,target,donor,_,detail_at = saved_snapshots(tmp_path,case,donor_scope=donor_scope,target_scope=target_scope)
     clock = datetime.now(timezone.utc)
     if case=='quarantined':
         decision = CatalogGenerations(snapshots).finish_snapshot(donor,'snapshot_boundary_changed')
@@ -145,6 +147,8 @@ def test_category_job_reuses_exact_fields_from_same_branch_listing(tmp_path,case
     assert trace['nutrition']['observed_at']==detail_at
     assert trace['photo']['donor_snapshot_id']==donor
     assert SKU not in scheduled_card_candidates(snapshots,target,clock=clock)[0]
+    pending = prioritize_listing_details(snapshots,target,{SKU:NAME,'777':'Новая позиция'},set(),True)
+    assert list(pending)==['777',SKU]
 
 
 def test_observed_photo_conflict_blocks_same_variant_reuse_until_the_image_changes(tmp_path):
