@@ -515,7 +515,12 @@ def refresh_branch(runtime, client, state, ledger):
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
     if active.get('probe_kind') == 'stale_price':
         state['last_stale_price_scope'] = 'direct_branch' if direct else 'existing_channel'
+    branch_checks = [row for row in (evidence.get('branches') or ())
+                     if isinstance(row,dict) and str(row.get('store_id')) == active['store_id']]
+    branch_check = branch_checks[0] if len(branch_checks) == 1 else {}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
+                                    'query': request.get('query'), 'branch_state': branch_check.get('state'),
+                                    'branch_observed_at': branch_check.get('observed_at'),
                                     'price_rows': len(prices), 'direct_price_rows': len(prices) if direct else 0,
                                     'unconfirmed_price_rows': unconfirmed_prices,
                                     'reason': match.get('error_code') or ('catalog_snapshot_expired' if offers is None else None)}

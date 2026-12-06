@@ -200,6 +200,30 @@ def test_branch_refresh_counts_only_fresh_observations_in_the_expected_channel(t
         assert result['unconfirmed_price_rows'] == 5
 
 
+def test_branch_refresh_keeps_the_requested_store_outcome_without_a_price(tmp_path):
+    from grocery.background_maintenance import refresh_branch
+
+    stamp = datetime.now(timezone.utc).isoformat()
+    branch_evidence = {'branches': [{'store_id':'1354','state':'offers','observed_at':stamp},
+                                   {'store_id':'5224','state':'no_matches','observed_at':stamp}]}
+    reply = {'search_id':'result','branch_price_observations':[],
+             'sources':[{'source':'dixy','status':'partial','last_check':{'browser_evidence':branch_evidence}}]}
+    active = {'job_id':'saved','started_at':time.time()-10,'source':'dixy','store_id':'5224',
+              'probe_kind':'first_address_price','request':{'query':'хлеб','branch_price_only':True}}
+    state = {'active_branch_refresh':active}
+
+    def handle(request):
+        assert request.url.path == '/api/search-jobs/saved'
+        return httpx.Response(200,json=reply)
+
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        refresh_branch(tmp_path,client,state,object())
+    outcome = state['last_branch_refresh']
+    assert outcome['query'] == 'хлеб' and outcome['branch_state'] == 'no_matches'
+    assert outcome['branch_observed_at'] == stamp and outcome['status'] == 'partial'
+    assert outcome['price_rows'] == outcome['direct_price_rows'] == 0
+
+
 def test_existing_pickup_branch_refresh_keeps_its_channel(tmp_path, home_area):
     from grocery.background_maintenance import branch_refresh_sample, refresh_branch
 
