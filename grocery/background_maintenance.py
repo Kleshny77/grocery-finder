@@ -150,13 +150,23 @@ def branch_refresh_sample(branch, *, now):
     return branch.get('last_price_example') or {}, False
 
 
-def oldest_branch(observations, attempted, paused_sources, *, now):
+def latest_branch_attempt_by_source(attempts):
+    latest = {}
+    for key, stamp in attempts.items():
+        source, separator, _ = key.partition(':')
+        if separator:
+            latest[source] = max(latest.get(source, 0), stamp)
+    return latest
+
+
+def oldest_branch(observations, attempted, paused_sources, *, now, prefer_direct=None):
     home = location_for()
+    latest_attempt = latest_branch_attempt_by_source(attempted)
     candidates = []
     for key, observed in observations.items():
         source = observed['source']
         store = observed.get('store') or {}
-        sample, _ = branch_refresh_sample(observed, now=now)
+        sample, direct = branch_refresh_sample(observed, now=now)
         lat, lon = store.get('latitude'), store.get('longitude')
         if (not sample.get('observed_at') or not sample.get('name') or not store.get('address')
                 or not observed.get('store_id')
@@ -167,8 +177,9 @@ def oldest_branch(observations, attempted, paused_sources, *, now):
             continue
         deadline = price_refresh_due_at(sample)
         if deadline is not None and deadline <= now:
-            candidates.append((deadline, key, observed))
-    return min(candidates, default=(None, None, None))[2]
+            alternate_scope = prefer_direct is not None and direct != prefer_direct
+            candidates.append((alternate_scope, latest_attempt.get(source, 0), deadline, key, observed))
+    return min(candidates, default=(None, None, None, None, None))[4]
 
 
 def unpriced_branch(coverage, state, *, now):
@@ -176,6 +187,7 @@ def unpriced_branch(coverage, state, *, now):
     closed = {(row['source'], str(row['store_id']))
               for row in coverage['mandatory_progress']['closed_exclusions']}
     attempted = state.get('branch_refresh_attempts') or {}
+    latest_attempt = latest_branch_attempt_by_source(attempted)
     candidates = []
     for (source, store_id), group in branch_groups(coverage['stores']).items():
         if (source, store_id) in closed or any(direct_price_sample(item,now=now) for item in group):
@@ -195,9 +207,9 @@ def unpriced_branch(coverage, state, *, now):
                 state.get('branch_paused_until', {}).get(key, 0)) > now
                 or now-last < BRANCH_PROBE_COOLDOWN):
             continue
-        candidates.append((last, key, {'source':source, 'store_id':store_id, 'store':row,
-                                      'probe_kind':'first_address_price'}))
-    return min(candidates, default=(None, None, None))[2]
+        probe = {'source': source, 'store_id': store_id, 'store': row, 'probe_kind': 'first_address_price'}
+        candidates.append((latest_attempt.get(source, 0), last, key, probe))
+    return min(candidates, default=(None, None, None, None))[3]
 
 
 def finish_catalog_job(runtime, client, state, ledger):
@@ -413,7 +425,8 @@ def refresh_branch(runtime, client, state, ledger):
         branches = {key: value for key, value in branches.items() if key not in closed
                     and state.get('branch_paused_until', {}).get(key, 0) <= now}
         unpriced = unpriced_branch(coverage, state, now=now)
-        stale = oldest_branch(branches, attempted, paused, now=now)
+        prefer_direct = state.get('last_stale_price_scope') != 'direct_branch'
+        stale = oldest_branch(branches, attempted, paused, now=now, prefer_direct=prefer_direct)
         last_kind = (state.get('last_branch_refresh') or {}).get('probe_kind')
         row = (unpriced or stale) if last_kind == 'stale_price' else (stale or unpriced)
         if not row:
@@ -500,7 +513,14 @@ def refresh_branch(runtime, client, state, ledger):
     attempts[f"{active['source']}:{active['store_id']}"] = clock
     state['branch_refresh_attempts'] = {key: stamp for key, stamp in attempts.items() if clock-stamp < BRANCH_PROBE_COOLDOWN}
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
+    if active.get('probe_kind') == 'stale_price':
+        state['last_stale_price_scope'] = 'direct_branch' if direct else 'existing_channel'
+    branch_checks = [row for row in (evidence.get('branches') or ())
+                     if isinstance(row,dict) and str(row.get('store_id')) == active['store_id']]
+    branch_check = branch_checks[0] if len(branch_checks) == 1 else {}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
+                                    'query': request.get('query'), 'branch_state': branch_check.get('state'),
+                                    'branch_observed_at': branch_check.get('observed_at'),
                                     'price_rows': len(prices), 'direct_price_rows': len(prices) if direct else 0,
                                     'unconfirmed_price_rows': unconfirmed_prices,
                                     'reason': match.get('error_code') or ('catalog_snapshot_expired' if offers is None else None)}
