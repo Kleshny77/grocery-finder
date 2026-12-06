@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from .catalog_fields import catalog_field_coverage
 from .catalog_progress import CatalogProgress, card_observed_time, observation_day
 from .models import Location, SearchRequest, Store
+from .perekrestok import catalog_failure_evidence
 from .perekrestok_catalog import (CATEGORY_PAGE_SIZE, category_label_queue, saved_category_boundary,
                                  saved_category_head)
 
@@ -322,13 +323,13 @@ def catalog_read_failure(engine, store_id, report):
     retry_after = time.time()+CURSOR_FAILURE_COOLDOWN
     if reason=='cooldown':
         return {'status':'backoff','retry_after':category_access_pause(engine,store_id) or None}
+    evidence = catalog_failure_evidence(report)
     if report.get('status')=='network_blocked' and scope!='branch' and reason not in {'timeout','request_budget'}:
         queue.pause_source(SOURCE,retry_after)
-        evidence = {key:report[key] for key in ('http_status','startup') if key in report}
-        return {'status':reason,'retry_after':retry_after,'failure_scope':'source',**evidence}
+        return evidence | {'status':reason,'retry_after':retry_after,'failure_scope':'source'}
     if save_branch_access_pause(queue,store_id,report,retry_after):
-        return {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
-    return {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}
+        return evidence | {'status':reason,'retry_after':retry_after,'failure_scope':'branch'}
+    return evidence | {'status':'time_limit' if reason=='timeout' else reason,'failure_scope':scope}
 
 
 async def start_menu_candidate(engine, row, budget_seconds):
@@ -511,7 +512,7 @@ async def continue_category(engine, snapshot, search_id, request, state):
     if restart:
         return {**result,'status':'index_restarted','next_position':0,'reason':reason}
     save_branch_access_pause(queue,store_id,report,row['retry_after'])
-    return {**result,'status':reason,'retry_after':row['retry_after'],
+    return {**result,'status':reason,'retry_after':row['retry_after'],**catalog_failure_evidence(report),
             'failure_scope':'source' if blocked else scope}
 
 

@@ -221,6 +221,7 @@ async def test_access_denial_pauses_queue_and_reimport_does_not_retry(tmp_path, 
         await engine.transport.close()
     assert calls == [(STORE_ID, CATEGORY_ID, 7)]
     assert result["status"] == "http_forbidden" and result["failure_scope"] == "source"
+    assert result["http_status"] == 403
     assert paused["status"] == "paused" and paused["state"]["next_offset"] == 48
     assert again["status"] == "backoff" and again["retry_after"] == result["retry_after"]
 

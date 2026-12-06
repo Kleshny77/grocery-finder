@@ -18,6 +18,7 @@ from .amwine import Amwine
 from .fixprice import FixPriceNative
 from .kb_mobile import KBMobile, CatalogError as KBError
 from .budget import BudgetExceeded
+from .perekrestok import catalog_failure_evidence
 from .perekrestok_continuation import PerekrestokContinuation
 from .ranking import normalized_address
 from .normalize import distance
@@ -388,9 +389,11 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
         deadline=asyncio.get_running_loop().time()+request.budget_seconds
         restarted = False
         failure_scope = None
+        failure_evidence = {}
         yielded = False
         async def read_pages(active_worker=None):
             nonlocal state, reason, restarted, failure_scope, yielded, listing_pages_read
+            nonlocal failure_evidence
             for _ in range(1 if packet_reader else request.max_pages):
                 req=snapshot.request.model_copy(update={'sources':[request.source],'query':state['query'],
                     'match_queries':[],'refresh':True,'pyaterochka_store':None,'catalog_offset':0})
@@ -505,6 +508,8 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
                 if next_state is None:
                     reason=result.error_code or (result.status if result.status in {'network_blocked','needs_login','disabled'} else 'context_unverified')
                     failure_scope=result.browser_evidence.get('failure_scope')
+                    if request.source == result.source == 'perekrestok':
+                        failure_evidence = catalog_failure_evidence(result.browser_evidence)
                     if details := result.browser_evidence.get('read_failure'):
                         state = state | {'read_failure':details}
                     break
@@ -716,6 +721,8 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
             if isinstance(failure,SourceResult):
                 reason=failure.error_code or failure.status
                 failure_scope=failure.browser_evidence.get('failure_scope')
+                if request.source == failure.source == 'perekrestok':
+                    failure_evidence = catalog_failure_evidence(failure.browser_evidence)
                 if bristol and (details := failure.browser_evidence.get('read_failure')):
                     state = state | {'read_failure':details}
         else:
@@ -736,6 +743,7 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
             x5_pause = (engine.catalog_queue.source_retry_after('pyaterochka')
                         if request.source=='pyaterochka' and failure_scope=='source' else 0)
             return {'status':reason or 'unavailable','pages_read':0,'search_id':search_id,'failure_scope':failure_scope,
+                    **failure_evidence,
                     **({'retry_after':x5_pause} if x5_pause else {}),
                     **({'listing_pages_read':listing_pages_read} if amwine and state.get('am_category') else {}),
                     **({'read_failure':state['read_failure']} if 'read_failure' in state else {})}
@@ -786,6 +794,7 @@ async def more(engine,search_id,request,*,expected_last_attempt=None,refresh_mag
         response=engine._comparison(snapshot.request,snapshot.results,search_id)
         response['continuation']={'pages_read':state['pages_read'] if packet_reader else len(pages),
             'stop_reason':reason,'cursor':state,'failure_scope':failure_scope,
+            **failure_evidence,
             'yielded_after_page':yielded,
             'note':'Добавлены выбранные страницы/карточки. У прежних цен остаётся своё время; для непрочитанных карточек страница повторяется с проверкой порядка SKU.'}
         if request.source=='pyaterochka':

@@ -136,6 +136,54 @@ async def test_perekrestok_page_restart_keeps_other_stores_and_price_channels(tm
         await engine.transport.close()
 
 
+@pytest.mark.parametrize('max_pages',[1,2])
+@pytest.mark.asyncio
+async def test_perekrestok_query_queue_retains_safe_startup_failure(tmp_path,monkeypatch,max_pages):
+    from grocery.perekrestok_continuation import PerekrestokContinuation
+    from tests.test_magnolia_category import category_api
+
+    engine = Engine(tmp_path)
+    offer = item('perekrestok','1087')
+    request = SearchRequest(query='яйца',sources=[offer.source])
+    page = {'source':offer.source,'store':offer.store.model_dump(),'sap_id':'1087','query':request.query,
+            'page':1,'next_page':2,'next_detail_offset':0,'product_ids':['100001']}
+    search_id = engine._save_snapshot(request,[SourceResult(source=offer.source,status='partial',
+        offers=[offer],stores=[offer.store],browser_evidence={'pagination':[page]})])
+    row, = engine.catalog_queue.rows()
+    diagnostic = {'error':'bootstrap_incomplete','navigation_status':200,'bootstrap_status':[],
+                  'trace':{'script_responses':4,'api_requests':0,'auth_present':False}}
+    calls = []
+
+    async def unreadable(self,*args,**kwargs):
+        calls.append(self.id)
+        return SourceResult(source=self.id,status='network_blocked',error_code='catalog_layout_unverified',
+            browser_evidence={'failure_scope':'source','startup':diagnostic|{'private':'redaction-fixture'}})
+
+    monkeypatch.setattr(PerekrestokContinuation,'search',unreadable)
+    monkeypatch.setattr(PerekrestokContinuation,'with_worker',unreadable)
+    try:
+        async with category_api(engine) as api, asyncio.timeout(10):
+            opened = (await api.post('/api/catalog-queue/continue',json={
+                'queue_id':row['id'],'expected_last_attempt':row['last_attempt'],'max_pages':max_pages,
+            })).raise_for_status().json()
+            path = '/api/catalog-queue/jobs/'+opened['job_id']
+            result = opened
+            while result['status']=='running':
+                result = (await api.get(path)).raise_for_status().json()
+        async with category_api(engine) as api:
+            saved = (await api.get(path)).raise_for_status().json()
+        assert saved == result
+        assert result['startup'] == diagnostic
+        assert 'redaction-fixture' not in json.dumps(result)
+        assert result['status']=='catalog_layout_unverified' and result['failure_scope']=='source'
+        assert result['pages_read']==result['request_budget']['used']==0
+        assert calls == ['perekrestok']
+        assert engine.catalog_queue.get(row['id'])['state']['next_page']==2
+        assert engine._get_snapshot(search_id).results[0].offers == [offer]
+    finally:
+        await engine.transport.close()
+
+
 def x5_boundary_snapshot(tmp_path, *, mutation=None, refusal=None, refusal_offset=0, response_override=None):
     """One exact SAP, an old window and mutable native search responses."""
     from grocery.budget import consume
