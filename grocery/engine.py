@@ -410,12 +410,15 @@ class Engine:
         loyalty = req.allow_loyalty if source == "globus" else None
         exact_dixy = source == "dixy" and req.dixy_store_id is not None
         exact_kb = source == "krasnoe_beloe" and req.kb_store_id is not None
+        exact_winelab = source == "winelab" and req.winelab_store_id is not None
         key = (source, req.query.lower().strip(), req.location.model_dump_json(), req.per_source_limit,
                req.pyaterochka_store, tuple(req.exclude), loyalty)
         if exact_dixy:
             key += (req.dixy_store_id,)
         if exact_kb:
             key += (req.kb_store_id,)
+        if exact_winelab:
+            key += (req.winelab_store_id,)
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
             hit = self.results.get(key)
@@ -426,7 +429,7 @@ class Engine:
                 return result
             try:
                 info = next((item for item in self.catalog if item["id"] == source), {})
-                if exact_dixy or exact_kb or (source == "pyaterochka" and req.pyaterochka_store):
+                if exact_dixy or exact_kb or exact_winelab or (source == "pyaterochka" and req.pyaterochka_store):
                     result = await self._fetch_source(source, req)
                 elif source in self.pomerado.configured:
                     async with self.browser_search_lock:

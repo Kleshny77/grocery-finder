@@ -238,6 +238,33 @@ def test_branch_price_expiry_reuses_lost_start_and_preserves_previous_quote(tmp_
     assert coverage['mandatory_progress']['with_branch_catalog_price_within_24h']==int(upstream_ok)
 
 
+def test_stale_winelab_job_targets_saved_pos_without_rewriting_a_legacy_request(tmp_path, monkeypatch):
+    import grocery.background_maintenance as maintenance
+
+    branch = {'source':'winelab','store_id':'A001','store':{
+        'id':'A001','latitude':55.75,'longitude':37.6,'address':'Москва, Тестовая улица, 9'},
+        'last_price_example':{'name':'Вода питьевая'}}
+    monkeypatch.setattr(maintenance,'get',lambda *_: {'stores':[],'mandatory_progress':{'closed_exclusions':[]}})
+    monkeypatch.setattr(maintenance,'oldest_branch',lambda *_,**__: branch)
+    submitted = []
+
+    def busy(_runtime,_client,_state,probe):
+        submitted.append((probe['attempt_key'],probe['request'].copy()))
+        return {'status':'busy'}
+
+    monkeypatch.setattr(maintenance,'start_or_poll_probe',busy)
+    maintenance.refresh_branch(tmp_path,None,{},None)
+    request = read_status(tmp_path)['active_branch_refresh']['request']
+    assert request['winelab_store_id'] == 'A001' and request['sources'] == ['winelab']
+    assert request['max_requests'] == 6
+    assert request['location']['address'] == branch['store']['address']
+
+    old_request = {key:value for key,value in request.items() if key != 'winelab_store_id'} | {'max_requests':45}
+    legacy = {'attempt_key':'old-winlab-attempt','source':'winelab','store_id':'A001','request':old_request}
+    maintenance.refresh_branch(tmp_path,None,{'active_branch_refresh':legacy},None)
+    assert len(submitted) == 2 and submitted[-1] == ('old-winlab-attempt',old_request)
+
+
 def test_unpriced_branch_probe_only_uses_known_eligible_retailer_ids():
     now = time.time()
     exact = {'id':'1660', 'source':'dixy', 'identity_status':'source_record',

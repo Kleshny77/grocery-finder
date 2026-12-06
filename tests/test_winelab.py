@@ -2,8 +2,10 @@ from copy import deepcopy
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from grocery.budget import Budget, BudgetClient, current_budget
+from grocery.jobs import SearchJobs
 from grocery.models import SearchRequest
 from grocery.ranking import rank
 from grocery.winelab import WinelabNative, ordinary_price
@@ -119,6 +121,114 @@ async def test_tight_budget_finishes_branches_with_post_search_readback():
     assert [b["state"] for b in result.browser_evidence["branches"]] == ["offers", "offers", "not_checked"]
     assert [state["readbacks"] for state in native.sessions[1:]] == [2, 2]
     assert budget.used == 13
+
+
+@pytest.mark.parametrize('bad_code', ['osm:node:1', 'A001\n', 'a001', '../A001'])
+def test_exact_winelab_rejects_non_native_ids(bad_code):
+    with pytest.raises(ValidationError):
+        SearchRequest(query='вода', sources=['winelab'], winelab_store_id=bad_code)
+    with pytest.raises(ValidationError):
+        SearchRequest(query='вода', sources=['magnit','winelab'], winelab_store_id='A001')
+
+
+@pytest.mark.asyncio
+async def test_exact_winelab_cache_and_replay_stay_separate_by_pos(tmp_path, monkeypatch):
+    from grocery.engine import Engine
+    from grocery.models import SourceResult, Store
+
+    engine = Engine(tmp_path)
+    calls = []
+
+    async def broad(*args):
+        calls.append('broad')
+        return SourceResult(source='winelab',status='ok')
+
+    async def exact(request):
+        code = request.winelab_store_id
+        calls.append(code)
+        return SourceResult(source='winelab',status='ok',stores=[Store(id=code,name='ВинЛаб')])
+
+    monkeypatch.setitem(engine.pomerado.configured,'winelab',{})
+    monkeypatch.setattr(engine.pomerado,'search',broad)
+    monkeypatch.setattr(engine.providers['winelab'],'search',exact)
+    regular = SearchRequest(query='вода',sources=['winelab'],refresh=False)
+    assert 'winelab_store_id' not in regular.model_dump()
+    requests = [SearchRequest.model_validate(regular.model_dump() | {'winelab_store_id':code})
+                for code in ('A001','A002')]
+    assert len({SearchJobs._fingerprint(req) for req in [regular,*requests]}) == 3
+    try:
+        assert not (await engine.run_source('winelab',regular)).stores
+        for request in [*requests,requests[0]]:
+            result = await engine.run_source('winelab',request)
+            assert [store.id for store in result.stores] == [request.winelab_store_id]
+        assert calls == ['broad','A001','A002']
+    finally:
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case, used', [('matched', 6), ('address_changed', 1), ('moved', 1),
+                                       ('selector_changed', 6), ('short_budget', 0)])
+async def test_exact_winelab_job_only_reads_the_target_and_keeps_old_price_on_mismatch(tmp_path, monkeypatch, case, used):
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    from grocery import server
+    from grocery.engine import Engine
+    from grocery.models import Offer, SourceResult, Store
+
+    native = NativeSessions(count=2)
+    first, second = native.coords.values()
+    native.coords = {'A001': first, 'A002': second}
+    native.after_address_mismatch = case == 'selector_changed'
+    monkeypatch.setattr(WinelabNative, 'default_client', staticmethod(native.client))
+    store = Store(id='A001',name='ВинЛаб',address='Москва, Амурская, дом A001, корпус 3',
+                  latitude=first[0],longitude=first[1])
+    address = store.address if case != 'address_changed' else 'Москва, Амурская, дом A001, корпус 2'
+    latitude = first[0] + .0004 if case == 'moved' else first[0]
+    legacy = SearchRequest(query='вода',sources=['winelab'],per_source_limit=10,
+                           location={'address':address,'latitude':latitude,'longitude':first[1],'radius_m':100})
+    payload = legacy.model_dump() | {'winelab_store_id':store.id,'max_requests':5 if case=='short_budget' else 6}
+    stamp = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+    previous = Offer(id='water',source='winelab',name='Вода питьевая 1,5 л',price_rub=70,
+                     store=store,fulfillment='pickup',store_context_verified=True,observed_at=stamp,
+                     price_context_method='winelab_pos_code_and_address_readback')
+    (tmp_path/'coverage-home-3km.json').write_text(json.dumps({
+        'latitude':first[0],'longitude':first[1],'radius_m':100,'generated_at':stamp,'stores':[]}))
+    engine = Engine(tmp_path)
+    engine.coverage_journal.record(legacy,SourceResult(source='winelab',status='ok',offers=[previous],stores=[store]))
+    monkeypatch.setattr(server,'engine',engine)
+    monkeypatch.setattr(server,'jobs',SearchJobs(engine.search,storage_path=tmp_path/'search-jobs.sqlite3'))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url='http://testserver') as client:
+            path = '/api/search-jobs/start'
+            headers = {'Idempotency-Key':'exact-branch-water'}
+            result = (await client.post(path,json=payload,headers=headers)).raise_for_status().json()
+            replay = (await client.post(path,json=payload,headers=headers)).raise_for_status().json()
+            assert replay['search_id'] == result['search_id']
+            quotes = (await client.get(f"/api/search/{result['search_id']}/catalog-prices")).raise_for_status().json()['offers']
+            coverage = (await client.get('/api/coverage')).raise_for_status().json()
+        assert result['request_budget']['used'] == used
+        assert len(native.sessions) == int(bool(used))
+        saved = engine.coverage_journal.data['branches']['winelab:A001']['last_price_example']
+        row, = coverage['stores']
+        published = row['price_evidence_by_scope']['branch_catalog']
+        assert row['id'] == 'A001' and published['observed_at'] == saved['observed_at']
+        assert published['price_rub'] == saved['price_rub']
+        check = next(row for row in result['sources'] if row['source']=='winelab')
+        if case == 'matched':
+            quote, = quotes
+            assert quote['store']['id'] == 'A001' and quote['price_rub'] == 80
+            assert quote['observed_at'] == saved['observed_at'] and quote['availability'] == 'confirmed'
+        else:
+            assert not quotes and saved['observed_at'] == stamp and saved['price_rub'] == 70
+            assert check['error_code'] == ('request_budget' if case == 'short_budget' else 'store_context_unverified')
+        if used:
+            session, = native.sessions
+            assert session['posts'] == (['A001'] if used == 6 else [])
+            assert session['readbacks'] == (2 if used == 6 else 0)
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

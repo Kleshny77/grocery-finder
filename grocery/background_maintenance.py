@@ -28,7 +28,7 @@ from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
 from .lenta_catalog import (MAX_BATCH_CATEGORIES as LENTA_BATCH_SIZE, SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS,
                             category_id as lenta_category_id, unopened_section as lenta_unopened_section)
 from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
-from .models import KB_STORE_ID_PATTERN
+from .models import KB_STORE_ID_PATTERN, WINELAB_STORE_ID_PATTERN
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .offer_state import price_refresh_due_at as branch_price_deadline
@@ -36,6 +36,7 @@ from .perekrestok_progress import category_cursor_scope as perekrestok_cursor_sc
 from .perekrestok_progress import refresh_anchor as perekrestok_refresh_anchor
 from .preferences import sales_scope_allowed, source_policy
 from .proxy import CatalogStartupError, ensure_server
+from .winelab import FIRST_PAGE_REQUESTS as WINELAB_FIRST_PAGE_REQUESTS
 from .zones import location_for
 
 INTERVAL_SECONDS = 180
@@ -1104,6 +1105,9 @@ def refresh_branch(runtime, client, state, ledger):
             request['pyaterochka_store'] = str(store['id'])
         if source == 'krasnoe_beloe' and re.fullmatch(KB_STORE_ID_PATTERN, str(row['store_id'])):
             request['kb_store_id'] = str(row['store_id'])
+        if source == 'winelab' and re.fullmatch(WINELAB_STORE_ID_PATTERN, str(row['store_id'])):
+            request['winelab_store_id'] = str(row['store_id'])
+            request['max_requests'] = WINELAB_FIRST_PAGE_REQUESTS
         active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
         state['active_branch_refresh'] = active

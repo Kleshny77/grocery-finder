@@ -23,6 +23,7 @@ from .store_hours import winelab_hours
 
 BASE = "https://www.winelab.ru"
 CONTEXT = "/view/POSSelectorComponentController/json"
+FIRST_PAGE_REQUESTS = 6
 
 
 class PosReadError(ValueError):
@@ -245,10 +246,13 @@ class WinelabNative:
             lat, lon = number(point.get("latitude")), number(point.get("longitude"))
             address = clean((details.get("address") or {}).get("formattedAddress") or details.get("storeContent"))
             expected_address = (state.get("store") or {}).get("address") if state else None
+            exact_address = _address_key(req.location.address) if req.winelab_store_id else None
             if (details.get("name") != code or details.get("active") is not True or not address
                     or lat is None or lon is None or distance(lat, lon, *coords) > 30
                     or distance(req.location.latitude, req.location.longitude, lat, lon) > req.location.radius_m
-                    or expected_address and _address_key(expected_address)!=_address_key(address)):
+                    or expected_address and _address_key(expected_address)!=_address_key(address)
+                    or req.winelab_store_id and (code != req.winelab_store_id or not exact_address
+                                                 or exact_address != _address_key(address))):
                 raise PosReadError("store_context_unverified")
             store = Store(id=code, name=self.name, address=address, latitude=lat, longitude=lon,
                           opening_hours=winelab_hours(details),
@@ -362,6 +366,23 @@ class WinelabNative:
                                               else "branch"})
 
     async def search(self, req: SearchRequest) -> SourceResult:
+        if code := req.winelab_store_id:
+            try:
+                budget = current_budget.get()
+                if budget and budget.remaining() < FIRST_PAGE_REQUESTS:
+                    raise BudgetExceeded("Лимита не хватило на чтение каталога и сверку адреса")
+                return await self._store(code,(req.location.latitude,req.location.longitude),req)
+            except BudgetExceeded:
+                reason = "request_budget"
+            except (httpx.HTTPError,ValueError,TypeError) as error:
+                reason = failure_code(error)
+            upstream_block = reason in {"needs_login","http_forbidden","rate_limited"}
+            limited = reason == "request_budget"
+            return SourceResult(source=self.id,status="partial" if limited else "error",
+                                read_method="access_check",error_code=reason,truncated=True,
+                                browser_evidence={"failure_scope":"source" if upstream_block else "branch",
+                                                  "branches":[{"store_id":code,"state":"not_checked" if limited else "unavailable",
+                                                               "reason":reason}]})
         try:
             async with self.client_factory() as client:
                 nearby, truncated = await self._nearby(client, req)
@@ -398,7 +419,7 @@ class WinelabNative:
 
         while index < len(targets):
             remaining = budget.remaining() if budget else 3 * max_store_reads
-            if access_stop or remaining < 6:
+            if access_stop or remaining < FIRST_PAGE_REQUESTS:
                 pending = targets[index:]
                 for code,coords in pending:
                     append_pending(code,coords,access_stop or "request_budget")

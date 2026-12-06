@@ -15,6 +15,9 @@ DixyStoreId = Annotated[str, Field(strict=True, pattern=r'^[1-9][0-9]{0,11}$',
 KB_STORE_ID_PATTERN = r'^(mobile:)?[1-9][0-9]{0,11}$'
 KBStoreId = Annotated[str, Field(strict=True, pattern=KB_STORE_ID_PATTERN,
                                 description='ID филиала из справочника «Красного & Белого»')]
+WINELAB_STORE_ID_PATTERN = r'^[A-Z][0-9]{3}$'
+WinelabStoreId = Annotated[str, Field(strict=True, pattern=WINELAB_STORE_ID_PATTERN,
+                                     description='Код филиала из справочника «ВинЛаба»')]
 
 
 def now() -> str:
@@ -39,6 +42,7 @@ class SearchRequest(BaseModel):
     pyaterochka_store: PyaterochkaStore | None = None
     dixy_store_id: DixyStoreId | None = None
     kb_store_id: KBStoreId | None = None
+    winelab_store_id: WinelabStoreId | None = None
 
     @model_validator(mode="after")
     def validate_exact_store(self):
@@ -46,6 +50,8 @@ class SearchRequest(BaseModel):
             raise ValueError('Для выбора филиала «Дикси» добавьте dixy в sources и уберите выбор филиала «Пятёрочки».')
         if self.kb_store_id and (self.sources != ['krasnoe_beloe'] or self.pyaterochka_store or self.dixy_store_id):
             raise ValueError('Для точного филиала К&Б укажите только krasnoe_beloe в sources.')
+        if self.winelab_store_id and self.sources != ['winelab']:
+            raise ValueError('Для точного филиала «ВинЛаба» укажите только winelab в sources.')
         if self.pyaterochka_store and self.sources not in (None, ["pyaterochka"]):
             raise ValueError("Для выбора конкретной Пятёрочки укажите только эту сеть.")
         if self.catalog_offset and (not self.pyaterochka_store or self.pyaterochka_store=='nearby'):
@@ -74,7 +80,7 @@ class SearchRequest(BaseModel):
     def serialize_request(self, handler):
         payload = handler(self)
         # Keep the fingerprint of saved searches without an exact selector.
-        for field in ('dixy_store_id', 'kb_store_id'):
+        for field in ('dixy_store_id', 'kb_store_id', 'winelab_store_id'):
             if getattr(self, field) is None:
                 payload.pop(field, None)
         return payload
