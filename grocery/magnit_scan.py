@@ -28,7 +28,9 @@ from .deep_catalog import (CATEGORY_SCOPE, DETAIL_IDENTITY_REJECTIONS, NUTRITION
                            price_matches_snapshot)
 from .catalog_generations import CatalogGenerations, STRUCTURAL_FAILURES
 from .magnit_backoff import record_publisher_pause
+from .magnit_listing_fields import link_automatic_listing_fields
 from .magnit_promotions import confirmed_detail_quantity_price, published_minimum_price
+from .magnit_tree_evidence import complete_listing
 from .offer_state import evidence_age, fresh_observation
 from .product_media import gallery_urls, image_url, verified_photo, verify_photo
 from .transport import NetworkBlocked
@@ -646,7 +648,6 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                                                       request.snapshot_gallery_batch,deadline)
             if request.snapshot_automatic_details:
                 from .magnit_field_jobs import current_field_checkpoint
-                from .magnit_listing_fields import link_automatic_listing_fields
 
                 if not await asyncio.to_thread(current_field_checkpoint,snapshots,selected,category,menu,ident):
                     raise ValueError('field_snapshot_no_longer_current')
@@ -786,6 +787,13 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
     manifest = snapshots.manifest(ident)
     if manifest['reached_tail'] or error in STRUCTURAL_FAILURES:
         generations.finish_snapshot(ident, error)
+    publication = generations.status(ident)
+    # Batch scans link fields after reconfirming the menu for the whole batch.
+    if category is not None and observed_menu is None and error is None and complete_listing(manifest | publication):
+        if await asyncio.to_thread(
+            link_automatic_listing_fields, snapshots, ident, datetime.now(timezone.utc)
+        ):
+            manifest = snapshots.manifest(ident)
     if witness:
         scope = CATEGORY_SCOPE if category is not None else 'published_catalog'
         query = category['title'] if category is not None else 'Адресный каталог Магнита'
@@ -800,7 +808,7 @@ async def scan_snapshot(reader, depth, request, candidates, deadline, *, observe
                 error = 'price_projection_failed'
     return {'status':'complete','source':'magnit',
             'scope':'published_product_category_evidence' if category is not None else 'published_catalog_evidence',
-            'snapshot':manifest | generations.status(ident),'stop_reason':error}
+            'snapshot':manifest | publication,'stop_reason':error}
 
 
 def validated_page(data,store_id,offset,seen):
