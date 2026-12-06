@@ -150,6 +150,7 @@ class QueueRequest(BaseModel):
     lenta_category:LentaCategoryPlan|None=None
     lenta_batch:list[CategoryBatchCursor]|None=Field(default=None,min_length=2,max_length=LENTA_BATCH_SIZE)
     lenta_field_limit:int|None=Field(default=None,ge=1,le=MAX_CATEGORY_FIELD_ITEMS,strict=True)
+    lenta_field_sku:str|None=Field(default=None,pattern=r'^[0-9]{1,24}$')
     perekrestok_category:PerekrestokCategoryStart|None=None
     perekrestok_menu:PerekrestokMenuRead|None=None
     globus_discovery:bool=False
@@ -183,6 +184,10 @@ class QueueRequest(BaseModel):
                     or self.expected_last_attempt <= 0 or self.max_pages != 1 or self.max_requests < 1):
                 raise ValueError('Укажите версию прохода и бюджет для проверки полей «Ленты».')
             self.max_requests = min(self.max_requests,2*self.lenta_field_limit)
+        if self.lenta_field_sku is not None:
+            if self.lenta_field_limit != 1:
+                raise ValueError('Для точного артикула «Ленты» укажите лимит одной карточки.')
+            self.max_requests = 1
         if self.lenta_category is not None:
             if (self.queue_id is not None or self.expected_last_attempt is not None or any(field_modes)
                     or self.magnolia_batch or self.magnolia_categories or self.globus_categories or self.globus_discovery
@@ -266,6 +271,8 @@ class QueueRequest(BaseModel):
             payload.pop('lenta_batch',None)
         if self.lenta_field_limit is None:
             payload.pop('lenta_field_limit',None)
+        if self.lenta_field_sku is None:
+            payload.pop('lenta_field_sku',None)
         if self.perekrestok_category is None:
             payload.pop('perekrestok_category',None)
         if self.perekrestok_menu is None:
@@ -339,6 +346,7 @@ def install(app,engine,jobs):
                                                      'field_generation':'perekrestok_label_generation'},
                                       'lenta':{'endpoint':'/api/catalog-queue/continue','request_field':'lenta_category',
                                                'menu_when_category_id_omitted':True,'field_audit_limit':'lenta_field_limit',
+                                               'field_audit_sku':'lenta_field_sku',
                                                'category_batch':'lenta_batch','max_batch_categories':LENTA_BATCH_SIZE},
                                       'amwine':{'endpoint':'/api/catalog-queue/continue',
                                                 'field_audit_limit':'amwine_photo_limit',
@@ -623,7 +631,8 @@ def install(app,engine,jobs):
                 return {'status':'busy','retailer_requests':0}
             async with lenta_photo_lock:
                 return await audit_fields(engine,request.queue_id,request.lenta_field_limit,
-                                          expected_last_attempt=request.expected_last_attempt)
+                                          expected_last_attempt=request.expected_last_attempt,
+                                          target_sku=request.lenta_field_sku)
         if request.magnolia_field_limit is not None:
             from .magnolia_fields import audit_fields
             return await audit_fields(engine,request.queue_id,request.magnolia_field_limit,

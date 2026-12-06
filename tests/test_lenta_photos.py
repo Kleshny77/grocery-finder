@@ -126,6 +126,94 @@ async def test_saved_lenta_category_reads_exact_cards_without_refetching_prices(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['confirmed', 'unknown', 'wrong_branch'])
+async def test_exact_lenta_pickup_refresh_preserves_saved_price_and_limits_requests(tmp_path, monkeypatch, outcome):
+    import time
+
+    from grocery.catalog_progress import CatalogProgress
+    from grocery.lenta_category_fields import photo_targets, saved_category
+    from grocery.lenta_photos import LentaPhotos
+
+    address = STORE.address
+    location = {'address':address,'latitude':STORE.latitude,'longitude':STORE.longitude,'radius_m':100}
+    old_stamp = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    listed = exact_card() | {'categoryId':128,'prices':{'cost':112499,'price':33750}}
+    calls = []
+
+    def upstream(request):
+        path = request.url.path
+        if path == '/v1/stores':
+            return httpx.Response(200,json={'stores':[{'id':'1378','address':address,'lat':STORE.latitude,
+                                                      'long':STORE.longitude,'type':'supermarket'}]})
+        if path == '/v1/stores/nearest/hub':
+            return httpx.Response(200,json={'hubs':[{'id':326,'aliasId':1378,'address':address,
+                                                   'shopType':'SM','distance':0}]})
+        if path.endswith('/categories'):
+            return httpx.Response(200,json={'categories':[{'id':128,'parentId':0,'level':1,'name':'Молоко'}]})
+        if path.endswith('/items'):
+            return httpx.Response(200,json={'items':[listed],'total':1})
+        assert request.url.host == INTEGRATION and request.url.params['stores'] == STORE.id
+        assert path.endswith('/'+SKU)
+        calls.append(path)
+        card = listed | {'prices':{'cost':109999,'price':33000}}
+        if outcome != 'unknown':
+            card |= {'count':0,'saleLimit':{'maxSaleQuantity':0,'minSaleQuantity':1}}
+        if outcome == 'wrong_branch':
+            card['storeId'] = 9999
+        return httpx.Response(200,json=card)
+
+    async with local_api(tmp_path,upstream) as (engine,api):
+        async def submit(body, key):
+            result = (await api.post('/api/catalog-queue/continue',json=body,
+                                     headers={'Idempotency-Key':key})).raise_for_status().json()
+            job_id = result['job_id']
+            while result.get('status') == 'running':
+                result = (await api.get('/api/catalog-queue/jobs/'+job_id)).raise_for_status().json()
+            return result | {'job_id':job_id}
+
+        with monkeypatch.context() as earlier:
+            earlier.setattr('grocery.lenta_catalog.now', lambda: old_stamp)
+            listed_result = await submit({'lenta_category':{'store_id':STORE.id,'category_id':128,
+                                          'location':location}},'lenta-old-listing')
+        cursor = engine.catalog_queue.get(listed_result['queue_id'])
+        progress = CatalogProgress(tmp_path)
+        original = saved_category(progress,cursor)
+        target, = photo_targets(original).values()
+        store = LentaPhotos(tmp_path)
+        store.record_category_card(target,listed | {'count':2,'saleLimit':{'maxSaleQuantity':2,'minSaleQuantity':1}},old_stamp)
+        proof = {'state':'working','url':IMAGE,'mime':'image/png','checked_at':old_stamp,
+                 'sha256':sha256(png()).hexdigest()}
+        assert store.record_target(target,proof,old_stamp,[IMAGE])
+        saved = store.category_cards([target.identity()],time.time())[target.identity()]
+        fields = {'queue_id':cursor['id'],'expected_last_attempt':cursor['last_attempt'],
+                  'lenta_field_limit':1,'lenta_field_sku':SKU,'max_requests':8}
+        wrong = await submit(fields | {'lenta_field_sku':'999999'},'lenta-unknown-target')
+        assert wrong['status'] == 'lenta_pickup_sku_unknown' and not calls
+        generation = await submit(fields | {'expected_last_attempt':cursor['last_attempt']-1},'lenta-old-generation')
+        assert generation['status'] == 'catalog_generation_changed' and not calls
+        result = await submit(fields,'lenta-exact-target')
+        repeated = await submit(fields,'lenta-exact-target')
+        assert result['job_id'] == repeated['job_id']
+        assert result['retailer_requests'] == result['request_budget']['used'] == result['request_budget']['limit'] == 1
+        assert len(calls) == 1
+        assert saved_category(progress,engine.catalog_queue.get(cursor['id'])) == original
+        assert store.lookup([target.identity()],time.time())[target.identity()] == [proof]
+        new = store.category_cards([target.identity()],time.time())[target.identity()]
+        later = await submit(fields,'lenta-exact-target-again')
+        assert later['retailer_requests'] == 0 and len(calls) == 1
+        if outcome == 'confirmed':
+            assert result['status'] == 'lenta_pickup_read'
+            assert result['catalog_field_coverage']['availability']['confirmed'] == 1
+            assert new['published_availability'] == 'unavailable' and new['observed_at'] > saved['observed_at']
+            assert later['status'] == 'lenta_pickup_already_current'
+        else:
+            assert result['status'] == 'lenta_pickup_unconfirmed'
+            assert result['catalog_field_coverage']['availability']['confirmed'] == 0
+            assert new == saved
+            assert later['status'] == 'lenta_pickup_backoff'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('modified,expected_state,expected_requests', [
     ({},'reused',1),
     ({'image':IMAGE.replace('package.png','new-gallery.png')},'photo_set_changed',1),

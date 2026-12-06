@@ -429,7 +429,9 @@ async def audit_lenta_photos(engine, offers, *, gallery=False):
     return await audit_photo_targets(engine,targets,gallery=gallery)
 
 
-async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=False):
+async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=False, refresh_pickup=False):
+    if refresh_pickup and (gallery or not record_cards or len(targets)!=1):
+        raise ValueError('Для проверки самовывоза нужен один адресный артикул.')
     if gallery and len(targets)>MAX_GALLERY_ITEMS:
         raise ValueError('Для проверки галереи выберите не более двух товаров.')
     store = LentaPhotos(engine.transport.runtime)
@@ -459,7 +461,8 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                 reusable = shared.get(identity,())
                 borrowed = {photo['url']:photo for photo in target.matching_shared_proofs(reusable,card.get('images'))}
                 card_time = card_observed_time(card.get('observed_at'))
-                need_card = record_cards and (card_time is None or card_time < (target.listing_time or 0))
+                need_card = record_cards and (refresh_pickup or card_time is None
+                                              or card_time < (target.listing_time or 0))
                 item = {}
                 if gallery:
                     disputed = conflicts.get(identity,set()) - previous.keys()
@@ -502,6 +505,14 @@ async def audit_photo_targets(engine, targets, *, gallery=False, record_cards=Fa
                         items[sku] = item | {'state':'context_unverified'}
                         continue
                     listed_at = now()
+                    if refresh_pickup:
+                        availability = pickup_availability(raw)['published_availability']
+                        if availability == 'unknown':
+                            items[sku] = {'state':'pickup_unconfirmed'}
+                        else:
+                            store.record_category_card(target,raw,listed_at)
+                            items[sku] = {'state':availability,'observed_at':listed_at}
+                        continue
                     if record_cards:
                         store.record_category_card(target,raw,listed_at)
                     detail_images = [url for url in product_images(raw) if url]

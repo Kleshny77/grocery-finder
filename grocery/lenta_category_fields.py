@@ -15,6 +15,7 @@ from .lenta_nutrition import LentaNutritionEvidence, merge_public_evidence, nutr
 from .lenta_photos import LentaPhotos, PhotoTarget, audit_photo_targets
 from .models import Store
 from .normalize import amount_from_name
+from .offer_state import STOCK_MAX_AGE_SECONDS
 
 
 MAX_CATEGORY_FIELD_ITEMS = 12
@@ -144,7 +145,23 @@ def pending_targets(store, row, clock):
     return pending
 
 
-async def audit_fields(engine, queue_id, limit, *, expected_last_attempt):
+def pickup_refresh_target(store, row, sku, clock):
+    target = next((target for target in photo_targets(row).values() if target.id == sku), None)
+    if target is None:
+        return None, {'status':'lenta_pickup_sku_unknown'}
+    key = target.identity()
+    card = store.category_cards([key],clock).get(key,{})
+    stamp = card_stamp(card)
+    if (card.get('published_availability') in ('available','unavailable')
+            and stamp >= target.listing_time and 0 <= clock-stamp <= STOCK_MAX_AGE_SECONDS):
+        return None, {'status':'lenta_pickup_already_current','observed_at':card['observed_at']}
+    failure = store.category_failures([key],clock,FAILED_CARD_COOLDOWN).get(key,0)
+    if failure >= target.listing_time and failure > stamp:
+        return None, {'status':'lenta_pickup_backoff','retry_after':failure + FAILED_CARD_COOLDOWN}
+    return target, None
+
+
+async def audit_fields(engine, queue_id, limit, *, expected_last_attempt, target_sku=None):
     from .catalog_progress import CatalogProgress
     from .preferences import sales_scope_allowed
 
@@ -159,16 +176,29 @@ async def audit_fields(engine, queue_id, limit, *, expected_last_attempt):
         if row is None:
             return {'status':'lenta_category_unverified'}
         store = LentaPhotos(runtime)
-        targets = pending_targets(store,row,time.time())[:limit]
+        clock = time.time()
+        refusal = None
+        if target_sku is None:
+            targets = pending_targets(store,row,clock)[:limit]
+        else:
+            target, refusal = pickup_refresh_target(store,row,target_sku,clock)
+            targets = [target] if target else []
         if targets:
-            result = await audit_photo_targets(engine,targets,record_cards=True)
+            result = await audit_photo_targets(engine,targets,record_cards=True,refresh_pickup=target_sku is not None)
             failed = {target.identity() for target in targets
                       if (state := result['items'].get(target.id,{}).get('state'))
-                      and state not in {'working','reused','access_refused','budget_exhausted'}}
+                      and state not in {'working','reused','access_refused','budget_exhausted','available','unavailable'}}
             store.record_category_failures(failed,time.time())
             if result['status'] == 'complete':
-                result['status'] = 'lenta_field_batch_read'
+                if target_sku is None:
+                    result['status'] = 'lenta_field_batch_read'
+                else:
+                    checked = result['items'].get(target_sku,{}).get('state')
+                    result['status'] = ('lenta_pickup_read' if checked in ('available','unavailable')
+                                        else 'lenta_pickup_unconfirmed')
         else:
-            result = {'status':'lenta_no_field_targets_ready','retailer_requests':0,'items':{}}
+            result = {'retailer_requests':0,'items':{}} | (refusal or {'status':'lenta_no_field_targets_ready'})
+        if target_sku is not None:
+            result['target_sku'] = target_sku
         return result | {'category_id':category_id(cursor['state']),'store_id':cursor['state']['store']['id'],
                          **category_field_coverage(runtime,[row],time.time())[row['key']]}
