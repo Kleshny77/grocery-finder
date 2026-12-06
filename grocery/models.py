@@ -12,6 +12,9 @@ SearchLimit = Annotated[int, Field(ge=1, le=100, description="Количеств
 PyaterochkaStore = Annotated[str, Field(pattern=r'^(nearby|[A-Z0-9]{4})$', description='nearby или SAP-код филиала из результата поиска')]
 DixyStoreId = Annotated[str, Field(strict=True, pattern=r'^[1-9][0-9]{0,11}$',
                                    description='ID филиала из официального справочника «Дикси»')]
+KB_STORE_ID_PATTERN = r'^(mobile:)?[1-9][0-9]{0,11}$'
+KBStoreId = Annotated[str, Field(strict=True, pattern=KB_STORE_ID_PATTERN,
+                                description='ID филиала из справочника «Красного & Белого»')]
 
 
 def now() -> str:
@@ -35,11 +38,14 @@ class SearchRequest(BaseModel):
     sources: list[str] | None = None
     pyaterochka_store: PyaterochkaStore | None = None
     dixy_store_id: DixyStoreId | None = None
+    kb_store_id: KBStoreId | None = None
 
     @model_validator(mode="after")
     def validate_exact_store(self):
         if self.dixy_store_id and (self.pyaterochka_store or 'dixy' not in (self.sources or [])):
             raise ValueError('Для выбора филиала «Дикси» добавьте dixy в sources и уберите выбор филиала «Пятёрочки».')
+        if self.kb_store_id and (self.sources != ['krasnoe_beloe'] or self.pyaterochka_store or self.dixy_store_id):
+            raise ValueError('Для точного филиала К&Б укажите только krasnoe_beloe в sources.')
         if self.pyaterochka_store and self.sources not in (None, ["pyaterochka"]):
             raise ValueError("Для выбора конкретной Пятёрочки укажите только эту сеть.")
         if self.catalog_offset and (not self.pyaterochka_store or self.pyaterochka_store=='nearby'):
@@ -67,9 +73,10 @@ class SearchRequest(BaseModel):
     @model_serializer(mode='wrap')
     def serialize_request(self, handler):
         payload = handler(self)
-        if self.dixy_store_id is None:
-            # Keep the fingerprint of saved searches created before this selector.
-            payload.pop('dixy_store_id', None)
+        # Keep the fingerprint of saved searches without an exact selector.
+        for field in ('dixy_store_id', 'kb_store_id'):
+            if getattr(self, field) is None:
+                payload.pop(field, None)
         return payload
 
 

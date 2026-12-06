@@ -720,7 +720,7 @@ def coverage_html(sources=(), observations=None, *, runtime=None):
                 source_link += '<small>Исключённые каналы в истории: '+escape(', '.join(row['excluded_sales_channels']))+'</small>'
             gap_attr='true' if row['price_gap'] and not row.get('goal_excluded_closed') else 'false';map_attr='true' if row['evidence']=='map_candidate' else 'false'
             attempt=row.get('last_attempt') or {}
-            states={'offers':'получены цены','no_matches':'нет совпадений в прочитанной части каталога','unavailable':'каталог не прочитан','not_checked':'не прочитан в этом поиске','unmapped':'нет привязки каталога','prices_hidden':'цены не показаны','empty_catalog':'источник вернул пустой каталог; это не подтверждает отсутствие товаров','context_mismatch':'источник выбрал другой каталог; его цены не засчитаны','prices_unpublished':'в прочитанном источнике цены не опубликованы'}
+            states={'offers':'получены цены','no_matches':'нет совпадений в прочитанной части каталога','unavailable':'каталог не прочитан','not_checked':'не прочитан в этом поиске','unmapped':'нет привязки каталога','prices_hidden':'цены не показаны','empty_catalog':'источник вернул пустой каталог; это не подтверждает отсутствие товаров','context_mismatch':'справочник или каталог не подтвердил адрес филиала','directory_not_listed':'филиал отсутствует в текущем справочнике сети','prices_unpublished':'в прочитанном источнике цены не опубликованы'}
             states['prices_unverified'] = 'выдача прочитана, цены кандидатов не подтверждены'
             if attempt.get('price_scope') == 'promotions':
                 states.update(offers='получены опубликованные акции', no_matches='нет совпадений среди прочитанных акций',

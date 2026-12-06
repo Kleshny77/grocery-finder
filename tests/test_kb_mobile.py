@@ -9,7 +9,7 @@ import pytest
 
 from grocery.budget import BudgetExceeded
 from grocery.kb_mobile import KBMobile, shop_offer, CatalogError
-from grocery.models import SearchRequest, Store
+from grocery.models import SearchRequest, SourceResult, Store
 from tests.retail_requests import retail_search_request
 
 
@@ -52,6 +52,84 @@ async def test_public_directories_are_joined_and_hidden_prices_stay_separate(tmp
     evidence = result.browser_evidence
     assert evidence['branches'][0]['matched'] == 1 and evidence['hidden_price_count'] == 1
     assert evidence['unpriced_products'][0]['store_ids'] == [STORE.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('case', 'expected_error'), [
+    ('listed', None), ('mobile_id', None), ('missing', 'shop_not_listed'),
+    ('changed_address', 'shop_context_unverified'), ('duplicate_code', 'shop_context_unverified'),
+])
+async def test_exact_store_search_job_checks_directories_before_any_quote(tmp_path, monkeypatch, case, expected_error):
+    from grocery import server
+    from grocery.engine import Engine
+    from grocery.jobs import SearchJobs
+
+    calls = []
+    neighbor = dict(SHOP, shop_id=21127, name='ул. Амурская, 1А, к. 3')
+    web_branch = dict(id=STORE.id, shopNum=21126, address=STORE.address, lat=STORE.latitude, lng=STORE.longitude)
+    web_neighbor = dict(web_branch, id='998', shopNum=21127, address=neighbor['name'])
+    web_rows = [web_neighbor]
+    if case != 'missing':
+        web_rows.append(dict(web_branch, address=neighbor['name']) if case == 'changed_address' else web_branch)
+    if case == 'duplicate_code':
+        web_rows.append(dict(web_branch, id='999'))
+
+    def public_directory(request):
+        calls.append('web')
+        return httpx.Response(200, json=web_rows)
+
+    @asynccontextmanager
+    async def open_guest(_):
+        yield object()
+
+    async def mobile(_reader, _client, route, **params):
+        if route.startswith('/v1/shops/find'):
+            calls.append('mobile')
+            return {'shops': [neighbor] if case == 'missing' else [neighbor, SHOP]}
+        if route == '/v1/products/search/':
+            calls.append('search')
+            return [PRODUCT]
+        calls.append('quote')
+        assert params == {'shop_ids[0]': '21126'}
+        return dict(PRODUCT, shops=[dict(neighbor, price=1), SHOP])
+
+    monkeypatch.setattr(KBMobile, 'client', open_guest)
+    monkeypatch.setattr(KBMobile, 'get', mobile)
+    store_id = 'mobile:21126' if case == 'mobile_id' else STORE.id
+    req = retail_search_request(query='мороженое', sources=['krasnoe_beloe'], kb_store_id=store_id,
+                                location={'address':STORE.address, 'latitude':STORE.latitude,
+                                          'longitude':STORE.longitude, 'radius_m':100})
+    engine = Engine(tmp_path)
+    engine.coverage_journal.record(req, SourceResult(source='krasnoe_beloe', status='ok', offers=[
+        shop_offer(PRODUCT, dict(SHOP, price=79.99), STORE, '21126', '2026-11-15T10:00:00Z'),
+    ], stores=[STORE], observed_at='2026-11-15T10:00:00Z'))
+    await engine.transport.http.aclose()
+    engine.transport.http = httpx.AsyncClient(transport=httpx.MockTransport(public_directory))
+    monkeypatch.setattr(server, 'engine', engine)
+    monkeypatch.setattr(server, 'jobs', SearchJobs(engine.search))
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://testserver') as client:
+            response = (await client.post('/api/search-jobs/start', json=req.model_dump())).raise_for_status().json()
+            if response.get('status') == 'running':
+                response = (await client.get('/api/search-jobs/'+response['job_id'])).raise_for_status().json()
+        offers = response['groups']['nearby_catalog']
+        source = next(row for row in response['sources'] if row['source'] == 'krasnoe_beloe')
+        if expected_error:
+            assert calls == ['mobile','web'] and not offers and source['error_code'] == expected_error
+            branch, = source['last_check']['browser_evidence']['branches']
+            state = 'directory_not_listed' if case == 'missing' else 'context_mismatch'
+            assert (branch['store_id'], branch['state']) == (STORE.id, state)
+            saved = engine.coverage_journal.data['branches']['krasnoe_beloe:'+STORE.id]
+            assert saved['last_attempt']['state'] == state
+            assert saved['last_price_example']['observed_at'] == '2026-11-15T10:00:00Z'
+            assert saved['last_price_example']['price_rub'] == 79.99
+        else:
+            expected_calls = ['mobile','search','quote'] if case == 'mobile_id' else ['mobile','web','search','quote']
+            assert calls == expected_calls
+            offer, = offers
+            assert offer['store']['id'] == store_id and offer['price_rub'] == 59.99 and offer['stock'] is None
+    finally:
+        await engine.transport.close()
 
 
 @pytest.mark.asyncio

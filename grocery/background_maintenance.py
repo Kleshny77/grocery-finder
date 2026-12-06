@@ -28,6 +28,7 @@ from .lenta import PICKUP_CHANNEL as LENTA_PICKUP_CHANNEL
 from .lenta_catalog import (MAX_BATCH_CATEGORIES as LENTA_BATCH_SIZE, SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS,
                             category_id as lenta_category_id, unopened_section as lenta_unopened_section)
 from .lenta_category_fields import SCHEDULED_FIELD_ITEMS as LENTA_FIELD_ITEMS
+from .models import KB_STORE_ID_PATTERN
 from .magnolia_fields import catalogue_field_target, pending_field_skus
 from .normalize import distance
 from .offer_state import price_refresh_due_at as branch_price_deadline
@@ -1101,6 +1102,8 @@ def refresh_branch(runtime, client, state, ledger):
         }
         if source == 'pyaterochka' and len(str(store['id'])) == 4 and str(store['id']).isalnum():
             request['pyaterochka_store'] = str(store['id'])
+        if source == 'krasnoe_beloe' and re.fullmatch(KB_STORE_ID_PATTERN, str(row['store_id'])):
+            request['kb_store_id'] = str(row['store_id'])
         active = {'request':request,'attempt_key':'branch-probe-'+uuid.uuid4().hex,'started_at':now,
                   'source':source,'store_id':str(row['store_id']),'probe_kind':row.get('probe_kind','stale_price')}
         state['active_branch_refresh'] = active
@@ -1151,7 +1154,12 @@ def refresh_branch(runtime, client, state, ledger):
     attempts[f"{active['source']}:{active['store_id']}"] = clock
     state['branch_refresh_attempts'] = {key: stamp for key, stamp in attempts.items() if clock-stamp < BRANCH_PROBE_COOLDOWN}
     finished = {k: active[k] for k in ('job_id','source','store_id','probe_kind') if k in active}
+    checks = [branch for branch in evidence.get('branches') or ()
+              if isinstance(branch, dict) and str(branch.get('store_id')) == active['store_id']]
+    target_check = checks[0] if len(checks) == 1 else {}
     state['last_branch_refresh'] = {**finished, 'status': match.get('status') or result.get('status'),
+                                    'branch_state':target_check.get('state'),
+                                    'branch_observed_at':target_check.get('observed_at'),
                                     'price_rows': len(prices), 'unconfirmed_price_rows': unconfirmed_prices,
                                     'reason': match.get('error_code')}
     state['branch_refresh_at'] = clock

@@ -226,7 +226,7 @@ class CoverageJournal:
                 price_failures=read.get('price_failures'))) for read in observed]
             attempts = [(read, attempt) for read, attempt in attempts if attempt['state'] in {
                 'offers','no_matches','read_no_discounts','unavailable','unmapped','not_checked','prices_hidden',
-                'empty_catalog','context_mismatch','prices_unpublished','prices_unverified'}]
+                'empty_catalog','context_mismatch','directory_not_listed','prices_unpublished','prices_unverified'}]
             if not attempts:
                 continue
             _, attempt = max(attempts, key=lambda pair: (pair[1]['observed_at'], pair[1]['state'] == 'offers'))

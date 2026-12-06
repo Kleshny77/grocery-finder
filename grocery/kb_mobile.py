@@ -162,6 +162,50 @@ def same_shop(row, store, mobile_id):
             and distance(lat, lon, store.latitude, store.longitude) <= 30)
 
 
+def select_exact_target(req, directory, web):
+    """Resolve the saved store before any product search or branch price lookup."""
+    location = req.location
+    expected = Store(id=req.kb_store_id, name='Красное & Белое', address=location.address,
+                     latitude=location.latitude, longitude=location.longitude, distance_m=0)
+    address = normalized_address(expected.address)
+    web_point = None
+    if not address:
+        raise CatalogError('К&Б: для точной проверки нужен сохранённый адрес филиала.', 'shop_context_unverified')
+    if expected.id.startswith('mobile:'):
+        code = expected.id.removeprefix('mobile:')
+    else:
+        mapped = [row for row in web if str(row.get('id')) == expected.id]
+        if not mapped:
+            if (any(normalized_address(row.get('address')) == address for row in web)
+                    or any(normalized_address(row.get('name')) == address for row in directory)):
+                raise CatalogError('К&Б: адрес есть в справочнике с другой привязкой.', 'shop_context_unverified')
+            raise CatalogError('К&Б: сохранённый ID и адрес отсутствуют в текущих справочниках.', 'shop_not_listed')
+        if len(mapped) != 1:
+            raise CatalogError('К&Б: сохранённый ID повторяется в веб-справочнике.', 'shop_context_unverified')
+        row = mapped[0]
+        code = str(row.get('shopNum') or row.get('num') or '')
+        web_point = number(row.get('lat')), number(row.get('lng'))
+        if (not code or normalized_address(row.get('address')) != address or None in web_point
+                or distance(*web_point, expected.latitude, expected.longitude) > 30
+                or sum(str(item.get('shopNum') or item.get('num')) == code for item in web) != 1):
+            raise CatalogError('К&Б: веб-справочник не подтвердил адрес или координаты филиала.', 'shop_context_unverified')
+
+    matches = [row for row in directory if str(row.get('shop_id')) == code]
+    if not matches and expected.id.startswith('mobile:') and not any(
+        normalized_address(row.get('name')) == address for row in directory
+    ):
+        raise CatalogError('К&Б: сохранённый код и адрес отсутствуют в мобильном справочнике.', 'shop_not_listed')
+    if len(matches) != 1 or not same_shop(matches[0], expected, code):
+        raise CatalogError('К&Б: мобильный справочник не подтвердил сохранённую привязку.', 'shop_context_unverified')
+    mobile = matches[0]
+    lat, lon = number(mobile['latitude']), number(mobile['longitude'])
+    if web_point is not None and distance(*web_point, lat, lon) > 30:
+        raise CatalogError('К&Б: координаты сайта и мобильного справочника расходятся.', 'shop_context_unverified')
+    store = expected.model_copy(update={'address': clean(mobile['name']), 'latitude': lat, 'longitude': lon,
+                                       'distance_m': distance(location.latitude, location.longitude, lat, lon)})
+    return {code: store}
+
+
 def shop_offer(product, row, store, mobile_id, stamp):
     # City/search prices and "middle" prices are never used as branch prices.
     raw = row.get('price')
@@ -339,6 +383,22 @@ class KBMobile:
         if len({s.id for s in stores.values()}) != len(stores):
             raise CatalogError('В двух строках К&Б совпал код магазина.', 'shop_directory_unverified')
         return dict(sorted(stores.items(), key=lambda entry: (entry[1].distance_m,entry[0])))
+
+    async def exact_target(self, client, req):
+        directory = await self.directory(client)
+        if not directory or not any(row.get('shop_id') and row.get('name') for row in directory):
+            raise CatalogError('К&Б: мобильный справочник не вернул записи филиалов.', 'shop_directory_unverified')
+        web = None
+        if not req.kb_store_id.startswith('mobile:'):
+            response = await self.t.http.get(WEB_SHOPS, timeout=10)
+            if response.status_code == 429:
+                self.check_rate_limit(response, self.session)
+            response.raise_for_status()
+            web = response.json()
+            if (not isinstance(web, list) or not web or not all(isinstance(row, dict) for row in web)
+                    or not any(row.get('id') and row.get('address') for row in web)):
+                raise CatalogError('К&Б: веб-справочник не вернул записи филиалов.', 'shop_directory_unverified')
+        return select_exact_target(req, directory, web)
 
     async def discover(self, client, req):
         products, seen = [], set()
@@ -576,7 +636,21 @@ class KBMobile:
         selection = food_category_selection(req.query)
         if selection is not None:
             self.category_deadline = min(time.monotonic()+65, source_deadline.get() or float('inf'))
-        stores = await self.local_targets(client, req)
+        if req.kb_store_id:
+            try:
+                stores = await self.exact_target(client, req)
+            except CatalogError as error:
+                if error.code not in {'shop_not_listed', 'shop_context_unverified'}:
+                    raise
+                state = 'directory_not_listed' if error.code == 'shop_not_listed' else 'context_mismatch'
+                return SourceResult(source='krasnoe_beloe', status='partial', read_method='access_check',
+                    error_code=error.code, message=str(error),
+                    browser_evidence={'transport':'mobile_http', 'failure_scope':'branch',
+                                      'branches':[{'store_id':req.kb_store_id, 'state':state,
+                                                   'sales_channel':'direct', 'observed_at':now(),
+                                                   'directory_outcome':error.code}]})
+        else:
+            stores = await self.local_targets(client, req)
         if not stores:
             return SourceResult(source='krasnoe_beloe',status='unsupported_region',
                 message='В мобильном справочнике Москвы нет К&Б в указанном радиусе.')
