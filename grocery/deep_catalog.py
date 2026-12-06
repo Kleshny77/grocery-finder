@@ -422,7 +422,7 @@ def label_photos(source, row, detail):
 def listing_gtin(row):
     offer = row.get('offer') or {}
     gtin = offer.get('gtin')
-    return gtin.zfill(14) if offer.get('gtin_verified') and isinstance(gtin,str) and gtin else None
+    return gtin.zfill(14) if offer.get('gtin_verified') and isinstance(gtin,str) and gtin.strip('0') else None
 
 
 def pictured_package_evidence(source, row, detail, labels):
@@ -801,11 +801,13 @@ class CatalogSnapshots:
             variant_conflicts = self.photo_variant_conflicts(rows)
         for key, digest, raw in entries:
             if digest not in (variant_conflicts or {}).get(key,{}):
-                result[key][digest] = json.loads(raw)
+                label = json.loads(raw)
+                if label['gtin'].strip('0'):
+                    result[key][digest] = label
         return result
 
     def record_package_label(self, ident, sku, photo_sha256, *, name, package_amount, package_unit, gtin, nutrition=None):
-        if not (isinstance(gtin,str) and re.fullmatch(r'(?:[0-9]{8}|[0-9]{12,14})',gtin)
+        if not (isinstance(gtin,str) and gtin.strip('0') and re.fullmatch(r'(?:[0-9]{8}|[0-9]{12,14})',gtin)
                 and sum(int(digit)*(1 if i%2==0 else 3) for i,digit in enumerate(reversed(gtin))) % 10 == 0):
             raise ValueError('package_label_gtin_invalid')
         values = exact_nutrition_values(nutrition)
@@ -838,8 +840,14 @@ class CatalogSnapshots:
             if found:
                 previous = json.loads(found[0])
                 fields = ('name','package_amount','package_unit')
-                if (any(previous[key]!=label[key] for key in fields) or previous['photo']['url']!=photo['url']
-                        or previous['gtin'].zfill(14)!=gtin.zfill(14)):
+                if any(previous[key]!=label[key] for key in fields) or previous['photo']['url']!=photo['url']:
+                    raise ValueError('package_label_observation_conflict')
+                if not previous['gtin'].strip('0'):
+                    payload = label | {'recorded_at':now()}
+                    db.execute('UPDATE deep_package_labels SET data=? WHERE snapshot_id=? AND sku=? AND photo_sha256=?',
+                               (encoded(payload),ident,sku,photo_sha256))
+                    return True
+                if previous['gtin'].zfill(14)!=gtin.zfill(14):
                     raise ValueError('package_label_observation_conflict')
                 prior = previous.get('nutrition') or {}
                 if values is None or all(prior.get(field)==value for field,value in values.items()):

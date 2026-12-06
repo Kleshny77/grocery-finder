@@ -1,4 +1,6 @@
+from contextlib import closing
 from datetime import datetime, timezone
+import json
 import time
 
 import pytest
@@ -404,12 +406,20 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     for digest, change, error in (
         ('b'*64, {}, 'photo_unverified'),
         (photo['sha256'], {'gtin':'4640167418682'}, 'gtin_invalid'),
+        (photo['sha256'], {'gtin':'0000000000000'}, 'gtin_invalid'),
         (photo['sha256'], {'package_amount':amount+1}, 'variant_mismatch'),
         (photo['sha256'], {'package_unit':'g' if unit=='piece' else 'piece'}, 'variant_mismatch'),
         (photo['sha256'], {'nutrition':nutrition | {'carbs':True}}, 'nutrition_invalid'),
     ):
         with pytest.raises(ValueError,match=f'package_label_{error}'):
             snapshots.record_package_label(ident,sku,digest,**(reading | change))
+
+    legacy = {**reading,'gtin':'0000000000000','photo':photo,'recorded_at':STAMP}
+    with closing(snapshots.connect()) as db, db:
+        db.execute('INSERT INTO deep_package_labels VALUES (?,?,?,?)',
+                   (ident,sku,photo['sha256'],json.dumps(legacy)))
+    assert 'pictured_package_identity' not in snapshots.trace(ident,sku)
+    assert snapshots.manifest(ident)['field_coverage'] == baseline
 
     identity_only = {key:value for key,value in reading.items() if key!='nutrition'}
     assert snapshots.record_package_label(ident,sku,photo['sha256'],**identity_only)
