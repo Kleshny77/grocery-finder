@@ -87,6 +87,50 @@ def test_malformed_empty_catalog_is_not_no_matches():
     assert product_rows({'query':'123','hasCategories':False,'template':'native'},'123') == []
     with pytest.raises(NetworkBlocked):
         product_rows({'query':'another','hasCategories':False,'template':'native'},'123')
+    with pytest.raises(NetworkBlocked):
+        product_rows([], '123')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply,state,returned,addressed', [
+    ('empty','no_matches',0,0),
+    ('hidden','prices_unverified',1,1),
+    ('weighted','prices_unverified',1,1),
+    ('wrong','context_mismatch',1,0),
+    ('mixed','prices_unverified',2,1),
+    ('invalid','unavailable',None,None),
+])
+async def test_native_search_distinguishes_empty_from_unpriced_suggestions(monkeypatch,reply,state,returned,addressed):
+    reader = DixyNative(SimpleNamespace(), target_ids=['1523'])
+    request = retail_search_request(query='молоко',per_source_limit=10)
+
+    async def index(*args):
+        return {'products':[{'id':RAW['xml_id'],'name':RAW['title']}], 'offset':0, 'limit':10,
+                'total':3,'observed_at':now()}
+
+    async def read(command):
+        if command['action'] == 'stores':
+            return {'items': [dict(id='1523',geometry={'coordinates':[55.797912,37.728153]},
+                                   properties={'balloonContentBody':ADDRESS})]}
+        if command['action'] == 'select':
+            return {'selection_sent':True}
+        assert command == {'action':'search','query':request.query}
+        wrong = deepcopy(RAW)
+        wrong['store']['storeAddress'] = 'Другой магазин'
+        hidden = {**RAW,'hidePrice':True}
+        return {'products': {'empty':[], 'hidden':[hidden], 'wrong':[wrong], 'mixed':[hidden,wrong],
+                             'weighted':[{**RAW,'symbol':'кг'}], 'invalid':[42]}[reply]}
+
+    monkeypatch.setattr(Dixy,'_index',index)
+    monkeypatch.setattr(reader,'read',read)
+    result = await reader.read_catalog(request)
+    branch, = result.browser_evidence['branches']
+    assert branch['state'] == state
+    assert branch.get('suggestions_returned') == returned
+    assert branch.get('suggestions_confirmed_for_store') == addressed
+    assert not result.offers and not result.catalog_price_evidence
+    if reply == 'invalid':
+        assert result.browser_evidence['read_failure']['code'] == 'schema_changed'
 
 
 @pytest.mark.asyncio

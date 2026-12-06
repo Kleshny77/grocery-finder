@@ -6,7 +6,8 @@ from .background_worker import (BackgroundCatalogWorker, CatalogAccessBlocked, C
                                 CatalogHTTPError, response_http_status)
 from .budget import BudgetExceeded
 from .dixy import (Dixy, BASE, SUGGESTIONS, INDEX_PAGE_SIZE, addressed_card_observations, addressed_read_state,
-                   article_failure, matches_article, price_retry_evidence, dixy_retry_discovery, dixy_unresolved_anchors,
+                   article_failure, card_store_address, matches_article, price_retry_evidence, dixy_retry_discovery,
+                   dixy_unresolved_anchors,
                    read_failure_details, requested_store_missing, same_address, split_store_contexts)
 from .models import SourceResult, Store, now
 from .normalize import distance
@@ -18,13 +19,15 @@ SCOPE = ('Каталог сайта выбранного филиала: до ч
 
 
 def product_rows(data, query):
+    if not isinstance(data, dict):
+        raise CatalogFormatError('Неверный формат ответа Дикси')
     rows = data.get('products')
     if (rows is None and 'products' not in data and data.get('query') == query
             and isinstance(data.get('hasCategories'), bool) and isinstance(data.get('template'), str)):
         return []
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise CatalogFormatError('Неверный формат карточек Дикси')
-    return [r for r in rows if isinstance(r, dict)]
+    return rows
 
 
 def native_read_failure(error, stage):
@@ -206,9 +209,12 @@ class DixyNative(BackgroundCatalogWorker):
                 branch.update(state=addressed_read_state(found or price_evidence,cards,wrong,stop),
                               offers=len(found), observed_at=now(), rejected_contexts=wrong, skipped_weighted=weighted)
             elif products or not stop:
-                branch.update(state='offers' if found else 'context_mismatch' if wrong else 'no_matches',
-                              offers=len(found), observed_at=now(), rejected_contexts=wrong,
-                              skipped_weighted=weighted)
+                addressed = sum(same_address(card_store_address(row),store.address) for row in products)
+                state = (addressed_read_state(found,bool(addressed),len(products)-addressed,stop)
+                         if products else 'no_matches')
+                branch.update(state=state, offers=len(found), observed_at=now(), rejected_contexts=wrong,
+                              skipped_weighted=weighted, suggestions_returned=len(products),
+                              suggestions_confirmed_for_store=addressed)
             if price_retry_mode:
                 # This is a separate index walk. Skip already priced articles
                 # without moving the saved catalog continuation.
