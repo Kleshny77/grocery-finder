@@ -237,14 +237,17 @@ def kb_city_category_depth(state, result, stamp):
 
 def kb_lookup_depths(state, row, processed, position, following, stamp, pages_read, result):
     """Project one city lookup into separate mobile-store evidence in the same commit."""
-    from .kb_availability import matching_availability
+    from .kb_availability import matching_availability, product_variant
 
     channel = cursor_channel(state)
     store_prices = {}
     branch_cards = {}
+    variants = {}
     if result is not None and not result.cache_hit and result.source=='krasnoe_beloe':
         if channel=='direct' and result.status in {'ok','partial'} and result.read_method=='api':
             branch_cards = state.get('kb_batch_cards') or {}
+            if branch_cards:
+                variants = {product['product_id']:product_variant(product) for product in state['kb_products']}
         for offer in (*result.offers, *result.catalog_price_evidence):
             if (offer.source=='krasnoe_beloe' and offer.sales_channel==channel and offer.store
                     and offer.store_context_verified and offer.fulfillment=='pickup' and not offer.cache_hit
@@ -256,7 +259,9 @@ def kb_lookup_depths(state, row, processed, position, following, stamp, pages_re
         prices, gaps, cards = {}, {}, {}
         for sku in processed:
             card = branch_cards.get(code,{}).get(sku)
-            if sku in statuses and matching_availability(card,sku,store['id'],store.get('address'),code):
+            if sku in statuses and matching_availability(
+                card, sku, store['id'], store.get('address'), variants.get(sku), mobile_shop_id=code
+            ):
                 cards[sku] = card
             offer = store_prices.get((store['id'],sku))
             if (sku in statuses and statuses[sku] is None and offer

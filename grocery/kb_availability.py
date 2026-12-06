@@ -13,10 +13,15 @@ PUBLISHED_RANGES = {
 }
 
 
+def product_variant(product):
+    amount, unit = amount_from_name(product.get('measure'))
+    return clean(product.get('name')), amount, unit
+
+
 def published_availability(row, product, store, mobile_id, stamp):
     """Call only after confirming the product and uniquely matching its shop row."""
-    amount, _ = amount_from_name(product.get('measure'))
-    if amount is None or not isfinite(amount) or amount <= 0 or assorted_product(product['name']):
+    name, amount, unit = product_variant(product)
+    if not name or amount is None or not isfinite(amount) or amount <= 0 or assorted_product(name):
         return None
     label = clean(row.get('desc_quantity')).rstrip('.')
     bounds = PUBLISHED_RANGES.get(label)
@@ -24,6 +29,7 @@ def published_availability(row, product, store, mobile_id, stamp):
     card = {
         'sku': product['product_id'], 'store_id': store.id, 'store_address': store.address,
         'mobile_shop_id': mobile_id, 'scope': SCOPE, 'evidence': EVIDENCE,
+        'name': name, 'package_amount': amount, 'package_unit': unit,
         'observed_at': stamp, 'published_availability': 'unknown', 'nutrition_status': 'not_read',
         'physical_stock_verified': False,
     }
@@ -35,13 +41,14 @@ def published_availability(row, product, store, mobile_id, stamp):
     return {**card, 'published_availability': state, 'published_quantity_range': label}
 
 
-def matching_availability(card, sku, store_id, address, mobile_shop_id=None):
+def matching_availability(card, sku, store_id, address, variant, *, mobile_shop_id=None):
     from .ranking import normalized_address
 
     if (not isinstance(card, dict) or not isinstance(store_id, str) or not sku or card.get('sku') != sku
             or card.get('store_id') != store_id or not normalized_address(address)
             or normalized_address(card.get('store_address')) != normalized_address(address)
             or card.get('scope') != SCOPE or card.get('evidence') != EVIDENCE
+            or (card.get('name'), card.get('package_amount'), card.get('package_unit')) != variant
             or card.get('physical_stock_verified') is not False):
         return False
     code = card.get('mobile_shop_id')

@@ -90,7 +90,8 @@ def kb_catalog_observation(offer, value, sku, store, check_status, as_of, max_ag
 
     if (offer.get('store_context_verified') is not True or offer.get('fulfillment') != 'pickup'
             or offer.get('id') != f'{store}:mobile:{sku}'
-            or not matching_availability(value, sku, store, offer['store'].get('address'))):
+            or not matching_availability(value, sku, store, offer['store'].get('address'),
+                                         (offer.get('name'), offer.get('amount'), offer.get('amount_unit')))):
         return None
     stamp = value.get('observed_at')
     age = evidence_age(stamp, as_of=as_of)

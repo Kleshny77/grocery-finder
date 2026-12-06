@@ -73,9 +73,12 @@ def test_kb_stock_comes_from_agreeing_signals_in_the_exact_branch_row(published,
     assert gap is None and offer.stock is None and offer.availability == 'unknown'
     assert card['published_availability'] == expected and card.get('availability_reason') == reason
     assert 'quantity' not in card and card['physical_stock_verified'] is False
+    assert (card['name'],card['package_amount'],card['package_unit']) == (PRODUCT['name'],100,'g')
     projected = catalog_availability_observation(offer.model_dump(), as_of=now)
     assert projected['state'] == ('unknown' if expected=='unknown' else 'available') and projected['fresh']
     assert not catalog_availability_observation(offer.model_dump(), as_of=now+timedelta(minutes=6))['fresh']
+    rewritten = offer.model_copy(update={'amount':200})
+    assert catalog_availability_observation(rewritten.model_dump(), as_of=now) is None
     offer.metrics['catalog_availability']['store_address'] = 'Москва, другой филиал'
     assert catalog_availability_observation(offer.model_dump(), as_of=now) is None
 
