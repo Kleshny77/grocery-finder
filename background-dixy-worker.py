@@ -19,7 +19,7 @@ def send(value):
 
 async def main():
     os.umask(0o077)
-    runtime = Path(__file__).resolve().parent / '.runtime'
+    runtime = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(__file__).resolve().parent / '.runtime'
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             str(runtime / 'profiles/dixy-chromium-background'),
