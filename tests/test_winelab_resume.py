@@ -333,6 +333,91 @@ async def test_exact_winelab_keeps_title_without_price_and_checks_one_primary_ph
 
 
 @pytest.mark.asyncio
+async def test_winelab_photo_queue_reuses_verified_images_and_pauses_only_media(tmp_path,monkeypatch):
+    native = NativeSessions(count=1)
+    point, = native.coords.values()
+    native.coords = {'A001':point}
+    codes = ('1000001','1000002','1000003')
+    urls = {sku:f'https://jmrkpxyvei.a.trbcdn.net/medias/{sku}-300Wx300H?context=demo' for sku in codes}
+    native.page_products = [[dict(product(),code=sku,name=f'Вода {i}00 мл',url=f'/product/{sku}',
+                                   images=[{'format':'product','imageType':'PRIMARY','url':urls[sku]}])
+                             for i,sku in enumerate(codes,1)]]
+    monkeypatch.setattr(WinelabNative,'default_client',staticmethod(native.client))
+    engine = Engine(tmp_path)
+    await engine.transport.http.aclose()
+    engine.transport.http = native.client()
+    jobs = SearchJobs(engine.search)
+    app = FastAPI()
+    install(app,engine,jobs)
+    initial = SearchRequest(query='вода',sources=['winelab'],winelab_store_id='A001',per_source_limit=10,
+        max_requests=6,location={'address':'Москва, Амурская, дом A001, корпус 3',
+                                 'latitude':point[0],'longitude':point[1],'radius_m':100})
+    try:
+        await engine.search(initial)
+        before = stored_pass(tmp_path)
+        assert not native.photo_requests
+        row, = engine.catalog_queue.rows()
+        body = {'queue_id':row['id'],'expected_last_attempt':row['last_attempt'],
+                'winelab_photo_limit':2,'max_requests':2,'budget_seconds':10}
+        async with httpx.AsyncClient(base_url='http://testserver',transport=httpx.ASGITransport(app=app)) as api:
+            async def audit(key, request=body):
+                result = (await api.post('/api/catalog-queue/continue',json=request,
+                                         headers={'Idempotency-Key':'winelab-audit-'+key})).raise_for_status().json()
+                if result.get('status')=='running':
+                    result = (await api.get('/api/catalog-queue/jobs/'+result['job_id'])).raise_for_status().json()
+                return result
+
+            done = await audit('photo-1')
+            replay = await audit('photo-1')
+            assert {k:v for k,v in replay.items() if k!='job_id'}==done
+            assert done['request_budget']['used']==2
+            assert done['field_audit']['photos_written']==2
+            assert native.photo_requests==[urls[sku] for sku in codes[:2]]
+            after = stored_pass(tmp_path)
+            assert after['sku_prices']==before['sku_prices'] and after['last_observed_at']==before['last_observed_at']
+            for sku in codes:
+                fields = after['sku_card_observations'][sku]
+                assert {k:v for k,v in fields.items() if k not in ('photo','photo_attempt')}==before['sku_card_observations'][sku]
+            assert engine.catalog_queue.get(row['id'])==row
+
+            native.photo_status = 403
+            blocked = await audit('photo-2')
+            assert blocked['status']=='backoff' and blocked['failure_scope']=='photo'
+            assert blocked['http_status']==403 and native.photo_requests[-1]==urls[codes[-1]]
+            paused = await audit('photo-3')
+            assert paused['status']=='backoff' and len(native.photo_requests)==3
+            assert engine.catalog_queue.source_retry_after('winelab_photos')==paused['retry_after']
+            assert engine.catalog_queue.source_retry_after('winelab')==0
+
+            native.page_products[0][0]['images'][0]['url'] = urls[codes[0]].replace('demo','new')
+            budget = Budget(7)
+            marker = current_budget.set(budget)
+            try:
+                search = await engine.search(initial.model_copy(update={'max_requests':7}))
+            finally:
+                current_budget.reset(marker)
+            snapshot = engine._get_snapshot(search['search_id'])
+            fresh, = snapshot.results
+            assert fresh.status=='ok' and len(fresh.offers)==3 and budget.used==6
+            assert len(native.photo_requests)==3
+            # The search retains the completed cursor for this day. Exercise
+            # the next accepted opening window with the fresh observations.
+            cards = {card['retailer_article']:card for card in fresh.browser_evidence['stock_observations']}
+            CatalogProgress(tmp_path).record('winelab',row['state']['store'],'direct','вода',list(codes),
+                offset=0,total=3,complete=True,scope='search_results',sku_card_observations=cards)
+            current = stored_pass(tmp_path)['sku_card_observations']
+            assert 'photo' not in current[codes[0]]
+            assert current[codes[1]]['photo']==after['sku_card_observations'][codes[1]]['photo']
+            state = (await api.get('/api/catalog-progress')).raise_for_status().json()['passes'][0]
+            assert state['catalog_field_coverage']['working_photo']=={'confirmed':1,'total':3}
+    finally:
+        await app.state.cursor_jobs.close()
+        await app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_manual_winelab_continuation_keeps_other_branches_and_their_cursors(tmp_path, monkeypatch):
     api = WinelabAPI()
     monkeypatch.setattr(WinelabNative,'default_client',staticmethod(api.client))

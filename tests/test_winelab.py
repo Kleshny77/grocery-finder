@@ -95,7 +95,8 @@ class NativeSessions:
 
                 self.photo_requests.append(str(request.url))
                 photo = io.BytesIO()
-                Image.new('RGB',(3,3),'blue').save(photo,format='PNG')
+                color = (sum(path.encode()) % 256,0,255)
+                Image.new('RGB',(3,3),color).save(photo,format='PNG')
                 return httpx.Response(self.photo_status,content=photo.getvalue(),headers={'Content-Type':'image/png'})
             raise AssertionError(path)
         return BudgetClient(transport=httpx.MockTransport(handle))

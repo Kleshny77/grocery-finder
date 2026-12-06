@@ -950,7 +950,9 @@ class Winelab(Provider):
     id, name = "winelab", "ВинЛаб"
     async def search(self, req):
         from .winelab import WinelabNative
-        return await WinelabNative().search(req)
+        reader = WinelabNative()
+        reader.runtime = self.t.runtime
+        return await reader.search(req)
 
 
 class FixPrice(Provider):

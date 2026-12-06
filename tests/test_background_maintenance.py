@@ -1089,3 +1089,36 @@ def test_lenta_background_branch_pause_only_applies_to_branch_context(tmp_path, 
     pause = state.get('branch_paused_until',{}).get('lenta:382',0)
     assert (pause>deadline)==branch_blocked
     assert state['last_batch']['failure_scope']==('branch' if branch_blocked else None)
+
+
+def test_winelab_photo_slot_never_pauses_or_reschedules_prices(tmp_path,monkeypatch):
+    from grocery import background_maintenance as maintenance, winelab_photo_audit
+
+    photo = cursor('winelab','photos')
+    photo['state'].update(source='winelab',scope='search_results',query='вода',sales_channel='direct')
+    pages = cursor('dixy','pages')
+    monkeypatch.setattr(maintenance.CatalogQueue,'rows',lambda self:[photo,pages])
+    monkeypatch.setattr(winelab_photo_audit,'photo_plan',lambda *args,**kwargs:{'pending':6,'ready':6,'retry_after':0})
+    deadline = time.time()+3600
+    requests = []
+
+    def handle(request):
+        if request.url.path=='/api/shopping-capabilities':
+            return httpx.Response(200,json={'catalog_category_queue':{'winelab':{'field_audit_limit':'winelab_photo_limit'}}})
+        if request.method=='POST':
+            requests.append(json.loads(request.content))
+            return httpx.Response(200,json={'status':'running','job_id':'winelab-photo-job'})
+        assert request.url.path==maintenance.JOBS+'winelab-photo-job'
+        return httpx.Response(200,json={'status':'backoff','failure_scope':'photo','retry_after':deadline})
+
+    price_attempt = time.time()-900
+    state = {'batches_started':1,'source_last_attempts':{'winelab':price_attempt}}
+    with httpx.Client(base_url='http://testserver',transport=httpx.MockTransport(handle)) as client:
+        catalog_tick(tmp_path,client,state,None)
+
+    request, = requests
+    assert request['queue_id']=='photos' and request['winelab_photo_limit']==request['max_requests']==4
+    assert state['winelab_photos_paused_until']==deadline
+    assert state['source_last_attempts']['winelab']==price_attempt and not state['source_paused_until']
+    assert not state['cursor_paused_until']
+    assert state['last_batch']['journal_status']=='field_audit' and not state['last_batch']['price_rows']

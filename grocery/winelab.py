@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import sqlite3
 import time
 from urllib.parse import urljoin
 
@@ -17,7 +18,7 @@ from .budget import BudgetClient, BudgetExceeded, current_budget
 
 from .models import Offer, SearchRequest, SourceResult, Store, now
 from .normalize import amount_from_name, assorted_product, clean, distance, finalize_offer, number, nutrition_from_text
-from .product_media import attach_photo, verify_photo, winelab_image_sku
+from .product_media import WINELAB_PHOTO_PAUSE, attach_photo, image_retry_after, verify_photo, winelab_image_sku
 from .ranking import normalized_address
 from .store_hours import winelab_hours
 
@@ -186,6 +187,7 @@ class WinelabNative:
 
     def __init__(self, client_factory=None):
         self.client_factory = client_factory or self.default_client
+        self.runtime = None
 
     @staticmethod
     def default_client():
@@ -201,6 +203,26 @@ class WinelabNative:
         if not isinstance(payload,dict):
             raise PosReadError("schema_changed")
         return payload
+
+    async def _verify_listing_photo(self, client, url):
+        from .catalog_queue import CURSOR_FAILURE_COOLDOWN, CatalogQueue
+
+        queue = None
+        try:
+            if self.runtime is not None:
+                queue = CatalogQueue(self.runtime)
+                if queue.source_retry_after(WINELAB_PHOTO_PAUSE)>time.time():
+                    return None
+            try:
+                async with asyncio.timeout(3):
+                    photo = await verify_photo(client,self.id,url)
+                    return photo if photo["state"]=="working" else None
+            except httpx.HTTPStatusError as error:
+                if queue is not None:
+                    queue.pause_source(WINELAB_PHOTO_PAUSE,image_retry_after(error,cooldown=CURSOR_FAILURE_COOLDOWN))
+        except (TimeoutError,httpx.HTTPError,BudgetExceeded,OSError,sqlite3.Error):
+            pass
+        return None
 
     async def _nearby(self, client, req):
         found, truncated = {}, False
@@ -360,13 +382,8 @@ class WinelabNative:
                 raise PosReadError("store_context_unverified")
             if req.winelab_store_id and budget and budget.remaining():
                 if card := next((row for row in stock_observations if row.get("photo_candidate")),None):
-                    photo = None
-                    try:
-                        async with asyncio.timeout(3):
-                            photo = await verify_photo(client,self.id,card["photo_candidate"])
-                    except (TimeoutError,httpx.HTTPError,BudgetExceeded):
-                        pass
-                    if photo and photo["state"]=="working":
+                    photo = await self._verify_listing_photo(client,card["photo_candidate"])
+                    if photo:
                         card["photo"] = photo
                     if offer := next((row for row in priced if row.id==card["retailer_article"]),None):
                         if "photo" in card:

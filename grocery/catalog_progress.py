@@ -149,6 +149,24 @@ def winelab_card_fields(row):
     return fields
 
 
+def retain_winelab_photo(card, earlier, stamp):
+    from .product_media import PHOTO_RECHECK_SECONDS, verified_photo, winelab_image_sku
+
+    identity = ('retailer_article','store_id','store_address','name','photo_candidate','exact_variant')
+    if (not earlier or card.get('photo') or card.get('exact_variant') is not True
+            or any(card.get(field)!=earlier.get(field) for field in identity)):
+        return card
+    sku, url = card['retailer_article'],card.get('photo_candidate')
+    if winelab_image_sku(url)!=sku:
+        return card
+    if (photo := verified_photo('winelab',earlier.get('photo'))) and photo['url']==url:
+        checked = card_observed_time(photo['checked_at'])
+        if checked is not None and 0 <= stamp-checked <= PHOTO_RECHECK_SECONDS:
+            return card | {'photo':photo}
+    attempt = earlier.get('photo_attempt') or {}
+    return card | {'photo_attempt':attempt} if attempt.get('retry_after',0)>stamp else card
+
+
 def fixprice_listing_evidence(passes):
     memberships = Counter()
     exact_variants, declared_variants = {}, {}
@@ -309,16 +327,20 @@ class CatalogProgress:
                 WHERE pass_key=? AND started_at=?''',(key,started_at)).fetchone()
         return json.loads(found[0]) if found else None
 
-    def amwine_photo_audit_receipt(self, job_id):
+    def branch_field_audit_receipt(self, job_id):
         if not job_id:
             return None
+        # Keep the existing table so in-flight Amwine audits can still recover.
         with closing(sqlite3.connect(self.path)) as db:
             found = db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?', (job_id,)).fetchone()
         return json.loads(found[0]) if found else None
 
-    def save_amwine_fields(self, target, selected, outcomes, result, job_id, *, mode):
+    def save_branch_card_fields(self, target, selected, outcomes, result, job_id, *, mode):
         from .product_media import image_url, verified_photo
 
+        source = target['source']
+        if source != 'amwine' and (source != 'winelab' or mode != 'verify_photo'):
+            raise ValueError('unsupported_branch_field_scope')
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             if job_id and (receipt := db.execute('SELECT result FROM amwine_photo_audit_receipts WHERE job_id=?',
@@ -354,7 +376,7 @@ class CatalogProgress:
                     url = card['photo_candidate']
                     if urls[url] != 1:
                         continue
-                    photo = verified_photo('amwine', outcome)
+                    photo = verified_photo(source, outcome)
                     if photo and photo['url'] == url:
                         card['photo'] = photo
                         written += 1
@@ -368,7 +390,8 @@ class CatalogProgress:
             elif mode == 'nutrition':
                 audit['nutrition_complete'] = labels['complete']
                 audit['nutrition_partial'] = labels['partial']
-            result = result | {'field_audit':audit,'field_coverage':amwine_card_fields(saved)}
+            summarize = amwine_card_fields if source=='amwine' else winelab_card_fields
+            result = result | {'field_audit':audit,'field_coverage':summarize(saved)}
             if observations:
                 db.execute('UPDATE passes SET data=? WHERE key=?', (json.dumps(saved,ensure_ascii=False),target['key']))
             if job_id:
@@ -668,6 +691,8 @@ class CatalogProgress:
                     observed = card_observed_time(card.get('observed_at'))
                     earlier = prior_cards.get(sku)
                     previous = card_observed_time((earlier or {}).get('observed_at'))
+                    if source=='winelab' and channel=='direct' and scope=='search_results':
+                        card = retain_winelab_photo(card,earlier,stamp)
                     if (observed is not None and 0 <= stamp-observed <= 300
                             and (previous is None or observed > previous or observed == previous and card == earlier)):
                         saved_cards[sku] = card

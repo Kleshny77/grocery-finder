@@ -1,8 +1,11 @@
 """Product image metadata tied to the retailer's exact item."""
 import asyncio
+from email.utils import parsedate_to_datetime
 import hashlib
 import io
+import math
 import re
+import time
 import warnings
 from urllib.parse import parse_qsl, urlsplit
 
@@ -29,10 +32,25 @@ PHOTO_HOSTS = {
     'winelab': {'jmrkpxyvei.a.trbcdn.net'},
 }
 WINELAB_IMAGE_PATH = re.compile(r'/medias/([0-9]{1,12})(?:-[0-9]+)?(?:\.(?:png|jpe?g|webp))?-300Wx300H')
+WINELAB_PHOTO_PAUSE = 'winelab_photos'
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000
 PHOTO_TIMEOUT_SECONDS = 15
 PHOTO_FORMATS = {'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WEBP'}
+PHOTO_RECHECK_SECONDS = 24 * 3600
+
+
+def image_retry_after(error, *, cooldown):
+    clock = time.time()
+    retry = error.response.headers.get('Retry-After','')
+    default = clock+cooldown
+    if not retry:
+        return default
+    try:
+        stamp = clock+int(retry) if retry.isascii() and retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+        return max(default,stamp) if math.isfinite(stamp) else default
+    except (OverflowError, OSError, TypeError, ValueError):
+        return default
 
 
 def _decoded_photo(data, mime):

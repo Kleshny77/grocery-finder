@@ -1,9 +1,7 @@
 """Audit independent fields tied to exact saved Amwine cards."""
 import asyncio
 from collections import Counter
-from email.utils import parsedate_to_datetime
 import json
-import math
 import sqlite3
 import time
 
@@ -19,7 +17,7 @@ from .deep_catalog import branch_matches
 from .models import Store, now
 from .normalize import assorted_product
 from .preferences import sales_scope_allowed
-from .product_media import image_url, verified_photo, verify_photo
+from .product_media import image_retry_after, image_url, verified_photo, verify_photo
 from .progress import current_job_id
 from .worker_limit import catalog_slot
 
@@ -110,19 +108,6 @@ def field_plan(progress, row, *, now, recover=False, nutrition=False):
     return None
 
 
-def image_retry_after(error):
-    clock = time.time()
-    retry = error.response.headers.get('Retry-After','')
-    default = clock+CURSOR_FAILURE_COOLDOWN
-    if not retry:
-        return default
-    try:
-        stamp = clock+int(retry) if retry.isascii() and retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
-        return max(default,stamp) if math.isfinite(stamp) else default
-    except (OverflowError, OSError, TypeError, ValueError):
-        return default
-
-
 async def read_photos(http, selected, seconds):
     budget = Budget(len(selected), parent=current_budget.get())
     token = current_budget.set(budget)
@@ -137,7 +122,7 @@ async def read_photos(http, selected, seconds):
     except httpx.HTTPStatusError as error:
         reason = failure_code(error)
         failure = {'status':reason, 'http_status':error.response.status_code, 'failure_scope':'source',
-                   'retry_after':image_retry_after(error)}
+                   'retry_after':image_retry_after(error,cooldown=CURSOR_FAILURE_COOLDOWN)}
     except (TimeoutError,httpx.TimeoutException):
         failure = {'status':'timeout','failure_scope':'branch'}
     except BudgetExceeded:
@@ -193,7 +178,7 @@ async def read_card_fields(target, state, selected, seconds, *, mode):
         reason = failure_code(error)
         failure = {'status':reason,'http_status':error.response.status_code,
                    'failure_scope':'source' if reason in ACCESS_STOPS else 'branch',
-                   'retry_after':image_retry_after(error)}
+                   'retry_after':image_retry_after(error,cooldown=CURSOR_FAILURE_COOLDOWN)}
     except (TimeoutError,httpx.TimeoutException):
         failure = {'status':'timeout','failure_scope':'branch'}
     except (httpx.RequestError,ValueError) as error:
@@ -236,7 +221,7 @@ async def audit_locked(engine, queue_id, limit, seconds, expected_last_attempt, 
     queue, transport = engine.catalog_queue,engine.transport
     progress = CatalogProgress(transport.runtime)
     job_id = current_job_id.get()
-    if receipt := progress.amwine_photo_audit_receipt(job_id):
+    if receipt := progress.branch_field_audit_receipt(job_id):
         return receipt
     try:
         row = queue.get(queue_id)
@@ -270,6 +255,6 @@ async def audit_locked(engine, queue_id, limit, seconds, expected_last_attempt, 
     if not outcomes:
         return result
     saved = queue.save_current_field_audit(row,
-        lambda: progress.save_amwine_fields(target,selected,outcomes,result,job_id,mode=mode),
+        lambda: progress.save_branch_card_fields(target,selected,outcomes,result,job_id,mode=mode),
         photo_cursor)
     return saved or {'status':'catalog_generation_changed','request_budget':budget}

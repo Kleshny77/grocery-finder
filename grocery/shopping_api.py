@@ -18,6 +18,7 @@ from .jobs import AttemptKey, SearchJobs
 from .lenta_catalog import MAX_BATCH_CATEGORIES as LENTA_BATCH_SIZE, SCHEDULED_PAGE_REQUESTS as LENTA_PAGE_REQUESTS
 from .lenta_photos import MAX_AUDIT_ITEMS, MAX_GALLERY_ITEMS, audit_lenta_photos, photo_identity
 from .lenta_category_fields import MAX_CATEGORY_FIELD_ITEMS
+from .winelab_photo_audit import PHOTO_LIMIT as WINELAB_PHOTO_LIMIT
 from .purchase_mode import PurchaseMode,purchase_mode_issue
 
 
@@ -163,6 +164,7 @@ class QueueRequest(BaseModel):
     perekrestok_label_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     perekrestok_label_generation:str|None=Field(default=None,pattern=r'^[a-f0-9]{64}$')
     amwine_photo_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
+    winelab_photo_limit:int|None=Field(default=None,ge=1,le=WINELAB_PHOTO_LIMIT,strict=True)
     amwine_photo_recover:bool=Field(default=False,strict=True)
     amwine_nutrition_limit:int|None=Field(default=None,ge=1,le=4,strict=True)
     retry_prices:bool=False
@@ -178,7 +180,7 @@ class QueueRequest(BaseModel):
         field_modes = (self.magnolia_field_limit is not None, self.globus_field_limit is not None,
                        self.x5_field_limit is not None, self.perekrestok_label_limit is not None,
                        self.amwine_photo_limit is not None, self.amwine_nutrition_limit is not None,
-                       self.lenta_field_limit is not None)
+                       self.lenta_field_limit is not None, self.winelab_photo_limit is not None)
         if self.lenta_field_limit is not None:
             if (self.expected_last_attempt is None or not isfinite(self.expected_last_attempt)
                     or self.expected_last_attempt <= 0 or self.max_pages != 1 or self.max_requests < 1):
@@ -251,6 +253,11 @@ class QueueRequest(BaseModel):
                 raise ValueError('Для проверки полей «Ароматного мира» укажите версию позиции очереди и бюджет чтения.')
             request_cap = 6 if self.amwine_photo_recover or self.amwine_nutrition_limit is not None else 4
             self.max_requests = min(self.max_requests, request_cap)
+        if self.winelab_photo_limit is not None:
+            if (self.expected_last_attempt is None or not isfinite(self.expected_last_attempt)
+                    or self.expected_last_attempt<=0 or self.max_pages!=1 or self.max_requests<1):
+                raise ValueError('Укажите версию прохода и бюджет проверки фото «ВинЛаба».')
+            self.winelab_photo_limit = self.max_requests = min(self.max_requests,self.winelab_photo_limit)
         return self
 
     @model_serializer(mode='wrap')
@@ -295,6 +302,8 @@ class QueueRequest(BaseModel):
             payload.pop('perekrestok_label_generation',None)
         if self.amwine_photo_limit is None:
             payload.pop('amwine_photo_limit',None)
+        if self.winelab_photo_limit is None:
+            payload.pop('winelab_photo_limit',None)
         if not self.amwine_photo_recover:
             payload.pop('amwine_photo_recover',None)
         if self.amwine_nutrition_limit is None:
@@ -352,6 +361,8 @@ def install(app,engine,jobs):
                                                 'field_audit_limit':'amwine_photo_limit',
                                                 'field_audit_recover':'amwine_photo_recover',
                                                 'nutrition_audit_limit':'amwine_nutrition_limit'},
+                                      'winelab':{'endpoint':'/api/catalog-queue/continue',
+                                                 'field_audit_limit':'winelab_photo_limit'},
                                       'magnolia':{'endpoint':'/api/catalog-queue/continue','request_field':'magnolia_categories',
                                                    'max_selectors':12,'all_published_field':'all_published',
                                                    'category_batch':'magnolia_batch','max_batch_categories':3,
@@ -662,6 +673,10 @@ def install(app,engine,jobs):
             from .amwine_photo_audit import audit_nutrition
             return await audit_nutrition(engine,request.queue_id,request.amwine_nutrition_limit,request.budget_seconds,
                 expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
+        if request.winelab_photo_limit is not None:
+            from .winelab_photo_audit import audit_photos
+            return await audit_photos(engine,request.queue_id,request.winelab_photo_limit,request.budget_seconds,
+                                      expected_last_attempt=request.expected_last_attempt,idle_only=request.idle_only)
         if request.queue_id and request.expected_last_attempt is not None and not (current_progress.get() or {}).get('resumed'):
             try:
                 expected = engine.catalog_queue.get(request.queue_id)

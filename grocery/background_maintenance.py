@@ -61,12 +61,13 @@ AMWINE_NUTRITION_CAPABILITY = ('amwine_nutrition_limit','amwine_nutrition_audit_
                                'amwine_nutrition_unsupported_until')
 FIELD_AUDIT_LIMIT_FIELDS = ('magnolia_field_limit', 'globus_field_limit', 'x5_field_limit',
                             'perekrestok_label_limit', 'amwine_photo_limit', 'amwine_nutrition_limit',
-                            'lenta_field_limit')
+                            'lenta_field_limit', 'winelab_photo_limit')
 FIELD_AUDIT_GENERATION_FIELDS = ('globus_field_generation', 'x5_field_generation', 'perekrestok_label_generation')
 FIELD_AUDIT_CAPABILITIES = {
     'pyaterochka': ('x5_field_limit', 'x5_field_audit_unsupported', 'x5_fields_unsupported_until'),
     'perekrestok': ('perekrestok_label_limit', 'perekrestok_field_audit_unsupported', 'perekrestok_fields_unsupported_until'),
     'amwine': ('amwine_photo_limit', 'amwine_photo_audit_unsupported', 'amwine_photos_unsupported_until'),
+    'winelab': ('winelab_photo_limit', 'winelab_photo_audit_unsupported', 'winelab_photos_unsupported_until'),
     'lenta': ('lenta_field_limit', 'lenta_fields_unsupported', 'lenta_fields_unsupported_until'),
 }
 FRESH_ACCESS_PROBE_INTERVAL = 6 * 3600
@@ -222,7 +223,7 @@ def field_generation(row):
 
 
 def select_field_audit(progress, rows, state, *, now, x5_progress=()):
-    ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok','amwine')
+    ready_sources = {source for source in ('magnolia','globus','pyaterochka','perekrestok','amwine','winelab')
                      if source_policy(source)['scheduled_discovery'] and sales_scope_allowed(source,'direct')}
     if source_policy('lenta')['scheduled_discovery'] and sales_scope_allowed('lenta',LENTA_PICKUP_CHANNEL):
         ready_sources.add('lenta')
@@ -258,6 +259,10 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if cursor.get('scope') not in {'category_then_branch_cards','suggestions_then_branch_cards'}:
                 continue
             category = cursor.get('am_category') or cursor.get('query')
+        elif source == 'winelab':
+            if cursor.get('scope')!='search_results' or state.get('winelab_photos_paused_until',0)>now:
+                continue
+            category = cursor.get('query')
         elif source == 'lenta':
             category = lenta_category_id(cursor)
         else:
@@ -273,7 +278,7 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
             if previous and perekrestok_cursor_scope(previous['state'])[1] != sap:
                 ambiguous_perekrestok.add(key)
         else:
-            key = source,store_id,category if source in {'globus','amwine','lenta'} else category[1]
+            key = source,store_id,category if source in {'globus','amwine','lenta','winelab'} else category[1]
             previous = latest.get(key)
         if previous is None or row['last_attempt'] > previous['last_attempt']:
             latest[key] = row
@@ -289,7 +294,9 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
         return stamp
 
     active = ((key,row) for key,row in latest.items() if key not in ambiguous_perekrestok)
-    candidates = sorted(active,key=lambda entry: (last_field_attempt(entry[1]),-entry[1]['last_attempt']))
+    last_source = state.get('field_source_last_attempts',{})
+    candidates = sorted(active,key=lambda item: (last_source.get(item[0][0],0),
+                                                  last_field_attempt(item[1]),-item[1]['last_attempt']))
     pending = False
     magnolia_indices = {}
     for (source,_,category), row in candidates:
@@ -325,6 +332,16 @@ def select_field_audit(progress, rows, state, *, now, x5_progress=()):
                     ready_at = max(row_ready_at,field_attempt(row,nutrition=True).get('retry_after',0),plan['retry_after'])
                     if plan['ready'] > 0 and ready_at <= now:
                         return row | {'amwine_nutrition':True}, True
+            continue
+        if source == 'winelab':
+            from .winelab_photo_audit import photo_plan
+
+            plan = photo_plan(progress,row,now=now)
+            if plan and plan['pending']:
+                pending = True
+                if plan['ready'] and max(catalog_cooldown(row,state),row.get('retry_after',0),
+                                         field_attempt(row).get('retry_after',0),plan['retry_after']) <= now:
+                    return row, True
             continue
         if row['status']!='complete':
             continue
@@ -469,14 +486,16 @@ def finish_catalog_job(runtime, client, state, ledger):
     retry_after = result.get('retry_after',0)
     if type(retry_after) not in (int,float) or not math.isfinite(retry_after):
         retry_after = 0
-    if reason in RETAILER_BLOCKS and scope != 'branch':
+    if field_audit and active.get('winelab_photo_limit') and scope=='photo':
+        state['winelab_photos_paused_until'] = max(state.get('winelab_photos_paused_until',0),retry_after)
+    elif reason in RETAILER_BLOCKS and scope != 'branch':
         pauses = state.setdefault('source_paused_until',{})
         source = active['source']
         pauses[source] = max(pauses.get(source,0), clock+PROBE_COOLDOWN, retry_after)
     elif field_audit and (result.get('status') in {'failed','stopped','not_found'} or
                          reason in {'backoff','category_detail_unavailable','context_unverified',
                                     'photo_read_unverified','amwine_photo_store_unavailable',
-                                    'amwine_nutrition_store_unavailable'}):
+                                    'amwine_nutrition_store_unavailable','winelab_photo_store_unavailable'}):
         attempt = state.setdefault('field_attempts',{}).setdefault(active['field_work_key'],{})
         attempt['retry_after'] = max(attempt.get('retry_after',0),clock+JOB_FAILURE_COOLDOWN,retry_after)
     elif scope == 'branch' or result.get('status') in {'failed', 'stopped', 'not_found'}:
@@ -631,6 +650,8 @@ def prepare_catalog_attempt(runtime, state):
         request.update(amwine_photo_limit=AMWINE_PHOTO_REQUESTS,max_requests=AMWINE_PHOTO_REQUESTS)
         if row.get('amwine_photo_recover'):
             request.update(amwine_photo_recover=True,max_requests=AMWINE_PHOTO_RECOVERY_REQUESTS)
+    elif field and row['source'] == 'winelab':
+        request.update(winelab_photo_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_LIMIT)
     elif field:
         request.update(magnolia_field_limit=FIELD_AUDIT_LIMIT,max_requests=FIELD_AUDIT_REQUESTS)
     elif (menu_candidate_cursor_scope(row['state']) or perekrestok_refresh_due(row) is not None
@@ -770,7 +791,12 @@ def catalog_tick(runtime, client, state, ledger):
         state.pop('pending_start', None)
         if discovery:
             return finish_globus_discovery(runtime, state, {'status':'start_rejected'})
-        state.setdefault('cursor_paused_until', {})[primary_queue_id] = time.time() + JOB_FAILURE_COOLDOWN
+        retry_after = time.time() + JOB_FAILURE_COOLDOWN
+        if attempt['request'].get('winelab_photo_limit'):
+            key = field_work_key(primary_queue_id,attempt['request']['expected_last_attempt'])
+            state.setdefault('field_attempts', {}).setdefault(key,{})['retry_after'] = retry_after
+        else:
+            state.setdefault('cursor_paused_until', {})[primary_queue_id] = retry_after
         state.update(status='start_rejected', error=f'HTTP {response.status_code}')
         save_status(runtime, state)
         return
@@ -808,12 +834,14 @@ def catalog_tick(runtime, client, state, ledger):
             state['active_job']['amwine_photo_recover'] = True
         attempts = state.setdefault('field_attempts', {})
         attempts[key] = {'attempted_at':attempt['created_at']}
+        state.setdefault('field_source_last_attempts',{})[attempt['source']] = attempt['created_at']
         if len(attempts) > 500:
             state['field_attempts'] = dict(sorted(attempts.items(), key=lambda entry: entry[1].get('attempted_at',0))[-500:])
     state.pop('pending_start', None)
     state['status'] = 'running'
     state['batches_started'] = attempt['number']
-    state.setdefault('source_last_attempts', {})[attempt['source']] = attempt['created_at']
+    if not field_params.get('winelab_photo_limit'):
+        state.setdefault('source_last_attempts', {})[attempt['source']] = attempt['created_at']
     save_status(runtime, state)
     finish_catalog_job(runtime, client, state, ledger)
 
