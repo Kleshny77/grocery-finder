@@ -81,6 +81,119 @@ async def test_due_price_refresh_uses_one_addressed_magnit_card(tmp_path,monkeyp
         await engine.transport.close()
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('case', 'outcome', 'price_read', 'stock_read'), [
+    ('price_and_stock', 'refreshed', 1, 1), ('no_sale_limits', 'refreshed', 1, 0),
+    ('stock_only', 'availability_only', 0, 1), ('pickup_sold_out', 'availability_only', 0, 1),
+    ('malformed_price', 'availability_only', 0, 1), ('bad_price_object', 'availability_only', 0, 1),
+    ('malformed_stock', 'refreshed', 1, 0),
+    ('malformed_terms', 'unconfirmed', 0, 0), ('redirect', 'error', 0, 0),
+    ('other_store', 'context_changed', 0, 0), ('other_sku', 'context_changed', 0, 0),
+    ('other_variant', 'identity_changed', 0, 0), ('missing', 'product_page_missing', 0, 0),
+    ('rate_limit', 'network_blocked', 0, 0),
+])
+async def test_due_price_refresh_uses_one_exact_lenta_pickup_card(
+    tmp_path, monkeypatch, case, outcome, price_read, stock_read,
+):
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import urlencode
+
+    import httpx
+    from fastapi import FastAPI
+    from grocery.background_maintenance import save_status
+    from grocery.engine import Engine
+    from grocery.lenta import EXACT_ITEM_CONTEXT, EXACT_PICKUP_STOCK, exact_item_request
+    from grocery.models import Offer, Store
+    from grocery.publisher_backoff import publisher_retry_after
+    from grocery.wishlist import install
+
+    clock = datetime.now(timezone.utc)
+    store = Store(id='382', name='Лента', address='Москва, Тестовая улица, 9', latitude=55.8, longitude=37.75)
+    old = Offer(source='lenta', id='743159', catalog_product_id='743159', name='Макароны рожки 450 г',
+                store=store, store_context_verified=True, sales_channel='lenta_online_pickup',
+                fulfillment='pickup', amount=450, amount_unit='g', price_rub=90, regular_price_rub=130,
+                observed_at=(clock-timedelta(days=2)).isoformat(), price_context_method=EXACT_ITEM_CONTEXT)
+    url, params = exact_item_request(old)
+    old.evidence_urls = [url+'?'+urlencode(params)]
+    calls = []
+
+    async def exact(request_url, *, params, follow_redirects):
+        calls.append(request_url)
+        assert not follow_redirects
+        assert request_url == url and params == {'stores':'382', 'channel':'locc', 'retailBrand':'lo'}
+        if case in {'rate_limit', 'missing', 'redirect'}:
+            status = {'rate_limit':429, 'missing':404, 'redirect':307}[case]
+            headers = {'rate_limit':{'Retry-After':'3600'}, 'redirect':{'Location':'https://example.test'}}.get(case, {})
+            httpx.Response(status, request=httpx.Request('GET', url), headers=headers).raise_for_status()
+        raw = {'id':old.id, 'storeId':store.id, 'name':old.name, 'count':5,
+               'prices':{'price':10900,'priceRegular':13000},
+               'saleLimit':{'minSaleQuantity':1,'maxSaleQuantity':5}}
+        if case == 'no_sale_limits':
+            raw.pop('saleLimit')
+        if case == 'malformed_price':
+            raw['prices']['price'] = [10900]
+        if case == 'bad_price_object':
+            raw['prices'] = []
+        if case == 'malformed_stock':
+            raw['count'] = {'old':5}
+        if case == 'malformed_terms':
+            raw['saleLimit']['minSaleQuantity'] = 'Минимум 1'
+            raw['saleLimit']['maxSaleQuantity'] = [5]
+        if case in {'stock_only', 'pickup_sold_out'}:
+            raw.pop('prices')
+        if case == 'pickup_sold_out':
+            raw.update(count=0, saleLimit={'maxSaleQuantity':0})
+        if case == 'other_store':
+            raw['storeId'] = '383'
+        if case == 'other_sku':
+            raw['id'] = '743160'
+        if case == 'other_variant':
+            raw['name'] = 'Макароны спиральки 450 г'
+        return raw
+
+    engine = Engine(tmp_path)
+    app = FastAPI()
+    jobs = install(app, engine)
+    state = app.state.wishlist
+    key = key_of(old.model_dump())
+    token = state.register('lenta-pickup', [old.model_dump()], 'Проверка')
+    state.import_selection('lenta-pickup', token, [key], 1)
+    before = state.selected()[0]
+    save_status(tmp_path, {'source_paused_until':{'magnit':clock.timestamp()+1800}})
+    monkeypatch.setattr(engine.transport, 'json', exact)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+            path = '/api/wishlist/refresh-due-prices'
+            headers = {'Idempotency-Key':'lenta-exact-card-test'}
+            started = (await client.post(path, headers=headers)).raise_for_status().json()
+            reply = (await client.get('/api/wishlist/jobs/'+started['job_id'])).raise_for_status().json()
+            repeated = (await client.post(path, headers=headers)).raise_for_status().json()
+            assert repeated['job_id'] == started['job_id'] and calls == [url]
+            summary = reply['check_summary']
+            assert summary['outcomes'] == {key:outcome}
+            assert (summary['price_read'], summary['availability_read']) == (price_read, stock_read)
+            row, = (await client.get('/api/wishlist')).raise_for_status().json()['items']
+            assert (row['disposition'], row['selection_revision']) == ('wishlist', before['selection_revision'])
+            price = row['current'] or row['original']
+            assert price['price_rub'] == (109 if price_read else 90)
+            assert (price['observed_at'] != old.observed_at) is bool(price_read)
+            stock = row['observation']['availability_observation']
+            if stock_read:
+                assert stock['evidence'] == EXACT_PICKUP_STOCK and stock['observed_at'] != old.observed_at
+                assert stock['state'] == ('unavailable' if case == 'pickup_sold_out' else 'available')
+            else:
+                assert stock['state'] == 'unknown'
+            if case == 'rate_limit':
+                assert publisher_retry_after(tmp_path, 'lenta') >= clock.timestamp()+3600
+                assert publisher_retry_after(tmp_path, 'magnit') == 0
+                blocked = (await client.post(path)).raise_for_status().json()
+                assert blocked['status'] == 'backoff' and calls == [url]
+    finally:
+        await jobs.close()
+        await engine.transport.close()
+
+
 def offers():
  return [{'source':'magnit','id':str(i),'store':{'id':'774862'},'sales_channel':'magnit_in_store','name':'Товар','price_rub':100} for i in (11,12)]
 

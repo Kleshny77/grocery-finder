@@ -26,6 +26,6 @@ jobs:
           python -m pytest -q tests/test_jobs.py tests/test_dixy_catalog.py
           tests/test_backlog_jobs.py tests/test_background_maintenance.py
           tests/test_coverage_journal.py tests/test_wishlist.py tests/test_magnit_freshness.py
-          tests/test_background_x5.py
+          tests/test_background_x5.py tests/test_lenta.py
       - name: Check HTTP routes on a clean runtime
         run: python -m ops.smoke

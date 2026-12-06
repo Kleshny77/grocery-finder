@@ -556,14 +556,16 @@ def refresh_due_wishlist_prices(runtime, client, state):
         **{key: checked[key] for key in ('selected_at_start','read','unverified','price_read','availability_read')
            if key in checked},
     }
-    state['wishlist_price_next_at'] = max(clock + interval, result.get('retry_after') or 0)
+    paused = result.get('paused_sources')
+    retry_after = (result.get('retry_after') or 0) if paused is None or len(paused) > 1 else 0
+    state['wishlist_price_next_at'] = max(clock + interval, retry_after)
     state.pop('active_wishlist_price_refresh')
     state['status'] = 'wishlist_price_refresh_checked'
     save_status(runtime, state)
 
 
 def tick(runtime):
-    from .selected_refresh import magnit_retry_after
+    from .publisher_backoff import publisher_retry_after
 
     runtime.mkdir(exist_ok=True, mode=0o700)
     with (runtime / 'background-maintenance.lock').open('a') as lock:
@@ -580,9 +582,10 @@ def tick(runtime):
             sample_job_storage(runtime, state, state['last_tick_at'])
             ledger.sync_wishlist_events()
             ensure_server()
-            if (pause := magnit_retry_after(runtime)) > time.time():
-                paused_sources = state.setdefault('source_paused_until', {})
-                paused_sources['magnit'] = max(paused_sources.get('magnit', 0), pause)
+            for source in ('magnit', 'lenta'):
+                if (pause := publisher_retry_after(runtime, source)) > time.time():
+                    paused_sources = state.setdefault('source_paused_until', {})
+                    paused_sources[source] = max(paused_sources.get(source, 0), pause)
             with watch_lock(runtime) as acquired:
                 if not acquired:
                     state['status'] = 'daily_check_running'
