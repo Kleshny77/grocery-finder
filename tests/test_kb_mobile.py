@@ -37,6 +37,8 @@ def test_mobile_photo_binding_requires_an_explicit_matching_package():
     proof = saved_photo(offer)
     assert proof['images'] == [PHOTO] and proof['package_measure'] == '100 г'
     assert 'verification' not in proof
+    piece = shop_offer(dict(item, measure='1 шт'), SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
+    assert piece.amount_unit == 'piece' and saved_photo(piece)['package_measure'] == '1 шт'
     for changed in (
         dict(name=PRODUCT['name']+' 200 г'), dict(measure=32988), dict(measure='100/200 г'),
         dict(img='https://outside.example/image.jpg'), dict(img=PHOTO+'?variant=other'),

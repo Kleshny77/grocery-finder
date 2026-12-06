@@ -191,7 +191,7 @@ def package_matches(offer, sku, title, *, package_measure=None):
     amount,unit=amount_from_name(title)
     if offer.source == 'krasnoe_beloe':
         if (assorted_product(offer.name) or not isinstance(package_measure, str)
-                or not re.fullmatch(r'\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л)', package_measure.strip().lower())):
+                or not re.fullmatch(r'\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л|шт)\.?', package_measure.strip().lower())):
             return False
         measured = amount_from_name(package_measure)
         return (offer.amount is not None and offer.amount > 0
