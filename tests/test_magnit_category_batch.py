@@ -311,8 +311,9 @@ async def test_automatic_batch_refreshes_one_expired_listing_and_also_reads_a_ne
     assert refreshed['menu_reconfirmed']
 
 
+@pytest.mark.parametrize('max_requests',[6,12])
 @pytest.mark.asyncio
-async def test_batch_rechecks_unchanged_sections_after_menu_change_and_continues_discovery(tmp_path):
+async def test_batch_rechecks_unchanged_sections_after_menu_change_and_continues_discovery(tmp_path,max_requests):
     async with scan_client(tmp_path, MagnitBatchAPI()) as client:
         initial = await submit_snapshot(client,batch_body(EGGS_ID,MILK_ID) | {'max_pages':2})
     eggs, milk = initial['categories']
@@ -333,24 +334,37 @@ async def test_batch_rechecks_unchanged_sections_after_menu_change_and_continues
 
     publisher = RenamedMenu()
     async with scan_client(tmp_path,publisher) as client:
-        result = await submit_snapshot(client,automatic_body(2) | {'max_pages':2})
-        followup = await submit_snapshot(client,automatic_body(1) | {'max_pages':2})
-
-    assert result['status']=='complete' and result['menu_reconfirmed']
+        result = await submit_snapshot(client,automatic_body(2) | {'max_pages':2,'max_requests':max_requests})
+    assert result['menu_reconfirmed']
     assert result['menu_sha256'] != initial['menu_sha256']
-    assert result['selected_category_ids']==[EGGS_ID,MILK_ID]
+    assert result['selected_category_ids']==[MILK_ID,EGGS_ID]
     assert result['category_candidates']['recheck_previous_menu']==1
-    assert publisher.calls[:8] == [LOCATOR,MENU,category_call(EGGS_ID),category_call(EGGS_ID,40),
-                                  category_call(EGGS_ID),category_call(MILK_ID),category_call(MILK_ID),MENU]
-    reread, discovered = result['categories']
+    assert publisher.calls[:4] == [LOCATOR,MENU,category_call(MILK_ID),category_call(MILK_ID)]
+    discovered, reread = result['categories']
+    assert discovered['state']=='read' and 'rechecked_from_snapshot_id' not in discovered
     assert reread['rechecked_from_snapshot_id']==eggs['snapshot_id']
-    assert all(row['state']=='read' for row in (reread,discovered))
     assert reread['snapshot_id']!=eggs['snapshot_id']
-    assert 'rechecked_from_snapshot_id' not in discovered
+    prefix = snapshots.pages(reread['snapshot_id'])
+
+    resumed_publisher = RenamedMenu()
+    async with scan_client(tmp_path,resumed_publisher) as client:
+        followup = await submit_snapshot(client,automatic_body(1) | {'max_pages':2})
+    if max_requests==6:
+        assert result['status']=='partial' and result['stop_reason']=='budget'
+        assert result['pending_category_ids']==[EGGS_ID] and reread['next_unread_offset']==40
+        assert result['request_budget']['used']==6 and publisher.calls[-1]==MENU
+        pages = snapshots.pages(reread['snapshot_id'])
+        assert [page['offset'] for page in prefix]==[0] and pages[:1]==prefix
+        assert [page['offset'] for page in pages]==[0,40]
+        resumed, = followup['categories']
+        assert resumed['state']=='read' and resumed['resumed_from_offset']==40
+        assert resumed['snapshot_id']==reread['snapshot_id']
+        assert category_call(MILK_ID) not in resumed_publisher.calls
+    else:
+        assert result['status']=='complete' and reread['state']=='read'
+        assert followup['selected_category_ids']==[DAIRY_ID]
     assert snapshots.pages(eggs['snapshot_id'])==old_eggs
     assert snapshots.pages(milk['snapshot_id'])==old_milk
-    assert followup['selected_category_ids']==[DAIRY_ID]
-    assert followup['category_candidates']['recheck_previous_menu']==0
 
 
 def test_recheck_reserves_space_for_unread_sections():
@@ -359,7 +373,7 @@ def test_recheck_reserves_space_for_unread_sections():
     nodes = {index:{'child_ids':[], 'path':[{'id':index}]} for index in range(1,5)}
     saved = {index:f'archived-{index}' for index in range(1,4)}
     selected, counts, _ = select_categories(nodes,{}, {},'price',3,previous_menu=saved)
-    assert selected==[1,2,4] and counts['recheck_previous_menu']==3
+    assert selected==[4,1,2] and counts['recheck_previous_menu']==3
     selected, _, _ = select_categories(nodes,{}, {},'price',1,previous_menu=saved)
     assert selected==[4]
     selected, _, _ = select_categories({1:nodes[1]}, {}, {},'price',1,previous_menu=saved)

@@ -140,10 +140,10 @@ def select_categories(nodes, checkpoints, alternate, requested_sort, limit, *, p
     rechecks = sorted(queues['recheck_previous_menu'])
     if open_work or discovery:
         refreshable = refreshable[:1] if not queues['resumable'] and limit>1 else []
-    # Keep one slot for discovery when rebuilding earlier coverage.
-    if discovery and rechecks:
-        rechecks = rechecks[:max(0, limit - len(open_work) - len(refreshable) - 1)]
-    selected = [entry[2] for entry in (open_work + refreshable + rechecks + discovery)[:limit]]
+    # Start a new section before historical rechecks can exhaust the request budget.
+    # Resume open pages and recover rejected ordering first.
+    scheduled = open_work + refreshable + discovery[:1] + rechecks + discovery[1:]
+    selected = [entry[2] for entry in scheduled[:limit]]
     return selected, {state:len(queue) for state, queue in queues.items()}, plans
 
 
