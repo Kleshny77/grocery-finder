@@ -19,7 +19,10 @@ from .jobs import AttemptKey, SearchJobs
 from .models import Offer, SearchRequest, now
 from .product_links import live_pyaterochka_url, live_magnit_url
 from .normalize import ambiguous_amount
-from .selected_refresh import REFRESH_SOURCES, refresh, context_equal, same_variant, magnit_retry_after, magnit_store_type
+from .selected_refresh import (BACKGROUND_STOCK_EVIDENCE, REFRESH_SOURCES, refresh, context_equal,
+                               same_variant, magnit_store_type)
+from .lenta import PICKUP_CHANNEL, has_exact_pickup_card
+from .publisher_backoff import publisher_retry_after
 from .offer_state import (STOCK_MAX_AGE_SECONDS, availability_observation, evidence_age, fresh_observation,
                           observation, price_refresh_due_at)
 from .progress import current_progress, save_progress
@@ -39,31 +42,44 @@ def saved_online_stock(row, offer, *, as_of=None):
     return {**last,'state':last['reported_state'] if fresh else 'unknown','attempted_at':check['checked_at']}
 
 
-def next_magnit_check(rows, clock):
+def due_price_pauses(runtime):
+    from .background_maintenance import read_status
+
+    pauses = read_status(runtime).get('source_paused_until', {})
+    return {source: max(pauses.get(source, 0), publisher_retry_after(runtime, source))
+            for source in ('magnit', 'lenta')}
+
+
+def next_due_price_check(rows, clock, paused):
     due = []
     for row in rows:
         raw = row['current'] or row['original']
-        if (raw.get('source'),raw.get('sales_channel')) != ('magnit','magnit_in_store'):
+        source, channel = raw.get('source'), raw.get('sales_channel')
+        if ((source, channel) not in {('magnit', 'magnit_in_store'), ('lenta', PICKUP_CHANNEL)}
+                or paused.get(source, 0) > clock.timestamp()):
             continue
         try:
             offer = Offer.model_validate(raw)
         except ValidationError:
             continue
         if (not offer.store_context_verified or not offer.store or not offer.store.address
-                or None in (offer.store.latitude,offer.store.longitude) or not magnit_store_type(offer)
+                or None in (offer.store.latitude, offer.store.longitude)
                 or not offer.id.isascii() or not offer.id.isdecimal() or ambiguous_amount(offer.name)
                 or 'в ассортименте' in offer.name.casefold()
-                or offer.price_basis!='package' or offer.amount is None):
+                or offer.price_basis != 'package' or offer.amount is None):
+            continue
+        if not (magnit_store_type(offer) if source == 'magnit' else has_exact_pickup_card(offer)):
             continue
         price_at = price_refresh_due_at(raw)
         stock = saved_online_stock(row,raw,as_of=clock) or availability_observation(raw,as_of=clock)
         check = row.get('background_check',{})
         tried = evidence_age(check.get('checked_at'),as_of=clock)
-        if tried is not None and 0 <= tried < 3600 and not check.get('stock_confirmed'):
+        if (tried is not None and 0 <= tried < 3600
+                and (not check.get('stock_confirmed') or source == 'lenta' and not check.get('price_read'))):
             continue
         if price_at is not None and price_at <= clock.timestamp():
             due.append((0,price_at,row['key'],row))
-        elif stock['state']=='unknown':
+        elif source == 'magnit' and stock['state'] == 'unknown':
             ages = [age for age in (evidence_age(stock['observed_at'],as_of=clock),tried) if age is not None]
             due.append((1,-min(ages,default=float('inf')),row['key'],row))
     return min(due)[-1] if due else None
@@ -318,7 +334,8 @@ class Wishlist:
                 previous = row['current'] or row['original']
                 stock = observed['availability_observation'] if current else {}
                 stock_confirmed = (stock.get('state') in {'available','unavailable'}
-                                   and stock.get('evidence')=='magnit_branch_detail' and bool(current.get('stock_observed_at')))
+                                   and stock.get('evidence') == BACKGROUND_STOCK_EVIDENCE.get(current['source'])
+                                   and bool(current.get('stock_observed_at')))
                 last_stock = stock if stock_confirmed else saved_online_stock(row,previous) or availability_observation(previous)
                 has_price = observed['price_observation_fresh']
                 if not has_price and current:
@@ -361,8 +378,8 @@ class Wishlist:
         selected = [row for row in self.selected() if keys is None or row['key'] in keys]
         progress=current_progress.get()
         if due_prices and 'wishlist_checkpoint' not in (progress or {}):
-            row = (next_magnit_check(selected,datetime.now(timezone.utc))
-                   if magnit_retry_after(engine.transport.runtime)<=time.time() else None)
+            row = next_due_price_check(selected, datetime.now(timezone.utc),
+                                       due_price_pauses(engine.transport.runtime))
             selected = [row] if row else []
         checkpoint=(progress if progress is not None else {}).setdefault('wishlist_checkpoint',{
             'versions':{row['key']:row['version'] for row in selected},'attempted':{},'retried':{}})
@@ -469,7 +486,9 @@ class Wishlist:
                     if not valid:
                         continue
                     try:
-                        options = {'magnit_independent_fields':True} if background else {}
+                        options = {}
+                        if background:
+                            options = {'lenta_exact_only': True} if source == 'lenta' else {'magnit_independent_fields': True}
                         result=await refresh(engine,[offer for _,offer in valid],request,
                                              budget_seconds=min(remaining,110),**options)
                         items=result['items']
@@ -590,11 +609,14 @@ def install(app,engine):
                                          preserve_choices=True,compact=True,due_prices=True)
         try:
             if not jobs.attempt_job(request,attempt_key):
-                retry_after = magnit_retry_after(engine.transport.runtime)
-                if retry_after>time.time():
-                    return {'status':'backoff','retry_after':retry_after}
-                if next_magnit_check(state.selected(),datetime.now(timezone.utc)) is None:
-                    return {'status':'not_due'}
+                clock = datetime.now(timezone.utc)
+                paused = due_price_pauses(engine.transport.runtime)
+                if next_due_price_check(state.selected(), clock, paused) is None:
+                    active_pauses = {source: until for source, until in paused.items() if until > clock.timestamp()}
+                    if active_pauses:
+                        return {'status': 'backoff', 'retry_after': min(active_pauses.values()),
+                                'paused_sources': sorted(active_pauses)}
+                    return {'status': 'not_due'}
         except ValueError as error:
             raise HTTPException(409,str(error)) from error
         return await jobs.start_http(request,attempt_key=attempt_key)

@@ -5,20 +5,21 @@ import httpx
 import pytest
 
 from grocery.lenta import Lenta, directory_groups, match_hub, parse_product
-from grocery.models import SearchRequest, SourceResult, now
+from grocery.models import Location, SearchRequest, SourceResult, now
 from grocery.selected_refresh import LentaSelected, refresh
 from grocery.transport import NetworkBlocked
 
 
-REQ = SearchRequest(query='творог', mode='price')
-DIRECTORY = dict(id='0516', address='9-я Парковая, 68к5', cityName='Москва', lat=55.808247,
-                 long=37.799324, type='supermarket')
-HUB = dict(id=1515, aliasId=516, address='Москва, 9-я Парковая, 68к5', shopType='SM', distance=0)
+DIRECTORY = dict(id='0516', address='Тестовая улица, 9', cityName='Москва', lat=10.0,
+                 long=20.0, type='supermarket')
+HUB = dict(id=1515, aliasId=516, address='Москва, Тестовая улица, 9', shopType='SM', distance=0)
+REQ = SearchRequest(query='творог', mode='price', location=Location(
+    address=HUB['address'], latitude=DIRECTORY['lat'], longitude=DIRECTORY['long'], radius_m=1000))
 
 
 def test_maps_all_distinct_local_points_and_rejects_another_nearest_hub():
     groups = directory_groups([DIRECTORY, dict(DIRECTORY, id='1371'),
-                              dict(DIRECTORY, id='far', lat=55.9)], REQ)
+                              dict(DIRECTORY, id='far', lat=10.1)], REQ)
     assert len(groups) == 1 and len(groups[0]) == 2
     assert match_hub(groups[0], [HUB], REQ).id == '1515'
     assert match_hub(groups[0], [dict(HUB, aliasId=1378)], REQ) is None

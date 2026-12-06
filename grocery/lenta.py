@@ -11,6 +11,9 @@ from .product_media import attach_photo
 
 BASE = 'https://integration.api.lenta.com'
 CHANNEL = 'locc'
+PICKUP_CHANNEL = 'lenta_online_pickup'
+EXACT_ITEM_CONTEXT = 'lenta_exact_item_store_readback'
+EXACT_PICKUP_STOCK = 'lenta_exact_pickup_card'
 
 
 def directory_groups(rows, req):
@@ -59,7 +62,7 @@ def parse_product(raw, store, stamp, query):
     blocked = raw.get('isBlockedForSale') is True or features.get('isBlockedForSale') is True
     if loyalty:
         warnings.append('Эта цена требует карты Лента; без разрешения цен по карте в рекомендациях не участвует.')
-    offer = finalize_offer(Offer(id=str(raw['id']), source='lenta', sales_channel='lenta_online_pickup',
+    offer = finalize_offer(Offer(id=str(raw['id']), source='lenta', sales_channel=PICKUP_CHANNEL,
         catalog_product_id=str(raw['id']), name=clean(raw['name']), price_rub=price / 100,
         regular_price_rub=regular / 100 if regular and regular > 0 else None,
         requires_loyalty=loyalty, amount=amount, amount_unit=unit, store=store,
@@ -70,6 +73,61 @@ def parse_product(raw, store, stamp, query):
     attach_photo(offer,raw['id'],clean(raw['name']),
                  [row.get('large') or row.get('original') for row in raw.get('images') or [] if isinstance(row,dict)],stamp)
     return offer
+
+
+def exact_item_request(offer):
+    return f'{BASE}/catalog/v1/items/{offer.id}', {
+        'stores': offer.store.id, 'channel': CHANNEL, 'retailBrand': 'lo',
+    }
+
+
+def has_exact_pickup_card(offer):
+    if (offer.source != 'lenta' or offer.sales_channel != PICKUP_CHANNEL or offer.fulfillment != 'pickup'
+            or not offer.store_context_verified or not offer.store or not offer.store.address
+            or None in (offer.store.latitude, offer.store.longitude)
+            or not offer.id.isascii() or not offer.id.isdecimal() or offer.catalog_product_id != offer.id
+            or not offer.store.id.isascii() or not offer.store.id.isdecimal()
+            or offer.price_context_method != EXACT_ITEM_CONTEXT or offer.price_basis != 'package'
+            or offer.amount is None):
+        return False
+    url, params = exact_item_request(offer)
+    return url + '?' + urlencode(params) in offer.evidence_urls
+
+
+def exact_pickup_availability(raw):
+    features, limit = raw.get('features') or {}, raw.get('saleLimit') or {}
+    sale_blocks = [item.get('isBlockedForSale') for item in (raw, features)]
+    if any(value is True for value in sale_blocks):
+        return 'unavailable'
+    if any(value is not None and type(value) is not bool for value in sale_blocks):
+        return 'unknown'
+    count, minimum, maximum = raw.get('count'), limit.get('minSaleQuantity'), limit.get('maxSaleQuantity')
+    if any(value is not None and not pickup_number(value) for value in (count, minimum, maximum)):
+        return 'unknown'
+    if count == maximum == 0:
+        return 'unavailable'
+    if None not in (count, minimum, maximum) and 0 < minimum <= maximum <= count:
+        return 'confirmed'
+    return 'unknown'
+
+
+def pickup_number(value):
+    return type(value) in (int, float) and 0 <= value < float('inf')
+
+
+def exact_pickup_price(raw, store, stamp, query):
+    prices, limits = raw.get('prices'), raw.get('saleLimit') or {}
+    if not isinstance(prices, dict) or not pickup_number(prices.get('price')) or prices['price'] <= 0:
+        return None
+    if any(value is not None and not pickup_number(value) for value in (
+        prices.get('priceRegular'), limits.get('minSaleQuantity'), limits.get('foldQuantity'),
+    )):
+        return None
+    if any(prices.get(field) is not None and type(prices[field]) is not bool for field in (
+        'isLoyaltyCardPrice', 'isQuantPrice', 'isSubscriptionPrice',
+    )):
+        return None
+    return parse_product_detail({**raw, 'count': None}, store, stamp, query)
 
 
 def parse_product_detail(raw, store, stamp, query):
@@ -86,9 +144,9 @@ def parse_product_detail(raw, store, stamp, query):
     if number(raw.get('count')) == 0 and number(limit.get('maxSaleQuantity')) == 0:
         offer.availability = 'unavailable'
         offer.warnings.append('Карточка выбранного филиала сообщает нулевое количество для онлайн-самовывоза.')
-    offer.price_context_method = 'lenta_exact_item_store_readback'
-    offer.evidence_urls = [BASE + f'/catalog/v1/items/{offer.id}?' + urlencode(
-        {'stores':store.id,'channel':CHANNEL,'retailBrand':'lo'})]
+    url, params = exact_item_request(offer)
+    offer.price_context_method = EXACT_ITEM_CONTEXT
+    offer.evidence_urls = [url + '?' + urlencode(params)]
     return offer
 
 
@@ -109,7 +167,7 @@ class Lenta:
             row = group[0]
             address=', '.join(filter(None,(row.get('cityName'),row['address'])))
             branch = dict(store_id='tms:' + str(row['id']), address=clean(address),
-                          state='unmapped', directory_ids=[str(r['id']) for r in group], sales_channel='lenta_online_pickup')
+                          state='unmapped', directory_ids=[str(r['id']) for r in group], sales_channel=PICKUP_CHANNEL)
             store = None
             async with gate:
                 try:

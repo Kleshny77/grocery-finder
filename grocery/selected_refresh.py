@@ -18,9 +18,14 @@ from .ozon_fresh import parse_product
 from .product_links import magnit_product_url, pyaterochka_product_url, live_pyaterochka_url
 from .offer_state import observation
 from .magnit_backoff import magnit_retry_after, record_magnit_access_failure
+from .publisher_backoff import publisher_retry_after, record_publisher_access_failure
+from .lenta import (EXACT_PICKUP_STOCK, exact_item_request, exact_pickup_availability, exact_pickup_price,
+                    has_exact_pickup_card)
 from .magnolia import Magnolia, select_pickup, parse_selected_product, product_path, selected_product_path
 from .transport import NetworkBlocked
 
+
+BACKGROUND_STOCK_EVIDENCE = {'magnit': 'magnit_branch_detail', 'lenta': EXACT_PICKUP_STOCK}
 
 REFRESH_SOURCES = frozenset({'krasnoe_beloe','pyaterochka','perekrestok','magnit','ozon_fresh','dixy','lenta','magnolia'})
 
@@ -235,6 +240,47 @@ class OzonSelected(BackgroundOzon):
         return found
 
 
+async def read_exact_lenta(transport, old):
+    url, params = exact_item_request(old)
+    try:
+        raw = await transport.json(url, params=params, follow_redirects=False)
+    except httpx.HTTPStatusError as error:
+        if record_publisher_access_failure(transport.runtime, 'lenta', error):
+            return None, 'network_blocked'
+        return None, 'product_page_missing' if error.response.status_code == 404 else 'error'
+    except NetworkBlocked:
+        return None, 'network_blocked'
+    except (httpx.HTTPError, ValueError):
+        return None, 'error'
+    if not isinstance(raw, dict) or raw.get('id') is None or raw.get('storeId') is None:
+        return None, 'unconfirmed'
+    if str(raw['id']) != old.id or str(raw['storeId']) != old.store.id:
+        return None, 'context_changed'
+    if (not isinstance(raw.get('name'), str) or not raw['name'].strip()
+            or any(raw.get(field) is not None and not isinstance(raw[field], dict)
+                   for field in ('features', 'saleLimit'))):
+        return None, 'unconfirmed'
+    if raw.get('isWeight') is True or (raw.get('features') or {}).get('isWeight') is True:
+        return None, 'identity_changed'
+    stamp = now()
+    offer = exact_pickup_price(raw, old.store, stamp, old.name)
+    availability = exact_pickup_availability(raw)
+    if offer is None and availability == 'unknown':
+        return None, 'unconfirmed'
+    if offer is None:
+        amount, unit = amount_from_name(raw['name'])
+        offer = old.model_copy(update={
+            'name': clean(raw['name']), 'amount': amount, 'amount_unit': unit,
+            'price_is_reference_only': True, 'cache_hit': False,
+        })
+    offer.availability = availability
+    offer.stock = None
+    if availability != 'unknown':
+        offer.stock_observed_at = stamp
+        offer.stock_evidence = EXACT_PICKUP_STOCK
+    return offer, 'unconfirmed'
+
+
 async def read_lenta(t,old):
     from .lenta import BASE,CHANNEL,parse_product,parse_product_detail
     params = {'stores':old.store.id, 'channel':CHANNEL, 'retailBrand':'lo'}
@@ -413,7 +459,8 @@ async def read_magnolia(transport, pairs, results):
                     results[i] = (None,status)
 
 
-async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,magnit_independent_fields=False):
+async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,magnit_independent_fields=False,
+                         lenta_exact_only=False):
     if not 1<=len(items)<=max_items:raise ValueError('За один раз обновляется от 1 до 20 выбранных позиций.')
     start=asyncio.get_running_loop().time();output=[]
     groups={}
@@ -498,6 +545,15 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
                         if isinstance(rows,list):
                             for (i,_),row in zip(safe,rows):results[i]=(row,'unconfirmed')
                 elif source=='lenta':
+                    if publisher_retry_after(getattr(engine.transport, 'runtime', None), 'lenta') > time():
+                        for i, _ in pairs:
+                            results[i] = (None, 'network_blocked')
+                        return
+                    if lenta_exact_only:
+                        for i, old in pairs:
+                            results[i] = (await read_exact_lenta(engine.transport, old)
+                                          if allowed(old) and has_exact_pickup_card(old) else (None, 'not_supported'))
+                        return
                     missing=[]
                     for i, old in pairs:
                         if not allowed(old) or not old.store or not old.store_context_verified:
@@ -551,8 +607,9 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
         if new:
             if not context_equal(old,new):status='context_changed';new=None
             elif not same_variant(old,new):status='identity_changed';new=None
-            elif (magnit_independent_fields and new.source=='magnit' and new.stock_evidence=='magnit_branch_detail'
-                  and new.price_is_reference_only):
+            elif (new.price_is_reference_only and new.stock_evidence == BACKGROUND_STOCK_EVIDENCE.get(new.source)
+                  and ((new.source == 'magnit' and magnit_independent_fields)
+                       or (new.source == 'lenta' and lenta_exact_only))):
                 status='availability_only'
             else:status='unavailable' if new.availability=='unavailable' else 'refreshed'
         output.append({'reference':reference_key(old),'status':status,'old':old.model_dump(),
@@ -567,7 +624,8 @@ async def _refresh_batch(engine,items,request,*,budget_seconds=90,max_items=20,m
     return {'items':output,'budget_seconds':budget_seconds,'elapsed_seconds':round(asyncio.get_running_loop().time()-start,2)}
 
 
-async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,magnit_independent_fields=False):
+async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch=None,
+                  magnit_independent_fields=False,lenta_exact_only=False):
     """One bounded refresh, yielding completed batches for durable partial results."""
     if not 1<=len(items)<=max_items:raise ValueError(f'За один раз обновляется от 1 до {max_items} выбранных позиций.')
     from .progress import current_progress
@@ -578,12 +636,13 @@ async def refresh(engine,items,request,*,budget_seconds=90,max_items=50,on_batch
         if remaining<=0:
             rows=[{'reference':reference_key(o),'old':o.model_dump(),'current':None,'status':'budget_exhausted','checked_at':now()} for o in chunk]
         else:rows=(await _refresh_batch(engine,chunk,request,budget_seconds=remaining,
-                                       magnit_independent_fields=magnit_independent_fields))['items']
+                                       magnit_independent_fields=magnit_independent_fields,
+                                       lenta_exact_only=lenta_exact_only))['items']
         for r in rows:r['observation']=observation(r['current'] or r['old'],r['status'],r['checked_at'])
         output.extend(rows)
         if on_batch is not None:on_batch(offset,rows)
         good=[Offer.model_validate(r['current']) for r in rows if r.get('current') and (
-            r['status']=='refreshed' or (magnit_independent_fields and r['status']=='unavailable'
+            r['status']=='refreshed' or ((magnit_independent_fields or lenta_exact_only) and r['status']=='unavailable'
                                         and r['observation']['price_observation_fresh']))]
         for source in {o.source for o in good}:
             result=SourceResult(source=source,status='partial',offers=[o for o in good if o.source==source],message='Точечная проверка выбранного товара')
