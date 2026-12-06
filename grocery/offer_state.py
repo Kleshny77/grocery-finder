@@ -66,6 +66,8 @@ def catalog_availability_observation(offer, check_status='not_checked', *, as_of
         return lenta_pickup_observation(offer,value,sku,store,check_status,as_of,max_age)
     if offer.get('source') == 'dixy' and offer.get('sales_channel') in {'direct','dixy_web_store'}:
         return dixy_site_purchase_observation(offer,value,sku,store,check_status,as_of,max_age)
+    if offer.get('source') == 'krasnoe_beloe' and offer.get('sales_channel') == 'direct':
+        return kb_catalog_observation(offer,value,sku,store,check_status,as_of,max_age)
     if offer.get('source') != 'globus' or offer.get('sales_channel') != 'direct':
         return None
     state = matching_storefront_status(value, sku=sku, store_id=store)
@@ -81,6 +83,29 @@ def catalog_availability_observation(offer, check_status='not_checked', *, as_of
             'sku': sku, 'store_id': store, 'observed_at': stamp, 'fresh': fresh,
             'label': labels[state] if fresh else 'Прошлая проверка онлайн-витрины: ' + labels[state].lower(),
             'physical_stock_verified': False}
+
+
+def kb_catalog_observation(offer, value, sku, store, check_status, as_of, max_age):
+    from .kb_availability import matching_availability
+
+    if (offer.get('store_context_verified') is not True or offer.get('fulfillment') != 'pickup'
+            or offer.get('id') != f'{store}:mobile:{sku}'
+            or not matching_availability(value, sku, store, offer['store'].get('address'))):
+        return None
+    stamp = value.get('observed_at')
+    age = evidence_age(stamp, as_of=as_of)
+    if age is None or age < 0:
+        return None
+    fresh = check_status not in FAILED_CHECKS and age <= max_age and not offer.get('cache_hit', False)
+    if quantity_range := value.get('published_quantity_range'):
+        state = 'available'
+        label = 'Приложение К&Б для этого филиала показывает «' + quantity_range + '»'
+    else:
+        state = 'unknown'
+        label = ('Приложение К&Б вернуло противоречивые данные о наличии'
+                 if value['availability_reason'] == 'availability_signals_conflict'
+                 else 'Наличие в приложении К&Б неизвестно')
+    return {**value, 'state':state, 'fresh':fresh, 'label':label if fresh else 'Прошлая проверка: '+label.lower()}
 
 
 def lenta_pickup_observation(offer, value, sku, store, check_status, as_of, max_age):

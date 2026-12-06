@@ -16,6 +16,7 @@ from urllib.parse import quote
 import httpx
 from .budget import BudgetClient, BudgetExceeded, source_deadline
 from .catalog_progress import observation_day
+from .kb_availability import published_availability
 
 from .models import Offer, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
@@ -146,19 +147,24 @@ def store_results(data, product, targets, stamp):
     observations = []
     for code, store in targets.items():
         rows = rows_by_code[code]
-        offer = None
+        offer = card = None
         if not rows:
             gap = 'shop_not_returned'
         elif len(rows) != 1:
             gap = 'ambiguous_shop_rows'
         elif not same_shop(rows[0], store, code):
             gap = 'shop_context_unverified'
-        elif rows[0].get('hidden_price') is True:
-            gap = 'hidden_price'
         else:
-            offer = shop_offer(product, rows[0], store, code, stamp)
-            gap = None if offer else 'price_missing'
-        observations.append((code, offer, gap))
+            row = rows[0]
+            card = published_availability(row, product, store, code, stamp)
+            if row.get('hidden_price') is True:
+                gap = 'hidden_price'
+            else:
+                offer = shop_offer(product, row, store, code, stamp)
+                gap = None if offer else 'price_missing'
+            if offer is not None and card is not None:
+                offer.metrics['catalog_availability'] = card
+        observations.append((code, offer, gap, card))
     return observations
 
 
@@ -544,6 +550,7 @@ class KBMobile:
         start = state['next_offset']
         products = state['kb_products']
         outcomes = {code:{} for code in targets}
+        cards = {code:{} for code in targets}
         processed, offers, unpriced = [], [], []
         stop_reason = discovery_stop
         failure = None
@@ -572,9 +579,12 @@ class KBMobile:
                 failure = code
                 break
             processed.append(code)
-            hidden_here = []
-            for mobile_id, offer, gap in readings:
+            unpriced_here = []
+            unpriced_availability = {}
+            for mobile_id, offer, gap, card in readings:
                 outcomes[mobile_id][code] = gap
+                if card is not None:
+                    cards[mobile_id][code] = card
                 if offer is not None:
                     if category is not None:
                         offer.metrics['catalog_read'] = dict(scope='published_category',
@@ -584,10 +594,14 @@ class KBMobile:
                             API+'/v1/products/?city_id='+str(CITY)+'&category_id='+str(category['category_id'])])
                     offers.append(offer)
                 elif gap in {'hidden_price','price_missing'}:
-                    hidden_here.append(targets[mobile_id].id)
-            if hidden_here:
+                    store_id = targets[mobile_id].id
+                    unpriced_here.append(store_id)
+                    if card is not None:
+                        unpriced_availability[store_id] = card
+            if unpriced_here:
                 unpriced.append(dict(product_id=code, name=product['name'], measure=product['measure'],
-                    store_ids=hidden_here, review_reference='mobile:'+code, observed_at=stamp,
+                    store_ids=unpriced_here, catalog_availability_by_store=unpriced_availability,
+                    review_reference='mobile:'+code, observed_at=stamp,
                     reason='В ответе этого филиала нет раскрытой числовой цены'))
 
         end = start+len(processed)
@@ -614,6 +628,7 @@ class KBMobile:
         checkpoint = {
             **state, 'offset':start, 'next_offset':end if end < len(products) else None,
             'product_ids':processed, 'pages_read':len(processed), 'kb_batch_outcomes':outcomes,
+            'kb_batch_cards':cards,
             'unresolved_product_ids':sorted(gaps_by_product),
             'unresolved_reasons':{sku:next(iter(reasons)) if len(reasons)==1 else 'some_store_prices_unverified'
                                   for sku,reasons in gaps_by_product.items()},
@@ -641,7 +656,8 @@ class KBMobile:
             read_method='api' if processed or state['discovery_complete'] or category is not None and category['pages_read'] else 'access_check',truncated=True,
             browser_evidence=evidence,
             message=f'К&Б: {end} из {len(products)} кандидатов сохранённой выдачи проверены по филиалам. '
-                    'Числовые цены отмечены отдельно; скрытые цены и остаток неизвестны.')
+                    'Цена и диапазон наличия из мобильного каталога показаны отдельно. '
+                    'Остаток на полке неизвестен.')
 
     async def read_catalog(self, client, req):
         selection = food_category_selection(req.query)

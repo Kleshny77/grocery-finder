@@ -1261,6 +1261,8 @@ class CatalogProgress:
         for r in rows:
             branch_cards = r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards')
             x5_stock = r['source']=='pyaterochka' and r['channel']=='direct'
+            kb_stock = r['source']=='krasnoe_beloe' and r['channel']=='direct' and r['scope'] in {
+                'city_search_then_mobile_store_prices','city_category_then_mobile_store_prices'}
             if addressed_pass(r) and (previous := previous_dixy.get(r['key'])):
                 address, summary = previous
                 if address == normalized_address(r['store'].get('address')):
@@ -1289,10 +1291,10 @@ class CatalogProgress:
             if branch_cards:
                 r['catalog_field_coverage'] = amwine_card_fields(r)
                 r['physical_shelf_verified'] = False
-            if branch_cards or r['key'] in perekrestok_fields or x5_stock:
+            if branch_cards or r['key'] in perekrestok_fields or x5_stock or kb_stock:
                 r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),
                     r.get('sku_card_observations',{}),clock)
-            if x5_stock:
+            if x5_stock or kb_stock:
                 r['physical_shelf_verified'] = False
             if r['source']=='magnolia' and r.get('scope')=='published_product_category':
                 if (pending := pending_magnolia.get(r['key'])) and pending['from_started_at']==r['started_at']:
@@ -1376,6 +1378,12 @@ class CatalogProgress:
                     'nutrition_not_read':sum(card.get('nutrition_status')=='not_read' for card in saved_cards.values()),
                     'physical_stock_verified':False,
                 }
+                if kb_stock:
+                    r['card_observations'].update(
+                        availability_conflicts=sum(card.get('availability_reason')=='availability_signals_conflict'
+                                                   for card in saved_cards.values()),
+                        without_exact_availability_row=r['unique_products_read']-len(saved_cards),
+                    )
                 if branch_cards:
                     nutrition_states = Counter(card.get('nutrition_status') for card in saved_cards.values())
                     r['card_observations'].update(nutrition_partial=nutrition_states['partial'],

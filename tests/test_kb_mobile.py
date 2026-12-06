@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 import json
 import sqlite3
@@ -19,6 +20,7 @@ STORE = Store(id='3743488', name='К&Б', address='ул. Амурская, 1А, 
 PRODUCT = dict(product_id=32988, name='Мороженое Мишка на полюсе', measure='100 г', price=1, hidden_price=True)
 SHOP = dict(shop_id=21126, name=STORE.address, latitude=STORE.latitude, longitude=STORE.longitude, price='59.99')
 PHOTO = ('https://img.retail-kb.kbapp.ru/i/' + 'a'*32 + '/450x1200/cc/cc/' + 'c'*32 + '.jpg')
+IN_STOCK = dict(available_shop=True, quantity=18, desc_quantity='Больше 10 шт')
 
 
 def test_only_exact_branch_price_is_used_and_city_price_never_substituted():
@@ -49,6 +51,58 @@ def test_mobile_photo_binding_requires_an_explicit_matching_package():
         offer = shop_offer(item, SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
         offer.metrics['product_photo']['package_measure'] = altered
         assert saved_photo(offer) is None
+
+
+@pytest.mark.parametrize(('published', 'expected', 'reason'), [
+    (IN_STOCK, 'in_stock', None),
+    (dict(available_shop=True, quantity=2, desc_quantity='Не более 3 шт'), 'limited', None),
+    (dict(available_shop=True, quantity=4, desc_quantity='От 4 до 10 шт'), 'in_stock', None),
+    (dict(available_shop=False, quantity=1, desc_quantity='Не более 3 шт'), 'unknown', 'availability_signals_conflict'),
+    (dict(available_shop=True, quantity=1, desc_quantity='Больше 10 шт'), 'unknown', 'availability_signals_conflict'),
+    (dict(available_shop=True, quantity='18', desc_quantity='Больше 10 шт'), 'unknown', 'availability_signals_missing'),
+    (dict(available_shop=False, quantity=0, desc_quantity='Нет в наличии'), 'unknown', 'availability_signals_missing'),
+])
+def test_kb_stock_comes_from_agreeing_signals_in_the_exact_branch_row(published, expected, reason):
+    from grocery.kb_mobile import store_results
+    from grocery.offer_state import catalog_availability_observation
+
+    product = dict(PRODUCT, product_id=str(PRODUCT['product_id']))
+    now = datetime.now(timezone.utc)
+    data = dict(PRODUCT, shops=[dict(SHOP, **published)])
+    _, offer, gap, card = store_results(data, product, {'21126':STORE}, now.isoformat())[0]
+    assert gap is None and offer.stock is None and offer.availability == 'unknown'
+    assert card['published_availability'] == expected and card.get('availability_reason') == reason
+    assert 'quantity' not in card and card['physical_stock_verified'] is False
+    projected = catalog_availability_observation(offer.model_dump(), as_of=now)
+    assert projected['state'] == ('unknown' if expected=='unknown' else 'available') and projected['fresh']
+    assert not catalog_availability_observation(offer.model_dump(), as_of=now+timedelta(minutes=6))['fresh']
+    offer.metrics['catalog_availability']['store_address'] = 'Москва, другой филиал'
+    assert catalog_availability_observation(offer.model_dump(), as_of=now) is None
+
+
+@pytest.mark.asyncio
+async def test_selected_kb_card_uses_the_same_addressed_availability_and_rejects_another_product():
+    from grocery.selected_refresh import read_kb
+
+    old = shop_offer(PRODUCT, SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
+
+    class Reader:
+        def __init__(self):
+            self.name = PRODUCT['name']
+
+        async def get(self, _client, route, **params):
+            if '/shops/find' in route:
+                return {'shops':[SHOP]}
+            if route.startswith('/v2/products/'):
+                return PRODUCT
+            return dict(PRODUCT, name=self.name, shops=[dict(SHOP, **IN_STOCK)])
+
+    reader = Reader()
+    current = await read_kb(reader, None, old)
+    assert current.metrics['catalog_availability']['published_quantity_range'] == 'Больше 10 шт'
+    assert current.stock is None
+    reader.name = 'Другой продукт'
+    assert await read_kb(reader, None, old) is None
 
 
 @pytest.mark.asyncio
@@ -290,9 +344,9 @@ async def test_kb_manifest_resumes_and_preserves_each_branch_outcome(tmp_path, m
         sku = int(route.split('/')[-3])
         calls.append(sku)
         assert params == {'shop_ids[0]':'21126','shop_ids[1]':'21127','shop_ids[2]':'21128'}
-        exact = dict(PRODUCT, product_id=sku, shops=[SHOP])
+        exact = dict(PRODUCT, product_id=sku, shops=[dict(SHOP, **IN_STOCK)])
         if sku == 101:
-            exact['shops'].append(dict(branches[1],hidden_price=True,price=44))
+            exact['shops'].append(dict(branches[1], **IN_STOCK, hidden_price=True, price=44))
         if start and sku == 102:
             if first_stop == 'budget':
                 raise BudgetExceeded
@@ -327,6 +381,12 @@ async def test_kb_manifest_resumes_and_preserves_each_branch_outcome(tmp_path, m
         assert earlier['mobile:21127']['sku_price_gaps'] == {'101':'hidden_price'}
         assert earlier['mobile:21128']['sku_price_gaps'] == {'101':'shop_not_returned'}
         assert not earlier['mobile:21127']['sku_prices'] and not earlier['mobile:21128']['sku_prices']
+        assert earlier['mobile:21127']['sku_card_observations']['101']['published_availability'] == 'in_stock'
+        assert earlier['mobile:21128']['sku_card_observations'] == {}
+        kb = next(row for row in initial['sources'] if row['source']=='krasnoe_beloe')
+        unpriced = kb['last_check']['browser_evidence']['unpriced_products'][0]['catalog_availability_by_store']
+        assert unpriced['mobile:21127']['published_quantity_range'] == 'Больше 10 шт'
+        assert first_offer['metrics']['catalog_availability']['state'] == 'available'
         assert calls == ['directory','search',101,102]
         if first_stop != 'budget':
             # The failure is recoverable after the scheduler's normal backoff.
@@ -354,6 +414,10 @@ async def test_kb_manifest_resumes_and_preserves_each_branch_outcome(tmp_path, m
         assert row['status']=='complete' and row['seen_ids']==['101','102','103']
         assert row['unresolved_ids']==['101','102','103'] and not row['full_assortment_verified']
         assert len(depth)==3 and all(not p['complete'] and p['total'] is None and p['end_reached'] for p in depth)
+        statuses = {p['store']['id']:p for p in depth}
+        assert statuses['mobile:21127']['freshness']['catalog_availability']['available'] == 1
+        assert statuses['mobile:21127']['freshness']['price']['unknown'] == 3
+        assert statuses['mobile:21128']['freshness']['catalog_availability']['unknown'] == 3
         retained = per_store_prices()
         assert retained['mobile:21126']['sku_prices']['101']==proof
         assert retained['mobile:21127']['sku_price_gaps']['101']=='hidden_price'
@@ -387,8 +451,8 @@ def test_kb_duplicate_rows_are_unresolved_even_for_two_valid_numbers():
     from grocery.kb_mobile import store_results
     product = {'product_id':str(PRODUCT['product_id']),'name':PRODUCT['name'],'measure':'100 г'}
     data = dict(PRODUCT,shops=[SHOP,dict(SHOP,price=50)])
-    code, offer, gap = store_results(data,product,{'21126':STORE},'now')[0]
-    assert code=='21126' and offer is None and gap=='ambiguous_shop_rows'
+    code, offer, gap, card = store_results(data,product,{'21126':STORE},'now')[0]
+    assert code=='21126' and offer is None and gap=='ambiguous_shop_rows' and card is None
 
 
 def test_kb_scopes_and_filters_do_not_merge_branch_progress(tmp_path):

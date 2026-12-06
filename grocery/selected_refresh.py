@@ -11,7 +11,7 @@ from .normalize import clean,number,finalize_offer,distance
 from .ranking import normalized_address
 from .market import variant_name_tokens
 from .shopping import allowed,reference_key
-from .kb_mobile import KBMobile,API as KB_API,same_shop,shop_offer
+from .kb_mobile import KBMobile,CatalogError,same_shop,store_results
 from .background_x5 import BackgroundX5
 from .x5 import (ordinary_price,quantity_promotion,native_nutrition,conflicting_store,single_item_sale,
                  package_title,stock_signal,x5_access_failure)
@@ -69,10 +69,15 @@ async def read_kb(reader,client,old):
         if len(found)!=1:return None
         code=str(found[0]['shop_id'])
     product=await reader.get(client,'/v2/products/'+pid,city_id=664,shop_id=code)
+    if not isinstance(product,dict) or str(product.get('product_id'))!=pid or not clean(product.get('name')):
+        return None
+    product = {**product, 'product_id':pid, 'name':clean(product['name']), 'measure':clean(product.get('measure'))}
     data=await reader.get(client,'/v1/products/'+pid+'/where_buy/664',**{'shop_ids[0]':code})
-    if str(product.get('product_id'))!=pid or str(data.get('product_id'))!=pid:return None
-    rows=[r for r in data.get('shops',[]) if str(r.get('shop_id'))==code]
-    return shop_offer(product,rows[0],old.store,code,now()) if len(rows)==1 else None
+    try:
+        (_, offer, _, _), = store_results(data, product, {code:old.store}, now())
+    except CatalogError:
+        return None
+    return offer
 
 
 def has_saved_x5_identity(offer):
