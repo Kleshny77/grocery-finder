@@ -829,10 +829,13 @@ def validated_page(data,store_id,offset,seen):
         raise ValueError('store_context_mismatch')
     if any(str(r.get('catalogType'))!='1' for r in rows):raise ValueError('catalog_mode_mismatch')
     if len(ids)!=len(set(ids)) or set(ids)&seen:raise ValueError('repeated_page')
-    has_more=p.get('hasMore');next_offset=p.get('nextOffset') if has_more is True else None
-    if not isinstance(has_more,bool):raise ValueError('invalid_continuation')
-    total=p.get('totalCount')
-    if not isinstance(total,int) or total<offset+len(rows):raise ValueError('invalid_total')
+    has_more = p.get('hasMore')
+    next_offset = p.get('nextOffset')
+    if not isinstance(has_more, bool) or (not has_more and next_offset is not None):
+        raise ValueError('invalid_continuation')
+    total = p.get('totalCount')
+    if type(total) is not int or total < offset + len(rows):
+        raise ValueError('invalid_total')
     fixed_window = p.get('limit') == PAGE_SIZE and offset % PAGE_SIZE == 0
     if has_more:
         if not rows or type(next_offset) is not int:

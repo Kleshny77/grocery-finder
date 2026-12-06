@@ -176,9 +176,9 @@ def product_evidence(start_row, donor_page, donor_row, target_row, donor, local,
 
 def reused_category_fields(snapshots, child, context, target_rows, local_details, clock):
     if context['source'] != 'magnit' or context['channel'] != 'magnit_in_store' or not context.get('category'):
-        return None, {}
+        return None, {}, set()
     if not (windows := linked_windows(snapshots, child)):
-        return None, {}
+        return None, {}, set()
     start, end = windows
     donors = {row['sku']: (page, row) for page in snapshots.pages(end) for row in page['rows']}
     earlier = {row['sku']: row for page in snapshots.pages(start) for row in page['rows']}
@@ -200,19 +200,26 @@ def reused_category_fields(snapshots, child, context, target_rows, local_details
                 fields.pop('photo')
             if fields:
                 reused[sku] = fields
-    return end, reused
+    return end, reused, set(details)
 
 
 def snapshot_field_evidence(snapshots, ident, context, rows, details, clock):
     from .magnit_listing_fields import automatic_listing_fields, reused_listing_fields
 
-    parent, fields = reused_category_fields(snapshots, ident, context, rows, details, clock)
+    parent, fields, checked_by_parent = reused_category_fields(snapshots, ident, context, rows, details, clock)
+    provenance = {}
     if parent:
-        return {'parent_snapshot_id': parent}, fields
-    donor, fields = reused_listing_fields(snapshots, ident, context, rows, details, clock)
+        provenance['parent_snapshot_id'] = parent
+        # A category link should preserve independent evidence for products
+        # the parent never read directly, while keeping any direct rejection.
+        rows = {sku: row for sku, row in rows.items() if sku not in checked_by_parent}
+        if not rows:
+            return provenance, fields
+    donor, fallback = reused_listing_fields(snapshots, ident, context, rows, details, clock)
     if donor:
-        return {'donor_snapshot_id': donor}, fields
-    return automatic_listing_fields(snapshots,ident,context,rows,details,clock)
+        return provenance | {'donor_snapshot_id': donor}, fallback | fields
+    automatic, fallback = automatic_listing_fields(snapshots,ident,context,rows,details,clock)
+    return provenance | automatic, fallback | fields
 
 
 def reuse_summary(provenance, reused):

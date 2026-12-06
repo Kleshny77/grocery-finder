@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.catalog_category_audit import CatalogCategoryAuditRequest
-from grocery.catalog_category_fields import link_category_fields
+from grocery.catalog_category_fields import link_category_fields, snapshot_field_evidence
 from grocery.deep_catalog import (CATEGORY_SCOPE, CatalogSnapshots, listing_variant_fingerprint,
                                   ordered_listing_variants)
 from grocery.promotion_scan import install
@@ -31,6 +31,7 @@ def stamp(seconds):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('case', 'expected_status', 'expected_reason'), [
     ('matched', 'matched', None),
+    ('assorted_variant', 'matched', None),
     ('missing_one_child', 'inconclusive', 'missing_child_snapshots'),
     ('missing_all_children', 'inconclusive', 'missing_child_snapshots'),
     ('parent_changed', 'inconclusive', 'parent_changed'),
@@ -59,9 +60,13 @@ async def test_magnit_category_audit_compares_bracketed_child_union(tmp_path, mo
                     'menu_first_observed_at':stamp(39 if node == MILK else -1)}
         ident = snapshots.start('magnit', store, 'magnit_in_store', {}, 40, scope=CATEGORY_SCOPE,
                                 category=category, **menu)
-        rows = [{'sku': sku, 'name': f'Товар {sku}', 'offer': None, 'price_state': 'price_missing'} for sku in skus]
+        rows = [{'sku': sku, 'name': f'Товар {sku} 200 г', 'offer': None, 'price_state': 'price_missing'} for sku in skus]
+        if case == 'assorted_variant':
+            for row in rows:
+                if row['sku'] == '1002':
+                    row['name'] = 'Яйца С1 в ассортименте 10 шт'
         if case == 'variant_differs' and node == MILK:
-            rows[-1]['name'] += ' 200 г'
+            rows[-1]['name'] = f'Товар {rows[-1]["sku"]} 300 г'
         replay = {'category_id': node['id'], 'total': len(skus), 'ordered_sku_ids': skus,
                   'observed_at': stamp(started + 2)}
         total = len(skus)
@@ -104,6 +109,27 @@ async def test_magnit_category_audit_compares_bracketed_child_union(tmp_path, mo
         assert comparison['parent_unique_skus'] == comparison['child_unique_skus'] == 3
         assert comparison['skus_in_multiple_children'] == 1
         assert comparison['parent_only_count'] == comparison['child_only_count'] == int(expected_status == 'different')
+        expected_variants = 2 if case == 'assorted_variant' else 3
+        assert comparison['parent_unique_variants'] == comparison['child_unique_variants'] == expected_variants
+        assert comparison['parent_unresolved_variant_skus'] == comparison['child_unresolved_variant_skus'] == 3 - expected_variants
+
+
+def test_parent_link_preserves_independent_evidence_only_for_unchecked_products(monkeypatch):
+    rows = {sku: {'sku': sku} for sku in ('1001', '1002', '1003')}
+    parent_fields = {'1001': {'exact_name': {'value': 'Товар 1001 200 г'}}}
+    old_fields = {'1002': {'exact_name': {'value': 'Товар 1002 200 г'}}}
+    monkeypatch.setattr('grocery.catalog_category_fields.reused_category_fields',
+                        lambda *_: ('parent', parent_fields, {'1001', '1003'}))
+    monkeypatch.setattr('grocery.magnit_listing_fields.reused_listing_fields', lambda *_: (None, {}))
+
+    def automatic(snapshots, ident, context, candidates, details, clock):
+        assert candidates == {'1002': rows['1002']}
+        return {'automatic_donor_snapshot_ids': ['older']}, old_fields
+
+    monkeypatch.setattr('grocery.magnit_listing_fields.automatic_listing_fields', automatic)
+    provenance, fields = snapshot_field_evidence(None, 'child', {}, rows, {}, CLOCK)
+    assert provenance == {'parent_snapshot_id': 'parent', 'automatic_donor_snapshot_ids': ['older']}
+    assert fields == parent_fields | old_fields
 
 
 YOGURT_SKU = '1003'

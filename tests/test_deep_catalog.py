@@ -5,7 +5,7 @@ import pytest
 
 from grocery.catalog_progress import CatalogProgress
 from grocery.deep_catalog import CATEGORY_SCOPE, CatalogSnapshots, published_evidence
-from grocery.magnit_scan import SORT, magnit_detail_observation, scan_snapshot
+from grocery.magnit_scan import SORT, magnit_detail_observation, scan_snapshot, validated_page
 from grocery.models import Store
 from grocery.promotion_scan import PromotionScanRequest
 
@@ -563,6 +563,24 @@ def test_snapshot_combines_nutrition_sources_without_changing_individual_counter
             assert evidence.get('values') is None, case
 
 
+@pytest.mark.parametrize(('pagination_fields', 'reason'), [
+    ({'nextOffset': 1}, 'invalid_continuation'),
+    ({'nextOffset': None, 'totalCount': True}, 'invalid_total'),
+    ({'nextOffset': None}, None),
+    ({}, None),
+])
+def test_magnit_terminal_page_validates_cursor_and_total(pagination_fields, reason):
+    rows = [{'id': '123', 'storeCode': '500', 'catalogType': '1'}]
+    data = {'items': rows, 'pagination': {
+        'offset': 0, 'limit': 40, 'hasMore': False, 'totalCount': 1, **pagination_fields,
+    }}
+    if reason is not None:
+        with pytest.raises(ValueError, match=reason):
+            validated_page(data, '500', 0, set())
+    else:
+        assert validated_page(data, '500', 0, set()) == (rows, None, 1)
+
+
 @pytest.mark.asyncio
 async def test_existing_promotion_collector_resumes_after_interruption_without_double_count(tmp_path):
     class Source:
@@ -572,7 +590,7 @@ async def test_existing_promotion_collector_resumes_after_interruption_without_d
             self.calls.append(i)
             if i==40 and self.calls.count(40)==1:
                 raise TimeoutError('probe')
-            return {'pagination':{'offset':i,'limit':40,'hasMore':i==0,'nextOffset':40,'totalCount':41},
+            return {'pagination':{'offset':i,'limit':40,'hasMore':i==0,'nextOffset':40 if i==0 else None,'totalCount':41},
                 'items':[{'id':str(j),'name':f'Творог {j} 200 г','price':12000,'quantity':3,
                           'storeCode':'500','catalogType':'1'} for j in range(i+1,min(41,i+40)+1)]}
     depth = CatalogProgress(tmp_path)
@@ -597,7 +615,7 @@ async def test_catalog_order_is_sent_and_cannot_change_mid_snapshot(tmp_path):
         async def post(self, path, body):
             i = body['pagination']['offset']
             self.sorts.append(body['sort'])
-            return {'pagination':{'offset':i,'limit':40,'hasMore':i==0,'nextOffset':40,'totalCount':41},
+            return {'pagination':{'offset':i,'limit':40,'hasMore':i==0,'nextOffset':40 if i==0 else None,'totalCount':41},
                 'items':[{'id':str(j),'name':f'Творог {j} 200 г','price':12000,
                           'storeCode':'500','catalogType':'1'} for j in range(i+1,min(41,i+40)+1)]}
     depth = CatalogProgress(tmp_path)

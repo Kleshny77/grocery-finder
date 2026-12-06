@@ -96,20 +96,31 @@ def reconcile_category(snapshots, request):
             or (last[1]-first[0]).total_seconds()>MAX_AUDIT_SECONDS):
         return result | {'reason':'snapshots_outside_observation_window'}
 
-    starts, *children, ends = [sku_variants(snapshots.pages(ident)) for ident in ids]
+    pages = [snapshots.pages(ident) for ident in ids]
+    starts, *children, ends = [sku_variants(listing) for listing in pages]
     if starts!=ends:
         return result | {'reason':'parent_changed'}
     if any(not name for listing in (starts,*children) for _,name in listing):
         return result | {'reason':'variant_identity_unverified'}
     child_memberships = Counter(sku for listing in children for sku,_ in listing)
-    child_variants = {pair for listing in children for pair in listing}
-    parent_variants = set(starts)
-    parent_only = parent_variants-child_variants
-    child_only = child_variants-parent_variants
+    child_labels = {pair for listing in children for pair in listing}
+    parent_labels = set(starts)
+    parent_only = parent_labels-child_labels
+    child_only = child_labels-parent_labels
+
+    from .catalog_category_fields import listing_variant
+
+    exact = [{variant for page in listing for row in page['rows'] if (variant := listing_variant(row))}
+             for listing in pages]
+    parent_variants = exact[0] & exact[-1]
+    child_variants = set().union(*exact[1:-1])
     comparison = {
-        'parent_unique_skus':len(parent_variants),
+        'parent_unique_skus':len(parent_labels),
         'child_unique_skus':len(child_memberships),
+        'parent_unique_variants':len(parent_variants),
         'child_unique_variants':len(child_variants),
+        'parent_unresolved_variant_skus':len(parent_labels)-len(parent_variants),
+        'child_unresolved_variant_skus':len(set(child_memberships)-{variant[0] for variant in child_variants}),
         'skus_in_multiple_children':sum(count>1 for count in child_memberships.values()),
         'parent_only_count':len(parent_only),'child_only_count':len(child_only),
         'parent_only_sku_sample':sorted({sku for sku,_ in parent_only})[:DIFFERENCE_SAMPLE],
