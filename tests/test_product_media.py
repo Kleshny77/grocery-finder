@@ -23,6 +23,39 @@ def encoded(fmt):
 JPEG, WEBP = encoded('JPEG'), encoded('WEBP')
 
 
+@pytest.mark.asyncio
+async def test_kb_list_reuses_photo_for_the_same_package_and_refetches_when_publisher_url_changes(tmp_path):
+    from types import SimpleNamespace
+
+    from grocery.list_workflow import Media
+    from grocery.models import Offer
+    from grocery.product_media import attach_photo
+
+    urls = ['https://img.retail-kb.kbapp.ru/i/'+'a'*32+'/450x1200/cc/cc/'+char*32+'.jpg'
+            for char in 'cd']
+    calls = []
+
+    def handle(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, headers={'Content-Type':'image/jpeg'}, content=JPEG)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        media = Media(SimpleNamespace(transport=SimpleNamespace(runtime=tmp_path, http=http)))
+        offer = Offer(id='42:mobile:32988', catalog_product_id='32988', source='krasnoe_beloe',
+                      name='Мороженое Мишка на полюсе', amount=100, amount_unit='g', price_rub=59.99)
+        attach_photo(offer, '32988', offer.name, urls[:1], offer.observed_at, package_measure='100 г')
+        row = {'offer':offer.model_dump()}
+        await media.prepare([row])
+        assert row['media']['cached_image'] and row['media']['primary_url'] == urls[0]
+        await media.prepare([row])
+        assert calls == urls[:1]
+        attach_photo(offer, '32988', offer.name, urls[1:], offer.observed_at, package_measure='100 г')
+        revised = {'offer':offer.model_dump()}
+        await media.prepare([revised])
+    assert calls == urls and revised['media']['primary_url'] == urls[1]
+    assert revised['media']['cached_image'] != row['media']['cached_image']
+
+
 def png_chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind+data))
 

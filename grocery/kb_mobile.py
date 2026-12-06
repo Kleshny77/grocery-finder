@@ -19,6 +19,7 @@ from .catalog_progress import observation_day
 
 from .models import Offer, SourceResult, Store, now
 from .normalize import amount_from_name, clean, distance, finalize_offer, number
+from .product_media import attach_photo, image_url
 from .ranking import normalized_address, relevance
 
 API = 'https://retail-kb.kbapp.ru/api'
@@ -74,7 +75,14 @@ def category_product_candidate(row):
     name = clean(row.get('name'))
     if not code.isascii() or not code.isdecimal() or int(code) <= 0 or not name:
         return None
-    return {'product_id': code, 'name': name, 'measure': clean(row.get('measure'))}
+    return product_metadata(row, code, name, clean(row.get('measure')))
+
+
+def product_metadata(row, code, name, measure):
+    product = {'product_id': code, 'name': name, 'measure': measure}
+    if photo := image_url('krasnoe_beloe', row.get('img')):
+        product.update(img=photo, photo_observed_at=now())
+    return product
 
 
 def usable_category_manifest(category):
@@ -112,7 +120,7 @@ def product_candidate(row, req):
     amount, unit = amount_from_name(measure)
     candidate = Offer(id=code, source='krasnoe_beloe', name=name, price_rub=1, amount=amount, amount_unit=unit)
     if relevance(candidate, req):
-        return {'product_id':code, 'name':name, 'measure':measure}
+        return product_metadata(row, code, name, measure)
 
 
 def check_product_lookup(data, product):
@@ -216,7 +224,7 @@ def shop_offer(product, row, store, mobile_id, stamp):
             or not price or not math.isfinite(price) or price <= 0 or not product.get('product_id')):
         return None
     amount, unit = amount_from_name(clean(product.get('measure')))
-    return finalize_offer(Offer(
+    offer = finalize_offer(Offer(
         id=store.id+':mobile:'+str(product['product_id']), source='krasnoe_beloe',
         catalog_product_id=str(product['product_id']), name=clean(product.get('name')),
         price_rub=price, amount=amount, amount_unit=unit,
@@ -227,6 +235,9 @@ def shop_offer(product, row, store, mobile_id, stamp):
             API+'/v1/products/'+str(product['product_id'])+'/where_buy/'+str(CITY)],
         warnings=['Цена из ответа мобильного каталога для этого филиала. '
             'КБЖУ и физический остаток не подтверждены. Ссылка открывает поиск товара на сайте.']))
+    attach_photo(offer, product['product_id'], offer.name, [product.get('img')],
+                 product.get('photo_observed_at', stamp), package_measure=product.get('measure'))
+    return offer
 
 
 class KBMobile:

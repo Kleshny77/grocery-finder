@@ -239,11 +239,14 @@ class Media:
         return None
 
     def key(self,o):
+        from .product_media import saved_photo
         from .ranking import normalized_address
 
         identity = [o.source,o.id,o.name,o.amount,o.amount_unit]
         if o.store and (proof := self.verified_cache_photo(o)):
             identity.extend([o.store.id,normalized_address(o.store.address),proof['url'],proof['sha256']])
+        elif o.source == 'krasnoe_beloe' and (photo := saved_photo(o)):
+            identity.append(photo['images'][0])
         return hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
 
     def cached(self,o):
@@ -254,9 +257,10 @@ class Media:
         except (ValueError,OSError):
             result={}
         title=self.package_title(result)
-        if not package_matches(o,result.get('id'),title):
+        if not package_matches(o,result.get('id'),title,package_measure=result.get('package_measure')):
             result={}
-        photo=photo_binding(o,result.get('id'),title,result.get('images') or [],result.get('observed_at'))
+        photo=photo_binding(o,result.get('id'),title,result.get('images') or [],result.get('observed_at'),
+                            package_measure=result.get('package_measure'))
         if not photo:
             photo=saved_photo(o)
         if not photo:

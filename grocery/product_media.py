@@ -25,6 +25,7 @@ PHOTO_HOSTS = {
     'ozon_fresh': {'ir.ozone.ru'},
     'amwine': {'amwine.ru'},
     'bristol': {'api.mobile.bristol.ru'},
+    'krasnoe_beloe': {'img.retail-kb.kbapp.ru'},
 }
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000
@@ -146,6 +147,9 @@ def image_url(source, url):
                 r'/rails/active_storage/blobs/redirect/[A-Za-z0-9_=-]+--[a-f0-9]{40}/'
                 r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:webp|png|jpe?g)',p.path,re.I)):
             return None
+        if source == 'krasnoe_beloe' and (p.query or p.fragment or not re.fullmatch(
+                r'/i/[0-9a-f]{32}/[0-9]{2,4}x[0-9]{2,4}/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{32}\.jpg', p.path)):
+            return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):
             return url
@@ -179,22 +183,32 @@ def x5_image_urls(data):
     return [urls] if isinstance(urls,str) else urls if isinstance(urls,list) else []
 
 
-def package_matches(offer, sku, title):
+def package_matches(offer, sku, title, *, package_measure=None):
     if offer.source == 'globus' and assorted_product(offer.name):
         return False
     if str(sku)!=str(offer.catalog_product_id or offer.id) or canonical_text(title)!=canonical_text(offer.name):
         return False
     amount,unit=amount_from_name(title)
+    if offer.source == 'krasnoe_beloe':
+        if (assorted_product(offer.name) or not isinstance(package_measure, str)
+                or not re.fullmatch(r'\d+(?:[.,]\d+)?\s*(?:кг|г|мл|л)', package_measure.strip().lower())):
+            return False
+        measured = amount_from_name(package_measure)
+        return (offer.amount is not None and offer.amount > 0
+                and measured == (offer.amount, offer.amount_unit) and (amount is None or measured == (amount, unit)))
     return offer.amount is None or (amount,unit)==(offer.amount,offer.amount_unit)
 
 
-def photo_binding(offer, sku, title, urls, stamp):
-    if not package_matches(offer,sku,title):
+def photo_binding(offer, sku, title, urls, stamp, *, package_measure=None):
+    if not package_matches(offer,sku,title,package_measure=package_measure):
         return None
     verified=list(dict.fromkeys(u for candidate in urls if (u:=image_url(offer.source,candidate))))
     if verified:
-        return {'source':offer.source,'sku':str(sku),'name':title,'images':verified[:10],
-                'observed_at':stamp,'status':'exact_package'}
+        binding = {'source':offer.source,'sku':str(sku),'name':title,'images':verified[:10],
+                   'observed_at':stamp,'status':'exact_package'}
+        if offer.source == 'krasnoe_beloe':
+            binding['package_measure'] = package_measure
+        return binding
     return None
 
 
@@ -205,12 +219,13 @@ def saved_photo(offer):
     title, urls = raw.get('name'), raw.get('images')
     if not isinstance(title,str) or not isinstance(urls,(list,tuple)):
         return None
-    binding = photo_binding(offer,raw.get('sku'),title,urls,raw.get('observed_at'))
+    binding = photo_binding(offer,raw.get('sku'),title,urls,raw.get('observed_at'),
+                            package_measure=raw.get('package_measure'))
     if binding and (proof := verified_photo(offer.source,raw.get('verification'))) and proof['url'] in binding['images']:
         binding['verification'] = proof
     return binding
 
 
-def attach_photo(offer,sku,title,urls,stamp):
-    if binding:=photo_binding(offer,sku,title,urls,stamp):
+def attach_photo(offer,sku,title,urls,stamp,*,package_measure=None):
+    if binding:=photo_binding(offer,sku,title,urls,stamp,package_measure=package_measure):
         offer.metrics['product_photo']=binding

@@ -10,6 +10,7 @@ import pytest
 from grocery.budget import BudgetExceeded
 from grocery.kb_mobile import KBMobile, shop_offer, CatalogError
 from grocery.models import SearchRequest, SourceResult, Store
+from grocery.product_media import saved_photo
 from tests.retail_requests import retail_search_request
 
 
@@ -17,6 +18,7 @@ STORE = Store(id='3743488', name='К&Б', address='ул. Амурская, 1А, 
     latitude=55.807897, longitude=37.758755, distance_m=97)
 PRODUCT = dict(product_id=32988, name='Мороженое Мишка на полюсе', measure='100 г', price=1, hidden_price=True)
 SHOP = dict(shop_id=21126, name=STORE.address, latitude=STORE.latitude, longitude=STORE.longitude, price='59.99')
+PHOTO = ('https://img.retail-kb.kbapp.ru/i/' + 'a'*32 + '/450x1200/cc/cc/' + 'c'*32 + '.jpg')
 
 
 def test_only_exact_branch_price_is_used_and_city_price_never_substituted():
@@ -27,6 +29,24 @@ def test_only_exact_branch_price_is_used_and_city_price_never_substituted():
                    dict(hidden_price=True), dict(shop_id=17508),
                    dict(name='ул. Амурская, 1А, к. 3'), dict(latitude=55.9)]:
         assert shop_offer(PRODUCT, dict(SHOP, **change), STORE, '21126', 'now') is None
+
+
+def test_mobile_photo_binding_requires_an_explicit_matching_package():
+    item = dict(PRODUCT, img=PHOTO)
+    offer = shop_offer(item, SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
+    proof = saved_photo(offer)
+    assert proof['images'] == [PHOTO] and proof['package_measure'] == '100 г'
+    assert 'verification' not in proof
+    for changed in (
+        dict(name=PRODUCT['name']+' 200 г'), dict(measure=32988), dict(measure='100/200 г'),
+        dict(img='https://outside.example/image.jpg'), dict(img=PHOTO+'?variant=other'),
+    ):
+        offer = shop_offer(dict(item, **changed), SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
+        assert saved_photo(offer) is None
+    for altered in ('200 г', '100 мл'):
+        offer = shop_offer(item, SHOP, STORE, '21126', '2026-11-15T10:00:00Z')
+        offer.metrics['product_photo']['package_measure'] = altered
+        assert saved_photo(offer) is None
 
 
 @pytest.mark.asyncio
@@ -88,7 +108,7 @@ async def test_exact_store_search_job_checks_directories_before_any_quote(tmp_pa
             return {'shops': [neighbor] if case == 'missing' else [neighbor, SHOP]}
         if route == '/v1/products/search/':
             calls.append('search')
-            return [PRODUCT]
+            return [dict(PRODUCT, img=PHOTO, back_label_img=PHOTO.replace('c'*32, 'd'*32))]
         calls.append('quote')
         assert params == {'shop_ids[0]': '21126'}
         return dict(PRODUCT, shops=[dict(neighbor, price=1), SHOP])
@@ -128,6 +148,9 @@ async def test_exact_store_search_job_checks_directories_before_any_quote(tmp_pa
             assert calls == expected_calls
             offer, = offers
             assert offer['store']['id'] == store_id and offer['price_rub'] == 59.99 and offer['stock'] is None
+            photo = offer['metrics']['product_photo']
+            assert photo['sku'] == offer['catalog_product_id'] and photo['images'] == [PHOTO]
+            assert photo['package_measure'] == '100 г' and photo['observed_at'] <= offer['observed_at']
     finally:
         await engine.transport.close()
 
