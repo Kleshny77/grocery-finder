@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+from itertools import combinations
 import json
 from math import isfinite
 from pathlib import Path
@@ -247,17 +248,31 @@ NUTRITION_FIELDS = ('kcal','protein','fat','carbs')
 NATIVE_NUTRITION_CHECK_STATES = ('not_published', 'unreadable', 'partial', 'complete', 'conflicting')
 
 
-def kbju_complete(nutrition):
-    """Require exact scalar values even when the parser preserves a range."""
-    if not (isinstance(nutrition,dict) and nutrition.get('basis') in {'100g','100ml'}
-            and all(type(value := nutrition.get(field)) in {int,float} and isfinite(value) and value>=0
-                    for field in NUTRITION_FIELDS)):
-        return False
+def exact_nutrition_values(nutrition):
+    """Keep only explicitly read scalar values with a confirmed measurement basis."""
+    if not isinstance(nutrition,dict) or nutrition.get('basis') not in ('100g','100ml'):
+        return None
+    values = {field:value for field in NUTRITION_FIELDS if (value := nutrition.get(field)) is not None}
+    if not values or any(type(value) not in (int,float) or not isfinite(value) or value<0 for value in values.values()):
+        return None
     ranges = nutrition.get('ranges', {})
-    return isinstance(ranges, dict) and all(
-        isinstance(bounds, list) and len(bounds) == 2
-        and all(type(bound) in (int,float) and bound == nutrition[field] for bound in bounds)
-        for field, bounds in ranges.items() if field in NUTRITION_FIELDS)
+    if not isinstance(ranges,dict) or not all(
+        field in values and isinstance(bounds,list) and len(bounds)==2
+        and all(type(bound) in (int,float) and bound==values[field] for bound in bounds)
+        for field, bounds in ranges.items() if field in NUTRITION_FIELDS):
+        return None
+    return {'basis':nutrition['basis'],**values}
+
+
+def kbju_complete(nutrition):
+    """Require all four scalar values even when the parser preserves a range."""
+    values = exact_nutrition_values(nutrition)
+    return values is not None and len(values)==len(NUTRITION_FIELDS)+1
+
+
+def overlapping_nutrition_differences(first, second):
+    return [field for field in NUTRITION_FIELDS
+            if first.get(field) is not None and second.get(field) is not None and first[field]!=second[field]]
 
 
 def snapshot_photo_working(source, photo):
@@ -419,20 +434,28 @@ def pictured_package_evidence(source, row, detail, labels):
     identities = [{field:entry[field] for field in ('gtin','name','package_amount','package_unit','photo','recorded_at')}
                   for entry in attached]
     gtins = {identity['gtin'].zfill(14) for identity in identities}
-    complete_labels = [entry for entry in attached if kbju_complete(entry.get('nutrition'))]
+    readable = [entry for entry in attached if entry.get('nutrition')]
     published_gtin = listing_gtin(row)
     if len(gtins)>1 or published_gtin and published_gtin not in gtins:
         result = {'conflicting_package_identities':identities}
-        if complete_labels:
-            result['conflicting_package_labels'] = complete_labels
+        if readable:
+            result['conflicting_package_labels'] = readable
         return result
     result = {'pictured_package_identity':identities[0]}
-    if not complete_labels:
+    if not readable:
         return result
-    label = complete_labels[0]
-    if any(other['nutrition']!=label['nutrition'] for other in complete_labels[1:]):
-        return result | {'conflicting_package_labels':complete_labels}
+    if any(first['basis']!=second['basis'] or overlapping_nutrition_differences(first,second)
+           for first,second in combinations((entry['nutrition'] for entry in readable),2)):
+        return result | {'conflicting_package_labels':readable}
     branch_nutrition = detail.get('nutrition') or (row.get('offer') or {}).get('nutrition') or {}
+    if complete := next((entry for entry in readable if kbju_complete(entry['nutrition'])),None):
+        return result | {'pictured_package_nutrition':compare_package_label(complete,detail,branch_nutrition)}
+    return result | {'pictured_package_partial_labels':[compare_package_label(entry,detail,branch_nutrition)
+                                                       for entry in readable]}
+
+
+def compare_package_label(label, detail, branch_nutrition):
+    values = label['nutrition']
     published = [field for field in NUTRITION_FIELDS if branch_nutrition.get(field) is not None]
     changed = []
     if (unresolved_detail_conflicts(detail) & {'nutrition','nutrition_blocks'}
@@ -440,16 +463,18 @@ def pictured_package_evidence(source, row, detail, labels):
         relation = 'unverified'
     elif not published:
         relation = 'not_published'
-    elif branch_nutrition.get('basis') != label['nutrition']['basis']:
+    elif branch_nutrition.get('basis') != values['basis']:
         relation = 'different_basis'
     else:
-        changed = [field for field in published if branch_nutrition[field] != label['nutrition'][field]]
+        changed = overlapping_nutrition_differences(values,branch_nutrition)
         if changed:
             relation = 'conflict'
+        elif not any(field in values for field in published):
+            relation = 'no_shared_fields'
         else:
-            relation = 'agrees' if len(published)==len(NUTRITION_FIELDS) else 'agrees_on_published_fields'
-    result['pictured_package_nutrition'] = label | {'branch_comparison':{'state':relation,'different_fields':changed}}
-    return result
+            fully_matches = kbju_complete(values) and len(published)==len(NUTRITION_FIELDS)
+            relation = 'agrees' if fully_matches else 'agrees_on_published_fields'
+    return label | {'branch_comparison':{'state':relation,'different_fields':changed}}
 
 
 def snapshot_nutrition_evidence(row, page, detail, package, inherited):
@@ -487,6 +512,11 @@ def snapshot_nutrition_evidence(row, page, detail, package, inherited):
     if catalog:
         catalog['values'] = {field:catalog['values'][field] for field in ('basis',*NUTRITION_FIELDS)}
 
+    for partial in package.get('pictured_package_partial_labels',()):
+        if partial['branch_comparison']['state'] not in {'agrees_on_published_fields','not_published','no_shared_fields'}:
+            return {'state':'conflicting'}
+        if catalog and not nutrition_agrees(catalog['values'],partial['nutrition']):
+            return {'state':'conflicting'}
     if label := package.get('pictured_package_nutrition'):
         if label['branch_comparison']['state'] not in {'agrees','agrees_on_published_fields','not_published'}:
             return {'state':'conflicting'}
@@ -776,8 +806,9 @@ class CatalogSnapshots:
         if not (isinstance(gtin,str) and re.fullmatch(r'(?:[0-9]{8}|[0-9]{12,14})',gtin)
                 and sum(int(digit)*(1 if i%2==0 else 3) for i,digit in enumerate(reversed(gtin))) % 10 == 0):
             raise ValueError('package_label_gtin_invalid')
-        if nutrition is not None and not kbju_complete(nutrition):
-            raise ValueError('package_label_nutrition_incomplete')
+        values = exact_nutrition_values(nutrition)
+        if nutrition is not None and values is None:
+            raise ValueError('package_label_nutrition_invalid')
         context = self.context(ident)
         listing = self.latest_listing(ident,sku)
         if not listing:
@@ -799,7 +830,7 @@ class CatalogSnapshots:
                 raise ValueError('package_label_photo_unverified')
             label = {'evidence':'visually_read_package_photo','name':row['name'],'gtin':gtin,
                      'package_amount':package_amount,'package_unit':package_unit,'photo':photo,
-                     'nutrition':{field:nutrition[field] for field in ('basis',*NUTRITION_FIELDS)} if nutrition else None}
+                     'nutrition':values}
             found = db.execute('SELECT data FROM deep_package_labels WHERE snapshot_id=? AND sku=? AND photo_sha256=?',
                                (ident,sku,photo_sha256)).fetchone()
             if found:
@@ -808,9 +839,10 @@ class CatalogSnapshots:
                 if (any(previous[key]!=label[key] for key in fields) or previous['photo']['url']!=photo['url']
                         or previous['gtin'].zfill(14)!=gtin.zfill(14)):
                     raise ValueError('package_label_observation_conflict')
-                if nutrition is None or previous.get('nutrition')==label['nutrition']:
+                prior = previous.get('nutrition') or {}
+                if values is None or all(prior.get(field)==value for field,value in values.items()):
                     return False
-                if previous.get('nutrition') is not None:
+                if any(values.get(field)!=value for field,value in prior.items()):
                     raise ValueError('package_label_observation_conflict')
                 payload = previous | {'nutrition':label['nutrition'],'nutrition_recorded_at':now()}
                 db.execute('UPDATE deep_package_labels SET data=? WHERE snapshot_id=? AND sku=? AND photo_sha256=?',

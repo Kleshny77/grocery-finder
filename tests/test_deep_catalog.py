@@ -406,7 +406,7 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
         (photo['sha256'], {'gtin':'4640167418682'}, 'gtin_invalid'),
         (photo['sha256'], {'package_amount':amount+1}, 'variant_mismatch'),
         (photo['sha256'], {'package_unit':'g' if unit=='piece' else 'piece'}, 'variant_mismatch'),
-        (photo['sha256'], {'nutrition':nutrition | {'carbs':None}}, 'nutrition_incomplete'),
+        (photo['sha256'], {'nutrition':nutrition | {'carbs':True}}, 'nutrition_invalid'),
     ):
         with pytest.raises(ValueError,match=f'package_label_{error}'):
             snapshots.record_package_label(ident,sku,digest,**(reading | change))
@@ -420,7 +420,16 @@ def test_pictured_package_label_requires_exact_verified_image_and_keeps_catalog_
     assert before_upgrade['pictured_package_identity_coverage']['confirmed'] == 1
     assert before_upgrade['pictured_package_nutrition_coverage']['confirmed'] == 0
     assert before_upgrade['field_coverage'] == baseline
+    partial = {field:value for field,value in nutrition.items() if field!='carbs'}
+    assert snapshots.record_package_label(ident,sku,photo['sha256'],**(reading | {'nutrition':partial}))
+    partial_trace = snapshots.trace(ident,sku)
+    partial_label, = partial_trace['pictured_package_partial_labels']
+    assert partial_label['nutrition'] == partial
+    assert partial_label['branch_comparison']['different_fields'] == ['protein']
+    assert partial_trace['nutrition_evidence']['state'] == 'conflicting'
+    assert snapshots.manifest(ident)['pictured_package_nutrition_coverage']['confirmed'] == 0
     assert snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
+    assert not snapshots.record_package_label(ident,sku,photo['sha256'],**(reading | {'nutrition':partial}))
     assert not snapshots.record_package_label(ident,sku,photo['sha256'],**reading)
     assert not snapshots.record_package_label(ident,sku,photo['sha256'],**identity_only)
     with pytest.raises(ValueError,match='package_label_observation_conflict'):
@@ -507,6 +516,11 @@ def test_snapshot_combines_nutrition_sources_without_changing_individual_counter
         ('different_value', full, full | {'protein':16}, 'conflicting', None),
         ('different_basis', full | {'basis':'100ml'}, full, 'conflicting', None),
         ('different_gtin', full, full, 'conflicting', None),
+        ('partial_package', None, partial, 'unknown', None),
+        ('partial_agreement', full, partial, 'catalog_only', 'catalog_detail'),
+        ('partial_disagreement', full, partial | {'protein':16}, 'conflicting', None),
+        ('partial_against_listing', partial, {'basis':'100g','carbs':1}, 'conflicting', None),
+        ('two_partials_against_listing', partial, {'basis':'100g','kcal':100}, 'conflicting', None),
         ('catalog_internal_disagreement', partial | {'protein':16}, None, 'conflicting', None),
         ('assorted', full, None, 'unknown', None),
     ]
@@ -516,7 +530,8 @@ def test_snapshot_combines_nutrition_sources_without_changing_individual_counter
         name = f'Напиток газированный {index} 250 мл' + (' в ассортименте' if case=='assorted' else '')
         offer = {'source':'magnit','sales_channel':'magnit_in_store','store':STORE.model_dump(),
                  'store_context_verified':True,'id':sku,'name':name,'price_rub':100}
-        if case in {'catalog_listing','catalog_internal_disagreement','assorted'}:
+        if case in {'catalog_listing','catalog_internal_disagreement','partial_against_listing',
+                    'two_partials_against_listing','assorted'}:
             offer['nutrition'] = full
         rows.append(dict(ROW,sku=sku,name=name,price_state='priced',offer=offer,availability='available'))
     record(snapshots,ident,0,len(rows),rows)
@@ -534,23 +549,25 @@ def test_snapshot_combines_nutrition_sources_without_changing_individual_counter
             reading = {'name':row['name'],'gtin':'4640167418681','package_amount':250,
                        'package_unit':'ml','nutrition':package}
             assert snapshots.record_package_label(ident,sku,main_photo['sha256'],**reading)
-            if case in {'agreement','different_gtin'}:
+            if case in {'agreement','different_gtin','two_partials_against_listing'}:
                 second_photo = main_photo | {'url':second_url,'sha256':f'{int(sku)+100:064x}'}
                 assert snapshots.record_gallery_photo(ident,sku,gallery,second_photo,gallery_url=second_url)
                 if case=='different_gtin':
                     reading.update(gtin='4607958074907',nutrition=None)
+                if case=='two_partials_against_listing':
+                    reading['nutrition'] = {'basis':'100g','carbs':1}
                 assert snapshots.record_package_label(ident,sku,second_photo['sha256'],**reading)
 
     reopened = CatalogSnapshots(snapshots.path,read_only=True)
     manifest = reopened.manifest(ident)
     combined = manifest['nutrition_evidence']
     assert {field:combined[field] for field in ('confirmed','total','catalog_only','package_only','agree','conflicting')} == {
-        'confirmed':5,'total':10,'catalog_only':2,'package_only':2,'agree':1,'conflicting':4,
+        'confirmed':6,'total':15,'catalog_only':3,'package_only':2,'agree':1,'conflicting':7,
     }
-    assert combined['bases'] == {'100g':5,'100ml':0}
-    assert combined['complete_card'] == {'confirmed':5,'total':10}
-    assert manifest['field_coverage']['nutrition']['confirmed'] == 7
-    assert manifest['field_coverage']['complete_card'] == {'confirmed':7,'total':10}
+    assert combined['bases'] == {'100g':6,'100ml':0}
+    assert combined['complete_card'] == {'confirmed':6,'total':15}
+    assert manifest['field_coverage']['nutrition']['confirmed'] == 11
+    assert manifest['field_coverage']['complete_card'] == {'confirmed':11,'total':15}
     assert manifest['pictured_package_nutrition_coverage']['confirmed'] == 5
     assert manifest['pictured_package_identity_coverage']['conflicting_skus'] == 1
 

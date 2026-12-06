@@ -152,8 +152,11 @@ def product_evidence(start_row, donor_page, donor_row, target_row, donor, local,
     donor_nutrition = snapshot_nutrition_evidence(donor_row, donor_page, donor, package, {})
     if donor_nutrition['state'] == 'conflicting':
         pictured = package.get('pictured_package_nutrition')
+        partials = package.get('pictured_package_partial_labels',())
         if pictured and (not gtins or pictured['gtin'].zfill(14) in gtins):
-            result['nutrition_conflict'] = {'pictured_package_nutrition': pictured, 'source_url': source_url}
+            result['nutrition_conflict'] = {'pictured_package_nutrition':pictured,'source_url':source_url}
+        elif partials and (not gtins or all(label['gtin'].zfill(14) in gtins for label in partials)):
+            result['nutrition_conflict'] = {'pictured_package_partial_labels':partials,'source_url':source_url}
     elif (kbju_complete(candidate) and valid_time(nutrition_at, earliest, clock)
             and detail_field_matches_variant(donor, nutrition_at)
             and not nutrition_conflicts & (conflicts | unresolved_detail_conflicts(donor))
