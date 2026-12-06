@@ -270,6 +270,69 @@ async def test_winelab_queue_preserves_stock_independently_of_base_price(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('photo_status', [200,403])
+async def test_exact_winelab_keeps_title_without_price_and_checks_one_primary_photo(tmp_path,monkeypatch,photo_status):
+    from grocery import server
+
+    native = NativeSessions(count=1)
+    point, = native.coords.values()
+    native.coords = {'A001':point}
+    native.photo_status = photo_status
+    thumbnail = 'https://jmrkpxyvei.a.trbcdn.net/medias/1000001-96Wx96H?context=demo'
+    main_photo = thumbnail.replace('96Wx96H','300Wx300H')
+    images = [{'format':'thumbnail','imageType':'PRIMARY','url':thumbnail},
+              {'format':'product','imageType':'PRIMARY','url':main_photo}]
+    native.page_products = [[
+        dict(product(),code='1000001',name='Вода 500 мл',url='/product/1000001',images=images),
+        dict(product(),code='1000002',name='Вода 900 мл',url='/product/1000002',images=images,volumePrices=[]),
+        dict(product(),code='1000003',name='Вода в ассортименте 250 мл',url='/product/1000003'),
+    ]]
+    monkeypatch.setattr(WinelabNative,'default_client',staticmethod(native.client))
+    engine = Engine(tmp_path)
+    jobs = SearchJobs(engine.search)
+    monkeypatch.setattr(server,'engine',engine)
+    monkeypatch.setattr(server,'jobs',jobs)
+    report_app = FastAPI()
+    install(report_app,engine,jobs)
+    request = SearchRequest(query='вода',sources=['winelab'],winelab_store_id='A001',per_source_limit=10,
+        max_requests=7,location={'address':'Москва, Амурская, дом A001, корпус 3',
+                                 'latitude':point[0],'longitude':point[1],'radius_m':100})
+    try:
+        async with httpx.AsyncClient(base_url='http://testserver',transport=httpx.ASGITransport(app=server.app)) as api:
+            result = (await api.post('/api/search-jobs/start',json=request.model_dump())).raise_for_status().json()
+            assert result['request_budget']['used']==7
+            search_id = result['search_id']
+            detail = (await api.get(f'/api/search/{search_id}/product',params={
+                'source':'winelab','offer_id':'1000001'})).raise_for_status().json()
+            photo = detail['product']['metrics'].get('product_photo')
+            if photo_status==200:
+                assert photo['images']==[main_photo] and photo['verification']['state']=='working'
+            else:
+                assert photo is None
+        async with httpx.AsyncClient(base_url='http://testserver',transport=httpx.ASGITransport(app=report_app)) as api:
+            progress = (await api.get('/api/catalog-progress')).raise_for_status().json()
+        assert native.photo_requests==[main_photo]
+        raw = stored_pass(tmp_path)
+        card = raw['sku_card_observations']['1000002']
+        assert card['name']=='Вода 900 мл' and card['exact_variant'] is True
+        assert '1000002' not in raw['sku_prices'] and 'photo_candidate' not in card
+        row, = progress['passes']
+        counts = row['catalog_field_coverage']
+        assert counts['assortment']['total']==3 and not row['full_assortment_verified']
+        assert counts['price']=={'confirmed':2,'total':3}
+        assert counts['published_name']=={'confirmed':3,'total':3}
+        assert counts['exact_name']=={'confirmed':2,'total':3}
+        assert counts['published_photo_links']=={'confirmed':1,'total':3}
+        assert counts['working_photo']=={'confirmed':int(photo_status==200),'total':3}
+        assert counts['nutrition']['confirmed']==counts['complete_card']['confirmed']==0
+    finally:
+        await report_app.state.cursor_jobs.close()
+        await report_app.state.shopping_refresh_jobs.close()
+        await jobs.close()
+        await engine.transport.close()
+
+
+@pytest.mark.asyncio
 async def test_manual_winelab_continuation_keeps_other_branches_and_their_cursors(tmp_path, monkeypatch):
     api = WinelabAPI()
     monkeypatch.setattr(WinelabNative,'default_client',staticmethod(api.client))

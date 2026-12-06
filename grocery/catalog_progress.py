@@ -108,6 +108,47 @@ def amwine_card_fields(row):
                        photo_urls[photo['url']] == 1 and digests[photo['sha256']] == 1))
 
 
+def winelab_card_fields(row):
+    from .market import canonical_text
+    from .ranking import normalized_address
+    from .winelab import exact_title
+
+    cards = row.get('sku_card_observations',{})
+    prices = row.get('sku_prices',{})
+    store = row['store']
+    names, exact = {}, set()
+    for sku, card in cards.items():
+        name = card.get('name')
+        matches_variant = card.get('exact_variant') is True
+        if name is None and (price := prices.get(sku)):
+            priced_store = price.get('store') or {}
+            address = normalized_address(card.get('store_address'))
+            if (price.get('source')=='winelab' and price.get('catalog_product_id')==sku
+                    and priced_store.get('id')==card.get('store_id')==store['id']
+                    and address and normalized_address(priced_store.get('address'))==address
+                    and price.get('store_context_verified') is True
+                    and price.get('observed_at')==card.get('observed_at')):
+                name = price.get('name')
+                matches_variant = exact_title(name)
+        if isinstance(name,str) and (title := canonical_text(name)):
+            names[sku] = title
+            if matches_variant:
+                exact.add(sku)
+    repeated = Counter(names.values())
+    exact = {sku for sku in exact if repeated[names[sku]]==1}
+    photos = {sku:card['photo'] for sku,card in cards.items() if card.get('photo')}
+    image_digests = Counter(photo['sha256'] for photo in photos.values())
+    total = row.get('total') if (row.get('starts_at_zero') and not row.get('total_changed')
+                                and not row.get('duplicate_or_invalid_ids')) else None
+    fields = catalog_field_coverage(row['ids'],reported_total=total,price=prices,exact_name=exact,
+        availability=(sku for sku,card in cards.items() if card.get('published_availability') in ('in_stock','out_of_stock')),
+        working_photo=(sku for sku,photo in photos.items() if sku in exact and image_digests[photo['sha256']]==1))
+    fields['published_name'] = {'confirmed':len(set(row['ids']) & names.keys()),'total':fields['exact_name']['total']}
+    fields['published_photo_links'] = {'confirmed':sum(sku in exact and bool(cards[sku].get('photo_candidate'))
+                                                      for sku in row['ids']),'total':fields['exact_name']['total']}
+    return fields
+
+
 def fixprice_listing_evidence(passes):
     memberships = Counter()
     exact_variants, declared_variants = {}, {}
@@ -1260,6 +1301,7 @@ class CatalogProgress:
             perekrestok_fields = category_field_coverage(self.path.parent,category_rows,now)
         for r in rows:
             branch_cards = r['source']=='amwine' and r.get('scope') in ('category_then_branch_cards','suggestions_then_branch_cards')
+            winelab_search = r['source']=='winelab' and r['channel']=='direct' and r.get('scope')=='search_results'
             x5_stock = r['source']=='pyaterochka' and r['channel']=='direct'
             kb_stock = r['source']=='krasnoe_beloe' and r['channel']=='direct' and r['scope'] in {
                 'city_search_then_mobile_store_prices','city_category_then_mobile_store_prices'}
@@ -1291,7 +1333,10 @@ class CatalogProgress:
             if branch_cards:
                 r['catalog_field_coverage'] = amwine_card_fields(r)
                 r['physical_shelf_verified'] = False
-            if branch_cards or r['key'] in perekrestok_fields or x5_stock or kb_stock:
+            if winelab_search:
+                r['catalog_field_coverage'] = winelab_card_fields(r)
+                r['physical_shelf_verified'] = False
+            if branch_cards or winelab_search or r['key'] in perekrestok_fields or x5_stock or kb_stock:
                 r['freshness'] = branch_card_freshness(r['ids'],r.get('sku_prices',{}),
                     r.get('sku_card_observations',{}),clock)
             if x5_stock or kb_stock:

@@ -16,7 +16,8 @@ import httpx
 from .budget import BudgetClient, BudgetExceeded, current_budget
 
 from .models import Offer, SearchRequest, SourceResult, Store, now
-from .normalize import clean, distance, finalize_offer, number, nutrition_from_text
+from .normalize import amount_from_name, assorted_product, clean, distance, finalize_offer, number, nutrition_from_text
+from .product_media import attach_photo, verify_photo, winelab_image_sku
 from .ranking import normalized_address
 from .store_hours import winelab_hours
 
@@ -115,6 +116,21 @@ def order_blocked(product):
             or product.get("purchasable") is False or product.get("availableInCurrentStore") is False)
 
 
+def exact_title(name):
+    return isinstance(name,str) and not assorted_product(name) and amount_from_name(name)[0] is not None
+
+
+def primary_photo(product, sku):
+    images = product.get("images")
+    if not isinstance(images,list):
+        return None
+    primary = [image.get("url") for image in images if isinstance(image,dict)
+               and image.get("format")=="product" and image.get("imageType")=="PRIMARY"]
+    if len(primary)==1 and winelab_image_sku(primary[0])==sku:
+        return primary[0]
+    return None
+
+
 def stock_observation(product, ident, store, observed_at):
     stock = product.get("stock")
     raw = stock.get("stockLevel") if isinstance(stock, dict) else None
@@ -127,15 +143,21 @@ def stock_observation(product, ident, store, observed_at):
     preorder = product.get("isPreorder")
     preorder = preorder if type(preorder) is bool else None
     blocked = order_blocked(product)
-    return dict(retailer_article=ident, store_id=store.id, store_address=store.address,
+    observation = dict(retailer_article=ident, store_id=store.id, store_address=store.address,
                 observed_at=observed_at, catalog_quantity=quantity, preorder=preorder,
                 order_blocked=blocked, published_availability=published_stock_state(quantity, preorder, blocked),
                 nutrition_status="not_read", physical_stock_verified=False)
+    if isinstance(product.get("name"),str) and (name := clean(product["name"])):
+        observation["name"] = name
+        observation["exact_variant"] = exact_title(name) and product.get("url")==f"/product/{ident}"
+        if observation["exact_variant"] and (url := primary_photo(product,ident)):
+            observation["photo_candidate"] = url
+    return observation
 
 
 def native_offer(product, store, inventory):
     price = ordinary_price(product)
-    name = clean(product.get("name"))
+    name = inventory.get("name")
     if price is None or not name:
         return None
     published = inventory["published_availability"]
@@ -145,7 +167,7 @@ def native_offer(product, store, inventory):
     # Generic offer consumers interpret any numeric stock as immediate availability.
     stock = inventory["catalog_quantity"] if published != "unknown" else None
     ident = inventory["retailer_article"]
-    return finalize_offer(Offer(
+    offer = finalize_offer(Offer(
         id=ident,catalog_product_id=ident,source="winelab",name=name,price_rub=price,
         store=store,fulfillment="pickup",store_context_verified=True,
         price_context_method="winelab_pos_code_and_address_readback",
@@ -154,6 +176,9 @@ def native_offer(product, store, inventory):
         evidence_urls=[BASE+f"/stores/{store.id}/json",BASE+CONTEXT,BASE+"/search/results"],
         nutrition=nutrition_from_text(product.get("nutrition") or ""),
         warnings=["Обычная цена BASE; персональные и карточные цены не учтены."]))
+    if photo := inventory.get("photo_candidate"):
+        attach_photo(offer,ident,name,[photo],inventory["observed_at"])
+    return offer
 
 
 class WinelabNative:
@@ -333,6 +358,22 @@ class WinelabNative:
                 ended = False
             if not _selected(await self._json(client, CONTEXT), store):
                 raise PosReadError("store_context_unverified")
+            if req.winelab_store_id and budget and budget.remaining():
+                if card := next((row for row in stock_observations if row.get("photo_candidate")),None):
+                    photo = None
+                    try:
+                        async with asyncio.timeout(3):
+                            photo = await verify_photo(client,self.id,card["photo_candidate"])
+                    except (TimeoutError,httpx.HTTPError,BudgetExceeded):
+                        pass
+                    if photo and photo["state"]=="working":
+                        card["photo"] = photo
+                    if offer := next((row for row in priced if row.id==card["retailer_article"]),None):
+                        if "photo" in card:
+                            if binding := offer.metrics.get("product_photo"):
+                                binding["verification"] = photo
+                        else:
+                            offer.metrics.pop("product_photo",None)
         checkpoint = self._checkpoint(req,store)
         checkpoint.update(offset=offset,next_offset=None if ended else offset+len(ordered),
             winelab_next_page=None if ended else start+pages,winelab_page_count=count,total_index_hits=total,

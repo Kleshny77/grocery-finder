@@ -33,6 +33,8 @@ class NativeSessions:
         self.disabled = False
         self.page_products = None
         self.unset_page_metadata = False
+        self.photo_requests = []
+        self.photo_status = 200
 
     def client(self):
         state = {"pos": None, "searches": 0, "readbacks": 0, "posts": [], "pages": []}
@@ -87,6 +89,14 @@ class NativeSessions:
                 if self.conditional_only:
                     p["volumePrices"] = []
                 return httpx.Response(200, json={"results": [p], "pagination": {"numberOfPages": 1}})
+            if request.url.host == 'jmrkpxyvei.a.trbcdn.net' and path.startswith('/medias/'):
+                import io
+                from PIL import Image
+
+                self.photo_requests.append(str(request.url))
+                photo = io.BytesIO()
+                Image.new('RGB',(3,3),'blue').save(photo,format='PNG')
+                return httpx.Response(self.photo_status,content=photo.getvalue(),headers={'Content-Type':'image/png'})
             raise AssertionError(path)
         return BudgetClient(transport=httpx.MockTransport(handle))
 

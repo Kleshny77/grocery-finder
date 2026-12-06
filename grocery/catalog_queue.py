@@ -32,7 +32,8 @@ from .perekrestok_progress import (MENU_CANDIDATE_SCOPE as PEREKRESTOK_MENU_CAND
                                    category_cursor_scope as perekrestok_cursor_scope, category_request,
                                    menu_candidate_cursor_scope as perekrestok_candidate_scope,
                                    refresh_anchor as perekrestok_refresh_anchor)
-from .winelab import published_stock_state
+from .product_media import verified_photo, winelab_image_sku
+from .winelab import exact_title as winelab_exact_title, published_stock_state
 
 DIXY_EMPTY_SWEEP_FIRST_DELAY = 3600
 DIXY_EMPTY_SWEEP_MAX_DELAY = 6 * 3600
@@ -996,6 +997,15 @@ def winelab_stock_observations(state, result, skus, stamp):
             continue
         stock = {key:record[key] for key in fields}
         stock['store_address'] = store['address']
+        if isinstance(name := record.get('name'),str) and name and clean(name)==name:
+            stock['name'] = name
+            stock['exact_variant'] = record.get('exact_variant') is True and winelab_exact_title(name)
+            if stock['exact_variant'] and winelab_image_sku(url := record.get('photo_candidate'))==sku:
+                stock['photo_candidate'] = url
+                if (photo := verified_photo('winelab',record.get('photo'))) and photo['url']==url:
+                    checked = card_observed_time(photo['checked_at'])
+                    if checked is not None and observed <= checked <= stamp:
+                        stock['photo'] = photo
         if sku in accepted and accepted[sku]!=stock:
             accepted.pop(sku)
             conflicts.add(sku)

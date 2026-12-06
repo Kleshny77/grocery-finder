@@ -26,7 +26,9 @@ PHOTO_HOSTS = {
     'amwine': {'amwine.ru'},
     'bristol': {'api.mobile.bristol.ru'},
     'krasnoe_beloe': {'img.retail-kb.kbapp.ru'},
+    'winelab': {'jmrkpxyvei.a.trbcdn.net'},
 }
+WINELAB_IMAGE_PATH = re.compile(r'/medias/([0-9]{1,12})(?:-[0-9]+)?(?:\.(?:png|jpe?g|webp))?-300Wx300H')
 MAX_PHOTO_BYTES = 4 * 1024 * 1024
 MAX_PHOTO_PIXELS = 8_000_000
 PHOTO_TIMEOUT_SECONDS = 15
@@ -150,11 +152,20 @@ def image_url(source, url):
         if source == 'krasnoe_beloe' and (p.query or p.fragment or not re.fullmatch(
                 r'/i/[0-9a-f]{32}/[0-9]{2,4}x[0-9]{2,4}/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{32}\.jpg', p.path)):
             return None
+        if source == 'winelab' and (p.fragment or not WINELAB_IMAGE_PATH.fullmatch(p.path)
+                or not re.fullmatch(r'context=[A-Za-z0-9_-]{1,512}={0,2}', p.query)):
+            return None
         if (p.scheme=='https' and p.hostname in PHOTO_HOSTS.get(source,())
                 and not (p.username or p.password) and p.port in (None,443)):
             return url
     except ValueError:
         pass
+    return None
+
+
+def winelab_image_sku(url):
+    if safe := image_url('winelab', url):
+        return WINELAB_IMAGE_PATH.fullmatch(urlsplit(safe).path)[1]
     return None
 
 
@@ -203,6 +214,8 @@ def photo_binding(offer, sku, title, urls, stamp, *, package_measure=None):
     if not package_matches(offer,sku,title,package_measure=package_measure):
         return None
     verified=list(dict.fromkeys(u for candidate in urls if (u:=image_url(offer.source,candidate))))
+    if offer.source == 'winelab':
+        verified = [url for url in verified if winelab_image_sku(url)==str(sku)]
     if verified:
         binding = {'source':offer.source,'sku':str(sku),'name':title,'images':verified[:10],
                    'observed_at':stamp,'status':'exact_package'}
